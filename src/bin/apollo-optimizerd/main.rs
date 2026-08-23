@@ -1178,6 +1178,11 @@ fn main() -> anyhow::Result<()> {
             // Detected once at startup via detect_hw_caps() (~1ms sysinfo query).
             let (hw_cores, hw_ram_gb) = daemon_init::detect_hw_caps();
             let memory_capabilities = daemon_init::detect_memory_capabilities();
+            // Per-cycle stutter evidence handed to the fluidity tick. Both are
+            // already sampled at 500 ms — twice the fluidity cadence — and
+            // neither reached that module before.
+            let mut cycle_refault_pages_per_sec: f64 = 0.0;
+            let mut cycle_stall_fraction: f64 = 0.0;
             let mut memory_regime_detector =
                 apollo_engine::engine::memory_regime::MemoryRegimeDetector::default();
             let mut last_memory_regime =
@@ -4067,6 +4072,9 @@ fn main() -> anyhow::Result<()> {
                     // adaptive-overhead governor also consumes the faster
                     // background sample before aggregate p95 can regress.
                     let refault = snapshot.pressure.refault_delta_per_sec;
+                    // Carried to the fluidity tick below, which until 2026-08-23
+                    // could not see a VM stall at all.
+                    cycle_refault_pages_per_sec = refault;
                     metrics.metrics.refault_delta_per_sec = refault;
                     metrics.metrics.refault_peak_per_sec =
                         metrics.metrics.refault_peak_per_sec.max(refault);
@@ -4094,6 +4102,9 @@ fn main() -> anyhow::Result<()> {
                         // already ~0.7 under cpu_mean_busy ~0.4. 0.85 means
                         // "actually starved", not "compitiendo bajo carga normal".
                         metrics.metrics.stall_fraction = tracker.stall_fraction(0.85);
+                        // Same journey: the compositor-CPU reading cannot see
+                        // run-queue starvation, so fluidity never did either.
+                        cycle_stall_fraction = metrics.metrics.stall_fraction;
                     }
                     {
                         let rs_total = metrics.reactor_status.events_total;
@@ -4437,6 +4448,15 @@ fn main() -> anyhow::Result<()> {
                                 cycle_hw_snap: cycle_hw_snap.as_ref(),
                                 cycle_dt_secs: cycle_dt_secs as f32,
                                 hardware_cores: hw_cores,
+                                stutter: apollo_engine::engine::fluidity::StutterEvidence {
+                                    refault_bytes_per_sec: cycle_refault_pages_per_sec.max(0.0)
+                                        * memory_capabilities.page_size_bytes as f64,
+                                    stall_fraction: cycle_stall_fraction,
+                                    // The collector publishes both every cycle;
+                                    // a stale pressure sample is the one case
+                                    // where they must not be trusted.
+                                    valid: !overhead_pressure_stale,
+                                },
                                 fluidity_state: &mut fluidity_state,
                             },
                         )
@@ -4832,7 +4852,21 @@ fn main() -> anyhow::Result<()> {
                     (reclaim, normalized, regime, swap_forecast)
                 };
                 last_memory_regime = memory_regime.clone();
-                let _ = &normalized_memory_state;
+                {
+                    // Publish the shared evidence. It has been computed every
+                    // generation since 2026-08-21 and discarded here; without
+                    // it neither the regime nor the new rate axis can be
+                    // verified against a live machine.
+                    let mut m = state.metrics.lock_recover();
+                    m.metrics.memory_regime = format!("{:?}", memory_regime.regime).to_lowercase();
+                    m.metrics.memory_regime_score = memory_regime.normalized_score;
+                    m.metrics.memory_regime_sustained = memory_regime.sustained;
+                    // -1.0 encodes "no throughput reference", distinct from 0.0.
+                    m.metrics.vm_work_saturation =
+                        normalized_memory_state.vm_work_saturation.unwrap_or(-1.0);
+                    m.metrics.refault_fraction_per_sec =
+                        normalized_memory_state.refault_fraction_per_second;
+                }
 
                 // Wire ODE σ into SignalDigest. [Øksendal 2003 §3] diffusion term.
                 let mut signal_digest = signal_digest;

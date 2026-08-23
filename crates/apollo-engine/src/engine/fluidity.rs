@@ -63,6 +63,67 @@ const MAX_OFFENDERS: usize = 20;
 ///
 /// Tracks WindowServer CPU as a proxy for window rendering operations,
 /// detects new app launches, and computes a composite fluidity score.
+/// What the machine is doing that a compositor-CPU reading cannot see.
+///
+/// Both fields are already computed every 500 ms — twice as often as the
+/// fluidity tick — and until now neither reached this module.
+/// `refault_bytes_per_sec` comes from `VmRate::refaults_per_sec` scaled by the
+/// observed page size; `stall_fraction` from `ContentionTracker`, the share of
+/// tracked processes whose run-queue wait dominates their on-CPU time.
+///
+/// Deliberately *not* sourced from `adaptive_stutter`: that module consumes
+/// `fluidity_degraded` and `predicted_fluidity_3s` as inputs, so feeding its
+/// output back here would close a loop.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StutterEvidence {
+    pub refault_bytes_per_sec: f64,
+    pub stall_fraction: f64,
+    /// False when the sample is stale or the source is unavailable. Invalid
+    /// evidence contributes nothing at all — never a penalty, never a bonus.
+    pub valid: bool,
+}
+
+/// The refault rate at which this codebase already considers the machine
+/// guarded (`adaptive_overhead`, `adaptive_stutter`). Reused as the scale for
+/// the penalty so one number governs both, rather than two that drift.
+const REFAULT_PENALTY_SCALE_BPS: f64 = 384.0 * 1024.0 * 1024.0;
+/// `stall_fraction` is the *share of tracked processes* whose run-queue wait
+/// dominates their on-CPU time — not a per-process ratio. The 0.85 that
+/// `decide_actions` gates on is the per-process threshold feeding it, and
+/// conflating the two sets this floor far too high.
+///
+/// ponytail: PRELIMINARY, fitted to one captured episode on the development
+/// host (2026-08-23, `~/.apollo-audit/memory-episode-emulador-*.jsonl`): the
+/// baseline reads 0.000 with excursions to 0.067 and 0.158. A floor of 0.05
+/// sits above the quiet machine and below the observed excursions. It is not
+/// yet fitted to a *marked* episode — no sample in that capture carries a
+/// human "I felt that" label, so the coefficient is advisory. Upgrade path:
+/// replay the JSONL against the marks and fit both this and
+/// `MAX_STALL_PENALTY`.
+const STALL_PENALTY_FLOOR: f64 = 0.05;
+const MAX_REFAULT_PENALTY: f32 = 0.30;
+const MAX_STALL_PENALTY: f32 = 0.20;
+
+impl StutterEvidence {
+    /// Bounded, additive, and zero for anything unusable.
+    fn penalty(self) -> f32 {
+        if !self.valid
+            || !self.refault_bytes_per_sec.is_finite()
+            || !self.stall_fraction.is_finite()
+        {
+            return 0.0;
+        }
+        let refault = (self.refault_bytes_per_sec.max(0.0) / REFAULT_PENALTY_SCALE_BPS)
+            .clamp(0.0, 1.0) as f32
+            * MAX_REFAULT_PENALTY;
+        let stall = (((self.stall_fraction.clamp(0.0, 1.0) - STALL_PENALTY_FLOOR)
+            / (1.0 - STALL_PENALTY_FLOOR))
+            .clamp(0.0, 1.0)) as f32
+            * MAX_STALL_PENALTY;
+        refault + stall
+    }
+}
+
 pub struct FluidityState {
     // ── WindowServer CPU tracking ─────────────────────────────────────────
     /// EMA-smoothed WindowServer CPU%.
@@ -191,8 +252,13 @@ impl FluidityState {
     /// `processes`: Iterator of (pid, name, cpu_pct) from sysinfo snapshot.
     /// `gpu_load`: GPU utilization 0–1 from IOKit/gpu_manager.
     /// `dt_secs`: elapsed seconds since last call (for Kalman).
-    pub fn update<I, S>(&mut self, processes: I, gpu_load: f32, dt_secs: f32)
-    where
+    pub fn update<I, S>(
+        &mut self,
+        processes: I,
+        gpu_load: f32,
+        dt_secs: f32,
+        stutter: StutterEvidence,
+    ) where
         I: IntoIterator<Item = (u32, S, f32)> + Clone,
         S: AsRef<str>,
     {
@@ -261,8 +327,13 @@ impl FluidityState {
         let gpu_penalty = self.gpu_render_load * 0.2;
         let launch_penalty = if self.launch_active { 0.1 } else { 0.0 };
 
+        // The term this module was missing. Additive and bounded like the
+        // others, so an unavailable source degrades to exactly the previous
+        // behaviour instead of to a silent zero.
+        let stutter_penalty = stutter.penalty();
         let raw_score =
-            (1.0 - ws_penalty - spike_penalty - gpu_penalty - launch_penalty).clamp(0.0, 1.0);
+            (1.0 - ws_penalty - spike_penalty - gpu_penalty - launch_penalty - stutter_penalty)
+                .clamp(0.0, 1.0);
         self.fluidity_score = raw_score;
 
         // Kalman & Smoothing [Welch & Bishop 2006]
@@ -450,11 +521,143 @@ mod tests {
             .collect()
     }
 
+    /// The defect this phase exists to fix. `fluidity` was
+    /// `1 - f(WindowServer CPU, GPU load, launch)`, and on this host two of
+    /// those three are structurally zero: IOReport is unavailable on macOS 26
+    /// and its SMC fallback reads no keys, so `gpu_watts` has no source and
+    /// `gpu_penalty` is always 0; a launch is rare. Fluidity was a function of
+    /// one number, and read 0.995 straight through a refault storm.
+    ///
+    /// Captured on the live host 2026-08-23 at 20:29:46Z: 20627 refaults/s
+    /// (338 MiB/s) with WindowServer at 24.3% — fluidity 0.752, indisting-
+    /// uishable from an idle machine with a busy compositor.
+    #[test]
+    fn a_vm_stall_is_visible_even_when_the_compositor_is_calm() {
+        let procs = [(1u32, "WindowServer", 5.0f32)];
+        let mut calm = FluidityState::default();
+        let mut stalled = FluidityState::default();
+        for _ in 0..8 {
+            calm.update(procs.iter().copied(), 0.0, 1.0, StutterEvidence::default());
+            stalled.update(
+                procs.iter().copied(),
+                0.0,
+                1.0,
+                StutterEvidence {
+                    refault_bytes_per_sec: 338.0 * 1024.0 * 1024.0,
+                    stall_fraction: 0.0,
+                    valid: true,
+                },
+            );
+        }
+        assert!(
+            stalled.fluidity_score < calm.fluidity_score - 0.10,
+            "a 338 MiB/s refault storm must move the score: calm={} stalled={}",
+            calm.fluidity_score,
+            stalled.fluidity_score
+        );
+    }
+
+    /// The other half of the same blindness: scheduler contention. Captured
+    /// at 20:29:12Z, stall_fraction 0.158 while fluidity read 0.815.
+    #[test]
+    fn scheduler_contention_is_visible_too() {
+        let procs = [(1u32, "WindowServer", 5.0f32)];
+        let mut calm = FluidityState::default();
+        let mut stalled = FluidityState::default();
+        for _ in 0..8 {
+            calm.update(procs.iter().copied(), 0.0, 1.0, StutterEvidence::default());
+            stalled.update(
+                procs.iter().copied(),
+                0.0,
+                1.0,
+                StutterEvidence {
+                    refault_bytes_per_sec: 0.0,
+                    // The peak this host actually produced, 20:29:12Z.
+                    stall_fraction: 0.158,
+                    valid: true,
+                },
+            );
+        }
+        assert!(
+            stalled.fluidity_score < calm.fluidity_score - 0.01,
+            "sustained run-queue wait must move the score: calm={} stalled={}",
+            calm.fluidity_score,
+            stalled.fluidity_score
+        );
+    }
+
+    /// Fail closed, and bounded. An unavailable source must degrade to exactly
+    /// the old behaviour rather than to a penalty or to a bonus.
+    #[test]
+    fn an_unavailable_source_degrades_to_the_previous_score() {
+        let procs = [(1u32, "WindowServer", 40.0f32)];
+        let mut before = FluidityState::default();
+        let mut after = FluidityState::default();
+        for _ in 0..6 {
+            before.update(procs.iter().copied(), 0.0, 1.0, StutterEvidence::default());
+            after.update(
+                procs.iter().copied(),
+                0.0,
+                1.0,
+                StutterEvidence {
+                    // Absurd values, but the sample is marked invalid.
+                    refault_bytes_per_sec: 9e18,
+                    stall_fraction: 1.0,
+                    valid: false,
+                },
+            );
+        }
+        assert!(
+            (before.fluidity_score - after.fluidity_score).abs() < 1e-6,
+            "invalid evidence must change nothing: {} vs {}",
+            before.fluidity_score,
+            after.fluidity_score
+        );
+    }
+
+    #[test]
+    fn the_stutter_penalty_is_bounded_and_never_inverts_the_score() {
+        let procs = [(1u32, "WindowServer", 95.0f32)];
+        let mut worst = FluidityState::default();
+        for _ in 0..10 {
+            worst.update(
+                procs.iter().copied(),
+                1.0,
+                1.0,
+                StutterEvidence {
+                    refault_bytes_per_sec: f64::MAX,
+                    stall_fraction: 1.0,
+                    valid: true,
+                },
+            );
+        }
+        assert!(
+            (0.0..=1.0).contains(&worst.fluidity_score),
+            "score left [0,1]: {}",
+            worst.fluidity_score
+        );
+        let mut nonfinite = FluidityState::default();
+        nonfinite.update(
+            procs.iter().copied(),
+            0.0,
+            1.0,
+            StutterEvidence {
+                refault_bytes_per_sec: f64::NAN,
+                stall_fraction: f64::INFINITY,
+                valid: true,
+            },
+        );
+        assert!(
+            nonfinite.fluidity_score.is_finite(),
+            "non-finite evidence must not poison the score"
+        );
+    }
+
     #[test]
     fn fluidity_score_perfect_when_ws_idle() {
         let mut state = FluidityState::new();
         let procs = make_procs(&[("WindowServer", 2.0), ("launchd", 0.1)]);
-        state.update(procs.clone(), 0.0, 2.0);
+        state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         // Low WS CPU, no GPU, no launch → score should be high
         assert!(
             state.fluidity_score > 0.85,
@@ -469,7 +672,7 @@ mod tests {
         let mut state = FluidityState::new();
         // High WindowServer CPU = window operation
         let procs = make_procs(&[("WindowServer", 60.0), ("launchd", 0.1)]);
-        state.update(procs.clone(), 0.0, 2.0);
+        state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(
             state.windowserver_cpu_spike,
             "spike should be detected at 60%"
@@ -485,7 +688,12 @@ mod tests {
     fn sustained_compositor_work_is_not_scored_as_a_jank_burst() {
         let mut state = FluidityState::new();
         for _ in 0..10 {
-            state.update(vec![(1, "WindowServer", 45.0_f32)], 0.0, 0.5);
+            state.update(
+                vec![(1, "WindowServer", 45.0_f32)],
+                0.0,
+                0.5,
+                StutterEvidence::default(),
+            );
         }
         assert!(
             state.windowserver_cpu_spike,
@@ -503,10 +711,10 @@ mod tests {
         let mut state = FluidityState::new();
         // First cycle: launchd only
         let procs1 = vec![(1u32, "launchd", 0.1f32)];
-        state.update(procs1.clone(), 0.0, 2.0);
+        state.update(procs1.clone(), 0.0, 2.0, StutterEvidence::default());
         // Second cycle: Notion appeared
         let procs2 = vec![(1u32, "launchd", 0.1f32), (500u32, "Notion", 5.0f32)];
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(state.launch_active, "launch should be detected");
         assert_eq!(state.launch_name, "Notion");
         assert_eq!(state.launch_pid, Some(500));
@@ -516,12 +724,12 @@ mod tests {
     fn launch_countdown_decrements() {
         let mut state = FluidityState::new();
         let procs1 = vec![(1u32, "launchd", 0.1f32)];
-        state.update(procs1.clone(), 0.0, 2.0);
+        state.update(procs1.clone(), 0.0, 2.0, StutterEvidence::default());
         let procs2 = vec![(1u32, "launchd", 0.1f32), (500u32, "Notion", 5.0f32)];
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert_eq!(state.launch_cycles_remaining, LAUNCH_PROTECTION_CYCLES);
         // Continue with same procs (no new launches)
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert_eq!(
             state.launch_cycles_remaining,
             LAUNCH_PROTECTION_CYCLES - 1,
@@ -533,9 +741,9 @@ mod tests {
     fn backoff_factor_max_during_launch() {
         let mut state = FluidityState::new();
         let procs1 = vec![(1u32, "launchd", 0.1f32)];
-        state.update(procs1.clone(), 0.0, 2.0);
+        state.update(procs1.clone(), 0.0, 2.0, StutterEvidence::default());
         let procs2 = vec![(1u32, "launchd", 0.1f32), (500u32, "Notion", 5.0f32)];
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(state.launch_active);
         assert_eq!(
             state.backoff_factor(),
@@ -548,7 +756,7 @@ mod tests {
     fn backoff_factor_elevated_during_window_op() {
         let mut state = FluidityState::new();
         let procs = make_procs(&[("WindowServer", 60.0), ("launchd", 0.1)]);
-        state.update(procs.clone(), 0.0, 2.0);
+        state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(
             state.backoff_factor() >= 0.8,
             "backoff should be >= 0.8 during window op, got {}",
@@ -560,7 +768,7 @@ mod tests {
     fn fluidity_signal_from_state() {
         let mut state = FluidityState::new();
         let procs = make_procs(&[("WindowServer", 2.0)]);
-        state.update(procs.clone(), 0.0, 2.0);
+        state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         let sig = FluiditySignal::from(&state);
         assert!(sig.fluidity_score >= 0.0 && sig.fluidity_score <= 1.0);
         assert_eq!(sig.window_op_active, state.windowserver_cpu_spike);
@@ -571,7 +779,7 @@ mod tests {
     fn gpu_load_reduces_fluidity() {
         let mut state = FluidityState::new();
         let procs = make_procs(&[("WindowServer", 2.0)]);
-        state.update(procs.clone(), 0.8, 2.0); // 80% GPU load
+        state.update(procs.clone(), 0.8, 2.0, StutterEvidence::default()); // 80% GPU load
         assert!(
             state.fluidity_score < 0.9,
             "GPU load should reduce fluidity, got {}",
@@ -588,7 +796,7 @@ mod tests {
             (500u32, "Notion", 5.0f32),
             (600u32, "Slack", 3.0f32),
         ];
-        state.update(procs.clone(), 0.0, 2.0);
+        state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(!state.launch_active, "no launch on first tick");
     }
 
@@ -607,7 +815,7 @@ mod tests {
         ]);
         // Run multiple cycles to trigger degradation
         for _ in 0..10 {
-            state.update(procs.clone(), 0.5, 2.0);
+            state.update(procs.clone(), 0.5, 2.0, StutterEvidence::default());
         }
         // coreaudiod should NOT appear as offender
         let protected_in_offenders = state
@@ -625,7 +833,7 @@ mod tests {
         let mut state = FluidityState::new();
         let procs = make_procs(&[("WindowServer", 5.0)]);
         for _ in 0..5 {
-            state.update(procs.clone(), 0.0, 2.0);
+            state.update(procs.clone(), 0.0, 2.0, StutterEvidence::default());
         }
         assert!(
             state.fluidity_predicted_3s >= 0.0 && state.fluidity_predicted_3s <= 1.0,
@@ -668,14 +876,14 @@ mod tests {
         // Warm up with calm state
         let calm = make_procs(&[("WindowServer", 3.0), ("Safari", 2.0)]);
         for _ in 0..5 {
-            state.update(calm.clone(), 0.0, 2.0);
+            state.update(calm.clone(), 0.0, 2.0, StutterEvidence::default());
         }
         assert!(!state.windowserver_cpu_spike, "should not spike at 3% CPU");
 
         // Single update with high WS CPU — must detect in 1 cycle
         let start = std::time::Instant::now();
         let spike = make_procs(&[("WindowServer", 45.0), ("Safari", 2.0)]);
-        state.update(spike.clone(), 0.0, 2.0);
+        state.update(spike.clone(), 0.0, 2.0, StutterEvidence::default());
         let elapsed = start.elapsed();
 
         eprintln!(
@@ -701,14 +909,14 @@ mod tests {
         // Use explicit PIDs to avoid collision with make_procs auto-assignment.
         // Initialize with known process set (PIDs 2001, 2002).
         let initial: Vec<(u32, &str, f32)> = vec![(2001, "Safari", 5.0), (2002, "Finder", 2.0)];
-        state.update(initial.clone(), 0.0, 2.0);
+        state.update(initial.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(
             !state.launch_active,
             "no launch on init (first tick initializes prev_pids)"
         );
 
         // Second tick with same PIDs: no launch
-        state.update(initial.clone(), 0.0, 2.0);
+        state.update(initial.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(!state.launch_active, "no launch — same PIDs");
 
         // New PID 9999 appears ("Bear" — a launchable app name)
@@ -718,7 +926,7 @@ mod tests {
             (2002, "Finder", 2.0),
             (9999, "Bear", 8.0),
         ];
-        state.update(with_new.clone(), 0.0, 2.0);
+        state.update(with_new.clone(), 0.0, 2.0, StutterEvidence::default());
         let elapsed = start.elapsed();
 
         eprintln!(
@@ -754,7 +962,7 @@ mod tests {
         // Warm up at high fluidity (WS=3%, GPU=0)
         let calm = make_procs(&[("WindowServer", 3.0)]);
         for _ in 0..20 {
-            state.update(calm.clone(), 0.0, 2.0);
+            state.update(calm.clone(), 0.0, 2.0, StutterEvidence::default());
         }
         let high_ema = state.fluidity_ema;
         eprintln!("High fluidity EMA after 20 calm cycles: {:.3}", high_ema);
@@ -764,7 +972,7 @@ mod tests {
         let stressed = make_procs(&[("WindowServer", 50.0), ("Chrome", 25.0)]);
         let start = std::time::Instant::now();
         for i in 0..8 {
-            state.update(stressed.clone(), 0.5, 2.0);
+            state.update(stressed.clone(), 0.5, 2.0, StutterEvidence::default());
             eprintln!("  cycle {}: fluidity_ema={:.3}", i + 1, state.fluidity_ema);
         }
         let elapsed = start.elapsed();
@@ -802,7 +1010,7 @@ mod tests {
         let start = std::time::Instant::now();
         for i in 0..500 {
             let gpu = (i % 10) as f32 * 0.05;
-            state.update(procs.clone(), gpu, 2.0);
+            state.update(procs.clone(), gpu, 2.0, StutterEvidence::default());
         }
         let elapsed = start.elapsed();
         eprintln!("FluidityState 500 updates (6 procs): {:?}", elapsed);
@@ -821,7 +1029,7 @@ mod tests {
         let mut state = FluidityState::new();
         // Initialize with idle state.
         let procs_init = make_procs(&[("WindowServer", 2.0)]);
-        state.update(procs_init.clone(), 0.0, 2.0);
+        state.update(procs_init.clone(), 0.0, 2.0, StutterEvidence::default());
 
         // Force degraded fluidity with high WS CPU.
         // PID 5 = "HogProcess" high CPU.
@@ -830,7 +1038,7 @@ mod tests {
             (5u32, "HogProcess", 40.0f32),
         ];
         for _ in 0..5 {
-            state.update(procs_hog.clone(), 0.5, 2.0);
+            state.update(procs_hog.clone(), 0.5, 2.0, StutterEvidence::default());
         }
 
         // HogProcess should be tracked as offender.
@@ -847,7 +1055,7 @@ mod tests {
             (5u32, "GoodProcess", 30.0f32),
         ];
         for _ in 0..3 {
-            state.update(procs_reuse.clone(), 0.5, 2.0);
+            state.update(procs_reuse.clone(), 0.5, 2.0, StutterEvidence::default());
         }
 
         // Both entries may exist (old HogProcess decays, new GoodProcess may appear).
@@ -885,13 +1093,13 @@ mod tests {
     fn renderer_helper_not_detected_as_launch() {
         let mut state = FluidityState::new();
         let procs1 = vec![(1u32, "launchd", 0.1f32)];
-        state.update(procs1.clone(), 0.0, 2.0);
+        state.update(procs1.clone(), 0.0, 2.0, StutterEvidence::default());
         // Add a renderer helper — should not count as app launch.
         let procs2 = vec![
             (1u32, "launchd", 0.1f32),
             (200u32, "Brave Browser Helper (GPU)", 5.0f32),
         ];
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(
             !state.launch_active,
             "GPU helper should not trigger launch detection"
@@ -903,9 +1111,9 @@ mod tests {
     fn system_daemon_not_detected_as_launch() {
         let mut state = FluidityState::new();
         let procs1 = vec![(1u32, "launchd", 0.1f32)];
-        state.update(procs1.clone(), 0.0, 2.0);
+        state.update(procs1.clone(), 0.0, 2.0, StutterEvidence::default());
         let procs2 = vec![(1u32, "launchd", 0.1f32), (300u32, "configd", 0.3f32)];
-        state.update(procs2.clone(), 0.0, 2.0);
+        state.update(procs2.clone(), 0.0, 2.0, StutterEvidence::default());
         assert!(
             !state.launch_active,
             "system daemon should not trigger launch detection"

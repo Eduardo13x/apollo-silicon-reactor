@@ -1,9 +1,11 @@
-use apollo_engine::engine::fluidity::{FluiditySignal, FluidityState};
+use apollo_engine::engine::fluidity::{FluiditySignal, FluidityState, StutterEvidence};
 use apollo_engine::engine::iokit_sensors::HardwareSnapshot;
 use apollo_engine::engine::process_classifier::ProcessSnapshot;
 
 pub struct FluidityTickInput<'a> {
     pub proc_snaps: &'a [ProcessSnapshot],
+    /// VM and scheduler evidence the compositor-CPU reading cannot see.
+    pub stutter: StutterEvidence,
     pub cycle_hw_snap: Option<&'a HardwareSnapshot>,
     pub cycle_dt_secs: f32,
     pub hardware_cores: u32,
@@ -38,6 +40,7 @@ pub fn run_fluidity_tick(input: FluidityTickInput) -> FluidityTickOutput {
             .map(|p| (p.pid, p.name.as_str(), p.cpu_percent)),
         fl_gpu_load,
         input.cycle_dt_secs,
+        input.stutter,
     );
 
     FluidityTickOutput {
@@ -86,6 +89,7 @@ mod tests {
             cycle_hw_snap: None,
             cycle_dt_secs: 0.5,
             hardware_cores: 8,
+            stutter: StutterEvidence::default(),
             fluidity_state: &mut state,
         };
 
@@ -95,6 +99,7 @@ mod tests {
                 cycle_hw_snap: None,
                 cycle_dt_secs: 0.5,
                 hardware_cores: 8,
+                stutter: StutterEvidence::default(),
                 fluidity_state: input.fluidity_state,
             });
         }
@@ -106,7 +111,12 @@ mod tests {
         let mut state = apollo_engine::engine::fluidity::FluidityState::new();
         let _sig = apollo_engine::engine::fluidity::FluiditySignal::from(&state);
         // Mutating state after snapshot must not affect snapshot
-        state.update(vec![(415, "WindowServer", 50.0)], 0.0, 0.5);
+        state.update(
+            vec![(415, "WindowServer", 50.0)],
+            0.0,
+            0.5,
+            StutterEvidence::default(),
+        );
     }
 
     #[test]

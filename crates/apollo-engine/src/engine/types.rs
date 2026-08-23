@@ -2052,6 +2052,22 @@ pub struct RuntimeMetrics {
     /// Approaches 1.0 = compressor fully loaded, swap I/O imminent.
     #[serde(default)]
     pub compressed_memory_ratio: f64,
+    /// Shared memory-evidence regime. Computed every collector generation
+    /// since 2026-08-21 and, until 2026-08-23, never published — so its
+    /// behaviour could not be verified in production at all.
+    #[serde(default)]
+    pub memory_regime: String,
+    #[serde(default)]
+    pub memory_regime_score: f64,
+    #[serde(default)]
+    pub memory_regime_sustained: bool,
+    /// Refault bytes/sec over the host's throughput reference, `-1.0` when the
+    /// host offers no reference. Negative means *unmeasurable*, which is not
+    /// the same as quiet, and consumers must not read it as zero.
+    #[serde(default)]
+    pub vm_work_saturation: f64,
+    #[serde(default)]
+    pub refault_fraction_per_sec: f64,
     /// Sum of RSS (MB) of all currently frozen processes — RAM Apollo has reclaimed.
     #[serde(default)]
     pub frozen_ram_mb: f64,
