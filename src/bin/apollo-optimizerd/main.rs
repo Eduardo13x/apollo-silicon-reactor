@@ -6235,6 +6235,11 @@ fn main() -> anyhow::Result<()> {
                     .unwrap_or(0.0);
                 let bus_saturated =
                     dram_bw_pct > 80.0 || (dram_bw_pct == 0.0 && prev_entropy_anomaly > 2.0);
+                // The purge commitment gate reads shared evidence instead of
+                // raw swap bytes. Hand it this cycle's regime; an `Unknown`
+                // one escalates nothing, same fail-closed rule as everywhere
+                // else in the model.
+                maintenance_state.memory_evidence = last_memory_regime.clone();
                 let maintenance_output =
                     daemon_maintenance_tick::run_maintenance_tick_with_decisions(
                         &snapshot,

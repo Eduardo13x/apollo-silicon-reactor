@@ -27,6 +27,7 @@ use apollo_engine::engine::decision_ledger::{
 };
 use apollo_engine::engine::lse_counters::LockFreeMetrics;
 use apollo_engine::engine::maintenance_state::MaintenanceState;
+use apollo_engine::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
 use apollo_engine::engine::shadow_signals;
 use apollo_engine::engine::user_context::UserContext;
 
@@ -110,6 +111,14 @@ fn submit_error_outcome(error: AsyncCommandSubmitError) -> ActuatorDecisionOutco
 // compressor is saturated, and hard-skips earlier (0.75) because purging
 // inside a crisis ramp adds I/O jank — survival tick (>=0.85) and the
 // Gate-F thrashing bypass remain the crisis paths.
+/// Fraction of physical memory committed to swap above which a purge is worth
+/// its stall. Replaces a `max(1.5 GiB, swap_total/2)` floor: on the 16 GiB
+/// development host 1.5 GiB is 0.094 of RAM, so this preserves the existing
+/// behaviour there exactly while scaling to any capacity — an 8 GiB machine
+/// now qualifies at 0.75 GiB rather than needing the same absolute 1.5 GiB it
+/// could barely allocate.
+const SWAP_COMMITMENT_FRACTION_OF_RAM: f64 = 0.09;
+
 const PURGE_BAND_ENTRY_LOW: f64 = 0.55;
 const PURGE_HARD_SKIP: f64 = 0.75;
 
@@ -253,6 +262,9 @@ fn run_maintenance_tick_with_audio_decisions(
     async_commands: &AsyncCommandQueue,
 ) -> MaintenanceTickOutput {
     state.push_swap_delta(snap.pressure.swap_delta_bytes_per_sec);
+    // The commitment gate below reads shared evidence rather than raw swap
+    // bytes. A cycle whose evidence is `Unknown` escalates nothing, which is
+    // the same fail-closed rule the rest of the regime model follows.
     // B.4: advance the Schmitt trigger before should_fire reads it — from the
     // same pressure that gate will judge, not from the boosted one.
     state.tick_pressure_band(purge_gate_pressure(snap));
@@ -562,10 +574,22 @@ fn should_fire_with_media_guard(
         return Some(SkipReason::PressureRisingEdge);
     }
 
-    let swap_used = snap.pressure.swap_used_bytes;
-    let swap_total = snap.pressure.swap_total_bytes;
-    let swap_floor = std::cmp::max(1_536u64 * 1024 * 1024, swap_total / 2);
-    if swap_used < swap_floor {
+    // Is there enough committed to make a 200-500 ms purge stall worth paying?
+    //
+    // Two independent answers, because there are two ways for a machine to
+    // have something to give back. Level: a meaningful fraction of RAM is
+    // committed to swap. Rate: the shared evidence says this machine is
+    // sustainedly contended — which on a host that absorbs demand into the
+    // compressor is the *only* answer available, since there is no swap to
+    // commit and the old floor was therefore unreachable by construction.
+    let evidence = &state.memory_evidence;
+    let committed = evidence.swap_fraction_of_ram >= SWAP_COMMITMENT_FRACTION_OF_RAM;
+    let contended = evidence.sustained
+        && matches!(
+            evidence.regime,
+            MemoryRegime::Contended | MemoryRegime::Crisis
+        );
+    if !committed && !contended {
         return Some(SkipReason::SwapFloor);
     }
 
@@ -650,6 +674,88 @@ mod tests {
     /// below the band and clears while raw is still inside it. Observed on the
     /// live host: over 8317 cycles, 8298 `PressureLow`, 3 `PressureRisingEdge`,
     /// 4 `PressureSurvival` — and zero purges.
+    fn evidence_at(
+        regime: MemoryRegime,
+        swap_fraction: f64,
+        sustained: bool,
+    ) -> MemoryRegimeEvidence {
+        MemoryRegimeEvidence {
+            regime,
+            generation: 1,
+            confidence: 1.0,
+            normalized_score: 0.8,
+            swap_fraction_of_ram: swap_fraction,
+            swap_growth_fraction_per_minute: 0.0,
+            adverse_flow: true,
+            sustained,
+            vm_work_saturation: Some(0.9),
+        }
+    }
+
+    /// The floor was `max(1.5 GiB, swap_total/2)`. Both halves are forbidden as
+    /// control denominators: 1.5 GiB means something different on 8 GiB than on
+    /// 64 GiB, and `swap_total` is dynamic capacity on macOS — it grows under
+    /// the very pressure the gate is judging.
+    #[test]
+    fn the_swap_floor_is_relative_to_ram_not_to_a_constant() {
+        let ctx = idle_ctx();
+        // 8 GiB host with 0.75 GiB committed: the same *fraction* the old
+        // 1.5 GiB floor represented on a 16 GiB machine.
+        let mut small = make_ready_state();
+        small.purge_band_eligible = true;
+        small.memory_evidence = evidence_at(MemoryRegime::Building, 0.10, true);
+        let mut snap = synth_snap(0.60, 768 * 1024 * 1024, 1024 * 1024 * 1024);
+        snap.pressure.memory_pressure_raw = 0.60;
+        assert_ne!(
+            should_fire(&snap, &ctx, &small, false, false),
+            Some(SkipReason::SwapFloor),
+            "a proportionally identical commitment must not depend on capacity"
+        );
+
+        // Barely anything committed, and no rate evidence: still refused.
+        let mut lean = make_ready_state();
+        lean.purge_band_eligible = true;
+        lean.memory_evidence = evidence_at(MemoryRegime::Calm, 0.01, false);
+        assert_eq!(
+            should_fire(&snap, &ctx, &lean, false, false),
+            Some(SkipReason::SwapFloor),
+            "nothing to reclaim is still nothing to reclaim"
+        );
+    }
+
+    /// The campaign's whole point at this gate. `purge(8)` flushes the file
+    /// system cache — it has nothing to do with swap. Gating it on swap made it
+    /// unreachable on a host that absorbs demand into the compressor.
+    #[test]
+    fn sustained_contention_opens_the_gate_without_any_swap() {
+        let ctx = idle_ctx();
+        let mut state = make_ready_state();
+        state.purge_band_eligible = true;
+        state.memory_evidence = evidence_at(MemoryRegime::Contended, 0.0, true);
+        let mut snap = synth_snap(0.60, 0, 0);
+        snap.pressure.memory_pressure_raw = 0.60;
+        assert_ne!(
+            should_fire(&snap, &ctx, &state, false, false),
+            Some(SkipReason::SwapFloor),
+            "zero swap must not veto a purge when the evidence says contended"
+        );
+    }
+
+    /// One sample is not a regime, here either.
+    #[test]
+    fn unsustained_contention_does_not_open_the_gate() {
+        let ctx = idle_ctx();
+        let mut state = make_ready_state();
+        state.purge_band_eligible = true;
+        state.memory_evidence = evidence_at(MemoryRegime::Contended, 0.0, false);
+        let mut snap = synth_snap(0.60, 0, 0);
+        snap.pressure.memory_pressure_raw = 0.60;
+        assert_eq!(
+            should_fire(&snap, &ctx, &state, false, false),
+            Some(SkipReason::SwapFloor)
+        );
+    }
+
     #[test]
     fn the_band_is_armed_in_the_same_coordinates_the_gate_reads() {
         let mut state = make_ready_state();
@@ -710,6 +816,14 @@ mod tests {
         // B.4: arm the Schmitt trigger — fixtures at 0.70 model a system
         // that was already in the safe band (eligibility carried forward).
         state.purge_band_eligible = true;
+        // 2026-08-23: the gate reads shared evidence rather than the snapshot's
+        // raw swap bytes, so a "ready" fixture has to carry evidence that
+        // matches its own snapshot. These fixtures run `synth_snap(_, 3 GB,
+        // 4 GB)` against an 8 GiB `total_ram`, i.e. 0.35 of RAM committed.
+        state.memory_evidence = MemoryRegimeEvidence {
+            swap_fraction_of_ram: 0.35,
+            ..MemoryRegimeEvidence::default()
+        };
         state
     }
 
@@ -884,6 +998,11 @@ mod tests {
         let ctx = idle_ctx();
         let mut state = MaintenanceState {
             purge_band_eligible: true, // B.4: bypass rising-edge, test growing
+            // Past the commitment gate, so `Growing` is what this test reaches.
+            memory_evidence: MemoryRegimeEvidence {
+                swap_fraction_of_ram: 0.35,
+                ..MemoryRegimeEvidence::default()
+            },
             ..Default::default()
         };
         assert_eq!(

@@ -85,6 +85,18 @@ pub struct MaintenanceState {
     /// one dip below 0.70 — acceptable cold-start conservatism.
     #[serde(skip)]
     pub purge_band_eligible: bool,
+    /// Shared memory evidence for this cycle, set by the daemon alongside
+    /// `tick_pressure_band`.
+    ///
+    /// The purge gate used to judge whether there was anything worth
+    /// reclaiming by comparing `swap_used` against `max(1.5 GiB,
+    /// swap_total/2)`. Both halves are forbidden as control denominators: a
+    /// fixed byte count means something different on 8 GiB than on 64 GiB, and
+    /// `swap_total` is *dynamic capacity* on macOS — it grows under the very
+    /// pressure being judged. And `purge(8)` flushes the file system cache,
+    /// which has nothing to do with swap in the first place.
+    #[serde(skip)]
+    pub memory_evidence: crate::engine::memory_regime::MemoryRegimeEvidence,
 }
 
 impl MaintenanceState {
