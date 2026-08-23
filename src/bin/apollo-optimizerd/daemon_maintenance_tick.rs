@@ -253,8 +253,9 @@ fn run_maintenance_tick_with_audio_decisions(
     async_commands: &AsyncCommandQueue,
 ) -> MaintenanceTickOutput {
     state.push_swap_delta(snap.pressure.swap_delta_bytes_per_sec);
-    // B.4: advance the Schmitt trigger before should_fire reads it.
-    state.tick_pressure_band(snap.pressure.memory_pressure);
+    // B.4: advance the Schmitt trigger before should_fire reads it — from the
+    // same pressure that gate will judge, not from the boosted one.
+    state.tick_pressure_band(purge_gate_pressure(snap));
 
     // Gate F (2026-05-12): emergency thrashing-triggered purge bypass.
     // The normal maintenance gate requires idle_long + 1800s rate-limit,
@@ -504,6 +505,31 @@ fn emergency_thrashing_purge_allowed(
     critical_lockup || state.consecutive_thrash_50k_cycles >= 10
 }
 
+/// The pressure the purge decision is entitled to judge.
+///
+/// Fight-hunt fix (2026-06-10): the purge gate judges PHYSICAL pressure. The
+/// 2026-05-10 design spec mandated raw ("purge addresses memory pressure only;
+/// effective includes thermal/hw/llm/battery boosts that purge cannot fix" —
+/// Skeptic verdict), but the per-cycle aggregator overwrites `memory_pressure`
+/// with effective BEFORE this tick runs. Fall back to effective when raw is
+/// unset, for snapshots built without the aggregation pass.
+///
+/// 2026-08-23: this was inline in `should_fire` while the Schmitt trigger that
+/// gates it was advanced from `snap.pressure.memory_pressure` — the boosted
+/// value. Effective is never below raw, so the band was armed in one
+/// coordinate system and consumed in another: the trigger armed while raw was
+/// still under the band, and cleared while raw was still inside it. Over 8317
+/// live cycles that produced 3 `PressureRisingEdge` refusals, 4
+/// `PressureSurvival` refusals, and no purge at all. One definition now, read
+/// by both sites.
+pub(crate) fn purge_gate_pressure(snap: &SystemSnapshot) -> f64 {
+    if snap.pressure.memory_pressure_raw > 0.0 {
+        snap.pressure.memory_pressure_raw
+    } else {
+        snap.pressure.memory_pressure
+    }
+}
+
 pub(crate) fn should_fire(
     snap: &SystemSnapshot,
     ctx: &UserContext,
@@ -522,18 +548,7 @@ fn should_fire_with_media_guard(
     bus_saturated: bool,
     media_guarded: bool,
 ) -> Option<SkipReason> {
-    // Fight-hunt fix (2026-06-10): the purge gate judges PHYSICAL pressure.
-    // The 2026-05-10 design spec mandated raw ("purge addresses memory
-    // pressure only; effective includes thermal/hw/llm/battery boosts that
-    // purge cannot fix" — Skeptic verdict), but the per-cycle aggregator
-    // overwrites memory_pressure with effective BEFORE this tick runs.
-    // Fallback to effective when raw is unset (tests build snapshots
-    // without the aggregation pass).
-    let p = if snap.pressure.memory_pressure_raw > 0.0 {
-        snap.pressure.memory_pressure_raw
-    } else {
-        snap.pressure.memory_pressure
-    };
+    let p = purge_gate_pressure(snap);
     if p < PURGE_BAND_ENTRY_LOW {
         return Some(SkipReason::PressureLow);
     }
@@ -623,6 +638,58 @@ mod tests {
             networks: vec![],
             top_processes: vec![],
         }
+    }
+
+    /// The purge gate deliberately judges *physical* pressure: thermal, hw,
+    /// LLM and battery boosts inflate `memory_pressure`, and a purge cannot
+    /// fix any of them. But the Schmitt trigger that decides whether the gate
+    /// is even eligible was armed from the boosted number, so the band was
+    /// tracked in one coordinate system and consumed in another.
+    ///
+    /// Since effective >= raw always, the trigger arms while raw is still
+    /// below the band and clears while raw is still inside it. Observed on the
+    /// live host: over 8317 cycles, 8298 `PressureLow`, 3 `PressureRisingEdge`,
+    /// 4 `PressureSurvival` — and zero purges.
+    #[test]
+    fn the_band_is_armed_in_the_same_coordinates_the_gate_reads() {
+        let mut state = make_ready_state();
+        state.purge_band_eligible = false;
+
+        // A host under thermal/hw boost: physically mid-band, reported high.
+        let mut snap = synth_snap(0.72, 2 * 1024 * 1024 * 1024, 2 * 1024 * 1024 * 1024);
+        snap.pressure.memory_pressure_raw = 0.60; // physically inside [0.55, 0.70)
+
+        state.tick_pressure_band(purge_gate_pressure(&snap));
+        assert!(
+            state.purge_band_eligible,
+            "raw pressure sits in the safe band, so the trigger must arm"
+        );
+
+        // Now physical pressure climbs into the rising-edge window. The gate
+        // must find the trigger armed rather than refusing a ramp it watched.
+        snap.pressure.memory_pressure_raw = 0.71;
+        state.tick_pressure_band(purge_gate_pressure(&snap));
+        assert_eq!(
+            should_fire(&snap, &idle_ctx(), &state, false, false),
+            None,
+            "a ramp observed through the safe band must not be refused as a fresh edge"
+        );
+    }
+
+    /// The two sites must not be able to drift apart again.
+    #[test]
+    fn the_gate_and_the_trigger_read_one_definition() {
+        let mut snap = synth_snap(0.90, 0, 0);
+        snap.pressure.memory_pressure_raw = 0.40;
+        assert!(
+            (purge_gate_pressure(&snap) - 0.40).abs() < 1e-12,
+            "physical pressure wins whenever it is set"
+        );
+        snap.pressure.memory_pressure_raw = 0.0;
+        assert!(
+            (purge_gate_pressure(&snap) - 0.90).abs() < 1e-12,
+            "unset raw falls back to effective, for snapshots built without the aggregator"
+        );
     }
 
     fn idle_ctx() -> UserContext {
