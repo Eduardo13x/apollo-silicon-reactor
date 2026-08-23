@@ -137,6 +137,7 @@ fn memory_capabilities_from_partial(
     page_size_bytes: Option<u64>,
 ) -> MemoryCapabilities {
     MemoryCapabilities::from_partial(physical_memory_bytes, page_size_bytes)
+        .with_fault_throughput_reference(crate::adaptive_stutter::HARD_REFAULT_GUARD_BPS as u64)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -425,6 +426,13 @@ mod tests {
         let capabilities = detect_memory_capabilities();
         assert!(capabilities.physical_memory_bytes >= 1024 * 1024 * 1024);
         assert!(capabilities.page_size_bytes.is_power_of_two());
+        // Without this the rate half of the evidence reports `None` forever
+        // and every rate-side escalation silently never fires.
+        assert_eq!(
+            capabilities.fault_throughput_reference_bytes_per_second,
+            Some(crate::adaptive_stutter::HARD_REFAULT_GUARD_BPS as u64),
+            "the refault throughput reference must be seeded at startup"
+        );
     }
 
     #[test]

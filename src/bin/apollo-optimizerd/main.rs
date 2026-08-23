@@ -4791,6 +4791,9 @@ fn main() -> anyhow::Result<()> {
                         decompressions_per_second: pd.vm_rate.decompressions_per_sec,
                         purges_per_second: pd.vm_rate.purges_per_sec,
                         swapouts_per_second: pd.vm_rate.swapouts_per_sec,
+                        // Same number the overhead governor and the stutter
+                        // envelope already consume — no new kernel read.
+                        refaults_per_second: pd.vm_rate.refaults_per_sec(),
                         page_size_bytes: pd.page_size_bytes,
                         vm_source_valid: pd.vm_sample_valid,
                     };

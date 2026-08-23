@@ -24,6 +24,21 @@ pub struct MemoryCapabilities {
     pub page_size_bytes: u64,
     pub memory_confidence: CapabilityConfidence,
     pub page_size_confidence: CapabilityConfidence,
+    /// Bytes per second of refault traffic this host can service before the
+    /// cost starts landing on the user as stall. `None` means unknown, and an
+    /// unknown reference yields no saturation at all rather than a zero.
+    ///
+    /// This is the denominator that makes the rate half of the evidence
+    /// comparable across hosts. RAM is the wrong denominator for it: a
+    /// decompression costs CPU time on the faulting thread whether the machine
+    /// has 8 GiB or 64 GiB.
+    ///
+    /// ponytail: the ceiling is a *reference*, not a measurement. Callers seed
+    /// it from `HARD_REFAULT_GUARD_BPS`, the value already used in production
+    /// by `adaptive_overhead` and `adaptive_stutter`. Upgrade path: time a
+    /// bounded decompression probe at startup and store the observed rate,
+    /// which is why this is a capability field and not a constant.
+    pub fault_throughput_reference_bytes_per_second: Option<u64>,
 }
 
 impl MemoryCapabilities {
@@ -39,6 +54,7 @@ impl MemoryCapabilities {
             page_size_bytes,
             memory_confidence: CapabilityConfidence::Observed,
             page_size_confidence: CapabilityConfidence::Observed,
+            fault_throughput_reference_bytes_per_second: None,
         })
     }
 
@@ -48,6 +64,7 @@ impl MemoryCapabilities {
             page_size_bytes: 16 * 1024,
             memory_confidence: CapabilityConfidence::Fallback,
             page_size_confidence: CapabilityConfidence::Fallback,
+            fault_throughput_reference_bytes_per_second: None,
         }
     }
 
@@ -73,13 +90,24 @@ impl MemoryCapabilities {
             page_size_bytes,
             memory_confidence,
             page_size_confidence,
+            fault_throughput_reference_bytes_per_second: None,
         }
+    }
+
+    /// Seed the refault-throughput reference. A zero or non-representable
+    /// value clears it rather than producing a division that means nothing.
+    pub fn with_fault_throughput_reference(mut self, bytes_per_second: u64) -> Self {
+        self.fault_throughput_reference_bytes_per_second =
+            (bytes_per_second > 0).then_some(bytes_per_second);
+        self
     }
 
     pub fn with_observed_page_size(self, page_size_bytes: u64) -> Self {
         Self::new(self.physical_memory_bytes, page_size_bytes)
             .map(|mut capabilities| {
                 capabilities.memory_confidence = self.memory_confidence;
+                capabilities.fault_throughput_reference_bytes_per_second =
+                    self.fault_throughput_reference_bytes_per_second;
                 capabilities
             })
             .unwrap_or(self)
@@ -100,6 +128,11 @@ pub struct MemoryObservation {
     pub decompressions_per_second: f64,
     pub purges_per_second: f64,
     pub swapouts_per_second: f64,
+    /// Pages per second the machine had already released and had to fetch
+    /// back: page-ins + swap-ins + decompressions. Already computed by the
+    /// collector as `VmRate::refaults_per_sec`; this is the same number, not
+    /// a new kernel read.
+    pub refaults_per_second: f64,
     pub page_size_bytes: u64,
     pub vm_source_valid: bool,
 }
@@ -119,6 +152,13 @@ pub struct NormalizedMemoryState {
     pub compression_fraction_per_second: f64,
     pub reclaim_fraction_per_second: f64,
     pub swapout_fraction_per_second: f64,
+    /// Fraction of physical memory refaulted per second — how fast the working
+    /// set is churning. Scales with capacity, like every other fraction here.
+    pub refault_fraction_per_second: f64,
+    /// Refault bytes/sec against the host's throughput reference, clamped to
+    /// `[0, 1]`. `None` when no reference is known: absence of a denominator
+    /// is not evidence of quiet.
+    pub vm_work_saturation: Option<f64>,
 }
 
 pub struct MemoryNormalizer;
@@ -148,13 +188,15 @@ impl MemoryNormalizer {
             observation.decompressions_per_second,
             observation.purges_per_second,
             observation.swapouts_per_second,
+            observation.refaults_per_second,
         ]
         .into_iter()
         .all(f64::is_finite);
         let non_negative_rates = observation.compressions_per_second >= 0.0
             && observation.decompressions_per_second >= 0.0
             && observation.purges_per_second >= 0.0
-            && observation.swapouts_per_second >= 0.0;
+            && observation.swapouts_per_second >= 0.0
+            && observation.refaults_per_second >= 0.0;
         let ram = if memory_capacity_valid {
             capabilities.physical_memory_bytes as f64
         } else {
@@ -173,12 +215,15 @@ impl MemoryNormalizer {
         let reclaim_fraction_per_second =
             (observation.decompressions_per_second + observation.purges_per_second) * page / ram;
         let swapout_fraction_per_second = observation.swapouts_per_second * page / ram;
+        let refault_fraction_per_second = observation.refaults_per_second * page / ram;
+        let refault_bytes_per_second = observation.refaults_per_second * page;
         let derived_finite = [
             swap_fraction_of_ram,
             swap_growth_fraction_per_minute,
             compression_fraction_per_second,
             reclaim_fraction_per_second,
             swapout_fraction_per_second,
+            refault_fraction_per_second,
         ]
         .into_iter()
         .all(f64::is_finite)
@@ -223,6 +268,18 @@ impl MemoryNormalizer {
             compression_fraction_per_second: finite_or_zero(compression_fraction_per_second),
             reclaim_fraction_per_second: finite_or_zero(reclaim_fraction_per_second),
             swapout_fraction_per_second: finite_or_zero(swapout_fraction_per_second),
+            refault_fraction_per_second: finite_or_zero(refault_fraction_per_second).max(0.0),
+            // Only a valid sample with a known reference produces a saturation.
+            // Every other path yields `None`, which consumers must not read as
+            // zero — that is the whole point of the Option.
+            vm_work_saturation: capabilities
+                .fault_throughput_reference_bytes_per_second
+                .filter(|_| valid)
+                .and_then(|reference| {
+                    let ceiling = reference as f64;
+                    (ceiling > 0.0 && refault_bytes_per_second.is_finite())
+                        .then(|| (refault_bytes_per_second / ceiling).clamp(0.0, 1.0))
+                }),
         }
     }
 }
@@ -477,9 +534,115 @@ mod tests {
             decompressions_per_second: 0.0,
             purges_per_second: 0.0,
             swapouts_per_second: 0.0,
+            refaults_per_second: 0.0,
             page_size_bytes: 16 * 1024,
             vm_source_valid: true,
         }
+    }
+
+    /// A refault is a page the machine had already given up and has to fetch
+    /// back — a page-in, a swap-in, or a decompression. Its cost lands on the
+    /// faulting thread, so the quantity that matters is bytes per second, not
+    /// pages per second: the same stall measured on a 4 KiB-page host and a
+    /// 64 KiB-page host must normalize to the same saturation.
+    #[test]
+    fn refault_saturation_is_page_size_independent() {
+        let now = Instant::now();
+        let reference = 384 * 1024 * 1024; // bytes/sec
+        let mut caps4 = capabilities(16, 4 * 1024);
+        caps4.fault_throughput_reference_bytes_per_second = Some(reference);
+        let mut caps64 = capabilities(16, 64 * 1024);
+        caps64.fault_throughput_reference_bytes_per_second = Some(reference);
+
+        // 192 MiB/s of refault traffic, expressed in each host's own pages.
+        let mut small = observation(1, now, 16, 0.0, 0.0, 0.30);
+        small.page_size_bytes = 4 * 1024;
+        small.refaults_per_second = (192.0 * 1024.0 * 1024.0) / (4.0 * 1024.0);
+        let mut large = observation(1, now, 16, 0.0, 0.0, 0.30);
+        large.page_size_bytes = 64 * 1024;
+        large.refaults_per_second = (192.0 * 1024.0 * 1024.0) / (64.0 * 1024.0);
+
+        let a = MemoryNormalizer::normalize(&caps4, &small, now);
+        let b = MemoryNormalizer::normalize(&caps64, &large, now);
+        let (sa, sb) = (
+            a.vm_work_saturation.expect("saturation"),
+            b.vm_work_saturation.expect("saturation"),
+        );
+        assert!(
+            (sa - sb).abs() < 1e-9,
+            "same bytes/sec must saturate equally: 4K={sa} 64K={sb}"
+        );
+        assert!(
+            (sa - 0.5).abs() < 1e-9,
+            "192 MiB/s of a 384 MiB/s ceiling = 0.5, got {sa}"
+        );
+    }
+
+    /// The RAM-relative view answers a different question — how fast the
+    /// working set is churning — and must scale with capacity, the way every
+    /// other fraction in this module already does.
+    #[test]
+    fn refault_fraction_is_relative_to_physical_memory() {
+        let now = Instant::now();
+        let rate = 12_000.0; // pages/sec, identical on both hosts
+        let mut small = observation(1, now, 8, 0.0, 0.0, 0.30);
+        small.refaults_per_second = rate;
+        let mut large = observation(1, now, 16, 0.0, 0.0, 0.30);
+        large.refaults_per_second = rate;
+
+        let a = MemoryNormalizer::normalize(&capabilities(8, 16 * 1024), &small, now);
+        let b = MemoryNormalizer::normalize(&capabilities(16, 16 * 1024), &large, now);
+        assert!(
+            (a.refault_fraction_per_second - 2.0 * b.refault_fraction_per_second).abs() < 1e-12,
+            "the same absolute churn is twice the fraction on half the RAM: {} vs {}",
+            a.refault_fraction_per_second,
+            b.refault_fraction_per_second
+        );
+    }
+
+    /// Fail closed. Without a throughput reference there is no saturation to
+    /// report, and `None` must never be read as "quiet".
+    #[test]
+    fn saturation_is_unknown_without_a_throughput_reference() {
+        let now = Instant::now();
+        let caps = capabilities(16, 16 * 1024); // reference not set
+        assert_eq!(caps.fault_throughput_reference_bytes_per_second, None);
+        let mut obs = observation(1, now, 16, 0.0, 0.0, 0.30);
+        obs.refaults_per_second = 40_000.0;
+        let state = MemoryNormalizer::normalize(&caps, &obs, now);
+        assert!(state.valid, "a missing reference is not an invalid sample");
+        assert_eq!(state.vm_work_saturation, None);
+        assert!(
+            state.refault_fraction_per_second > 0.0,
+            "the fraction is still derivable"
+        );
+    }
+
+    #[test]
+    fn a_nonsense_refault_rate_invalidates_the_sample() {
+        let now = Instant::now();
+        let caps = capabilities(16, 16 * 1024);
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            let mut obs = observation(1, now, 16, 0.0, 0.0, 0.30);
+            obs.refaults_per_second = bad;
+            let state = MemoryNormalizer::normalize(&caps, &obs, now);
+            assert!(!state.valid, "refaults_per_second={bad} must fail closed");
+            assert_eq!(state.vm_work_saturation, None);
+        }
+    }
+
+    /// A refault storm can outrun any reference. Saturation is a ratio, not a
+    /// probability, but consumers compare it against thresholds in [0,1], so
+    /// it is clamped — and the clamp must not hide that it was exceeded.
+    #[test]
+    fn saturation_clamps_at_one() {
+        let now = Instant::now();
+        let mut caps = capabilities(16, 16 * 1024);
+        caps.fault_throughput_reference_bytes_per_second = Some(384 * 1024 * 1024);
+        let mut obs = observation(1, now, 16, 0.0, 0.0, 0.30);
+        obs.refaults_per_second = 400_000.0; // ~6.1 GiB/s at 16 KiB pages
+        let state = MemoryNormalizer::normalize(&caps, &obs, now);
+        assert_eq!(state.vm_work_saturation, Some(1.0));
     }
 
     #[test]
