@@ -30,9 +30,33 @@ use crate::engine::workload_classifier::WorkloadMode;
 pub const BASE_BG_PRESSURE: f64 = 0.65;
 pub const BASE_CRITICAL_PRESSURE: f64 = 0.73;
 pub const BASE_EXTREME_PRESSURE: f64 = 0.78;
-pub const BG_PRESSURE_FLOOR: f64 = 0.65;
-pub const CRITICAL_PRESSURE_FLOOR: f64 = 0.73;
-pub const EXTREME_PRESSURE_FLOOR: f64 = 0.78;
+
+/// The widest downward excursion the threshold machinery is allowed to make,
+/// and therefore the distance between each base and its floor.
+///
+/// It is the sum of the two caps that already exist upstream: `applied_offset`
+/// clamps the compound offset at `-0.15`, and `thresholds_with_d_term` adds a
+/// PID derivative term capped at `-0.05`. Deriving the floors from those caps
+/// means a floor can never silently void a clamp that already ran.
+///
+/// 2026-08-23: the floors were previously written as literals *equal to their
+/// bases* (`BG_PRESSURE_FLOOR = 0.65`). Because `compute_dynamic_offset` emits
+/// only non-positive terms, `(BASE + offset).max(FLOOR)` discarded every
+/// tightening the guard computed — the overflow decay, the Build `-0.08` and
+/// the D-term alike — while `overflow_threshold_offset_pp` kept reporting the
+/// offset as applied. `rl_threshold.rs` had already documented the symptom
+/// (see `compound_at_floor`, which suppresses the RL reward for a `Lower5pp`
+/// "the overflow_guard clamps away") without reaching the cause, and declares
+/// the intended absolute floor as `RL_ABSOLUTE_FLOOR = 0.45` — which is
+/// exactly `BASE_BG_PRESSURE - MAX_THRESHOLD_TIGHTENING`. The two modules had
+/// disagreed by 20 percentage points about the same floor.
+///
+/// This widens no clamp. It makes the existing clamps effective.
+pub const MAX_THRESHOLD_TIGHTENING: f64 = 0.20;
+
+pub const BG_PRESSURE_FLOOR: f64 = BASE_BG_PRESSURE - MAX_THRESHOLD_TIGHTENING;
+pub const CRITICAL_PRESSURE_FLOOR: f64 = BASE_CRITICAL_PRESSURE - MAX_THRESHOLD_TIGHTENING;
+pub const EXTREME_PRESSURE_FLOOR: f64 = BASE_EXTREME_PRESSURE - MAX_THRESHOLD_TIGHTENING;
 
 /// Umbrales de presión de memoria que usa el sistema de decisión.
 #[derive(Debug, Clone, Copy)]
@@ -172,8 +196,19 @@ fn query_ram_gb() -> f64 {
         .ok()
         .and_then(|o| String::from_utf8(o.stdout).ok())
         .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|b| b as f64 / 1e9)
+        .map(ram_gib_from_bytes)
         .unwrap_or(8.0)
+}
+
+/// `hw.memsize` is a power-of-two byte count, so this must be a binary
+/// conversion. Dividing by 1e9 reported 8 GiB as 8.59 and 16 GiB as 17.18,
+/// pushing every real Apple Silicon capacity one bucket too high in
+/// [`device_threshold_offset`]: the 8 GiB machines lost their `-0.03` and the
+/// 16 GiB machines gained a `+0.05` meant for larger hosts. Fixed 2026-08-23.
+///
+/// Split out of `query_ram_gb` so the conversion is testable without a sysctl.
+pub fn ram_gib_from_bytes(bytes: u64) -> f64 {
+    bytes as f64 / (1024.0 * 1024.0 * 1024.0)
 }
 
 /// Compute a device-level threshold offset based on total RAM.
@@ -690,6 +725,114 @@ mod tests {
         assert!(
             (device_threshold_offset(16.1) - 0.05).abs() < 1e-9,
             "> 16 GB -> +0.05"
+        );
+    }
+
+    /// The seam that was missing. `rl_threshold` declares the intended
+    /// absolute floor and tests its own arithmetic locally; `overflow_guard`
+    /// computes the threshold that production actually uses. Nothing tied the
+    /// two together, so they drifted 20 percentage points apart and neither
+    /// module's tests could see it.
+    #[test]
+    fn the_guard_floor_is_the_floor_the_rl_agent_was_promised() {
+        use crate::engine::rl_threshold::RL_ABSOLUTE_FLOOR;
+        assert!(
+            (BG_PRESSURE_FLOOR - RL_ABSOLUTE_FLOOR).abs() < 1e-9,
+            "overflow_guard floors bg_pressure at {BG_PRESSURE_FLOOR}, \
+             rl_threshold promises {RL_ABSOLUTE_FLOOR}"
+        );
+    }
+
+    /// Repairing the floor must not change what a *positive* offset does.
+    /// A machine with headroom should still be allowed to relax.
+    #[test]
+    fn a_positive_offset_is_unchanged_by_the_repair() {
+        let guard = make_guard_with_device_offset(0.05);
+        let t = guard.thresholds(WorkloadMode::Idle);
+        assert!(
+            (t.bg_pressure - (BASE_BG_PRESSURE + 0.08)).abs() < 1e-9,
+            "device +0.05 and idle +0.03 must still add to +0.08: {}",
+            t.bg_pressure
+        );
+    }
+
+    /// The floor still has to be a floor.
+    #[test]
+    fn the_floor_still_bounds_a_runaway_tightening() {
+        let ages: Vec<f64> = (0..40).map(|i| i as f64 * 0.1).collect();
+        let mut guard = make_guard_with_events(&ages);
+        guard.device_offset = device_threshold_offset(8.0);
+        let t = guard.thresholds_with_d_term(WorkloadMode::Build, 10.0);
+        assert!(
+            t.bg_pressure >= BG_PRESSURE_FLOOR - 1e-9,
+            "bg_pressure {} broke the floor {BG_PRESSURE_FLOOR}",
+            t.bg_pressure
+        );
+        assert!(
+            t.critical_pressure >= CRITICAL_PRESSURE_FLOOR - 1e-9
+                && t.extreme_pressure >= EXTREME_PRESSURE_FLOOR - 1e-9,
+            "critical/extreme broke their floors: {} {}",
+            t.critical_pressure,
+            t.extreme_pressure
+        );
+    }
+
+    /// `hw.memsize` is a power-of-two byte count. Every Apple Silicon Mac
+    /// reports 8/16/24/32 GiB exactly, so the bucket boundaries in
+    /// `device_threshold_offset` — written as 8 and 16 — must be reached by
+    /// the machines that actually have 8 and 16 GiB of RAM.
+    #[test]
+    fn ram_buckets_land_on_real_apple_silicon_capacities() {
+        let gib = |n: u64| n * 1024 * 1024 * 1024;
+        for (name, bytes, expected) in [
+            ("8 GiB", gib(8), -0.03),
+            ("16 GiB", gib(16), 0.0),
+            ("32 GiB", gib(32), 0.05),
+        ] {
+            let as_gib = ram_gib_from_bytes(bytes);
+            let got = device_threshold_offset(as_gib);
+            eprintln!("{name}: hw.memsize={bytes} -> ram_gib_from_bytes()={as_gib:.2} -> offset={got:+.2} (want {expected:+.2})");
+            assert!(
+                (got - expected).abs() < 1e-9,
+                "{name} must get {expected:+.2}, got {got:+.2}"
+            );
+        }
+    }
+
+    /// The host that actually runs this daemon: 16 GiB (device_offset 0.0),
+    /// building (workload bonus -0.08), with a long overflow history driving
+    /// the decay term to its -0.20 limit. `applied_offset` reports the
+    /// compound tightening; `thresholds` is where it is supposed to land.
+    #[test]
+    fn adaptive_tightening_survives_the_floor_on_a_16gib_host() {
+        let ages: Vec<f64> = (0..12).map(|i| i as f64).collect();
+        let mut guard = make_guard_with_events(&ages);
+        guard.device_offset = device_threshold_offset(16.0);
+
+        let offset = guard.applied_offset(WorkloadMode::Build);
+        let t = guard.thresholds(WorkloadMode::Build);
+        let d = guard.thresholds_with_d_term(WorkloadMode::Build, 0.20);
+
+        eprintln!(
+            "applied_offset={offset:.4}  bg={:.4}  critical={:.4}  bg_with_d_term={:.4}",
+            t.bg_pressure, t.critical_pressure, d.bg_pressure
+        );
+
+        assert!(
+            offset < -0.10,
+            "the guard computed a real tightening: {offset}"
+        );
+        assert!(
+            t.bg_pressure < BASE_BG_PRESSURE,
+            "a -{:.2} offset must lower bg_pressure below {BASE_BG_PRESSURE}, got {}",
+            offset.abs(),
+            t.bg_pressure
+        );
+        assert!(
+            d.bg_pressure < t.bg_pressure,
+            "rising pressure must tighten further: {} vs {}",
+            d.bg_pressure,
+            t.bg_pressure
         );
     }
 

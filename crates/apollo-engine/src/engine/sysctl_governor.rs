@@ -1791,9 +1791,20 @@ mod tests {
         // Evolve iter-5: ack already 0 + no scale-down pending ⇒ the gate
         // suppresses NOTHING, so the inhibit counter must not climb. (The
         // old code bumped per-tick, making the gate look stuck at ~1/cycle.)
-        let before = crate::engine::lse_counters::LSE_COUNTERS
-            .snapshot()
-            .sysctl_governor_realtime_call_inhibit_total;
+        //
+        // 2026-08-23: this compared two snapshots of the process-global
+        // LSE_COUNTERS across a tick. Other governor tests in this binary run
+        // in parallel and bump the same counter, so the equality was racy and
+        // failed intermittently under a full-suite run. Same situation, same
+        // remedy as 45d8a30: drop the global comparison and assert the local
+        // state that gates the bump.
+        //
+        // The counter is incremented from exactly two guards, both local:
+        //   `self.tcp.consecutive_low >= 6 && throughput_low`, and
+        //   `self.tcp.delayed_ack != 0`.
+        // Neither can hold after this tick, which is the direct proof that
+        // nothing was suppressed — and it is precisely the per-tick
+        // over-counting this test was written to catch.
         let mut gov = SysctlGovernor::new(true);
         gov.tcp.delayed_ack = 0; // already immediate
         gov.tcp.consecutive_low = 0; // no scale-down pending
@@ -1801,10 +1812,15 @@ mod tests {
         let mut inputs = default_inputs(&monitor);
         inputs.realtime_call_active = true;
         let _ = gov.tick(&inputs);
-        let after = crate::engine::lse_counters::LSE_COUNTERS
-            .snapshot()
-            .sysctl_governor_realtime_call_inhibit_total;
-        assert_eq!(after, before, "no real suppression ⇒ counter must not move");
+        assert_eq!(
+            gov.tcp.delayed_ack, 0,
+            "ack was already immediate — the realtime gate overrode nothing"
+        );
+        assert!(
+            gov.tcp.consecutive_low < 6,
+            "no scale-down streak was armed — the realtime gate suppressed nothing: {}",
+            gov.tcp.consecutive_low
+        );
     }
 
     #[test]

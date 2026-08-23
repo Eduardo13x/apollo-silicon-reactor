@@ -1464,13 +1464,36 @@ mod tests {
         let adj = agent.adjust_thresholds(base);
         assert!((adj.bg_pressure - base.bg_pressure).abs() < 1e-10);
 
-        // With TightenThresholds, bg also retains the soft-relief floor while
-        // critical/extreme retain the panic-cycle safety floors.
+        // With TightenThresholds, every band tightens by TIGHTEN_OFFSET.
+        //
+        // 2026-08-23: this block previously asserted the three bands came back
+        // *unchanged*, with a comment about "retaining the floors". That was
+        // the defect written down as intent — the floors were literals equal
+        // to their own bases, so `(base + TIGHTEN_OFFSET).max(FLOOR)` returned
+        // `base` and the intervention had never once moved a threshold. The
+        // `elevated` case below passed only because 0.70 sat above the old
+        // floor. See `overflow_guard::MAX_THRESHOLD_TIGHTENING`.
         agent.last_action = Some((Intervention::TightenThresholds, ctx.features, 0.5));
         let adj = agent.adjust_thresholds(base);
-        assert_eq!(adj.bg_pressure, base.bg_pressure);
-        assert_eq!(adj.critical_pressure, base.critical_pressure);
-        assert_eq!(adj.extreme_pressure, base.extreme_pressure);
+        assert!(
+            (adj.bg_pressure - (base.bg_pressure + TIGHTEN_OFFSET)).abs() < 1e-10,
+            "bg_pressure must tighten by {TIGHTEN_OFFSET}: {} -> {}",
+            base.bg_pressure,
+            adj.bg_pressure
+        );
+        assert!(
+            (adj.critical_pressure - (base.critical_pressure + TIGHTEN_OFFSET)).abs() < 1e-10
+                && (adj.extreme_pressure - (base.extreme_pressure + TIGHTEN_OFFSET)).abs() < 1e-10,
+            "critical/extreme must tighten too: {} {}",
+            adj.critical_pressure,
+            adj.extreme_pressure
+        );
+        assert!(
+            adj.bg_pressure >= BG_PRESSURE_FLOOR
+                && adj.critical_pressure >= CRITICAL_PRESSURE_FLOOR
+                && adj.extreme_pressure >= EXTREME_PRESSURE_FLOOR,
+            "tightening must still respect the floors"
+        );
 
         let elevated = OverflowThresholds {
             bg_pressure: 0.70,

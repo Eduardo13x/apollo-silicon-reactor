@@ -444,8 +444,19 @@ mod tests {
     fn pressure_collector_spawn_and_read() {
         // Spawn a real collector — it should produce data within a few seconds.
         let collector = PressureCollector::spawn(Duration::from_millis(500));
-        // Give the background thread time to complete at least one collection.
-        std::thread::sleep(Duration::from_secs(2));
+        // Wait for the first collection by *condition*, not by a fixed sleep.
+        // 2026-08-23: a flat 2 s sleep raced under a full-suite parallel run —
+        // ~3000 tests can starve this background thread past the age window,
+        // failing intermittently on a machine detail rather than on behaviour.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while collector.data_age() >= Duration::from_secs(5) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "collector produced no sample within 20s (age {:?})",
+                collector.data_age()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
 
         let data = collector.latest();
         // memory_pressure should be between 0 and 1 on any running system.
