@@ -5805,7 +5805,14 @@ fn main() -> anyhow::Result<()> {
 
                 // Predictive agent: inject soft actions for PreThrottleNoise / ProactivePurge.
                 // Extracted to daemon_agent_actions::run_agent_actions (Wave 19).
-                let pressure_send_supported = caps.can_memory_pressure_send;
+                // 2026-08-23: was `caps.can_memory_pressure_send`, i.e. "does
+                // the removed sysctl exist". On macOS 26 that is false and
+                // every paging-hint producer discarded its actions at source,
+                // while the daemon still held a working, probe-confirmed
+                // mechanism. Ask whether *any* self-contained relief exists.
+                let pressure_send_supported =
+                    apollo_engine::engine::memory_relief::select_self_contained_relief(&caps)
+                        .is_some();
                 {
                     let agent_new = daemon_agent_actions::run_agent_actions(
                         &agent_intervention,
@@ -7055,11 +7062,15 @@ fn main() -> anyhow::Result<()> {
                         |action| pid_identity_still_valid(action, &identity_cache, lf_metrics),
                     );
 
-                // Modern macOS kernels may omit the legacy per-PID pressure
-                // sysctl. Drop those hints before budgeting so an unsupported
-                // actuator cannot consume budget, create backpressure, or fake work.
+                // Drop relief hints before budgeting when this host offers no
+                // mechanism at all, so an unavailable actuator cannot consume
+                // budget, create backpressure, or fake work. The test is no
+                // longer "does one particular sysctl exist" — that one is gone
+                // on macOS 26 while two working mechanisms remain.
                 let before_capability_filter = budget_candidates.len();
-                if !caps.can_memory_pressure_send {
+                if apollo_engine::engine::memory_relief::select_self_contained_relief(&caps)
+                    .is_none()
+                {
                     budget_candidates
                         .retain(|action| !matches!(action, RootAction::SetMemorystatus { .. }));
                 }

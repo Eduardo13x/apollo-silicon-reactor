@@ -1520,11 +1520,20 @@ pub fn execute_actions(
                         block_reason = Some(BlockReason::ActiveCoalition);
                         return Ok(());
                     }
-                    if !dry_run && !caps.can_memory_pressure_send {
-                        out.push_skip(format!("memorystatus-send-unsupported:pid={}", *pid));
+                    // 2026-08-23: this used to demand `can_memory_pressure_send`
+                    // and give up. That sysctl is gone on macOS 26, so the
+                    // whole action was refused on every cycle at every
+                    // pressure while the daemon still held two working
+                    // mechanisms. Ask the lever what this host actually
+                    // offers, restricted to mechanisms that need no later
+                    // revert — the executor owns no lifecycle for this action.
+                    let mechanism =
+                        crate::engine::memory_relief::select_self_contained_relief(caps);
+                    let Some(mechanism) = mechanism else {
+                        out.push_skip(format!("no-relief-mechanism:pid={}", *pid));
                         block_reason = Some(BlockReason::MemorystatusFailed);
                         return Ok(());
-                    }
+                    };
                     if !dry_run {
                         // Guard: never send memory pressure to protected/critical processes.
                         let is_protected = crate::engine::process_identity::proc_name_for_pid(*pid)
@@ -1547,21 +1556,46 @@ pub fn execute_actions(
                             })
                             .unwrap_or(false);
                         if !is_protected {
-                            // Capture sysctl result so a failed write doesn't
+                            // Capture the result so a failed write doesn't
                             // get silently logged as success in the journal.
                             // Observed 2026-04-30: sysctl writes failed under
                             // OOM crisis but `paging_hints_applied` still
                             // incremented, masking the broken signal path.
-                            let ok = sysctl_write_i32_with_timeout(
-                                "kern.memorystatus_vm_pressure_send",
-                                *pid as i32,
-                            );
+                            // The same rule holds for every mechanism: applied
+                            // only on a confirmed effect.
+                            use crate::engine::memory_relief::ReliefMechanism;
+                            let ok = match mechanism {
+                                ReliefMechanism::PressureSendSysctl => {
+                                    sysctl_write_i32_with_timeout(
+                                        "kern.memorystatus_vm_pressure_send",
+                                        *pid as i32,
+                                    )
+                                }
+                                ReliefMechanism::PurgeableRegions => {
+                                    // Reclaims only regions the process itself
+                                    // marked volatile, and reports how many.
+                                    // Zero purged is a no-op, not a success.
+                                    crate::engine::compressor_aware::purge_purgeable_regions(*pid)
+                                        .is_some_and(|purged| purged > 0)
+                                }
+                                // Unreachable: `select_self_contained_relief`
+                                // never returns a mechanism that persists.
+                                // Refuse rather than apply one anyway.
+                                ReliefMechanism::WarnLimit => false,
+                            };
                             if ok {
                                 action_applied = true;
                                 out.paging_hints_applied += 1;
                             } else {
-                                out.push_skip(format!("memorystatus-send-failed:pid={}", *pid));
-                                anyhow::bail!("memorystatus pressure send failed for pid={pid}");
+                                out.push_skip(format!(
+                                    "memorystatus-relief-failed:pid={}:via={}",
+                                    *pid,
+                                    mechanism.as_str()
+                                ));
+                                anyhow::bail!(
+                                    "memorystatus relief via {} failed for pid={pid}",
+                                    mechanism.as_str()
+                                );
                             }
                         }
                     }
@@ -2100,12 +2134,20 @@ mod tests {
             &[],
         );
         assert_eq!(outcomes.paging_hints_applied, 0);
+        // 2026-08-23: the skip is now named for the absence of *any* relief
+        // mechanism rather than for one missing sysctl, because the executor
+        // asks the lever what this host offers instead of demanding a single
+        // channel. The fixture is unprivileged with no task_for_pid probe, so
+        // the lever genuinely has nothing to offer. The invariant under test
+        // is unchanged: absence must surface as a blocked action, never as a
+        // silent zero.
         assert!(
             outcomes
                 .top_skipped
                 .iter()
-                .any(|reason| reason.starts_with("memorystatus-send-unsupported:")),
-            "unsupported channel must be visible as a blocked action"
+                .any(|reason| reason.starts_with("no-relief-mechanism:")),
+            "unsupported channel must be visible as a blocked action, got {:?}",
+            outcomes.top_skipped
         );
         assert_eq!(outcomes.decision_events.as_slice().len(), 1);
         assert_eq!(
