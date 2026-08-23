@@ -2852,6 +2852,21 @@ mod interaction_qos_tests {
         }
     }
 
+    /// Darwin's PID_MAX is 99999, so a pid above it can never name a live
+    /// process and a fixture built on one cannot collide with the host.
+    ///
+    /// This matters because `select_acceleration_family` is not pure: it
+    /// consults the real process table through
+    /// `acceleration_pid_is_apple_owned`. On a booted Mac the low range these
+    /// fixtures used to occupy belongs to early system daemons — pid 401 is
+    /// `loginwindow`, which is Apple-owned — so "rustc" was silently rejected
+    /// as a protected member and the assertion on member count passed or
+    /// failed according to what the host happened to be running. Observed
+    /// 2026-08-23: failing on main, deterministic-looking, environment-bound.
+    const fn fixture_pid(n: u32) -> u32 {
+        900_000 + n
+    }
+
     fn snapshot(pid: u32, name: &str, cpu: f32) -> ProcessSnapshot {
         ProcessSnapshot {
             pid,
@@ -2976,52 +2991,77 @@ mod interaction_qos_tests {
     #[test]
     fn chromium_selection_keeps_root_and_active_helpers_only() {
         let tree = ProcessTree::build(&[
-            entry(200, 1, "Google Chrome", 1.0),
-            entry(201, 200, "Google Chrome Helper (Renderer)", 8.0),
-            entry(202, 200, "Google Chrome Helper (GPU)", 3.0),
-            entry(203, 200, "Google Chrome Helper (Renderer)", 0.0),
-            entry(300, 1, "Unrelated App", 90.0),
+            entry(fixture_pid(200), 1, "Google Chrome", 1.0),
+            entry(
+                fixture_pid(201),
+                fixture_pid(200),
+                "Google Chrome Helper (Renderer)",
+                8.0,
+            ),
+            entry(
+                fixture_pid(202),
+                fixture_pid(200),
+                "Google Chrome Helper (GPU)",
+                3.0,
+            ),
+            entry(
+                fixture_pid(203),
+                fixture_pid(200),
+                "Google Chrome Helper (Renderer)",
+                0.0,
+            ),
+            entry(fixture_pid(300), 1, "Unrelated App", 90.0),
         ]);
         let snapshots = vec![
-            snapshot(200, "Google Chrome", 1.0),
-            snapshot(201, "Google Chrome Helper (Renderer)", 8.0),
-            snapshot(202, "Google Chrome Helper (GPU)", 3.0),
-            snapshot(203, "Google Chrome Helper (Renderer)", 0.0),
-            snapshot(300, "Unrelated App", 90.0),
+            snapshot(fixture_pid(200), "Google Chrome", 1.0),
+            snapshot(fixture_pid(201), "Google Chrome Helper (Renderer)", 8.0),
+            snapshot(fixture_pid(202), "Google Chrome Helper (GPU)", 3.0),
+            snapshot(fixture_pid(203), "Google Chrome Helper (Renderer)", 0.0),
+            snapshot(fixture_pid(300), "Unrelated App", 90.0),
         ];
 
-        let selection =
-            select_acceleration_family(200, InteractionReason::Input, &tree, &snapshots)
-                .expect("foreground Chrome family");
+        let selection = select_acceleration_family(
+            fixture_pid(200),
+            InteractionReason::Input,
+            &tree,
+            &snapshots,
+        )
+        .expect("foreground Chrome family");
         let pids: Vec<u32> = selection.members.iter().map(|member| member.pid).collect();
 
         assert_eq!(selection.family, AccelerationFamily::Chromium);
         assert!(!selection.family.allows_explicit_task_qos());
-        assert_eq!(pids, vec![200, 201, 202]);
+        assert_eq!(
+            pids,
+            vec![fixture_pid(200), fixture_pid(201), fixture_pid(202)]
+        );
         assert!(
-            !pids.contains(&203),
+            !pids.contains(&fixture_pid(203)),
             "idle renderer stays under macOS control"
         );
-        assert!(!pids.contains(&300), "unrelated process cannot enter lease");
+        assert!(
+            !pids.contains(&fixture_pid(300)),
+            "unrelated process cannot enter lease"
+        );
     }
 
     #[test]
     fn build_selection_prioritizes_compiler_and_stays_bounded() {
         let tree = ProcessTree::build(&[
-            entry(400, 1, "Codex", 1.0),
-            entry(401, 400, "rustc", 12.0),
-            entry(402, 400, "cargo", 6.0),
-            entry(403, 400, "clang", 4.0),
-            entry(404, 400, "worker-a", 80.0),
-            entry(405, 400, "worker-b", 70.0),
+            entry(fixture_pid(400), 1, "Codex", 1.0),
+            entry(fixture_pid(401), fixture_pid(400), "rustc", 12.0),
+            entry(fixture_pid(402), fixture_pid(400), "cargo", 6.0),
+            entry(fixture_pid(403), fixture_pid(400), "clang", 4.0),
+            entry(fixture_pid(404), fixture_pid(400), "worker-a", 80.0),
+            entry(fixture_pid(405), fixture_pid(400), "worker-b", 70.0),
         ]);
         let snapshots = vec![
-            snapshot(400, "Codex", 1.0),
-            snapshot(401, "rustc", 12.0),
-            snapshot(402, "cargo", 6.0),
-            snapshot(403, "clang", 4.0),
-            snapshot(404, "worker-a", 80.0),
-            snapshot(405, "worker-b", 70.0),
+            snapshot(fixture_pid(400), "Codex", 1.0),
+            snapshot(fixture_pid(401), "rustc", 12.0),
+            snapshot(fixture_pid(402), "cargo", 6.0),
+            snapshot(fixture_pid(403), "clang", 4.0),
+            snapshot(fixture_pid(404), "worker-a", 80.0),
+            snapshot(fixture_pid(405), "worker-b", 70.0),
         ];
 
         let target = select_build_target(&snapshots).expect("active build target");
@@ -3032,17 +3072,27 @@ mod interaction_qos_tests {
 
         assert_eq!(selection.family, AccelerationFamily::General);
         assert!(selection.family.allows_explicit_task_qos());
-        assert_eq!(target, 402, "coordinator owns the bounded build lease");
-        assert_eq!(selection.root_pid, 402);
+        assert_eq!(
+            target,
+            fixture_pid(402),
+            "coordinator owns the bounded build lease"
+        );
+        assert_eq!(selection.root_pid, fixture_pid(402));
         assert_eq!(pids.len(), 3);
         assert!(
-            pids.contains(&401),
+            pids.contains(&fixture_pid(401)),
             "compiler role outranks generic workers"
         );
-        assert!(pids.contains(&402), "build coordinator remains represented");
-        assert!(!pids.contains(&400), "protected parent is not mutated");
         assert!(
-            !pids.contains(&404),
+            pids.contains(&fixture_pid(402)),
+            "build coordinator remains represented"
+        );
+        assert!(
+            !pids.contains(&fixture_pid(400)),
+            "protected parent is not mutated"
+        );
+        assert!(
+            !pids.contains(&fixture_pid(404)),
             "generic workers stay out of build lease"
         );
     }
