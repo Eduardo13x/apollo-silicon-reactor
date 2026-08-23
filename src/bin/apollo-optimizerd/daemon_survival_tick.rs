@@ -359,6 +359,7 @@ mod tests {
             swap_growth_fraction_per_minute: 0.01,
             adverse_flow: true,
             sustained,
+            vm_work_saturation: None,
         }
     }
 

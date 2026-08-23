@@ -729,6 +729,7 @@ mod tests {
                 swap_growth_fraction_per_minute: 0.01,
                 adverse_flow: true,
                 sustained: true,
+                vm_work_saturation: None,
             }),
         };
         let score = pressure_score(&input);
@@ -768,6 +769,7 @@ mod tests {
                 swap_growth_fraction_per_minute: 0.01,
                 adverse_flow: true,
                 sustained: true,
+                vm_work_saturation: None,
             }),
         };
         let decision = gov.evaluate(crisis_input);
@@ -854,6 +856,7 @@ mod tests {
             swap_growth_fraction_per_minute: 0.20,
             adverse_flow: true,
             sustained: false,
+            vm_work_saturation: None,
         });
 
         let decision = gov.evaluate(input);
@@ -877,6 +880,7 @@ mod tests {
             swap_growth_fraction_per_minute: 0.20,
             adverse_flow: true,
             sustained: false,
+            vm_work_saturation: None,
         });
 
         assert!(pressure_score(&input) < 0.40);

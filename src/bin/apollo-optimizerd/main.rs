@@ -8956,6 +8956,7 @@ mod tests {
             swap_growth_fraction_per_minute: 0.02,
             adverse_flow: true,
             sustained: true,
+            vm_work_saturation: None,
         };
         let coherent = super::PressureData {
             vm_sample_valid: true,

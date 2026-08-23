@@ -1142,6 +1142,7 @@ mod tests {
             swap_growth_fraction_per_minute: 0.01,
             adverse_flow: true,
             sustained: false,
+            vm_work_saturation: None,
         };
         assert!(!has_physical_memory_authority(&evidence));
 

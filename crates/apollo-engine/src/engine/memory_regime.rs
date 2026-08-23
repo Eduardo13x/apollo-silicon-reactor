@@ -284,6 +284,20 @@ impl MemoryNormalizer {
     }
 }
 
+/// Escalation order, so the two axes can be compared without either being
+/// privileged. `Recovering` outranks `Calm` only in the sense that it is a
+/// deliberate hold-down; it must never outrank live contention.
+fn severity(regime: MemoryRegime) -> u8 {
+    match regime {
+        MemoryRegime::Unknown => 0,
+        MemoryRegime::Calm => 1,
+        MemoryRegime::Recovering => 2,
+        MemoryRegime::Building => 3,
+        MemoryRegime::Contended => 4,
+        MemoryRegime::Crisis => 5,
+    }
+}
+
 #[inline]
 fn finite_or_zero(value: f64) -> f64 {
     if value.is_finite() {
@@ -313,6 +327,10 @@ pub struct MemoryRegimeEvidence {
     pub swap_growth_fraction_per_minute: f64,
     pub adverse_flow: bool,
     pub sustained: bool,
+    /// The rate reading behind this evidence, `None` when the host offers no
+    /// throughput reference. Carried so consumers can tell "quiet" from
+    /// "unmeasurable" without re-deriving it.
+    pub vm_work_saturation: Option<f64>,
 }
 
 impl Default for MemoryRegimeEvidence {
@@ -326,6 +344,7 @@ impl Default for MemoryRegimeEvidence {
             swap_growth_fraction_per_minute: 0.0,
             adverse_flow: false,
             sustained: false,
+            vm_work_saturation: None,
         }
     }
 }
@@ -349,6 +368,19 @@ pub struct MemoryRegimePolicy {
     pub recovery_pressure: f64,
     pub swap_envelope_fraction_of_ram: f64,
     pub compression_flow_fraction_per_second: f64,
+    /// Rate-side counterparts of `contended_pressure` / `crisis_pressure`,
+    /// expressed as a fraction of the host's refault throughput reference.
+    ///
+    /// ponytail: PRELIMINARY. Both are derived from the one production-
+    /// validated constant in this codebase — `HARD_REFAULT_GUARD_BPS`, the
+    /// 384 MiB/s at which `adaptive_overhead` and `adaptive_stutter` already
+    /// consider the machine guarded. Contention is set at half of it, crisis
+    /// at it. They are *not* yet calibrated against a captured episode with a
+    /// human "I felt that" label. Upgrade path: replay
+    /// `~/.apollo-audit/memory-episode-*.jsonl` and fit both to the marked
+    /// samples. Until then, treat any escalation these produce as advisory.
+    pub contended_vm_saturation: f64,
+    pub crisis_vm_saturation: f64,
     pub building_dwell: Duration,
     pub contended_dwell: Duration,
     pub crisis_dwell: Duration,
@@ -366,6 +398,8 @@ impl Default for MemoryRegimePolicy {
             recovery_pressure: 0.60,
             swap_envelope_fraction_of_ram: 0.50,
             compression_flow_fraction_per_second: 0.000_01,
+            contended_vm_saturation: 0.50,
+            crisis_vm_saturation: 1.00,
             building_dwell: Duration::from_secs(2),
             contended_dwell: Duration::from_secs(2),
             crisis_dwell: Duration::from_secs(3),
@@ -438,12 +472,29 @@ impl MemoryRegimeDetector {
             || compression_net >= self.policy.compression_flow_fraction_per_second;
         let strong_flow = state.swap_growth_fraction_per_minute
             >= self.policy.strong_growth_fraction_per_minute
-            || state.swapout_fraction_per_second > 0.0;
+            || state.swapout_fraction_per_second > 0.0
+            // Swap is not the only way a machine can be in adverse flow. On a
+            // host that absorbs demand into the compressor there is no swap to
+            // grow, and this was the term that made the level path unreachable.
+            || state
+                .vm_work_saturation
+                .is_some_and(|s| s >= self.policy.crisis_vm_saturation);
         let exhausted_envelope = state.swap_fraction_of_ram
             >= self.policy.swap_envelope_fraction_of_ram
             && state.pressure >= self.policy.recovery_pressure;
 
-        let target = if (state.pressure >= self.policy.crisis_pressure && strong_flow)
+        // ── The rate axis ────────────────────────────────────────────────
+        // `None` means the host offers no throughput reference, and an unknown
+        // denominator must never escalate — the same fail-closed rule the
+        // level axis follows for an invalid sample.
+        let saturation = state.vm_work_saturation;
+        let rate_target = match saturation {
+            Some(s) if s >= self.policy.crisis_vm_saturation => MemoryRegime::Crisis,
+            Some(s) if s >= self.policy.contended_vm_saturation => MemoryRegime::Contended,
+            _ => MemoryRegime::Calm,
+        };
+
+        let level_target = if (state.pressure >= self.policy.crisis_pressure && strong_flow)
             || exhausted_envelope
         {
             MemoryRegime::Crisis
@@ -460,6 +511,21 @@ impl MemoryRegimeDetector {
             MemoryRegime::Recovering
         } else {
             MemoryRegime::Calm
+        };
+
+        // Level and rate are independent paths to the same states, and the
+        // stronger evidence wins. Neither is privileged: a machine can be in
+        // trouble because it committed too much memory, or because it is doing
+        // too much work to keep what it committed, and on a host that absorbs
+        // demand into the compressor only the second one ever shows.
+        //
+        // `Recovering` is a level-side story about swap draining, so it is not
+        // something the rate axis can assert — but it must not be able to mask
+        // a live rate escalation either, which severity ordering handles.
+        let target = if severity(rate_target) > severity(level_target) {
+            rate_target
+        } else {
+            level_target
         };
 
         if target != self.candidate {
@@ -483,9 +549,14 @@ impl MemoryRegimeDetector {
         let flow_score = (state.swap_growth_fraction_per_minute
             / self.policy.strong_growth_fraction_per_minute)
             .clamp(0.0, 1.0);
-        let normalized_score =
-            (0.65 * state.pressure + 0.20 * flow_score + 0.15 * state.swap_fraction_of_ram)
-                .clamp(0.0, 1.0);
+        // The rate term carries real weight, or the score would keep reporting
+        // a quiet machine through a refault storm the way it used to.
+        let rate_score = state.vm_work_saturation.unwrap_or(0.0).clamp(0.0, 1.0);
+        let normalized_score = (0.45 * state.pressure
+            + 0.15 * flow_score
+            + 0.10 * state.swap_fraction_of_ram
+            + 0.30 * rate_score)
+            .clamp(0.0, 1.0);
         self.last_evidence = MemoryRegimeEvidence {
             regime: self.regime,
             generation: state.generation,
@@ -495,6 +566,7 @@ impl MemoryRegimeDetector {
             swap_growth_fraction_per_minute: state.swap_growth_fraction_per_minute,
             adverse_flow,
             sustained: self.regime == target && sustained,
+            vm_work_saturation: saturation,
         };
         self.last_evidence.clone()
     }
@@ -538,6 +610,132 @@ mod tests {
             page_size_bytes: 16 * 1024,
             vm_source_valid: true,
         }
+    }
+
+    fn saturated(
+        gen: u64,
+        now: Instant,
+        saturation: f64,
+        pressure: f64,
+    ) -> (MemoryCapabilities, MemoryObservation) {
+        let mut caps = capabilities(16, 16 * 1024);
+        caps.fault_throughput_reference_bytes_per_second = Some(384 * 1024 * 1024);
+        let mut obs = observation(gen, now, 16, 0.0, 0.0, pressure);
+        obs.refaults_per_second = saturation * (384.0 * 1024.0 * 1024.0) / (16.0 * 1024.0);
+        (caps, obs)
+    }
+
+    fn settle(
+        detector: &mut MemoryRegimeDetector,
+        caps: &MemoryCapabilities,
+        obs: &MemoryObservation,
+        now: Instant,
+        for_secs: u64,
+    ) -> MemoryRegimeEvidence {
+        let mut last = MemoryRegimeEvidence::default();
+        for i in 0..=for_secs {
+            let t = now + Duration::from_secs(i);
+            let mut o = obs.clone();
+            o.generation = obs.generation + i;
+            o.observed_at = t;
+            let state = MemoryNormalizer::normalize(caps, &o, t);
+            last = detector.update(&state, t);
+        }
+        last
+    }
+
+    /// The whole point of the campaign. A host whose memory demand is absorbed
+    /// by the compressor never produces the swap flow or the pressure level the
+    /// level-side thresholds require, so before this the regime was capped at
+    /// `Building` no matter how hard the machine was thrashing.
+    #[test]
+    fn sustained_vm_work_alone_reaches_contended() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        // Half the host's refault throughput reference, pressure untouched.
+        let (caps, obs) = saturated(1, now, 0.60, 0.30);
+        let e = settle(&mut d, &caps, &obs, now, 6);
+        assert_eq!(
+            e.regime,
+            MemoryRegime::Contended,
+            "rate alone must escalate; score={} saturation={:?}",
+            e.normalized_score,
+            e.vm_work_saturation
+        );
+        assert!(e.sustained);
+    }
+
+    #[test]
+    fn overwhelming_vm_work_alone_reaches_crisis() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let (caps, obs) = saturated(1, now, 1.00, 0.30);
+        let e = settle(&mut d, &caps, &obs, now, 8);
+        assert_eq!(
+            e.regime,
+            MemoryRegime::Crisis,
+            "score={}",
+            e.normalized_score
+        );
+    }
+
+    /// The level path must keep working exactly as before. This is an added
+    /// axis, not a replacement.
+    #[test]
+    fn the_level_path_still_escalates_on_its_own() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let caps = capabilities(16, 16 * 1024);
+        let obs = observation(1, now, 16, 4.0, 0.02, 0.70);
+        let e = settle(&mut d, &caps, &obs, now, 6);
+        assert!(
+            matches!(e.regime, MemoryRegime::Contended | MemoryRegime::Crisis),
+            "level evidence alone must still escalate, got {:?}",
+            e.regime
+        );
+    }
+
+    /// One spike is not a regime, on either axis.
+    #[test]
+    fn a_single_rate_burst_cannot_establish_contended() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let (caps, obs) = saturated(1, now, 1.00, 0.30);
+        let state = MemoryNormalizer::normalize(&caps, &obs, now);
+        let e = d.update(&state, now);
+        assert!(
+            !e.sustained,
+            "a first sample cannot be sustained, got {:?}",
+            e.regime
+        );
+    }
+
+    /// Fail closed: no reference means no saturation means no rate escalation.
+    #[test]
+    fn without_a_throughput_reference_the_rate_axis_cannot_escalate() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let caps = capabilities(16, 16 * 1024); // no reference
+        let mut obs = observation(1, now, 16, 0.0, 0.0, 0.30);
+        obs.refaults_per_second = 400_000.0;
+        let e = settle(&mut d, &caps, &obs, now, 8);
+        assert!(
+            !matches!(e.regime, MemoryRegime::Contended | MemoryRegime::Crisis),
+            "an unknown denominator must not escalate, got {:?}",
+            e.regime
+        );
+    }
+
+    /// A quiet machine stays quiet. Guards against a rate axis that reads
+    /// noise as contention.
+    #[test]
+    fn ordinary_background_churn_stays_calm() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        // ~2 MiB/s of refaults: a browser doing its job.
+        let (caps, obs) = saturated(1, now, 2.0 / 384.0, 0.25);
+        let e = settle(&mut d, &caps, &obs, now, 8);
+        assert_eq!(e.regime, MemoryRegime::Calm, "score={}", e.normalized_score);
     }
 
     /// A refault is a page the machine had already given up and has to fetch
