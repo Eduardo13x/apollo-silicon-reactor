@@ -495,6 +495,244 @@ fn a_natural_observation_is_never_admitted_as_a_control() {
 }
 
 #[test]
+fn a_shadow_observe_only_arm_binds_a_real_natural_action_without_withholding() {
+    let mut adapter = adapter_with_live_path(1);
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    let candidate = qos_candidate(1);
+    lab.consider_candidate(candidate, PairGates::healthy_enabled(), 1_000)
+        .expect("shadow candidate admitted");
+    let mut directives = lab.issue_shadow_arms(10, PairGates::healthy_enabled());
+    assert_eq!(directives.len(), 1);
+    let directive = directives.remove(0);
+    assert!(directive.observe_only);
+
+    adapter.register_directives(std::slice::from_ref(&directive), 10);
+    assert!(
+        adapter.outstanding_control_actions().is_empty(),
+        "Shadow observation must never request a control withhold"
+    );
+    adapter.observe_episodes(
+        &[episode(
+            91,
+            &directive.action_key,
+            DecisionLifecycle::Applied,
+            11,
+            None,
+        )],
+        11,
+    );
+
+    assert_eq!(
+        adapter.counters().bound_decisions,
+        1,
+        "a real local action should satisfy an observe-only Shadow arm"
+    );
+    assert!(adapter.outstanding_control_actions().is_empty());
+
+    adapter.observe_utilities(
+        &[EndpointUtilitySample {
+            decision_id: 91,
+            utility_micros: 2_500,
+            resolved_cycle: directive.complete_not_before_cycle,
+            confounded: false,
+        }],
+        directive.complete_not_before_cycle,
+    );
+    assert!(
+        adapter.drain_ready().is_empty(),
+        "a natural observation must never enter causal endpoint closure"
+    );
+    let mut natural = adapter.drain_ready_natural();
+    assert_eq!(natural.len(), 1);
+    lab.record_natural_observation(natural.remove(0))
+        .expect("Shadow consumes the natural measurement");
+    assert_eq!(lab.metrics().shadow_measurements_proven_total, 1);
+    assert_eq!(lab.metrics().pair_gold_total, 0);
+    assert_eq!(lab.metrics().effective_total, 0);
+    assert_eq!(lab.rollout_progress().0, 0);
+}
+
+#[test]
+fn a_shadow_arm_can_bind_the_catalogued_action_that_triggered_it_one_cycle_earlier() {
+    let mut adapter = adapter_with_live_path(1);
+    let action = episode(
+        92,
+        "interaction_qos:foreground@standard",
+        DecisionLifecycle::Applied,
+        9,
+        None,
+    );
+    adapter.observe_episodes(&[action], 9);
+
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    lab.consider_candidate(qos_candidate(1), PairGates::healthy_enabled(), 1_000)
+        .unwrap();
+    let directive = lab
+        .issue_shadow_arms(10, PairGates::healthy_enabled())
+        .remove(0);
+    adapter.register_directives(std::slice::from_ref(&directive), 10);
+
+    assert_eq!(adapter.counters().bound_decisions, 1);
+    let bindings = adapter.drain_new_bindings();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0].decision_id, 92);
+    assert!(adapter.outstanding_control_actions().is_empty());
+}
+
+#[test]
+fn a_shadow_arm_does_not_bind_a_natural_action_older_than_two_cycles() {
+    let mut adapter = adapter_with_live_path(1);
+    adapter.observe_episodes(
+        &[episode(
+            93,
+            "interaction_qos:foreground@standard",
+            DecisionLifecycle::Applied,
+            7,
+            None,
+        )],
+        7,
+    );
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    lab.consider_candidate(qos_candidate(1), PairGates::healthy_enabled(), 1_000)
+        .unwrap();
+    let directive = lab
+        .issue_shadow_arms(10, PairGates::healthy_enabled())
+        .remove(0);
+
+    adapter.register_directives(std::slice::from_ref(&directive), 10);
+
+    assert_eq!(adapter.counters().bound_decisions, 0);
+    assert_eq!(adapter.outstanding_len(), 1);
+}
+
+#[test]
+fn a_restart_discards_the_recent_natural_action_summary() {
+    let mut before_restart = adapter_with_live_path(1);
+    before_restart.observe_episodes(
+        &[episode(
+            94,
+            "interaction_qos:foreground@standard",
+            DecisionLifecycle::Applied,
+            9,
+            None,
+        )],
+        9,
+    );
+    let mut after_restart = MicroexperimentEndpointAdapter::new(origin(), 8);
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    lab.consider_candidate(qos_candidate(1), PairGates::healthy_enabled(), 1_000)
+        .unwrap();
+    let directive = lab
+        .issue_shadow_arms(10, PairGates::healthy_enabled())
+        .remove(0);
+
+    after_restart.register_directives(std::slice::from_ref(&directive), 10);
+
+    assert_eq!(after_restart.counters().bound_decisions, 0);
+    assert_eq!(after_restart.outstanding_len(), 1);
+}
+
+#[test]
+fn a_causal_arm_has_precedence_over_a_matching_shadow_observer() {
+    let mut adapter = adapter_with_live_path(1);
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    open_pair(&mut lab, qos_candidate(1));
+    let causal = issue_one(&mut lab, 10);
+    let mut shadow = causal.clone();
+    shadow.pair_id = apollo_engine::engine::microexperiment_lab::PairId(causal.pair_id.0 + 1);
+    shadow.observe_only = true;
+    adapter.register_directives(&[shadow, causal.clone()], 10);
+
+    adapter.observe_episodes(
+        &[episode(
+            95,
+            &causal.action_key,
+            clean_lifecycle_for(causal.arm),
+            11,
+            Some(metadata_for(causal.arm)),
+        )],
+        11,
+    );
+
+    assert_eq!(adapter.counters().bound_decisions, 1);
+    assert_eq!(adapter.outstanding_len(), 1, "Shadow remains unclaimed");
+    adapter.observe_utilities(
+        &[EndpointUtilitySample {
+            decision_id: 95,
+            utility_micros: 1_000,
+            resolved_cycle: causal.complete_not_before_cycle,
+            confounded: false,
+        }],
+        causal.complete_not_before_cycle,
+    );
+    assert_eq!(adapter.drain_ready().len(), 1);
+    assert!(adapter.drain_ready_natural().is_empty());
+}
+
+#[test]
+fn a_shadow_observation_rejects_noop_failed_and_non_local_traffic() {
+    for (label, mutate) in [
+        (
+            "no-op",
+            Box::new(|mut episode: ResolvedDecisionEpisode| {
+                episode.envelope.lifecycle = DecisionLifecycle::NoOp;
+                episode.envelope.receipt.as_mut().unwrap().disposition = ExecutionDisposition::NoOp;
+                episode
+            }) as Box<dyn Fn(ResolvedDecisionEpisode) -> ResolvedDecisionEpisode>,
+        ),
+        (
+            "failed",
+            Box::new(|mut episode: ResolvedDecisionEpisode| {
+                episode.envelope.lifecycle = DecisionLifecycle::Failed;
+                episode.envelope.receipt.as_mut().unwrap().disposition =
+                    ExecutionDisposition::Failed;
+                episode
+            }),
+        ),
+        (
+            "non-local",
+            Box::new(|mut episode: ResolvedDecisionEpisode| {
+                episode.envelope.receipt.as_mut().unwrap().attribution = None;
+                episode
+            }),
+        ),
+        (
+            "control metadata cannot describe an applied natural action",
+            Box::new(|mut episode: ResolvedDecisionEpisode| {
+                episode.envelope.exploration = Some(control_metadata());
+                episode
+            }),
+        ),
+        (
+            "treatment metadata cannot be reused as natural evidence",
+            Box::new(|mut episode: ResolvedDecisionEpisode| {
+                episode.envelope.exploration = Some(treatment_metadata());
+                episode
+            }),
+        ),
+    ] {
+        let mut adapter = adapter_with_live_path(1);
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        lab.consider_candidate(qos_candidate(1), PairGates::healthy_enabled(), 1_000)
+            .unwrap();
+        let directive = lab
+            .issue_shadow_arms(10, PairGates::healthy_enabled())
+            .remove(0);
+        adapter.register_directives(std::slice::from_ref(&directive), 10);
+        let observed = episode(
+            100,
+            &directive.action_key,
+            DecisionLifecycle::Applied,
+            11,
+            None,
+        );
+        adapter.observe_episodes(&[mutate(observed)], 11);
+        assert_eq!(adapter.counters().bound_decisions, 0, "{label}");
+        assert_eq!(adapter.ready_len(), 0, "{label}");
+    }
+}
+
+#[test]
 fn a_duplicate_observation_binds_exactly_once() {
     let mut adapter = adapter_with_live_path(1);
     let mut lab = MicroexperimentLab::cold_start(origin());

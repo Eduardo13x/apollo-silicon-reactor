@@ -26,15 +26,16 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::engine::decision_ledger::{
-    DecisionLifecycle, ReceiptAttribution, ResolvedDecisionEpisode,
+    DecisionLifecycle, ExecutionDisposition, ReceiptAttribution, ResolvedDecisionEpisode,
 };
 use crate::engine::exploration_scheduler::{
     ActionClass, ExplorationContext, ExplorationMode, ExplorationOrigin,
 };
 use crate::engine::microexperiment_actions::{parse_action_key, ActionVariant, CanonicalAction};
 use crate::engine::microexperiment_lab::{
-    ArmKind, ExecutionClosure, HorizonClosure, PairDirective, PairEndpoint, PairId,
-    RollbackClosure, TimedPairEndpoint, MAX_OPEN_PAIRS,
+    ArmKind, ExecutionClosure, HorizonClosure, NaturalObservationEndpoint, PairDirective,
+    PairEndpoint, PairId, RollbackClosure, TimedNaturalObservation, TimedPairEndpoint,
+    MAX_OPEN_PAIRS,
 };
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
@@ -44,6 +45,8 @@ pub const MAX_OUTSTANDING_ARMS: usize = MAX_OPEN_PAIRS * 2;
 pub const MAX_BOUND_DECISIONS: usize = MAX_OPEN_PAIRS * 2;
 pub const MAX_READY_ENDPOINTS: usize = MAX_OPEN_PAIRS * 2;
 pub const MAX_CONSUMED_DEDUP: usize = 128;
+const MAX_RECENT_NATURAL_DECISIONS: usize = MAX_OUTSTANDING_ARMS;
+const RECENT_NATURAL_MAX_AGE_CYCLES: u64 = 2;
 /// Cycles a bound decision may wait for its utility sample before the arm is
 /// abandoned. Bounded well above the longest catalogued horizon.
 pub const BOUND_TTL_CYCLES: u64 = 512;
@@ -163,7 +166,17 @@ struct BoundDecision {
     settled_cycle: u64,
     execution: ExecutionClosure,
     rollback: RollbackClosure,
+    natural_observation: bool,
     bound_cycle: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RecentNaturalDecision {
+    decision_id: u64,
+    canonical: CanonicalAction,
+    settled_cycle: u64,
+    execution: ExecutionClosure,
+    rollback: RollbackClosure,
 }
 
 /// Bounded, deterministic ledger-to-lab endpoint adapter.
@@ -174,6 +187,8 @@ pub struct MicroexperimentEndpointAdapter {
     outstanding: VecDeque<OutstandingArm>,
     bound: VecDeque<BoundDecision>,
     ready: VecDeque<TimedPairEndpoint>,
+    ready_natural: VecDeque<TimedNaturalObservation>,
+    recent_natural: VecDeque<RecentNaturalDecision>,
     new_bindings: VecDeque<NewArmBinding>,
     consumed: VecDeque<u64>,
     last_episode_cycle: Option<u64>,
@@ -190,6 +205,8 @@ impl MicroexperimentEndpointAdapter {
             outstanding: VecDeque::with_capacity(MAX_OUTSTANDING_ARMS),
             bound: VecDeque::with_capacity(MAX_BOUND_DECISIONS),
             ready: VecDeque::with_capacity(MAX_READY_ENDPOINTS),
+            ready_natural: VecDeque::with_capacity(MAX_READY_ENDPOINTS),
+            recent_natural: VecDeque::with_capacity(MAX_RECENT_NATURAL_DECISIONS),
             new_bindings: VecDeque::with_capacity(MAX_BOUND_DECISIONS),
             consumed: VecDeque::with_capacity(MAX_CONSUMED_DEDUP),
             last_episode_cycle: None,
@@ -214,7 +231,7 @@ impl MicroexperimentEndpointAdapter {
     }
 
     pub fn ready_len(&self) -> usize {
-        self.ready.len()
+        self.ready.len().saturating_add(self.ready_natural.len())
     }
 
     /// The observation path is live only while the ledger keeps delivering
@@ -285,6 +302,13 @@ impl MicroexperimentEndpointAdapter {
             });
             self.counters.registered_arms = self.counters.registered_arms.saturating_add(1);
         }
+        // Candidate counters are published after the action that raised them,
+        // so a Shadow directive normally appears one cycle after its source
+        // decision. Bind that exact recent local action instead of waiting for
+        // an unrelated repetition that may never happen.
+        for directive in directives.iter().filter(|directive| directive.observe_only) {
+            let _ = self.bind_recent_natural(directive.pair_id, cycle);
+        }
     }
 
     /// Catalogued actions with an outstanding control arm: the lab is waiting
@@ -318,6 +342,7 @@ impl MicroexperimentEndpointAdapter {
         self.outstanding.retain(|arm| arm.pair_id != pair_id);
         self.bound.retain(|bound| bound.arm.pair_id != pair_id);
         self.ready.retain(|ready| ready.pair_id != pair_id);
+        self.ready_natural.retain(|ready| ready.pair_id != pair_id);
         self.new_bindings
             .retain(|binding| !dropped.contains(&binding.decision_id));
     }
@@ -330,8 +355,8 @@ impl MicroexperimentEndpointAdapter {
     /// Shadow — the whole batch is skipped rather than classified, so
     /// `rejected_action_mismatch` keeps meaning "a real key mismatch" instead
     /// of drowning in the routine `boost:`/`throttle:` traffic every cycle
-    /// carries. It also keeps the hot path free of per-episode parsing when no
-    /// experiment is open.
+    /// carries. When no arm is open, only a bounded summary of valid,
+    /// catalogued local actions is retained for the next-cycle Shadow trigger.
     pub fn observe_episodes(&mut self, episodes: &[ResolvedDecisionEpisode], cycle: u64) {
         // Liveness means the ledger delivered something, not that this function
         // was reached. The previous unconditional stamp made
@@ -342,6 +367,9 @@ impl MicroexperimentEndpointAdapter {
             return;
         }
         self.last_episode_cycle = Some(cycle);
+        for episode in episodes {
+            self.remember_natural_decision(episode);
+        }
         if self.outstanding.is_empty() {
             self.counters.episodes_skipped_idle = self
                 .counters
@@ -393,48 +421,149 @@ impl MicroexperimentEndpointAdapter {
         {
             return Err(EndpointReject::Duplicate);
         }
-        let closures = endpoint_closures(episode, canonical)?;
-        let index = self
-            .outstanding
-            .iter()
-            .position(|arm| {
-                arm.canonical.matches(canonical)
+        // A real control/treatment arm has first claim on its correlated
+        // episode. Shadow may observe normal production, but must never steal
+        // evidence from an actual experiment that is waiting for that role.
+        let causal_closures = endpoint_closures(episode, canonical);
+        let causal_match = causal_closures.as_ref().ok().and_then(|closures| {
+            self.outstanding.iter().position(|arm| {
+                !arm.observe_only
+                    && arm.canonical.matches(canonical)
                     && arm.arm == closures.arm
                     && episode.settled_cycle >= arm.issued_cycle
                     && episode.settled_cycle <= arm.expires_after_cycle
             })
-            .ok_or_else(|| {
-                if self
-                    .outstanding
-                    .iter()
-                    .any(|arm| arm.canonical.matches(canonical) && arm.arm == closures.arm)
-                {
-                    // Right action, right role, wrong window: late.
-                    EndpointReject::Expired
-                } else {
-                    // Right action, wrong role: an experiment was waiting and
-                    // this episode cannot fill the arm it would have to fill.
-                    EndpointReject::InvalidExperimental
-                }
-            })?;
+        });
+        let (index, execution, rollback, natural_observation) = if let Some(index) = causal_match {
+            let closures = causal_closures?;
+            (index, closures.execution, closures.rollback, false)
+        } else if let Some(index) = self.outstanding.iter().position(|arm| {
+            arm.observe_only
+                && arm.canonical.matches(canonical)
+                && episode.settled_cycle >= arm.issued_cycle
+                && episode.settled_cycle <= arm.expires_after_cycle
+        }) {
+            let (execution, rollback) = natural_observation_closures(episode)?;
+            (index, execution, rollback, true)
+        } else if self
+            .outstanding
+            .iter()
+            .any(|arm| arm.observe_only && arm.canonical.matches(canonical))
+        {
+            return Err(EndpointReject::Expired);
+        } else {
+            let closures = causal_closures?;
+            let same_role = self.outstanding.iter().any(|arm| {
+                !arm.observe_only && arm.canonical.matches(canonical) && arm.arm == closures.arm
+            });
+            return Err(if same_role {
+                EndpointReject::Expired
+            } else {
+                EndpointReject::InvalidExperimental
+            });
+        };
+        self.bind_outstanding(
+            index,
+            episode.id.0,
+            episode.settled_cycle,
+            execution,
+            rollback,
+            cycle,
+            natural_observation,
+        )
+    }
+
+    fn remember_natural_decision(&mut self, episode: &ResolvedDecisionEpisode) {
+        if episode.id.0 == 0 || self.consumed.contains(&episode.id.0) {
+            return;
+        }
+        let Ok(canonical) = parse_action_key(&episode.envelope.action_key) else {
+            return;
+        };
+        let Ok((execution, rollback)) = natural_observation_closures(episode) else {
+            return;
+        };
+        push_bounded(
+            &mut self.recent_natural,
+            RecentNaturalDecision {
+                decision_id: episode.id.0,
+                canonical,
+                settled_cycle: episode.settled_cycle,
+                execution,
+                rollback,
+            },
+            MAX_RECENT_NATURAL_DECISIONS,
+        );
+    }
+
+    fn bind_recent_natural(&mut self, pair_id: PairId, cycle: u64) -> Result<(), EndpointReject> {
+        let Some(index) = self
+            .outstanding
+            .iter()
+            .position(|arm| arm.pair_id == pair_id && arm.observe_only)
+        else {
+            return Ok(());
+        };
+        let canonical = self.outstanding[index].canonical;
+        let Some(recent) = self.recent_natural.iter().rev().copied().find(|recent| {
+            recent.canonical.matches(canonical)
+                && cycle >= recent.settled_cycle
+                && cycle.saturating_sub(recent.settled_cycle) <= RECENT_NATURAL_MAX_AGE_CYCLES
+                && !self.consumed.contains(&recent.decision_id)
+        }) else {
+            return Ok(());
+        };
+        self.bind_outstanding(
+            index,
+            recent.decision_id,
+            recent.settled_cycle,
+            recent.execution,
+            recent.rollback,
+            cycle,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_outstanding(
+        &mut self,
+        index: usize,
+        decision_id: u64,
+        settled_cycle: u64,
+        execution: ExecutionClosure,
+        rollback: RollbackClosure,
+        cycle: u64,
+        natural_observation: bool,
+    ) -> Result<(), EndpointReject> {
+        if self.consumed.contains(&decision_id)
+            || self
+                .bound
+                .iter()
+                .any(|bound| bound.decision_id == decision_id)
+        {
+            return Err(EndpointReject::Duplicate);
+        }
         if self.bound.len() >= MAX_BOUND_DECISIONS {
             return Err(EndpointReject::Capacity);
         }
         let arm = self.outstanding.remove(index).expect("index from position");
-        push_bounded(&mut self.consumed, episode.id.0, MAX_CONSUMED_DEDUP);
-        match closures.rollback {
-            RollbackClosure::Failed => {
-                self.counters.rollback_failed = self.counters.rollback_failed.saturating_add(1)
+        push_bounded(&mut self.consumed, decision_id, MAX_CONSUMED_DEDUP);
+        if !natural_observation {
+            match rollback {
+                RollbackClosure::Failed => {
+                    self.counters.rollback_failed = self.counters.rollback_failed.saturating_add(1)
+                }
+                RollbackClosure::Succeeded | RollbackClosure::NotRequiredNonKernel => {
+                    self.counters.rollback_observed =
+                        self.counters.rollback_observed.saturating_add(1)
+                }
+                _ => {}
             }
-            RollbackClosure::Succeeded | RollbackClosure::NotRequiredNonKernel => {
-                self.counters.rollback_observed = self.counters.rollback_observed.saturating_add(1)
-            }
-            _ => {}
         }
         push_bounded(
             &mut self.new_bindings,
             NewArmBinding {
-                decision_id: episode.id.0,
+                decision_id,
                 family: arm.family,
                 horizon_cycles: arm.horizon_cycles,
             },
@@ -442,10 +571,11 @@ impl MicroexperimentEndpointAdapter {
         );
         self.bound.push_back(BoundDecision {
             arm,
-            decision_id: episode.id.0,
-            settled_cycle: episode.settled_cycle,
-            execution: closures.execution,
-            rollback: closures.rollback,
+            decision_id,
+            settled_cycle,
+            execution,
+            rollback,
+            natural_observation,
             bound_cycle: cycle,
         });
         self.counters.bound_decisions = self.counters.bound_decisions.saturating_add(1);
@@ -480,32 +610,54 @@ impl MicroexperimentEndpointAdapter {
             } else {
                 HorizonClosure::Incomplete
             };
-            if self.ready.len() >= MAX_READY_ENDPOINTS {
+            if self.ready_len() >= MAX_READY_ENDPOINTS {
                 self.counters.dropped_capacity = self.counters.dropped_capacity.saturating_add(1);
                 continue;
             }
-            self.ready.push_back(TimedPairEndpoint {
-                pair_id: bound.arm.pair_id,
-                issued_cycle: bound.arm.issued_cycle,
-                completed_cycle,
-                endpoint: PairEndpoint {
-                    arm: bound.arm.arm,
-                    origin: self.origin,
-                    family: bound.arm.family,
-                    action_class: bound.arm.action_class,
-                    context: bound.arm.context,
-                    action_key: bound.arm.action_key.clone(),
-                    stratum_hash: bound.arm.stratum_hash,
-                    horizon_cycles: bound.arm.horizon_cycles,
-                    decision_id: bound.decision_id,
-                    observed_local: true,
-                    synthetic: false,
-                    execution: bound.execution,
-                    horizon,
-                    rollback: bound.rollback,
-                    utility_micros: sample.utility_micros,
-                },
-            });
+            if bound.natural_observation {
+                self.ready_natural.push_back(TimedNaturalObservation {
+                    pair_id: bound.arm.pair_id,
+                    issued_cycle: bound.arm.issued_cycle,
+                    completed_cycle,
+                    endpoint: NaturalObservationEndpoint {
+                        origin: self.origin,
+                        family: bound.arm.family,
+                        action_class: bound.arm.action_class,
+                        context: bound.arm.context,
+                        action_key: bound.arm.action_key,
+                        stratum_hash: bound.arm.stratum_hash,
+                        horizon_cycles: bound.arm.horizon_cycles,
+                        decision_id: bound.decision_id,
+                        observed_local: true,
+                        synthetic: false,
+                        horizon,
+                        utility_micros: sample.utility_micros,
+                    },
+                });
+            } else {
+                self.ready.push_back(TimedPairEndpoint {
+                    pair_id: bound.arm.pair_id,
+                    issued_cycle: bound.arm.issued_cycle,
+                    completed_cycle,
+                    endpoint: PairEndpoint {
+                        arm: bound.arm.arm,
+                        origin: self.origin,
+                        family: bound.arm.family,
+                        action_class: bound.arm.action_class,
+                        context: bound.arm.context,
+                        action_key: bound.arm.action_key,
+                        stratum_hash: bound.arm.stratum_hash,
+                        horizon_cycles: bound.arm.horizon_cycles,
+                        decision_id: bound.decision_id,
+                        observed_local: true,
+                        synthetic: false,
+                        execution: bound.execution,
+                        horizon,
+                        rollback: bound.rollback,
+                        utility_micros: sample.utility_micros,
+                    },
+                });
+            }
             self.counters.emitted_endpoints = self.counters.emitted_endpoints.saturating_add(1);
         }
         self.counters.pending_utility = self.bound.len() as u64;
@@ -519,6 +671,12 @@ impl MicroexperimentEndpointAdapter {
             .retain(|arm| cycle <= arm.expires_after_cycle);
         self.bound
             .retain(|bound| cycle.saturating_sub(bound.bound_cycle) <= BOUND_TTL_CYCLES);
+        let consumed = &self.consumed;
+        self.recent_natural.retain(|recent| {
+            cycle >= recent.settled_cycle
+                && cycle.saturating_sub(recent.settled_cycle) <= RECENT_NATURAL_MAX_AGE_CYCLES
+                && !consumed.contains(&recent.decision_id)
+        });
         let dropped = before.saturating_sub(self.outstanding.len() + self.bound.len()) as u64;
         self.counters.expired_arms = self.counters.expired_arms.saturating_add(dropped);
         self.counters.pending_utility = self.bound.len() as u64;
@@ -527,6 +685,12 @@ impl MicroexperimentEndpointAdapter {
     /// Hand the lab every endpoint that closed since the previous drain.
     pub fn drain_ready(&mut self) -> Vec<TimedPairEndpoint> {
         self.ready.drain(..).collect()
+    }
+
+    /// Hand the Lab naturally observed Shadow measurements. Keeping this queue
+    /// separate makes it impossible to feed one into causal pair closure.
+    pub fn drain_ready_natural(&mut self) -> Vec<TimedNaturalObservation> {
+        self.ready_natural.drain(..).collect()
     }
 
     /// Arms bound since the previous drain, so the caller can start measuring
@@ -620,6 +784,54 @@ struct EndpointClosures {
     arm: ArmKind,
     execution: ExecutionClosure,
     rollback: RollbackClosure,
+}
+
+/// Validate that a Shadow observation came from a real local action. This is
+/// intentionally weaker than causal authority and stronger than mere traffic:
+/// the action must have an applied/reverted receipt, but it needs no randomized
+/// arm because the result can never become Pair Gold.
+fn natural_observation_closures(
+    episode: &ResolvedDecisionEpisode,
+) -> Result<(ExecutionClosure, RollbackClosure), EndpointReject> {
+    let receipt = episode
+        .envelope
+        .receipt
+        .as_ref()
+        .ok_or(EndpointReject::IncompleteMetadata)?;
+    let attribution = receipt
+        .attribution
+        .as_ref()
+        .ok_or(EndpointReject::IncompleteMetadata)?;
+    if !ReceiptAttribution::grants_local_authority(attribution) {
+        return Err(EndpointReject::Authority);
+    }
+    if episode
+        .envelope
+        .exploration
+        .as_ref()
+        .is_some_and(|metadata| metadata.cancelled.is_some())
+    {
+        return Err(EndpointReject::Authority);
+    }
+    if let Some(metadata) = episode.envelope.exploration.as_ref() {
+        if metadata.key.mode != ExplorationMode::Natural
+            || !metadata.valid()
+            || metadata.treatment
+            || !metadata.committed
+        {
+            return Err(EndpointReject::InvalidExperimental);
+        }
+    }
+    match (episode.envelope.lifecycle, receipt.disposition) {
+        (DecisionLifecycle::Applied, ExecutionDisposition::Applied) => Ok((
+            ExecutionClosure::Applied,
+            RollbackClosure::NotRequiredNonKernel,
+        )),
+        (DecisionLifecycle::Reverted, ExecutionDisposition::Reverted) => {
+            Ok((ExecutionClosure::Applied, RollbackClosure::Succeeded))
+        }
+        _ => Err(EndpointReject::InvalidExperimental),
+    }
 }
 
 /// Decide whether one resolved episode may act as a control or treatment

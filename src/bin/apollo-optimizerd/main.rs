@@ -3297,10 +3297,18 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                let (interaction_activations, markov_applied, user_call, user_audio, degraded) = {
+                let (
+                    interaction_activations,
+                    interaction_ttl_band,
+                    markov_applied,
+                    user_call,
+                    user_audio,
+                    degraded,
+                ) = {
                     let metrics = state.metrics.lock_recover();
                     (
                         metrics.metrics.interaction_qos_activations,
+                        metrics.metrics.interaction_qos_ttl_band.clone(),
                         metrics.metrics.markov_prewarm_applied,
                         metrics.metrics.user_call_in_progress,
                         metrics.metrics.user_audio_active,
@@ -3317,6 +3325,7 @@ fn main() -> anyhow::Result<()> {
                     microexperiment_runtime.tick(microexperiment_tick::MicroexperimentTickInput {
                         cycle: cycle_count,
                         interaction_activations,
+                        interaction_ttl_band: &interaction_ttl_band,
                         markov_applied,
                         workload: foreground_app.as_deref().unwrap_or("idle"),
                         inherited_safe: !Path::new(kill_switch_path()).exists()

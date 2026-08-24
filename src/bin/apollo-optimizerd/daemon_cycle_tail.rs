@@ -42,7 +42,8 @@ use apollo_engine::engine::decision_ledger::{
 };
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, CommitEvidence, ExplorationArm, ExplorationCandidate, ExplorationContext,
-    ExplorationGates, ExplorationMetadata, ExplorationMode, ExplorationScheduler, TimePoint,
+    ExplorationGates, ExplorationKey, ExplorationMetadata, ExplorationMode, ExplorationScheduler,
+    ProbeCorrelation, TimePoint,
 };
 use apollo_engine::engine::fluidity::FluidityState;
 use apollo_engine::engine::io_tiering::{IoPromotionDisposition, IoShaper};
@@ -456,6 +457,36 @@ fn acceleration_event(
         "acceleration-lease",
         detail,
     )
+}
+
+fn natural_interaction_lease_event(
+    pid: u32,
+    band: LeaseTtlBand,
+    cycle: u64,
+) -> ActuatorDecisionEvent {
+    let correlation = ((cycle & 0x7fff_ffff) << 32 | u64::from(pid)).max(1);
+    acceleration_event(
+        band.action_key(),
+        pid,
+        cycle,
+        ActuatorDecisionOutcome::Applied,
+        "natural interaction lease acquired",
+    )
+    .with_exploration(ExplorationMetadata {
+        correlation: ProbeCorrelation(correlation),
+        family: ActuatorFamily::InteractionQos,
+        key: ExplorationKey {
+            family: ActuatorFamily::InteractionQos,
+            mode: ExplorationMode::Natural,
+            arm: ExplorationArm::NaturalObservation,
+            action_class: ActionClass::Natural,
+            context: ExplorationContext::Interactive,
+        },
+        arm: ExplorationArm::NaturalObservation,
+        treatment: false,
+        committed: true,
+        cancelled: None,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1811,6 +1842,13 @@ fn acquire_acceleration_lease(
             "acceleration lease acquired"
         );
         if member_count > 0 {
+            if !ttl_decision.exploratory {
+                decision_events.push(natural_interaction_lease_event(
+                    selection.root_pid,
+                    ttl_decision.band,
+                    cycle,
+                ));
+            }
             controller.active = Some(ActiveAccelerationLease {
                 root_pid: selection.root_pid,
                 family: selection.family,
@@ -2558,6 +2596,34 @@ mod interaction_qos_tests {
         assert_eq!(event.proposal.action_key, "interaction_qos:foreground");
         assert_eq!(event.proposal.target, "pid:42");
         assert_eq!(event.proposal.proposed_cycle, 15);
+    }
+
+    #[test]
+    fn natural_lease_event_is_exact_and_non_authoritative() {
+        let event = natural_interaction_lease_event(42, LeaseTtlBand::Long, 15);
+
+        assert_eq!(event.proposal.action_key, "interaction_qos:foreground@long");
+        assert_eq!(event.proposal.target, "pid:42");
+        assert_eq!(event.outcome, ActuatorDecisionOutcome::Applied);
+        assert_eq!(
+            event
+                .proposal
+                .exploration
+                .as_ref()
+                .map(|metadata| metadata.key.mode),
+            Some(ExplorationMode::Natural)
+        );
+        assert!(event.attribution.grants_local_authority());
+
+        let mut ledger = apollo_engine::engine::decision_ledger::DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(event);
+        let resolved = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(resolved.len(), 1);
+        assert!(
+            !resolved[0].authority_eligible,
+            "the observation marker must not become normal learning evidence"
+        );
     }
 
     #[test]

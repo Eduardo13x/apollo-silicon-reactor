@@ -321,6 +321,35 @@ pub struct TimedPairEndpoint {
     pub endpoint: PairEndpoint,
 }
 
+/// A naturally executed action observed while the Lab is in Shadow.
+///
+/// This is deliberately not a `PairEndpoint`: it has no control/treatment arm
+/// and can prove only that the local measurement path works. It cannot close a
+/// causal pair or produce Pair Gold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedNaturalObservation {
+    pub pair_id: PairId,
+    pub issued_cycle: u64,
+    pub completed_cycle: u64,
+    pub endpoint: NaturalObservationEndpoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NaturalObservationEndpoint {
+    pub origin: ExplorationOrigin,
+    pub family: ActuatorFamily,
+    pub action_class: ActionClass,
+    pub context: ExplorationContext,
+    pub action_key: String,
+    pub stratum_hash: u64,
+    pub horizon_cycles: u32,
+    pub decision_id: u64,
+    pub observed_local: bool,
+    pub synthetic: bool,
+    pub horizon: HorizonClosure,
+    pub utility_micros: i64,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum PairInvalidationReason {
@@ -1132,56 +1161,6 @@ impl MicroexperimentLab {
         reaped
     }
 
-    /// Bind an observed endpoint to a shadow pair.
-    ///
-    /// Accepts only a control arm that genuinely ran as a no-op and completed
-    /// its horizon locally. Nothing here is inferred or filled in: an endpoint
-    /// that does not already say `NoOp`/`Complete`/observed/non-synthetic is
-    /// refused rather than coerced, because the whole value of this evidence is
-    /// that it was measured and not assumed.
-    fn record_shadow_endpoint(&mut self, observation: &TimedPairEndpoint) -> bool {
-        let Some(index) = self
-            .shadow_open
-            .iter()
-            .position(|record| record.assignment.id == observation.pair_id)
-        else {
-            // Already terminalised. Name it late rather than letting it read as
-            // an unknown pair, and grant nothing: the arm it answers no longer
-            // exists, so the measurement it claims was never bounded by one.
-            if self.shadow_terminal.contains(&observation.pair_id) {
-                self.metrics.shadow_endpoints_late_total =
-                    self.metrics.shadow_endpoints_late_total.saturating_add(1);
-                return true;
-            }
-            return false;
-        };
-        let endpoint = &observation.endpoint;
-        let valid = endpoint.arm == ArmKind::Control
-            && endpoint.execution == ExecutionClosure::NoOp
-            && endpoint.horizon == HorizonClosure::Complete
-            && endpoint.observed_local
-            && !endpoint.synthetic
-            && endpoint_matches(&self.shadow_open[index].candidate, endpoint);
-        let pair_id = self.shadow_open[index].assignment.id;
-        let record = self.shadow_open.swap_remove(index);
-        self.terminalise_shadow_pair(pair_id);
-        if valid {
-            self.rollout.shadow_measurements_proven =
-                self.rollout.shadow_measurements_proven.saturating_add(1);
-            self.metrics.shadow_measurements_proven_total = self
-                .metrics
-                .shadow_measurements_proven_total
-                .saturating_add(1);
-        } else {
-            self.metrics.shadow_measurements_refused_total = self
-                .metrics
-                .shadow_measurements_refused_total
-                .saturating_add(1);
-        }
-        let _ = record;
-        true
-    }
-
     pub fn phase(&self) -> LabPhase {
         self.rollout.phase
     }
@@ -1421,15 +1400,7 @@ impl MicroexperimentLab {
     ) -> Result<TimedEndpointDisposition, LabError> {
         let index = match self.find_open(observation.pair_id) {
             Some(index) => index,
-            None => {
-                // Not a real pair. It may still be a shadow pair proving the
-                // measurement path; that route validates the endpoint itself
-                // and never produces causal evidence.
-                if self.record_shadow_endpoint(&observation) {
-                    return Ok(TimedEndpointDisposition::ShadowMeasured);
-                }
-                return Err(LabError::UnknownPair);
-            }
+            None => return Err(LabError::UnknownPair),
         };
         let record = &self.open[index];
         let issued = record.issued.ok_or(LabError::EndpointNotIssued)?;
@@ -1526,6 +1497,62 @@ impl MicroexperimentLab {
             }
             PersistedPairProgress::ReadyToClose => Err(LabError::DuplicateArm),
         }
+    }
+
+    /// Consume a measured natural action for an observe-only Shadow arm.
+    ///
+    /// The record is terminal either way: malformed or late observations earn
+    /// no credit and cannot hold a bounded Shadow slot indefinitely.
+    pub fn record_natural_observation(
+        &mut self,
+        observation: TimedNaturalObservation,
+    ) -> Result<TimedEndpointDisposition, LabError> {
+        let Some(index) = self
+            .shadow_open
+            .iter()
+            .position(|record| record.assignment.id == observation.pair_id)
+        else {
+            if self.shadow_terminal.contains(&observation.pair_id) {
+                self.metrics.shadow_endpoints_late_total =
+                    self.metrics.shadow_endpoints_late_total.saturating_add(1);
+                return Ok(TimedEndpointDisposition::ShadowMeasured);
+            }
+            return Err(LabError::UnknownPair);
+        };
+        let record = &self.shadow_open[index];
+        let issued = record.issued.ok_or(LabError::EndpointNotIssued)?;
+        let endpoint = &observation.endpoint;
+        let valid = observation.issued_cycle == issued.issued_cycle
+            && observation.completed_cycle >= issued.complete_not_before_cycle
+            && observation.completed_cycle <= issued.expires_after_cycle
+            && endpoint.origin == record.candidate.origin
+            && endpoint.family == record.candidate.family
+            && endpoint.action_class == record.candidate.action_class
+            && endpoint.context == record.candidate.context
+            && endpoint.action_key == record.candidate.action_key
+            && endpoint.stratum_hash == record.candidate.stratum_hash
+            && endpoint.horizon_cycles == record.candidate.horizon_cycles
+            && endpoint.decision_id != 0
+            && endpoint.observed_local
+            && !endpoint.synthetic
+            && endpoint.horizon == HorizonClosure::Complete;
+
+        let pair_id = record.assignment.id;
+        self.terminalise_shadow_pair(pair_id);
+        if valid {
+            self.rollout.shadow_measurements_proven =
+                self.rollout.shadow_measurements_proven.saturating_add(1);
+            self.metrics.shadow_measurements_proven_total = self
+                .metrics
+                .shadow_measurements_proven_total
+                .saturating_add(1);
+        } else {
+            self.metrics.shadow_measurements_refused_total = self
+                .metrics
+                .shadow_measurements_refused_total
+                .saturating_add(1);
+        }
+        Ok(TimedEndpointDisposition::ShadowMeasured)
     }
 
     pub fn advance_washout(
@@ -2302,12 +2329,34 @@ mod rollout_tests {
         }
     }
 
+    fn natural_observation(
+        candidate: &PairCandidate,
+        directive: &PairDirective,
+        utility_micros: i64,
+    ) -> TimedNaturalObservation {
+        TimedNaturalObservation {
+            pair_id: directive.pair_id,
+            issued_cycle: directive.issued_cycle,
+            completed_cycle: directive.complete_not_before_cycle,
+            endpoint: NaturalObservationEndpoint {
+                origin: candidate.origin,
+                family: candidate.family,
+                action_class: candidate.action_class,
+                context: candidate.context,
+                action_key: candidate.action_key.clone(),
+                stratum_hash: candidate.stratum_hash,
+                horizon_cycles: candidate.horizon_cycles,
+                decision_id: directive.issued_cycle.saturating_add(1),
+                observed_local: true,
+                synthetic: false,
+                horizon: HorizonClosure::Complete,
+                utility_micros,
+            },
+        }
+    }
+
     /// Drive one full Shadow measurement: candidate → tracked shadow pair →
-    /// observe-only arm → observed control endpoint → proven.
-    ///
-    /// Nothing is applied and nothing is forged. The endpoint says `NoOp`
-    /// because in Shadow the action genuinely did not run, which is exactly
-    /// what makes this evidence honest rather than a stand-in for PairGold.
+    /// observe-only arm → measured natural action → proven.
     fn prove_shadow_measurement(
         lab: &mut MicroexperimentLab,
         sequence: u64,
@@ -2334,9 +2383,9 @@ mod rollout_tests {
         }
         let directive = &directive.expect("shadow arm issued");
         assert!(directive.observe_only, "a shadow arm must be observe-only");
-        let observation = endpoint(&cand, directive, 0);
+        let observation = natural_observation(&cand, directive, 0);
         let disposition = lab
-            .record_timed_endpoint(observation)
+            .record_natural_observation(observation)
             .expect("shadow endpoint accepted");
         assert_eq!(disposition, TimedEndpointDisposition::ShadowMeasured);
     }
@@ -3392,19 +3441,19 @@ mod rollout_tests {
     }
 
     #[test]
-    fn an_endpoint_that_was_applied_proves_nothing_in_shadow() {
+    fn a_causal_pair_endpoint_cannot_enter_shadow() {
         let mut lab = MicroexperimentLab::cold_start(origin());
         let cand = candidate(1);
         lab.consider_candidate(cand.clone(), PairGates::healthy_enabled(), 1_000)
             .unwrap();
         let directives = lab.issue_shadow_arms(1, PairGates::healthy_enabled());
-        let mut observation = endpoint(&cand, &directives[0], 0);
-        // Claiming the treatment ran is exactly the fabrication this design
-        // refuses: in Shadow nothing was applied.
-        observation.endpoint.execution = ExecutionClosure::Applied;
-        let _ = lab.record_timed_endpoint(observation);
+        let observation = endpoint(&cand, &directives[0], 0);
+        assert_eq!(
+            lab.record_timed_endpoint(observation),
+            Err(LabError::UnknownPair)
+        );
         assert_eq!(lab.rollout_progress().0, 0);
-        assert_eq!(lab.metrics().shadow_measurements_refused_total, 1);
+        assert_eq!(lab.metrics().shadow_measurements_proven_total, 0);
     }
 
     #[test]
@@ -3414,10 +3463,11 @@ mod rollout_tests {
         lab.consider_candidate(cand.clone(), PairGates::healthy_enabled(), 1_000)
             .unwrap();
         let directives = lab.issue_shadow_arms(1, PairGates::healthy_enabled());
-        let mut observation = endpoint(&cand, &directives[0], 0);
+        let mut observation = natural_observation(&cand, &directives[0], 0);
         observation.endpoint.synthetic = true;
-        let _ = lab.record_timed_endpoint(observation);
+        let _ = lab.record_natural_observation(observation);
         assert_eq!(lab.rollout_progress().0, 0);
+        assert_eq!(lab.metrics().shadow_measurements_refused_total, 1);
     }
 
     #[test]
@@ -3633,8 +3683,11 @@ mod rollout_tests {
         assert_eq!(lab.shadow_open.len(), 0);
 
         // The endpoint arrives after the reaping.
-        let observation = endpoint(&cand, &directive, 0);
-        assert!(lab.record_shadow_endpoint(&observation));
+        let observation = natural_observation(&cand, &directive, 0);
+        assert_eq!(
+            lab.record_natural_observation(observation.clone()),
+            Ok(TimedEndpointDisposition::ShadowMeasured)
+        );
         assert_eq!(
             lab.rollout_progress().0,
             0,
@@ -3644,7 +3697,10 @@ mod rollout_tests {
         assert_eq!(lab.shadow_open.len(), 0, "and must not resurrect the pair");
 
         // A duplicate of the same late endpoint pays nothing either.
-        assert!(lab.record_shadow_endpoint(&observation));
+        assert_eq!(
+            lab.record_natural_observation(observation),
+            Ok(TimedEndpointDisposition::ShadowMeasured)
+        );
         assert_eq!(lab.metrics().shadow_endpoints_late_total, 2);
         assert_eq!(lab.rollout_progress().0, 0);
     }

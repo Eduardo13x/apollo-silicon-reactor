@@ -11,9 +11,9 @@ use apollo_engine::engine::microexperiment_endpoints::{
     EndpointAdapterCounters, EndpointUtilitySample, MicroexperimentEndpointAdapter, NewArmBinding,
 };
 use apollo_engine::engine::microexperiment_lab::{
-    CandidateDisposition, LabError, MicroexperimentLab, MicroexperimentLabPersisted, PairCandidate,
-    PairClosure, PairDirective, PairGates, PairGoldRecord, PairInvalidation, PairProgress,
-    RestoreDisposition, TimedEndpointDisposition, TimedPairEndpoint,
+    CandidateDisposition, LabError, LabPhase, MicroexperimentLab, MicroexperimentLabPersisted,
+    PairCandidate, PairClosure, PairDirective, PairGates, PairGoldRecord, PairInvalidation,
+    PairProgress, RestoreDisposition, TimedEndpointDisposition, TimedPairEndpoint,
 };
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
 
@@ -26,6 +26,7 @@ const PAIR_MINIMUM_EFFECT_MICROS: i64 = 500;
 pub struct MicroexperimentTickInput<'a> {
     pub cycle: u64,
     pub interaction_activations: u64,
+    pub interaction_ttl_band: &'a str,
     pub markov_applied: u64,
     pub workload: &'a str,
     pub inherited_safe: bool,
@@ -226,17 +227,28 @@ impl MicroexperimentRuntime {
         let mut candidates = Vec::with_capacity(2);
         let mut uncatalogued = 0_u64;
         if interaction_delta > 0 {
-            match candidate(
-                input.cycle.saturating_mul(4).saturating_add(1).max(1),
-                self.origin,
-                ActuatorFamily::InteractionQos,
-                ActionClass::InteractionForeground,
-                ExplorationArm::InteractionQosStandard,
-                ExplorationContext::Interactive,
-                stratum_hash(input.workload, 1),
-            ) {
-                Some(candidate) => candidates.push(candidate),
-                None => uncatalogued = uncatalogued.saturating_add(1),
+            // Shadow observes the exact natural action that production applied.
+            // Causal phases retain their established Standard arm contract.
+            let interaction_arm = if self.lab.phase() == LabPhase::Shadow {
+                interaction_arm_for_band(input.interaction_ttl_band)
+            } else {
+                Some(ExplorationArm::InteractionQosStandard)
+            };
+            if let Some(interaction_arm) = interaction_arm {
+                match candidate(
+                    input.cycle.saturating_mul(4).saturating_add(1).max(1),
+                    self.origin,
+                    ActuatorFamily::InteractionQos,
+                    ActionClass::InteractionForeground,
+                    interaction_arm,
+                    ExplorationContext::Interactive,
+                    stratum_hash(input.workload, 1),
+                ) {
+                    Some(candidate) => candidates.push(candidate),
+                    None => uncatalogued = uncatalogued.saturating_add(1),
+                }
+            } else {
+                uncatalogued = uncatalogued.saturating_add(1);
             }
         }
         if markov_delta > 0 {
@@ -252,6 +264,14 @@ impl MicroexperimentRuntime {
                 Some(candidate) => candidates.push(candidate),
                 None => uncatalogued = uncatalogued.saturating_add(1),
             }
+        }
+        // Natural Shadow observations travel on a separate type and queue, so
+        // they can prove measurement liveness without ever entering causal
+        // pair closure or Pair Gold.
+        for observation in self.adapter.drain_ready_natural() {
+            let pair_id = observation.pair_id;
+            let _ = self.lab.record_natural_observation(observation);
+            self.adapter.forget_pair(pair_id);
         }
         let observations = self.adapter.drain_ready();
         let endpoint_contract_ready = self.endpoint_contract_ready(input.cycle);
@@ -478,6 +498,15 @@ fn candidate(
     })
 }
 
+fn interaction_arm_for_band(band: &str) -> Option<ExplorationArm> {
+    match band {
+        "short" => Some(ExplorationArm::InteractionQosShort),
+        "standard" => Some(ExplorationArm::InteractionQosStandard),
+        "long" => Some(ExplorationArm::InteractionQosLong),
+        _ => None,
+    }
+}
+
 /// Generation token for this daemon process. Monotonic wall time is enough:
 /// two runs of the daemon can never share one, and it is never persisted.
 fn default_epoch() -> u64 {
@@ -652,6 +681,7 @@ mod tests {
         MicroexperimentTickInput {
             cycle,
             interaction_activations: 0,
+            interaction_ttl_band: "standard",
             markov_applied: 0,
             workload: "interactive",
             inherited_safe: true,
@@ -745,6 +775,24 @@ mod tests {
         assert_eq!(markov.action_key, "markov_prewarm:predicted_app");
         assert_eq!(interaction.horizon_cycles, 30);
         assert_eq!(markov.horizon_cycles, 120);
+        assert_eq!(
+            canonical_action_key(
+                ActuatorFamily::InteractionQos,
+                ActionClass::InteractionForeground,
+                interaction_arm_for_band("short").unwrap()
+            ),
+            Some("interaction_qos:foreground@short")
+        );
+        assert_eq!(
+            canonical_action_key(
+                ActuatorFamily::InteractionQos,
+                ActionClass::InteractionForeground,
+                interaction_arm_for_band("long").unwrap()
+            ),
+            Some("interaction_qos:foreground@long")
+        );
+        assert_eq!(interaction_arm_for_band(""), None);
+        assert_eq!(interaction_arm_for_band("stale"), None);
     }
 
     /// A settled episode outside the experiment catalog. Enough to prove the
@@ -756,6 +804,56 @@ mod tests {
             settled_cycle: cycle,
             authority_eligible: false,
             envelope: Default::default(),
+        }
+    }
+
+    fn applied_qos_episode(cycle: u64, action_key: &str) -> ResolvedDecisionEpisode {
+        use apollo_engine::engine::decision_ledger::{
+            DecisionEnvelope, DecisionId, DecisionLifecycle, ExecutionDisposition,
+            ExecutionReceipt, ReceiptAttribution,
+        };
+        use apollo_engine::engine::exploration_scheduler::{
+            ExplorationKey, ExplorationMetadata, ExplorationMode, ProbeCorrelation,
+        };
+
+        let id = DecisionId(910_000 + cycle);
+        let attribution = ReceiptAttribution::local("acceleration-lease");
+        ResolvedDecisionEpisode {
+            id,
+            lifecycle: DecisionLifecycle::Settled,
+            settled_cycle: cycle,
+            authority_eligible: false,
+            envelope: DecisionEnvelope {
+                id,
+                action_key: action_key.to_string(),
+                target: "pid:4242".to_string(),
+                proposed_cycle: cycle,
+                lifecycle: DecisionLifecycle::Applied,
+                terminal_attribution: Some(attribution.clone()),
+                receipt: Some(ExecutionReceipt {
+                    receipt_id: id.0,
+                    disposition: ExecutionDisposition::Applied,
+                    observed_cycle: cycle,
+                    attribution: Some(attribution),
+                    detail: String::new(),
+                }),
+                exploration: Some(ExplorationMetadata {
+                    correlation: ProbeCorrelation(920_000 + cycle),
+                    family: ActuatorFamily::InteractionQos,
+                    key: ExplorationKey {
+                        family: ActuatorFamily::InteractionQos,
+                        mode: ExplorationMode::Natural,
+                        arm: ExplorationArm::NaturalObservation,
+                        action_class: ActionClass::Natural,
+                        context: ExplorationContext::Interactive,
+                    },
+                    arm: ExplorationArm::NaturalObservation,
+                    treatment: false,
+                    committed: true,
+                    cancelled: None,
+                }),
+                ..DecisionEnvelope::default()
+            },
         }
     }
 
@@ -811,6 +909,116 @@ mod tests {
         assert_eq!(output.metrics.phase, "shadow");
         assert!(output.directives.is_empty());
         assert!(runtime.control_withhold_requests().is_empty());
+    }
+
+    #[test]
+    fn runtime_closes_a_natural_shadow_measurement_without_causal_credit() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        runtime.tick(opted_in(1));
+        // Production ordering: the action resolves at the cycle tail, then its
+        // cumulative counter creates the Shadow candidate on the next tick.
+        runtime.observe_decisions(
+            &[applied_qos_episode(
+                1,
+                "interaction_qos:foreground@standard",
+            )],
+            1,
+        );
+        runtime.tick(MicroexperimentTickInput {
+            cycle: 2,
+            interaction_activations: 1,
+            ..opted_in(2)
+        });
+        assert!(runtime.control_withhold_requests().is_empty());
+
+        let binding = runtime
+            .drain_new_bindings()
+            .into_iter()
+            .next()
+            .expect("natural action binds the Shadow observation");
+        let completed_cycle = 2 + u64::from(binding.horizon_cycles);
+        runtime.observe_utilities(
+            &[EndpointUtilitySample {
+                decision_id: binding.decision_id,
+                utility_micros: 3_000,
+                resolved_cycle: completed_cycle,
+                confounded: false,
+            }],
+            completed_cycle,
+        );
+
+        let output = runtime.tick(MicroexperimentTickInput {
+            cycle: completed_cycle,
+            interaction_activations: 1,
+            ..opted_in(completed_cycle)
+        });
+        assert_eq!(output.metrics.shadow_measurements_proven_total, 1);
+        assert_eq!(output.metrics.pair_gold_total, 0);
+        assert_eq!(output.metrics.effective_total, 0);
+        assert_eq!(output.metrics.rollout_progress, 0);
+        assert!(output.pair_gold.is_empty());
+        assert!(runtime.control_withhold_requests().is_empty());
+    }
+
+    #[test]
+    fn runtime_uses_the_actual_interaction_ttl_band_for_shadow_identity() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        runtime.tick(opted_in(1));
+        runtime.observe_decisions(
+            &[applied_qos_episode(1, "interaction_qos:foreground@long")],
+            1,
+        );
+        runtime.tick(MicroexperimentTickInput {
+            cycle: 2,
+            interaction_activations: 1,
+            interaction_ttl_band: "long",
+            ..opted_in(2)
+        });
+
+        let bindings = runtime.drain_new_bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].decision_id, 910_001);
+        assert!(runtime.control_withhold_requests().is_empty());
+    }
+
+    #[test]
+    fn malformed_shadow_band_is_rejected_instead_of_aliased_to_standard() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        runtime.observe_decisions(&[liveness_episode(1)], 1);
+        runtime.tick(opted_in(1));
+        let output = runtime.tick(MicroexperimentTickInput {
+            cycle: 2,
+            interaction_activations: 1,
+            interaction_ttl_band: "stale-band",
+            ..opted_in(2)
+        });
+
+        assert_eq!(output.metrics.proposed_total, 0);
+        assert_eq!(output.metrics.blocker, "candidate-outside-catalog");
+        assert!(output.directives.is_empty());
+    }
+
+    #[test]
+    fn causal_phases_keep_the_standard_qos_arm() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        runtime
+            .lab
+            .force_phase_for_test(apollo_engine::engine::microexperiment_lab::LabPhase::Active);
+        runtime.observe_decisions(&[liveness_episode(1)], 1);
+        runtime.tick(opted_in(1));
+        let output = runtime.tick(MicroexperimentTickInput {
+            cycle: 2,
+            interaction_activations: 1,
+            interaction_ttl_band: "long",
+            ..opted_in(2)
+        });
+
+        assert!(!output.directives.is_empty());
+        assert!(output.directives.iter().all(|directive| {
+            directive.action_key == "interaction_qos:foreground@standard"
+                && directive.treatment_arm == ExplorationArm::InteractionQosStandard
+                && !directive.observe_only
+        }));
     }
 
     #[test]
