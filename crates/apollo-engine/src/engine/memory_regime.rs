@@ -371,14 +371,26 @@ pub struct MemoryRegimePolicy {
     /// Rate-side counterparts of `contended_pressure` / `crisis_pressure`,
     /// expressed as a fraction of the host's refault throughput reference.
     ///
-    /// ponytail: PRELIMINARY. Both are derived from the one production-
-    /// validated constant in this codebase — `HARD_REFAULT_GUARD_BPS`, the
-    /// 384 MiB/s at which `adaptive_overhead` and `adaptive_stutter` already
-    /// consider the machine guarded. Contention is set at half of it, crisis
-    /// at it. They are *not* yet calibrated against a captured episode with a
-    /// human "I felt that" label. Upgrade path: replay
-    /// `~/.apollo-audit/memory-episode-*.jsonl` and fit both to the marked
-    /// samples. Until then, treat any escalation these produce as advisory.
+    /// Fitted to one operator-labelled episode, 2026-08-23 on the development
+    /// host, an Android emulator plus a cold release build:
+    ///
+    /// ```text
+    ///   heavy load, no stutter reported   vm_work_saturation peaked 0.409
+    ///   at the reported stutter           1.000 raw, ~0.59-1.00 smoothed
+    /// ```
+    ///
+    /// 0.50 falls in that gap. It is not an inherited constant any more, but
+    /// it rests on **one** labelled episode from **one** host: N=1 separates
+    /// these two readings and nothing more. It agrees with
+    /// `HARD_REFAULT_GUARD_BPS` — the 384 MiB/s at which `adaptive_overhead`
+    /// and `adaptive_stutter` already consider this machine guarded, which is
+    /// where crisis sits — and that agreement is corroboration, not a second
+    /// measurement.
+    ///
+    /// ponytail: widen before trusting. More labelled episodes, and at least
+    /// one host that is not this one, would turn a separation into a
+    /// threshold. Capture with `~/.apollo-audit/memory-episode-capture.py`;
+    /// its ENTER marker is what produces the label.
     pub contended_vm_saturation: f64,
     pub crisis_vm_saturation: f64,
     /// Time constant for smoothing the rate axis before it is thresholded.
@@ -411,6 +423,21 @@ pub struct MemoryRegimePolicy {
     /// the captured burst train averages 0.59 against a 0.50 gate, which is
     /// above it but not clear of it, and the detector still reported `calm`.
     pub vm_saturation_release_ratio: f64,
+    /// Pressure at which the level axis escalates on its own, with no flow to
+    /// corroborate it, once it has been held for `stuck_dwell`.
+    ///
+    /// Every other path here needs something to be *moving*. That is right for
+    /// a machine still getting worse and wrong for one that has already
+    /// arrived: observed 2026-08-23 at `memory_pressure` 1.000 with swap at
+    /// 3965 MB, the compressor holding 20.7%, `swap_delta_bps` 0.0 and 462
+    /// refaults/s — 264 consecutive cycles of it, reported as `calm`. Nothing
+    /// was getting worse because there was nothing left to give.
+    ///
+    /// Set above `crisis_pressure` so it cannot undercut the corroborated
+    /// paths, and paired with a dwell long enough that an ordinary excursion
+    /// does not qualify.
+    pub stuck_pressure: f64,
+    pub stuck_dwell: Duration,
     pub building_dwell: Duration,
     pub contended_dwell: Duration,
     pub crisis_dwell: Duration,
@@ -432,6 +459,8 @@ impl Default for MemoryRegimePolicy {
             crisis_vm_saturation: 1.00,
             vm_saturation_tau: Duration::from_secs(5),
             vm_saturation_release_ratio: 0.70,
+            stuck_pressure: 0.90,
+            stuck_dwell: Duration::from_secs(15),
             building_dwell: Duration::from_secs(2),
             contended_dwell: Duration::from_secs(2),
             crisis_dwell: Duration::from_secs(3),
@@ -617,11 +646,21 @@ impl MemoryRegimeDetector {
         // `Recovering` is a level-side story about swap draining, so it is not
         // something the rate axis can assert — but it must not be able to mask
         // a live rate escalation either, which severity ordering handles.
-        let target = if severity(rate_target) > severity(level_target) {
-            rate_target
+        // A third reading, and the only one that does not ask what is moving:
+        // pressure this high, held this long, is contention whether or not
+        // anything is still flowing. Deliberately capped at `Contended` —
+        // `Crisis` keeps requiring corroboration, because acting hardest on a
+        // level alone is exactly how a quiet-but-full machine gets strangled.
+        let stuck_target = if state.pressure >= self.policy.stuck_pressure {
+            MemoryRegime::Contended
         } else {
-            level_target
+            MemoryRegime::Calm
         };
+
+        let target = [level_target, rate_target, stuck_target]
+            .into_iter()
+            .max_by_key(|regime| severity(*regime))
+            .unwrap_or(MemoryRegime::Calm);
 
         if target != self.candidate {
             self.candidate = target;
@@ -630,6 +669,16 @@ impl MemoryRegimeDetector {
         let dwell = match target {
             MemoryRegime::Unknown | MemoryRegime::Calm => Duration::ZERO,
             MemoryRegime::Building => self.policy.building_dwell,
+            // Reaching Contended on level alone has to be held far longer than
+            // reaching it with corroboration, or a pressure spike becomes a
+            // regime.
+            MemoryRegime::Contended
+                if stuck_target == MemoryRegime::Contended
+                    && severity(level_target) < severity(MemoryRegime::Contended)
+                    && severity(rate_target) < severity(MemoryRegime::Contended) =>
+            {
+                self.policy.stuck_dwell
+            }
             MemoryRegime::Contended => self.policy.contended_dwell,
             MemoryRegime::Crisis => self.policy.crisis_dwell,
             MemoryRegime::Recovering => self.policy.recovery_dwell,
@@ -737,6 +786,62 @@ mod tests {
             last = detector.update(&state, t);
         }
         last
+    }
+
+    /// A machine that has finished committing everything and stopped moving is
+    /// not calm; it is stuck in the worst place it can be.
+    ///
+    /// Observed live 2026-08-23 while the operator was compiling with an
+    /// emulator up: `memory_pressure` 1.000, swap 3965 MB of 5368,
+    /// `compressed_memory_ratio` 0.207, `cycles_high_pressure` 264 — and the
+    /// regime read `calm`. Both axes require *flow* to escalate, and there was
+    /// none: `swap_delta_bps` 0.0, refaults 462 pages/s. Nothing was getting
+    /// worse because there was nothing left to give.
+    #[test]
+    fn maximum_pressure_holding_still_is_not_calm() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let caps = capabilities(16, 16 * 1024);
+        let mut last = MemoryRegimeEvidence::default();
+        for i in 0..30u64 {
+            let t = now + Duration::from_secs(i);
+            // Pegged, and perfectly still: no swap growth, no compression, no
+            // refaults. Exactly the live sample above.
+            let mut o = observation(i + 1, t, 16, 3.87, 0.0, 1.0);
+            o.compressions_per_second = 0.0;
+            o.decompressions_per_second = 0.0;
+            o.swapouts_per_second = 0.0;
+            o.refaults_per_second = 0.0;
+            let state = MemoryNormalizer::normalize(&caps, &o, t);
+            last = d.update(&state, t);
+        }
+        assert!(
+            matches!(last.regime, MemoryRegime::Contended | MemoryRegime::Crisis),
+            "sustained maximum pressure must escalate on its own, got {:?}",
+            last.regime
+        );
+    }
+
+    /// But a brief excursion to high pressure is still not a regime, and an
+    /// ordinarily busy machine must stay out of it.
+    #[test]
+    fn a_short_pressure_excursion_does_not_escalate_on_level_alone() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let caps = capabilities(16, 16 * 1024);
+        let mut last = MemoryRegimeEvidence::default();
+        for i in 0..4u64 {
+            let t = now + Duration::from_secs(i);
+            let mut o = observation(i + 1, t, 16, 0.5, 0.0, 0.95);
+            o.refaults_per_second = 0.0;
+            let state = MemoryNormalizer::normalize(&caps, &o, t);
+            last = d.update(&state, t);
+        }
+        assert!(
+            !matches!(last.regime, MemoryRegime::Contended | MemoryRegime::Crisis),
+            "four seconds of high pressure is an excursion, not a regime: {:?}",
+            last.regime
+        );
     }
 
     /// Captured live on the development host 2026-08-23 under an Android
