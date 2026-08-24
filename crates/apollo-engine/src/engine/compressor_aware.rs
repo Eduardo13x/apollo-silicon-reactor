@@ -682,6 +682,22 @@ extern "C" {
 /// Returns the number of regions successfully marked volatile, or None on failure.
 /// Cost: ~200-500µs (region enumeration + purgable_control per region).
 #[cfg(target_os = "macos")]
+/// Upper bound on regions examined in one purge sweep.
+///
+/// 2026-08-23: this walk had no cap. It was tolerable while its only caller was
+/// the Chromium manager, rate-limited to one sweep per 500 cycles per PID. The
+/// capability-routed relief lever put it on a path that can fire up to five
+/// times per cycle, and a browser renderer or an emulator carries thousands of
+/// regions — thousands of Mach calls each time. The 2026-08-21 spec requires
+/// per-sample work to be bounded and independent of what the target happens to
+/// be doing, so it is bounded here.
+///
+/// Regions are walked in ascending address order, so a cap examines a prefix
+/// rather than a sample. That is acceptable: the caller wants *some* purgeable
+/// memory back cheaply, not an exhaustive sweep, and the next invocation walks
+/// the same prefix again once the first regions have been released.
+pub const MAX_PURGE_REGIONS: u32 = 512;
+
 pub fn purge_purgeable_regions(pid: u32) -> Option<u32> {
     unsafe {
         let self_port = mach_task_self();
@@ -698,8 +714,13 @@ pub fn purge_purgeable_regions(pid: u32) -> Option<u32> {
 
         let mut purged = 0u32;
         let mut address: u64 = 0;
+        let mut examined = 0u32;
 
         loop {
+            if examined >= MAX_PURGE_REGIONS {
+                break;
+            }
+            examined += 1;
             let mut size: u64 = 0;
             let mut info: VmRegionTopInfo = std::mem::zeroed();
             let mut count = VM_REGION_TOP_INFO_COUNT;
