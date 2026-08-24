@@ -4866,6 +4866,8 @@ fn main() -> anyhow::Result<()> {
                         normalized_memory_state.vm_work_saturation.unwrap_or(-1.0);
                     m.metrics.refault_fraction_per_sec =
                         normalized_memory_state.refault_fraction_per_second;
+                    m.metrics.vm_work_saturation_smoothed =
+                        memory_regime.vm_work_saturation.unwrap_or(-1.0);
                 }
 
                 // Wire ODE σ into SignalDigest. [Øksendal 2003 §3] diffusion term.

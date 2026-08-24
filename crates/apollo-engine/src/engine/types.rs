@@ -2068,6 +2068,12 @@ pub struct RuntimeMetrics {
     pub vm_work_saturation: f64,
     #[serde(default)]
     pub refault_fraction_per_sec: f64,
+    /// The smoothed rate reading that actually gates the regime, distinct from
+    /// the raw per-sample `vm_work_saturation` above. Refault traffic is
+    /// bursty enough that the two differ a lot, and only this one decides.
+    /// `-1.0` when the host offers no throughput reference.
+    #[serde(default)]
+    pub vm_work_saturation_smoothed: f64,
     /// Sum of RSS (MB) of all currently frozen processes — RAM Apollo has reclaimed.
     #[serde(default)]
     pub frozen_ram_mb: f64,

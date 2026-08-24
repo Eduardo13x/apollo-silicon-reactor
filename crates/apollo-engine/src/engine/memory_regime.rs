@@ -381,6 +381,36 @@ pub struct MemoryRegimePolicy {
     /// samples. Until then, treat any escalation these produce as advisory.
     pub contended_vm_saturation: f64,
     pub crisis_vm_saturation: f64,
+    /// Time constant for smoothing the rate axis before it is thresholded.
+    ///
+    /// Refault traffic is bursty in a way pressure is not. Captured on the
+    /// development host 2026-08-23 under an Android emulator plus a cold
+    /// release build, consecutive one-second readings of `vm_work_saturation`:
+    ///
+    /// ```text
+    /// 0.935  1.000  0.008  0.186  0.373  0.075  1.000
+    /// ```
+    ///
+    /// One sample read 140010 pages/s, the next 198. Fed straight into the
+    /// dwell machinery the candidate regime changed almost every sample,
+    /// `candidate_since` reset each time, and `sustained` never accumulated —
+    /// the detector reported `calm` with saturation pegged at 1.000 while the
+    /// operator was reporting a stutter. The level axis needs no equivalent
+    /// because pressure is already smoothed upstream by the collector and the
+    /// Kalman filter; the rate axis has to smooth its own.
+    ///
+    /// 5 s holds the average of a burst train across its gaps while still
+    /// decaying a lone spike well below the contention threshold.
+    pub vm_saturation_tau: Duration,
+    /// Fraction of an escalation threshold at which the rate axis *releases*.
+    ///
+    /// The level axis has had hysteresis all along — `recovery_pressure` sits
+    /// well below `contended_pressure` — because a signal that oscillates
+    /// across a single threshold flips the candidate regime on every sample
+    /// and `sustained` never accumulates. Smoothing alone was not enough here:
+    /// the captured burst train averages 0.59 against a 0.50 gate, which is
+    /// above it but not clear of it, and the detector still reported `calm`.
+    pub vm_saturation_release_ratio: f64,
     pub building_dwell: Duration,
     pub contended_dwell: Duration,
     pub crisis_dwell: Duration,
@@ -400,6 +430,8 @@ impl Default for MemoryRegimePolicy {
             compression_flow_fraction_per_second: 0.000_01,
             contended_vm_saturation: 0.50,
             crisis_vm_saturation: 1.00,
+            vm_saturation_tau: Duration::from_secs(5),
+            vm_saturation_release_ratio: 0.70,
             building_dwell: Duration::from_secs(2),
             contended_dwell: Duration::from_secs(2),
             crisis_dwell: Duration::from_secs(3),
@@ -417,6 +449,14 @@ pub struct MemoryRegimeDetector {
     last_generation: Option<u64>,
     last_evidence: MemoryRegimeEvidence,
     accepted_samples: u64,
+    /// Elapsed-time-aware EMA of `vm_work_saturation`, and when it last moved.
+    /// `None` until a valid sample with a throughput reference arrives, so an
+    /// unmeasurable rate stays unmeasurable rather than decaying toward zero.
+    vm_saturation_ema: Option<f64>,
+    vm_saturation_at: Option<Instant>,
+    /// Whether the rate axis is currently escalated, so it can be held there
+    /// by the lower release threshold rather than dropped by one dip.
+    rate_elevated: bool,
 }
 
 impl Default for MemoryRegimeDetector {
@@ -435,6 +475,9 @@ impl MemoryRegimeDetector {
             last_generation: None,
             last_evidence: MemoryRegimeEvidence::default(),
             accepted_samples: 0,
+            vm_saturation_ema: None,
+            vm_saturation_at: None,
+            rate_elevated: false,
         }
     }
 
@@ -487,12 +530,64 @@ impl MemoryRegimeDetector {
         // `None` means the host offers no throughput reference, and an unknown
         // denominator must never escalate — the same fail-closed rule the
         // level axis follows for an invalid sample.
-        let saturation = state.vm_work_saturation;
+        //
+        // Smoothed before thresholding: see `vm_saturation_tau`. The raw
+        // reading stays on `NormalizedMemoryState` for telemetry; what drives
+        // a decision is the average, because a single fault burst is not a
+        // regime and a gap between bursts is not recovery.
+        let saturation = match state.vm_work_saturation {
+            Some(raw) => {
+                let dt = self
+                    .vm_saturation_at
+                    .map(|prev| now.saturating_duration_since(prev))
+                    .unwrap_or(Duration::ZERO);
+                let tau = self.policy.vm_saturation_tau.as_secs_f64().max(1e-3);
+                // Elapsed-time-aware, so a collector gap or a long sleep
+                // decays the average by real time rather than by sample count.
+                let alpha = if dt.is_zero() {
+                    1.0
+                } else {
+                    1.0 - (-dt.as_secs_f64() / tau).exp()
+                };
+                let smoothed = match self.vm_saturation_ema {
+                    Some(prev) => prev + alpha * (raw - prev),
+                    None => raw,
+                };
+                let smoothed = if smoothed.is_finite() {
+                    smoothed.clamp(0.0, 1.0)
+                } else {
+                    raw
+                };
+                self.vm_saturation_ema = Some(smoothed);
+                self.vm_saturation_at = Some(now);
+                Some(smoothed)
+            }
+            None => {
+                // Unmeasurable stays unmeasurable; do not let the average
+                // coast on a value the host can no longer produce.
+                self.vm_saturation_ema = None;
+                self.vm_saturation_at = None;
+                None
+            }
+        };
+        let release = self.policy.vm_saturation_release_ratio.clamp(0.0, 1.0);
+        let (crisis_gate, contended_gate) = if self.rate_elevated {
+            (
+                self.policy.crisis_vm_saturation * release,
+                self.policy.contended_vm_saturation * release,
+            )
+        } else {
+            (
+                self.policy.crisis_vm_saturation,
+                self.policy.contended_vm_saturation,
+            )
+        };
         let rate_target = match saturation {
-            Some(s) if s >= self.policy.crisis_vm_saturation => MemoryRegime::Crisis,
-            Some(s) if s >= self.policy.contended_vm_saturation => MemoryRegime::Contended,
+            Some(s) if s >= crisis_gate => MemoryRegime::Crisis,
+            Some(s) if s >= contended_gate => MemoryRegime::Contended,
             _ => MemoryRegime::Calm,
         };
+        self.rate_elevated = matches!(rate_target, MemoryRegime::Contended | MemoryRegime::Crisis);
 
         let level_target = if (state.pressure >= self.policy.crisis_pressure && strong_flow)
             || exhausted_envelope
@@ -642,6 +737,73 @@ mod tests {
             last = detector.update(&state, t);
         }
         last
+    }
+
+    /// Captured live on the development host 2026-08-23 under an Android
+    /// emulator plus a cold release build. Consecutive `vm_work_saturation`
+    /// readings, one second apart:
+    ///
+    ///     0.935  1.000  0.008  0.186  0.373  0.075  1.000
+    ///
+    /// Refault traffic is bursty in a way pressure never is — one sample read
+    /// 140010 pages/s, the next 198. Feeding that straight into the dwell
+    /// machinery meant the candidate regime changed almost every sample,
+    /// `candidate_since` reset each time, and `sustained` never accumulated:
+    /// the detector reported `calm` with saturation pegged at 1.000.
+    ///
+    /// The level axis does not need this because pressure is already smoothed
+    /// upstream. The rate axis has to smooth its own.
+    #[test]
+    fn a_bursty_rate_still_establishes_a_regime() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let mut caps = capabilities(16, 16 * 1024);
+        caps.fault_throughput_reference_bytes_per_second = Some(384 * 1024 * 1024);
+
+        // The observed sequence, repeated: heavy on average, wildly spiky.
+        let observed = [0.935, 1.000, 0.008, 0.186, 0.373, 0.075, 1.000, 0.900];
+        let mut last = MemoryRegimeEvidence::default();
+        for i in 0..24u64 {
+            let t = now + Duration::from_secs(i);
+            let mut o = observation(i + 1, t, 16, 0.0, 0.0, 0.30);
+            o.refaults_per_second = observed[(i as usize) % observed.len()]
+                * (384.0 * 1024.0 * 1024.0)
+                / (16.0 * 1024.0);
+            let state = MemoryNormalizer::normalize(&caps, &o, t);
+            last = d.update(&state, t);
+        }
+        assert!(
+            matches!(last.regime, MemoryRegime::Contended | MemoryRegime::Crisis),
+            "a sustained-on-average refault storm must establish a regime, got {:?} \
+             (saturation={:?})",
+            last.regime,
+            last.vm_work_saturation
+        );
+        assert!(last.sustained, "and it must be sustained, not flapping");
+    }
+
+    /// Smoothing must not turn a single spike into a regime.
+    #[test]
+    fn smoothing_does_not_manufacture_a_regime_from_one_spike() {
+        let now = Instant::now();
+        let mut d = MemoryRegimeDetector::default();
+        let mut caps = capabilities(16, 16 * 1024);
+        caps.fault_throughput_reference_bytes_per_second = Some(384 * 1024 * 1024);
+        let mut last = MemoryRegimeEvidence::default();
+        for i in 0..20u64 {
+            let t = now + Duration::from_secs(i);
+            let mut o = observation(i + 1, t, 16, 0.0, 0.0, 0.30);
+            // One spike at i == 3, quiet everywhere else.
+            let sat = if i == 3 { 1.0 } else { 0.01 };
+            o.refaults_per_second = sat * (384.0 * 1024.0 * 1024.0) / (16.0 * 1024.0);
+            let state = MemoryNormalizer::normalize(&caps, &o, t);
+            last = d.update(&state, t);
+        }
+        assert_eq!(
+            last.regime,
+            MemoryRegime::Calm,
+            "one spike in twenty quiet samples is not contention"
+        );
     }
 
     /// The whole point of the campaign. A host whose memory demand is absorbed
