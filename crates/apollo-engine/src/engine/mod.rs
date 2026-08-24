@@ -14,6 +14,7 @@ pub mod apple_owned;
 pub mod audit_types;
 pub mod background_collectors;
 pub mod blocked_action_journal;
+pub mod build_resource_policy;
 pub mod build_tracker;
 pub mod cache_warmer;
 pub mod capabilities;

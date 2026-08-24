@@ -1,6 +1,7 @@
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::build_resource_policy::{BuildDefenseMode, BuildResourceDecision};
 use crate::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
 use crate::engine::types::{
     GovernorState, ManualOverride, OptimizationProfile, OverrideOrigin, ProfileTransition,
@@ -41,6 +42,9 @@ pub struct GovernorInput {
     /// Capacity-normalized physical memory evidence from the previous fresh
     /// collector generation. `None` and `Unknown` cannot escalate policy.
     pub memory_evidence: Option<MemoryRegimeEvidence>,
+    /// Build-specific lane decision. The governor consumes only `defense`;
+    /// scheduler acceleration is owned by the acceleration lease broker.
+    pub build_resources: Option<BuildResourceDecision>,
 }
 
 #[derive(Debug, Clone)]
@@ -322,16 +326,21 @@ impl ProfileGovernor {
             reason = "thermal-cap".to_string();
         }
 
-        // Workload-onset proactive boost: jump to AggressiveRoot the moment a heavy build
-        // starts, before pressure climbs. Pre-freezes backgrounds BEFORE the compiler needs
-        // the RAM rather than reacting after swap starts. Skip if thermal is constrained.
-        if input.workload_onset
-            && !input.thermal_constrained
-            && (!balanced_lock_active || mem_thrash_crisis)
-            && target != OptimizationProfile::AggressiveRoot
-        {
-            target = OptimizationProfile::AggressiveRoot;
-            reason = "build-onset-proactive".to_string();
+        // Build acceleration and memory defense are independent lanes. A
+        // healthy build gets its bounded scheduler lease without changing the
+        // global profile. Only critical memory defense may escalate the global
+        // policy, where the acceleration lane is blocked by construction.
+        if input.workload_onset && !input.thermal_constrained {
+            let build_resources = input.build_resources.unwrap_or_default();
+            if build_resources.defense == BuildDefenseMode::Critical
+                && (!balanced_lock_active || mem_thrash_crisis)
+                && target != OptimizationProfile::AggressiveRoot
+            {
+                target = OptimizationProfile::AggressiveRoot;
+                reason = "build-onset-memory-defense".to_string();
+            } else if !balanced_lock_active {
+                reason = "build-onset-acceleration-lane".to_string();
+            }
         }
 
         // Dev/interactive floor: don't drop to safe-root when the user is actively developing
@@ -367,6 +376,7 @@ impl ProfileGovernor {
             && input.ram_pressure < 0.70
             && self.balanced_lock_until.is_none_or(|t| t <= now)
             && target != OptimizationProfile::AggressiveRoot
+            && !input.workload_onset
         {
             reason = "context-switch-burst-suppressed-calm".to_string();
         }
@@ -536,7 +546,31 @@ fn throttle_level(pressure_score: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::build_resource_policy::{
+        BuildAccelerationMode, BuildDefenseMode, BuildResourceDecision, BuildResourceReason,
+    };
     use crate::engine::types::OptimizationProfile;
+
+    fn build_resources(defense: BuildDefenseMode) -> BuildResourceDecision {
+        BuildResourceDecision {
+            acceleration: if defense == BuildDefenseMode::Critical {
+                BuildAccelerationMode::Blocked
+            } else {
+                BuildAccelerationMode::Open
+            },
+            defense,
+            max_accelerated_members: if defense == BuildDefenseMode::Critical {
+                0
+            } else {
+                2
+            },
+            reason: if defense == BuildDefenseMode::Critical {
+                BuildResourceReason::MemoryContended
+            } else {
+                BuildResourceReason::HealthyHeadroom
+            },
+        }
+    }
 
     fn low_pressure_input(workload_onset: bool) -> GovernorInput {
         GovernorInput {
@@ -552,6 +586,7 @@ mod tests {
             workload_mode: None,
             workload_onset,
             memory_evidence: None,
+            build_resources: Some(build_resources(BuildDefenseMode::Normal)),
         }
     }
 
@@ -560,22 +595,31 @@ mod tests {
     }
 
     #[test]
-    fn workload_onset_jumps_to_aggressive_at_low_pressure() {
-        // Feature 3: governor should proactively jump to AggressiveRoot
-        // when a build starts — without waiting for pressure to climb.
+    fn healthy_workload_onset_uses_acceleration_lane_without_global_aggressive() {
         let mut gov = make_governor(OptimizationProfile::BalancedRoot);
         let decision = gov.evaluate(low_pressure_input(true));
         assert_eq!(
             decision.effective_profile,
-            OptimizationProfile::AggressiveRoot,
-            "build-onset should jump to AggressiveRoot immediately; got {:?}",
+            OptimizationProfile::BalancedRoot,
+            "healthy build onset must leave global defense balanced; got {:?}",
             decision.effective_profile
         );
-        assert!(
-            decision.transition_reason.contains("build-onset"),
-            "reason should mention build-onset; got '{}'",
-            decision.transition_reason
+        assert_eq!(decision.transition_reason, "build-onset-acceleration-lane");
+    }
+
+    #[test]
+    fn critical_build_onset_escalates_only_the_memory_defense_lane() {
+        let mut gov = make_governor(OptimizationProfile::BalancedRoot);
+        let mut input = low_pressure_input(true);
+        input.build_resources = Some(build_resources(BuildDefenseMode::Critical));
+
+        let decision = gov.evaluate(input);
+
+        assert_eq!(
+            decision.effective_profile,
+            OptimizationProfile::AggressiveRoot
         );
+        assert_eq!(decision.transition_reason, "build-onset-memory-defense");
     }
 
     #[test]
@@ -683,9 +727,9 @@ mod tests {
 
         assert_eq!(
             decision.effective_profile,
-            OptimizationProfile::AggressiveRoot
+            OptimizationProfile::BalancedRoot
         );
-        assert_eq!(decision.transition_reason, "build-onset-proactive");
+        assert_eq!(decision.transition_reason, "build-onset-acceleration-lane");
     }
 
     #[test]
@@ -731,6 +775,7 @@ mod tests {
                 sustained: true,
                 vm_work_saturation: None,
             }),
+            build_resources: None,
         };
         let score = pressure_score(&input);
         assert!(
@@ -771,6 +816,7 @@ mod tests {
                 sustained: true,
                 vm_work_saturation: None,
             }),
+            build_resources: None,
         };
         let decision = gov.evaluate(crisis_input);
         assert_eq!(
@@ -926,7 +972,11 @@ mod tests {
         let mut gov = make_governor(OptimizationProfile::BalancedRoot);
         gov.transition_times = vec![Utc::now(); 4];
 
-        let decision = gov.evaluate(low_pressure_input(true));
+        let mut input = low_pressure_input(false);
+        input.context_switch_burst = true;
+        input.arousal_level = 0.60;
+
+        let decision = gov.evaluate(input);
 
         assert_eq!(
             decision.effective_profile,

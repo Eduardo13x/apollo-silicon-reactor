@@ -188,6 +188,7 @@ use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
 use apollo_engine::engine::background_collectors::{
     PressureCollector, PressureData, RESPONSIVE_PRESSURE_INTERVAL, RESPONSIVE_PRESSURE_MAX_AGE,
 };
+use apollo_engine::engine::build_resource_policy::{BuildResourceInput, BuildResourcePolicy};
 use apollo_engine::engine::capabilities::detect_capabilities;
 use apollo_engine::engine::causal_graph::CausalGraph;
 use apollo_engine::engine::compressor_aware::{
@@ -4677,9 +4678,9 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                // Workload-onset: fired once when transitioning INTO Build mode.
-                // Lets the governor proactively switch to AggressiveRoot before
-                // pressure builds, rather than waiting for the reactive threshold.
+                // Workload-onset is an edge, not a five-minute pulse. The build
+                // resource policy independently controls the bounded scheduler
+                // lease and any evidence-backed global memory defense.
                 let raw_workload_onset = workload_mode == WorkloadMode::Build
                     && prev_workload_mode != WorkloadMode::Build;
 
@@ -4702,6 +4703,28 @@ fn main() -> anyhow::Result<()> {
                 let current_pressure_data = pressure_collector.latest();
                 let current_memory_evidence =
                     governor_memory_evidence(&current_pressure_data, &last_memory_regime);
+                let thermal_constrained = matches!(
+                    snapshot.pressure.thermal_level.as_str(),
+                    "serious" | "critical"
+                ) || gpu_thermal_throttled;
+                let build_resources = BuildResourcePolicy::evaluate(BuildResourceInput {
+                    physical_memory_bytes: (snapshot.memory.total_ram > 0)
+                        .then_some(snapshot.memory.total_ram),
+                    memory_pressure: pressure_ram,
+                    thermal_constrained,
+                    memory_evidence: Some(&current_memory_evidence),
+                });
+                {
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.build_acceleration_mode =
+                        build_resources.acceleration.as_str().to_string();
+                    metrics.metrics.build_defense_mode =
+                        build_resources.defense.as_str().to_string();
+                    metrics.metrics.build_acceleration_member_cap =
+                        build_resources.max_accelerated_members;
+                    metrics.metrics.build_resource_reason =
+                        build_resources.reason.as_str().to_string();
+                }
                 let governor_decision = {
                     let mut pg = state.policy.lock_recover();
                     pg.governor.evaluate(GovernorInput {
@@ -4709,10 +4732,7 @@ fn main() -> anyhow::Result<()> {
                         ram_pressure: pressure_ram,
                         interactive_wait_ratio: pressure_wait,
                         reactor_event_weight: reactor_weight,
-                        thermal_constrained: matches!(
-                            snapshot.pressure.thermal_level.as_str(),
-                            "serious" | "critical"
-                        ) || gpu_thermal_throttled,
+                        thermal_constrained,
                         dev_session_active: dev_session_active || work_session_active,
                         interactive_heavy,
                         context_switch_burst,
@@ -4720,6 +4740,7 @@ fn main() -> anyhow::Result<()> {
                         workload_mode: Some(workload_mode),
                         workload_onset,
                         memory_evidence: Some(current_memory_evidence),
+                        build_resources: Some(build_resources),
                     })
                 };
                 if governor_decision.transition_reason.contains("floor") {
@@ -7538,6 +7559,7 @@ fn main() -> anyhow::Result<()> {
                     &thermal_action,
                     foreground_pid,
                     build_tracker.phase,
+                    build_resources,
                     user_context.idle_secs,
                     flow_acceleration_hint,
                     &process_tree,

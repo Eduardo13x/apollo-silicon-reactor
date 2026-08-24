@@ -35,6 +35,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use apollo_engine::collector::{SystemCollector, SystemSnapshot};
+use apollo_engine::engine::build_resource_policy::BuildResourceDecision;
 use apollo_engine::engine::build_tracker::BuildPhase;
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
@@ -1088,10 +1089,14 @@ fn candidate_precedes(lhs: &AccelerationCandidate, rhs: &AccelerationCandidate) 
 /// Keep only the highest-utility family members in O(n * K), where K is the
 /// fixed lease cap. This avoids sorting a Chromium coalition just to retain
 /// its first few members.
-fn insert_bounded_candidate(
+fn insert_bounded_candidate_with_limit(
     selected: &mut Vec<AccelerationCandidate>,
     candidate: AccelerationCandidate,
+    limit: usize,
 ) {
+    if limit == 0 {
+        return;
+    }
     if let Some(index) = selected
         .iter()
         .position(|existing| existing.pid == candidate.pid)
@@ -1105,12 +1110,19 @@ fn insert_bounded_candidate(
         .iter()
         .position(|existing| candidate_precedes(&candidate, existing))
         .unwrap_or(selected.len());
-    if position < MAX_ACCELERATION_MEMBERS {
+    if position < limit {
         selected.insert(position, candidate);
-        selected.truncate(MAX_ACCELERATION_MEMBERS);
-    } else if selected.len() < MAX_ACCELERATION_MEMBERS {
+        selected.truncate(limit);
+    } else if selected.len() < limit {
         selected.push(candidate);
     }
+}
+
+fn insert_bounded_candidate(
+    selected: &mut Vec<AccelerationCandidate>,
+    candidate: AccelerationCandidate,
+) {
+    insert_bounded_candidate_with_limit(selected, candidate, MAX_ACCELERATION_MEMBERS);
 }
 
 fn is_build_member(name: &str) -> bool {
@@ -1229,14 +1241,20 @@ fn member_role_bonus(name: &str, reason: InteractionReason) -> f64 {
     chromium_role + build_role
 }
 
-fn select_acceleration_family(
+fn select_acceleration_family_with_resources(
     target_pid: u32,
     reason: InteractionReason,
     process_tree: &ProcessTree,
     snapshots: &[ProcessSnapshot],
+    build_resources: BuildResourceDecision,
 ) -> Option<AccelerationSelection> {
     if matches!(reason, InteractionReason::BuildStart) {
-        let mut selected = Vec::with_capacity(MAX_ACCELERATION_MEMBERS);
+        if !build_resources.acceleration.allows_lease() {
+            return None;
+        }
+        let member_limit =
+            usize::from(build_resources.max_accelerated_members).min(MAX_ACCELERATION_MEMBERS);
+        let mut selected = Vec::with_capacity(member_limit);
         for snapshot in snapshots {
             if snapshot.is_zombie
                 || !is_build_member(&snapshot.name)
@@ -1248,13 +1266,14 @@ fn select_acceleration_family(
             {
                 continue;
             }
-            insert_bounded_candidate(
+            insert_bounded_candidate_with_limit(
                 &mut selected,
                 AccelerationCandidate {
                     pid: snapshot.pid,
                     name: snapshot.name.clone(),
                     score: build_target_score(snapshot),
                 },
+                member_limit,
             );
         }
         return (!selected.is_empty()).then_some(AccelerationSelection {
@@ -1361,6 +1380,41 @@ fn select_acceleration_family(
         family,
         members: selected,
     })
+}
+
+#[cfg(test)]
+fn select_acceleration_family(
+    target_pid: u32,
+    reason: InteractionReason,
+    process_tree: &ProcessTree,
+    snapshots: &[ProcessSnapshot],
+) -> Option<AccelerationSelection> {
+    use apollo_engine::engine::build_resource_policy::{
+        BuildAccelerationMode, BuildDefenseMode, BuildResourceReason,
+    };
+
+    select_acceleration_family_with_resources(
+        target_pid,
+        reason,
+        process_tree,
+        snapshots,
+        BuildResourceDecision {
+            acceleration: BuildAccelerationMode::Open,
+            defense: BuildDefenseMode::Normal,
+            max_accelerated_members: MAX_ACCELERATION_MEMBERS as u8,
+            reason: BuildResourceReason::HealthyHeadroom,
+        },
+    )
+}
+
+fn should_release_for_build_resources(
+    active_reason: Option<InteractionReason>,
+    active_members: usize,
+    build_resources: BuildResourceDecision,
+) -> bool {
+    active_reason == Some(InteractionReason::BuildStart)
+        && (!build_resources.acceleration.allows_lease()
+            || active_members > usize::from(build_resources.max_accelerated_members))
 }
 
 fn refresh_owned_effects(
@@ -1883,6 +1937,7 @@ fn update_acceleration_lease_inner(
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
     build_phase: BuildPhase,
+    build_resources: BuildResourceDecision,
     idle_secs: f64,
     acceleration_hint: Option<AccelerationHint>,
     process_tree: &ProcessTree,
@@ -1922,6 +1977,13 @@ fn update_acceleration_lease_inner(
     if thermal_action.force_ecores {
         decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
         return (decision_events, canary_utility_windows);
+    }
+
+    if controller.active.as_ref().is_some_and(|lease| {
+        should_release_for_build_resources(Some(lease.reason), lease.members.len(), build_resources)
+    }) {
+        decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
+        controller.cooldown_until = Some(now + LEASE_COOLDOWN);
     }
 
     if controller
@@ -2003,7 +2065,13 @@ fn update_acceleration_lease_inner(
             }
         }
 
-        if let Some(selection) = select_acceleration_family(pid, reason, process_tree, snapshots) {
+        if let Some(selection) = select_acceleration_family_with_resources(
+            pid,
+            reason,
+            process_tree,
+            snapshots,
+            build_resources,
+        ) {
             let selection_root_pid = selection.root_pid;
             let identity = ProcessIdentity::from_pid(selection.root_pid);
             let (request_gates, request_now) = exploration_environment();
@@ -2260,6 +2328,7 @@ pub fn update_acceleration_lease(
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
     build_phase: BuildPhase,
+    build_resources: BuildResourceDecision,
     idle_secs: f64,
     acceleration_hint: Option<AccelerationHint>,
     process_tree: &ProcessTree,
@@ -2283,6 +2352,7 @@ pub fn update_acceleration_lease(
         thermal_action,
         foreground_pid,
         build_phase,
+        build_resources,
         idle_secs,
         acceleration_hint,
         process_tree,
@@ -2581,6 +2651,26 @@ pub fn release_acceleration_lease_recorded(
 #[cfg(test)]
 mod interaction_qos_tests {
     use super::*;
+    use apollo_engine::engine::build_resource_policy::{
+        BuildAccelerationMode, BuildDefenseMode, BuildResourceDecision, BuildResourceReason,
+    };
+
+    fn build_resources(mode: BuildAccelerationMode, max_members: u8) -> BuildResourceDecision {
+        BuildResourceDecision {
+            acceleration: mode,
+            defense: if mode == BuildAccelerationMode::Blocked {
+                BuildDefenseMode::Critical
+            } else {
+                BuildDefenseMode::Normal
+            },
+            max_accelerated_members: max_members,
+            reason: if mode == BuildAccelerationMode::Blocked {
+                BuildResourceReason::SwapGrowing
+            } else {
+                BuildResourceReason::HealthyHeadroom
+            },
+        }
+    }
     use apollo_engine::engine::process_tree::ProcessEntry;
 
     #[test]
@@ -3161,6 +3251,80 @@ mod interaction_qos_tests {
             !pids.contains(&fixture_pid(404)),
             "generic workers stay out of build lease"
         );
+    }
+
+    #[test]
+    fn build_resources_member_limit_bounds_selection() {
+        let tree = ProcessTree::build(&[
+            entry(fixture_pid(420), 1, "cargo", 5.0),
+            entry(fixture_pid(421), fixture_pid(420), "rustc", 30.0),
+            entry(fixture_pid(422), fixture_pid(420), "rustc", 20.0),
+            entry(fixture_pid(423), fixture_pid(420), "clang", 10.0),
+        ]);
+        let snapshots = vec![
+            snapshot(fixture_pid(420), "cargo", 5.0),
+            snapshot(fixture_pid(421), "rustc", 30.0),
+            snapshot(fixture_pid(422), "rustc", 20.0),
+            snapshot(fixture_pid(423), "clang", 10.0),
+        ];
+        let target = select_build_target(&snapshots).expect("build target");
+
+        let selection = select_acceleration_family_with_resources(
+            target,
+            InteractionReason::BuildStart,
+            &tree,
+            &snapshots,
+            build_resources(BuildAccelerationMode::Open, 2),
+        )
+        .expect("bounded build family");
+
+        assert_eq!(selection.members.len(), 2);
+        assert!(selection
+            .members
+            .iter()
+            .any(|member| member.name == "cargo"));
+        assert!(selection
+            .members
+            .iter()
+            .any(|member| member.pid == fixture_pid(421)));
+    }
+
+    #[test]
+    fn blocked_build_resources_cannot_create_or_keep_a_build_lease() {
+        let tree = ProcessTree::build(&[entry(fixture_pid(430), 1, "cargo", 10.0)]);
+        let snapshots = vec![snapshot(fixture_pid(430), "cargo", 10.0)];
+        let blocked = build_resources(BuildAccelerationMode::Blocked, 0);
+
+        assert!(select_acceleration_family_with_resources(
+            fixture_pid(430),
+            InteractionReason::BuildStart,
+            &tree,
+            &snapshots,
+            blocked,
+        )
+        .is_none());
+        assert!(should_release_for_build_resources(
+            Some(InteractionReason::BuildStart),
+            1,
+            blocked,
+        ));
+        assert!(!should_release_for_build_resources(
+            Some(InteractionReason::AppLaunch),
+            1,
+            blocked,
+        ));
+
+        let limited = build_resources(BuildAccelerationMode::Limited, 1);
+        assert!(should_release_for_build_resources(
+            Some(InteractionReason::BuildStart),
+            4,
+            limited,
+        ));
+        assert!(!should_release_for_build_resources(
+            Some(InteractionReason::BuildStart),
+            1,
+            limited,
+        ));
     }
 
     #[test]

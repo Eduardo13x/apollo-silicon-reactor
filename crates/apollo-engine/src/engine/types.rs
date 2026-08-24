@@ -1380,6 +1380,17 @@ pub struct RuntimeMetrics {
     pub interaction_qos_active: bool,
     #[serde(default)]
     pub interaction_qos_reason: String,
+    /// Capability-based build policy. Acceleration and memory defense are
+    /// intentionally reported separately because a healthy build may receive
+    /// a bounded lease without escalating the global root profile.
+    #[serde(default)]
+    pub build_acceleration_mode: String,
+    #[serde(default)]
+    pub build_defense_mode: String,
+    #[serde(default)]
+    pub build_acceleration_member_cap: u8,
+    #[serde(default)]
+    pub build_resource_reason: String,
     /// Parameter arm used by the current/last interaction lease. The
     /// medallion records this separately so it can learn whether shorter,
     /// standard, or longer leases actually caused the observed utility.
