@@ -82,6 +82,7 @@ fn scorer_diverges_from_old_gate_on_high_p_oom_with_sleep_assertion() {
         has_sleep_assertion: ctx.has_sleep_assertion,
         call_in_progress: ctx.call_in_progress,
         audio_active: false,
+        media_playback_active: false,
     };
 
     // 3. Assert old gate BLOCKS: no reactive-crisis bypass fires, sleep
@@ -160,6 +161,7 @@ fn scorer_still_agrees_with_old_gate_when_protected_process() {
         has_sleep_assertion: ctx.has_sleep_assertion,
         call_in_progress: ctx.call_in_progress,
         audio_active: false,
+        media_playback_active: false,
     };
 
     assert!(
@@ -222,6 +224,7 @@ fn scorer_agrees_with_old_gate_on_pure_reactive_crisis() {
         has_sleep_assertion: ctx.has_sleep_assertion,
         call_in_progress: ctx.call_in_progress,
         audio_active: false,
+        media_playback_active: false,
     };
     assert!(
         !user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, 0.0),

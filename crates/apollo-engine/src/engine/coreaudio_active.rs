@@ -316,6 +316,42 @@ fn probe_input_device() -> DeviceReading {
     DeviceReading::default()
 }
 
+/// CPU percentage above which `coreaudiod` is considered to be moving audio.
+///
+/// Measured on the development host 2026-08-23. With a video playing,
+/// `coreaudiod` sat at 2.5–3.3%. With nothing playing it read exactly 0.00% in
+/// 12 consecutive samples. The separation has no grey zone, so 1.0 leaves
+/// better than a 2× margin on both sides.
+pub const COREAUDIOD_ACTIVE_CPU_PCT: f32 = 1.0;
+
+/// Root-visible fallback for "audio is playing right now".
+///
+/// [`audio_activity_snapshot`] cannot answer this in the daemon's own
+/// deployment mode: `direct_session_supported` is `geteuid() != 0`, and Apollo
+/// is a root LaunchDaemon, so the HAL probe it added specifically to catch
+/// browser audio never runs. Observed 2026-08-23 on this host —
+/// `coreaudio_probe_samples_total` was 0 for the daemon's entire lifetime and
+/// `user_audio_active` stayed false while the operator watched a video.
+///
+/// `coreaudiod` is event-driven: it does measurable work only while audio
+/// flows. That work is visible in the process table Apollo already samples
+/// every cycle, from any namespace and without a session.
+///
+/// Callers pass whatever process list they already hold. This performs no I/O
+/// and spawns nothing.
+pub fn coreaudiod_is_moving_audio<'a, I>(processes: I) -> bool
+where
+    I: IntoIterator<Item = (&'a str, f32)>,
+{
+    processes.into_iter().any(|(name, cpu)| {
+        cpu >= COREAUDIOD_ACTIVE_CPU_PCT
+            && std::path::Path::new(name)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("coreaudiod"))
+    })
+}
+
 #[inline]
 fn direct_session_supported() -> bool {
     #[cfg(target_os = "macos")]
@@ -443,6 +479,33 @@ mod tests {
             active,
             available: true,
         }
+    }
+
+    #[test]
+    fn coreaudiod_cpu_separates_playback_from_silence() {
+        // The two sides as measured on 2026-08-23.
+        let silence = [("/usr/sbin/coreaudiod", 0.0f32), ("/usr/bin/other", 40.0)];
+        let playing = [("/usr/sbin/coreaudiod", 2.5f32), ("/usr/bin/other", 0.0)];
+        assert!(!coreaudiod_is_moving_audio(silence.iter().copied()));
+        assert!(coreaudiod_is_moving_audio(playing.iter().copied()));
+    }
+
+    #[test]
+    fn only_coreaudiod_counts_and_the_path_prefix_does_not_hide_it() {
+        // A busy unrelated process must not read as audio.
+        let decoy = [("/Applications/Helium.app/Contents/MacOS/Helium", 95.0f32)];
+        assert!(!coreaudiod_is_moving_audio(decoy.iter().copied()));
+        // And the daemon sees full paths, not bare names.
+        let full = [("/usr/sbin/coreaudiod", 3.3f32)];
+        let bare = [("coreaudiod", 3.3f32)];
+        assert!(coreaudiod_is_moving_audio(full.iter().copied()));
+        assert!(coreaudiod_is_moving_audio(bare.iter().copied()));
+    }
+
+    #[test]
+    fn an_empty_process_list_is_silence_not_an_assumption() {
+        let empty: [(&str, f32); 0] = [];
+        assert!(!coreaudiod_is_moving_audio(empty.iter().copied()));
     }
 
     #[test]

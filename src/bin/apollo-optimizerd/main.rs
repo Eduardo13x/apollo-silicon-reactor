@@ -5422,12 +5422,22 @@ fn main() -> anyhow::Result<()> {
                 // `daemon_cognitive_tick::compute_user_context`.
                 // Phase 0c sub-stage: pmset+ioreg can be latent.
                 let _t_uc_start = Instant::now();
-                let user_context = daemon_cognitive_tick::compute_user_context(
+                let mut user_context = daemon_cognitive_tick::compute_user_context(
                     cycle_count,
                     &mut last_user_assertions,
                     &mut last_idle_sample,
                     cycle_hw_snap.as_ref(),
                 );
+                // The one audio signal that works from a root daemon. See
+                // `coreaudio_active::coreaudiod_is_moving_audio` — the HAL
+                // probe `compute_user_context` relies on is gated behind
+                // `geteuid() != 0` and never runs here. Reads the process list
+                // this cycle already built; no enumeration, no syscall.
+                user_context.media_playback_active =
+                    apollo_engine::engine::coreaudio_active::coreaudiod_is_moving_audio(
+                        proc_snaps.iter().map(|p| (p.name.as_str(), p.cpu_percent)),
+                    );
+                let user_context = user_context;
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::ReasonUserContext,
                     _t_uc_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,

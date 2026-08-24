@@ -188,6 +188,17 @@ pub struct UserContext {
     /// True if audio is currently being output.
     /// Derived from `coreaudiod` holding a `NoIdleSleepAssertion`.
     pub audio_active: bool,
+    /// Audio is flowing right now, observed from the process table rather than
+    /// from pmset or the CoreAudio HAL.
+    ///
+    /// Deliberately separate from `audio_active`. The emergency purge path
+    /// keys on `audio_active` and downgrades itself to "genuine OOM only" when
+    /// it is set; making that permanently true is the 2026-06-15 regression —
+    /// background music suppressed the maintenance purge 127,959 times, memory
+    /// thrashed at 69k, and the operator killed the daemon. This field feeds
+    /// the ordinary maintenance gate only, where a suppression costs a delayed
+    /// cache flush rather than a disabled relief path.
+    pub media_playback_active: bool,
 }
 
 impl Default for UserContext {
@@ -197,6 +208,7 @@ impl Default for UserContext {
             has_sleep_assertion: false,
             call_in_progress: false,
             audio_active: false,
+            media_playback_active: false,
         }
     }
 }
@@ -220,6 +232,9 @@ impl UserContext {
             has_sleep_assertion,
             call_in_progress,
             audio_active,
+            // Set by the caller, which holds the process list; `collect` does
+            // no process enumeration of its own.
+            media_playback_active: false,
         }
     }
 

@@ -606,7 +606,31 @@ fn should_fire_with_media_guard(
     // holders cannot tolerate page-cache invalidation. UserContext flags are
     // refreshed every cycle (pmset -g assertions polled with TTL) and combine
     // coreaudiod NoIdleSleep + NSPreventIdleSystemSleep + conferencing apps.
-    if media_guarded || ctx.audio_active || ctx.call_in_progress || ctx.has_sleep_assertion {
+    // 2026-08-23: `ctx.audio_active` is dead weight on a root daemon. It comes
+    // from pmset plus a CoreAudio HAL query, and that query is gated behind
+    // `geteuid() != 0`, so it never runs in the mode Apollo actually ships in.
+    // Observed on this host: `coreaudio_probe_samples_total` 0 for the whole
+    // daemon lifetime, `user_audio_active` false while the operator watched a
+    // video, and two purges fired into it. A purge stalls the machine for
+    // 200-500 ms; the operator felt both.
+    //
+    // Watching a video is also the exact case `is_idle_long()` gets wrong —
+    // nobody touches the keyboard, so the HID idle clock says the machine is
+    // unattended.
+    //
+    // `media_playback_active` is observed from the process table and works
+    // from any namespace. It is consulted HERE ONLY. The emergency path keys
+    // on `audio_active` and degrades to "genuine OOM only" when set; feeding
+    // a permanently-true audio signal into that is the 2026-06-15 regression
+    // (127,959 suppressed purges, thrashing at 69k, daemon killed by hand).
+    // A suppression here costs a delayed cache flush, and Gate F above still
+    // owns real thrash.
+    if media_guarded
+        || ctx.audio_active
+        || ctx.media_playback_active
+        || ctx.call_in_progress
+        || ctx.has_sleep_assertion
+    {
         return Some(SkipReason::MediaActive);
     }
     // Sprint 12 Convergence #5 (2026-05-17): bus-saturation gate.
@@ -753,6 +777,58 @@ mod tests {
         assert_eq!(
             should_fire(&snap, &ctx, &state, false, false),
             Some(SkipReason::SwapFloor)
+        );
+    }
+
+    /// Watching a video is indistinguishable from an unattended machine to a
+    /// HID idle clock, and `audio_active` is structurally false on a root
+    /// daemon. Both purges the operator felt on 2026-08-23 came through here.
+    #[test]
+    fn playback_blocks_the_ordinary_purge_even_when_the_keyboard_is_idle() {
+        let mut state = make_ready_state();
+        state.purge_band_eligible = true;
+        let mut snap = synth_snap(0.60, 3_000_000_000, 4_000_000_000);
+        snap.pressure.memory_pressure_raw = 0.60;
+
+        // Long idle, no pmset assertion, no HAL probe — the exact live state.
+        let mut ctx = idle_ctx();
+        ctx.audio_active = false;
+        ctx.has_sleep_assertion = false;
+        assert_eq!(
+            should_fire(&snap, &ctx, &state, false, false),
+            None,
+            "precondition: without the playback signal this purge fires"
+        );
+
+        ctx.media_playback_active = true;
+        assert_eq!(
+            should_fire(&snap, &ctx, &state, false, false),
+            Some(SkipReason::MediaActive),
+            "a 200-500ms purge stall must not land on someone watching a video"
+        );
+    }
+
+    /// The 2026-06-15 scar, pinned. Background audio made the guard permanent,
+    /// the emergency path degraded to "genuine OOM only", and 127,959 purges
+    /// were suppressed while memory thrashed. The new signal must never reach
+    /// that path.
+    #[test]
+    fn playback_never_disarms_the_emergency_relief_path() {
+        let mut state = MaintenanceState::default();
+        for _ in 0..12 {
+            state.push_thrashing(60_000.0);
+        }
+        let mut ctx = idle_ctx();
+        ctx.media_playback_active = true; // the new signal, at full volume
+        ctx.audio_active = false; // the old one, which the scar is about
+        ctx.call_in_progress = false;
+        ctx.has_sleep_assertion = false;
+
+        assert!(
+            emergency_thrashing_purge_allowed(
+                60_000.0, 0.0, 0.85, &ctx, &state, false, false, false
+            ),
+            "playback must not require a genuine OOM to reclaim under real thrash"
         );
     }
 
