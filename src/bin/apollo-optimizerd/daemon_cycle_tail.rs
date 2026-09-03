@@ -3420,6 +3420,9 @@ mod interaction_qos_tests {
 /// Grouped because the function mutates ~20 fields of `RuntimeMetrics`
 /// under a single `state.metrics` lock guard.
 pub struct EnrichedTelemetryInputs<'a> {
+    /// How long this daemon process has been looping. Published as a metric
+    /// and attached to every stall record so the log becomes a time series.
+    pub daemon_uptime: Duration,
     pub snapshot: &'a SystemSnapshot,
     pub swap_forecast: &'a SwapForecast,
     pub fluidity_state: &'a FluidityState,
@@ -3460,6 +3463,41 @@ pub struct MetricsHistoryInputs<'a> {
     pub drift_detector: &'a apollo_engine::engine::nars_belief::DriftDetector,
     pub learnable_params: &'a apollo_engine::engine::learned_state::LearnableParams,
     pub causal_subsystem_debias: f32,
+}
+
+/// Everything a stall record needs to be placed in time.
+///
+/// `stall_candidate_F2` logged `held_max_us` and nothing else. With no cycle
+/// and no uptime, 6609 log lines could not answer the one question the
+/// operator asked — "does this get worse the longer it runs?" — and the only
+/// way to attempt it was to bucket the whole log, which spans two months and
+/// 261 restarts and therefore measures code churn rather than aging.
+///
+/// Deriving the fields here keeps them out of the `tracing::warn!` call and
+/// makes the saturation behaviour testable without a running daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StallContext {
+    pub cycle: u64,
+    pub uptime_secs: u64,
+    pub held_max_us: u64,
+}
+
+/// Threshold above which a lock hold is worth a log line. Unchanged from the
+/// original inline `> 5000`.
+pub const STALL_WARN_HELD_US: u64 = 5_000;
+
+impl StallContext {
+    pub fn new(cycle: u64, uptime: Duration, held_max_us: u64) -> Self {
+        Self {
+            cycle,
+            uptime_secs: uptime.as_secs(),
+            held_max_us,
+        }
+    }
+
+    pub fn should_warn(self) -> bool {
+        self.held_max_us > STALL_WARN_HELD_US
+    }
 }
 
 /// Sum RSS (MB) of all currently-frozen PIDs by walking the sysinfo
@@ -3700,7 +3738,12 @@ pub fn wire_enriched_telemetry(
     //
     // Capture for post-unlock logging. Emitting the warning while holding the
     // very lock it diagnoses can amplify one slow acquisition into another.
-    let metrics_lock_held_max_us = m.metrics.metrics_lock_held_max_us;
+    m.metrics.daemon_uptime_secs = inputs.daemon_uptime.as_secs();
+    let stall = StallContext::new(
+        m.metrics.cycles,
+        inputs.daemon_uptime,
+        m.metrics.metrics_lock_held_max_us,
+    );
 
     // ── Phase 1.5a per-cycle telemetry archive (2026-06-27) ──────────────
     // Append a JSONL line to /var/lib/apollo/runtime_metrics_history.jsonl
@@ -3728,10 +3771,15 @@ pub fn wire_enriched_telemetry(
     });
     drop(m); // release the metrics lock before any I/O (Lock Scope Minimization)
 
-    if metrics_lock_held_max_us > 5000 {
+    if stall.should_warn() {
+        // `cycle` and `uptime_secs` are the whole point: without them a stall
+        // line cannot be placed against process age, and the log spans months
+        // and hundreds of restarts.
         tracing::warn!(
             target: "apollo.stall_candidate",
-            held_max_us = metrics_lock_held_max_us,
+            held_max_us = stall.held_max_us,
+            cycle = stall.cycle,
+            uptime_secs = stall.uptime_secs,
             "stall_candidate_F2: metrics lock held >5ms this cycle"
         );
     }
@@ -3916,14 +3964,47 @@ mod tests {
         decide_acceleration_lanes, evaluate_reflex_reasoning, ns_to_ceil_us,
         read_effect_observation, reflex_advice_from_bias, reflex_decision_allows_actuation,
         select_acceleration_reason, sum_frozen_ram_mb, AccelerationHint, AccelerationHintKind,
-        AccelerationLeaseBroker, InteractionReason, LeaseTtlBand, ReflexModelSignals,
-        ReflexReasoningAdvice, ReflexReasoningPayload,
+        AccelerationLeaseBroker, Duration, InteractionReason, LeaseTtlBand, ReflexModelSignals,
+        ReflexReasoningAdvice, ReflexReasoningPayload, StallContext, STALL_WARN_HELD_US,
     };
     use apollo_engine::engine::process_identity::ProcessIdentity;
     use apollo_engine::engine::reflex::{ReflexRolloutPhase, ReflexSafetyContext, ReflexSource};
     use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
     use std::collections::HashMap;
     use sysinfo::System;
+
+    /// A stall line has to say *when* it happened, or the log cannot answer
+    /// whether the daemon degrades with uptime. 6609 of them could not.
+    #[test]
+    fn a_stall_record_can_be_placed_in_time() {
+        let s = StallContext::new(100_000, Duration::from_secs(26 * 3600), 20_155);
+        assert_eq!(s.cycle, 100_000);
+        assert_eq!(s.uptime_secs, 93_600);
+        assert!(s.should_warn(), "20ms is well past the 5ms threshold");
+    }
+
+    /// The threshold itself must not move — this is instrumentation, not a
+    /// policy change. 5000 us is what the inline check used.
+    #[test]
+    fn the_stall_warn_threshold_is_unchanged() {
+        assert_eq!(STALL_WARN_HELD_US, 5_000);
+        assert!(!StallContext::new(1, Duration::ZERO, 5_000).should_warn());
+        assert!(StallContext::new(1, Duration::ZERO, 5_001).should_warn());
+        assert!(!StallContext::new(1, Duration::ZERO, 250).should_warn());
+    }
+
+    /// Cycle zero and a machine up for years both have to produce a usable
+    /// record rather than a panic or a wrapped value.
+    #[test]
+    fn stall_record_extremes_stay_representable() {
+        let cold = StallContext::new(0, Duration::ZERO, 6_000);
+        assert_eq!((cold.cycle, cold.uptime_secs), (0, 0));
+        assert!(cold.should_warn());
+
+        let ancient = StallContext::new(u64::MAX, Duration::from_secs(10 * 365 * 86_400), 1);
+        assert_eq!(ancient.uptime_secs, 315_360_000);
+        assert!(!ancient.should_warn());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

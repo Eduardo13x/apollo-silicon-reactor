@@ -1,4 +1,23 @@
 fn main() {
+    // Build provenance. Nothing published let anyone tell which commit a
+    // running daemon came from: `strings` finds no marker, and the fields a
+    // change adds are usually plain struct members that leave no literal.
+    // Verifying a deploy meant inferring from file timestamps — and worse,
+    // `apollo-deploy-gate.sh` re-signs each candidate with `codesign --force`,
+    // so the installed binary does not even hash-match the one that was built.
+    // Best-effort: a source tarball with no git metadata is not a build error.
+    let commit = std::process::Command::new("git")
+        .args(["describe", "--always", "--dirty", "--abbrev=12"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!("cargo:rustc-env=APOLLO_BUILD_COMMIT={commit}");
+    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    println!("cargo:rerun-if-changed=../../.git/refs/heads");
+
     // Only compile the C bridges on macOS.
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let sdk_path = std::process::Command::new("xcrun")

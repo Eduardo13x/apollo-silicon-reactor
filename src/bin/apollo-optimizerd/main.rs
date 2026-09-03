@@ -1708,6 +1708,11 @@ fn main() -> anyhow::Result<()> {
             // filtering out short-lived transients that die before execute_actions.
             let mut freeze_candidates: HashMap<u32, u8> = HashMap::new();
             let mut cycle_count: u64 = 0;
+            // Monotonic origin for `daemon_uptime_secs`. Paired with
+            // `cycle_count` because neither answers the operator's question
+            // alone: cycles reset on restart and the cadence adapts, so only
+            // wall-clock age places an observation against process lifetime.
+            let daemon_started_at = std::time::Instant::now();
             // Reused across cycles. Its internal revisions avoid rebuilding
             // unchanged causal and actuator maps on the daemon hot path.
             let mut world_model = apollo_engine::engine::world_model::WorldModel::default();
@@ -8246,6 +8251,7 @@ fn main() -> anyhow::Result<()> {
                     &state,
                     frozen_ram_mb,
                     &mut daemon_cycle_tail::EnrichedTelemetryInputs {
+                        daemon_uptime: daemon_started_at.elapsed(),
                         snapshot: &snapshot,
                         swap_forecast: &swap_forecast,
                         fluidity_state: &fluidity_state,

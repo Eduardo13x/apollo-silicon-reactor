@@ -2224,6 +2224,24 @@ pub struct RuntimeMetrics {
     pub metrics_lock_held_avg_us: f64,
     #[serde(default)]
     pub metrics_lock_held_max_us: u64,
+    /// Seconds since this daemon process started its main loop.
+    ///
+    /// The operator reports degradation "around 100 thousand cycles", and
+    /// nothing published let anyone place an observation against process age.
+    /// `cycles` alone cannot: it resets on restart and says nothing about
+    /// wall-clock aging when the cadence adapts.
+    #[serde(default)]
+    pub daemon_uptime_secs: u64,
+    /// The commit this binary was built from, or "unknown" outside a git
+    /// checkout. Deploy verification previously had to infer provenance from
+    /// file timestamps.
+    #[serde(default)]
+    pub build_commit: String,
+    /// Retained size of the one persistent collection with no prune
+    /// (`overflow_guard` history). Small today at ~700 entries; published so
+    /// growth is observable rather than inferred.
+    #[serde(default)]
+    pub overflow_events_retained: u64,
     /// Phase 0b cycle-stage split (NotebookLM priority #1, 2026-05-10).
     /// Mean + max latency per stage in ms. Total of all 5 means ≈ avg
     /// cycle latency. Identifies which stage dominates p95.

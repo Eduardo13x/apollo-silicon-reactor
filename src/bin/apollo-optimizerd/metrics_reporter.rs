@@ -1010,6 +1010,14 @@ pub fn merge_cycle_metrics<'a>(
 
     // Actualizar métricas del overflow guard antes de escribir.
     metrics.metrics.overflow_events_total = lctx.overflow_guard.history.total_overflows;
+    // Retained is not the same number as total: `record_event` never prunes,
+    // so this says how much is actually carried and walked, while
+    // `total_overflows` only says how many ever happened.
+    metrics.metrics.overflow_events_retained = lctx.overflow_guard.retained_event_count() as u64;
+    // Build provenance, so a running daemon can be asked which commit it is
+    // rather than having it inferred from file timestamps.
+    metrics.metrics.build_commit =
+        apollo_engine::engine::daemon_helpers::build_commit().to_string();
     metrics.metrics.overflow_events_7d = lctx.overflow_guard.recent_overflow_count(7);
     // B6 fix (round-3): report the *applied* compound offset (dynamic + RL +
     // workload + device, capped at -0.15) rather than the dynamic component

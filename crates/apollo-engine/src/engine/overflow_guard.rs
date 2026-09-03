@@ -500,6 +500,19 @@ impl OverflowGuard {
         count >= 2
     }
 
+    /// How many overflow events are retained right now.
+    ///
+    /// `record_event` pushes without any prune and the history is persisted,
+    /// so this grows monotonically across restarts: observed 2026-08-23 at 692
+    /// total against 20 in the last 7 days. ~70 KB today, so almost certainly
+    /// not the cause of the operator's long-uptime degradation — published so
+    /// growth becomes observable instead of inferred.
+    ///
+    /// `compute_dynamic_offset_uncached` walks all of them, memoized 30 s.
+    pub fn retained_event_count(&self) -> usize {
+        self.history.events.len()
+    }
+
     /// Número de overflows en los últimos N días.
     pub fn recent_overflow_count(&self, days: u64) -> usize {
         let cutoff = SystemTime::now()
@@ -733,6 +746,26 @@ mod tests {
     /// computes the threshold that production actually uses. Nothing tied the
     /// two together, so they drifted 20 percentage points apart and neither
     /// module's tests could see it.
+    /// The retained count has to track what is actually held, or publishing
+    /// it is worse than not publishing it.
+    #[test]
+    fn the_retained_count_reflects_what_is_held() {
+        let empty = make_guard_with_device_offset(0.0);
+        assert_eq!(empty.retained_event_count(), 0);
+
+        let ages: Vec<f64> = (0..7).map(|i| i as f64 * 24.0).collect();
+        let aged = make_guard_with_events(&ages);
+        assert_eq!(
+            aged.retained_event_count(),
+            7,
+            "every event is retained, including ones far outside the 7-day window"
+        );
+        assert!(
+            aged.recent_overflow_count(7) <= aged.retained_event_count(),
+            "the windowed count can never exceed what is retained"
+        );
+    }
+
     #[test]
     fn the_guard_floor_is_the_floor_the_rl_agent_was_promised() {
         use crate::engine::rl_threshold::RL_ABSOLUTE_FLOOR;

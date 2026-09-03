@@ -60,6 +60,19 @@ pub fn socket_path() -> &'static str {
     })
 }
 
+/// The commit this binary was built from, or `"unknown"` outside a git
+/// checkout.
+///
+/// Baked in by `apollo-engine`'s build script, which is why this accessor
+/// exists at all: `env!` resolves against the crate whose `build.rs` emitted
+/// the variable, so the daemon — a separate crate — cannot read it directly.
+pub const fn build_commit() -> &'static str {
+    match option_env!("APOLLO_BUILD_COMMIT") {
+        Some(c) => c,
+        None => "unknown",
+    }
+}
+
 pub fn kill_switch_path() -> &'static str {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED.get_or_init(|| {
@@ -1502,6 +1515,22 @@ pub fn spotlight_set_indexing(enabled: bool) {
 
 #[cfg(test)]
 mod tests {
+
+    /// The marker has to be usable as an identity: never empty, never
+    /// whitespace, and never silently absent.
+    #[test]
+    fn the_build_marker_is_always_a_usable_string() {
+        let c = super::build_commit();
+        assert!(!c.is_empty(), "build marker must never be empty");
+        assert_eq!(c, c.trim(), "build marker must not carry whitespace");
+        assert!(
+            c == "unknown"
+                || c.chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || "-._".contains(ch)),
+            "unexpected characters in build marker: {c:?}"
+        );
+    }
+
     use super::*;
     use crate::engine::decision_ledger::{ActuatorDecisionOutcome, CycleDecisionEvents};
 
