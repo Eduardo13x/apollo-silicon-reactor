@@ -502,13 +502,22 @@ impl OverflowGuard {
 
     /// How many overflow events are retained right now.
     ///
-    /// `record_event` pushes without any prune and the history is persisted,
-    /// so this grows monotonically across restarts: observed 2026-08-23 at 692
-    /// total against 20 in the last 7 days. ~70 KB today, so almost certainly
-    /// not the cause of the operator's long-uptime degradation — published so
-    /// growth becomes observable instead of inferred.
+    /// Bounded at 20 by `record_event`, which drops the oldest after each
+    /// push — a ring buffer, the same shape as `causal_graph.external_events`.
     ///
-    /// `compute_dynamic_offset_uncached` walks all of them, memoized 30 s.
+    /// The doc this replaces claimed the opposite, and so did the message of
+    /// the commit that introduced this method: that the history grew without
+    /// a prune, citing 692 total events against 20 in the last 7 days. The
+    /// 692 is `total_overflows`, a persisted counter; the events themselves
+    /// never exceed 20. The audit missed the cap because it grepped for
+    /// `truncate` / `retain` / `pop_front`, and the cap is spelled
+    /// `remove(0)` — the identical miss that had already produced a false
+    /// positive on `causal_graph` earlier the same day.
+    ///
+    /// Kept because the number is still worth publishing: it makes the cap
+    /// observable, so a regression that removes it shows up as growth instead
+    /// of hiding. `compute_dynamic_offset_uncached` walks all of them,
+    /// memoized 30 s, and that walk is bounded only because this is.
     pub fn retained_event_count(&self) -> usize {
         self.history.events.len()
     }
@@ -741,6 +750,36 @@ mod tests {
         );
     }
 
+    /// `record_event` caps the history with `remove(0)` after each push. That
+    /// spelling is why the audit missed it, so pin it here: an unbounded
+    /// history would make `compute_dynamic_offset_uncached` walk a growing
+    /// vector on a 30 s cadence forever.
+    #[test]
+    fn the_event_history_is_a_ring_buffer_not_a_log() {
+        let mut guard = make_guard_with_device_offset(0.0);
+        for i in 0..60 {
+            guard.last_event_at = None; // bypass the 8s dedup window
+            guard.record_event(
+                0.9,
+                0.0,
+                &[format!("app{i}")],
+                "test",
+                0.5,
+                &[0.3, 0.5, 0.7],
+                &[0.3, 0.6],
+            );
+        }
+        assert_eq!(
+            guard.retained_event_count(),
+            20,
+            "60 recorded events must leave 20 retained, not 60"
+        );
+        assert_eq!(
+            guard.history.total_overflows, 60,
+            "the counter stays monotonic even though the history does not"
+        );
+    }
+
     /// The seam that was missing. `rl_threshold` declares the intended
     /// absolute floor and tests its own arithmetic locally; `overflow_guard`
     /// computes the threshold that production actually uses. Nothing tied the
@@ -758,7 +797,7 @@ mod tests {
         assert_eq!(
             aged.retained_event_count(),
             7,
-            "every event is retained, including ones far outside the 7-day window"
+            "events outside the 7-day window are still retained while under the cap"
         );
         assert!(
             aged.recent_overflow_count(7) <= aged.retained_event_count(),
