@@ -929,6 +929,13 @@ fn temporal_boost_intent(action: &RootAction, cycle: u64) -> Option<ReflexIntent
 /// Exact cooperative display exceptions. These are boosts of protected macOS
 /// services, not permission to freeze, throttle, or mutate arbitrary Apple
 /// processes. Keep the reason/name pairs closed and case-sensitive.
+///
+/// The DisplayPipeline arm reads the same list `decide_actions` emits from,
+/// so authorisation cannot drift from emission. It used to be a second
+/// hand-written list and had: it authorised `WindowServer` under a reason
+/// nothing emits it under, and refused `coreaudiod`, `mediaserverd` and
+/// `ControlCenter`, which are emitted every time swap grows. Nothing broke
+/// only because the broker has not left Shadow yet.
 fn cooperative_system_boost(action: &RootAction) -> bool {
     matches!(
         action,
@@ -936,7 +943,7 @@ fn cooperative_system_boost(action: &RootAction) -> bool {
             name,
             decision_reason: DecisionReason::DisplayPipeline,
             ..
-        } if matches!(name.as_str(), "WindowServer" | "Dock" | "SystemUIServer")
+        } if apollo_engine::engine::safety::is_display_pipeline_boost_target(name)
     ) || matches!(
         action,
         RootAction::BoostProcess {
@@ -2307,9 +2314,14 @@ mod tests {
     #[test]
     fn display_cooperative_authorization_is_closed_to_exact_reason_name_pairs() {
         let cases = [
-            (DecisionReason::DisplayPipeline, "WindowServer", true),
+            // WindowServer is boosted under CompositorPriority, never under
+            // DisplayPipeline — decide_actions has no emit site for that pair.
+            (DecisionReason::DisplayPipeline, "WindowServer", false),
             (DecisionReason::DisplayPipeline, "Dock", true),
             (DecisionReason::DisplayPipeline, "SystemUIServer", true),
+            (DecisionReason::DisplayPipeline, "coreaudiod", true),
+            (DecisionReason::DisplayPipeline, "mediaserverd", true),
+            (DecisionReason::DisplayPipeline, "ControlCenter", true),
             (DecisionReason::CompositorPriority, "WindowServer", true),
             (DecisionReason::CompositorPriority, "Dock", false),
             (DecisionReason::InteractiveFocus, "WindowServer", false),
@@ -2334,6 +2346,29 @@ mod tests {
                 cooperative_system_boost(&action),
                 expected,
                 "unexpected cooperative authorization for {name}"
+            );
+        }
+    }
+
+    /// The emitter and the authoriser must not drift. `decide_actions` boosts
+    /// every name in `display_pipeline_boost_targets` when swap grows; if the
+    /// broker refuses one of them, that boost turns into a ProtectedTarget
+    /// block the moment the reflex broker leaves Shadow.
+    #[test]
+    fn every_display_pipeline_target_the_decider_emits_is_authorized() {
+        for name in apollo_engine::engine::safety::display_pipeline_boost_targets() {
+            let action = RootAction::BoostProcess {
+                pid: 70_002,
+                name: (*name).to_string(),
+                reason: "display pipeline — swap +1.0 MB/s".to_string(),
+                decision_reason: DecisionReason::DisplayPipeline,
+                start_sec: 100,
+                start_usec: 7,
+            };
+            assert!(
+                cooperative_system_boost(&action),
+                "{name} is emitted as a DisplayPipeline boost but the reflex \
+                 broker would treat it as a protected target"
             );
         }
     }

@@ -194,19 +194,6 @@ fn blocker_ac() -> &'static aho_corasick::AhoCorasick {
     static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| aho_corasick::AhoCorasick::new(BLOCKER_APPS).expect("blocker AC"))
 }
-fn display_pipeline_ac() -> &'static aho_corasick::AhoCorasick {
-    static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
-    AC.get_or_init(|| {
-        const DISPLAY_PIPELINE: &[&str] = &[
-            "Dock",
-            "coreaudiod",
-            "mediaserverd",
-            "SystemUIServer",
-            "ControlCenter",
-        ];
-        aho_corasick::AhoCorasick::new(DISPLAY_PIPELINE).expect("display AC")
-    })
-}
 fn deferrable_daemons_ac() -> &'static aho_corasick::AhoCorasick {
     static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| aho_corasick::AhoCorasick::new(DEFERRABLE_DAEMONS).expect("deferrable AC"))
@@ -962,8 +949,9 @@ pub fn decide_actions(
     //
     // APPROACH 1 carve-out: WindowServer/Dock/SystemUIServer ARE hard-protected
     // but the display-pipeline boost IS the cooperative path for them. Do NOT
-    // add a `hard_protected_contains` guard here — the AC matcher at
-    // `display_pipeline_ac()` is the intended chokepoint for this site.
+    // add a `hard_protected_contains` guard here — the exact-name list at
+    // `safety::display_pipeline_boost_targets()` is the intended chokepoint
+    // for this site, and the reflex broker authorises from the same list.
     {
         let swap_delta_mb = snapshot.pressure.swap_delta_bytes_per_sec / (1024.0 * 1024.0);
         // Trigger when swap grows ≥ 0.5 MB/s — early pressure signal, not crisis.
@@ -971,7 +959,7 @@ pub fn decide_actions(
             let mut display_boosts: Vec<RootAction> = Vec::new();
             for (pid, process) in sys.processes() {
                 let name = process.name().to_string();
-                if display_pipeline_ac().is_match(&name) {
+                if crate::engine::safety::is_display_pipeline_boost_target(&name) {
                     display_boosts.push(RootAction::BoostProcess {
                         pid: pid.as_u32(),
                         name,

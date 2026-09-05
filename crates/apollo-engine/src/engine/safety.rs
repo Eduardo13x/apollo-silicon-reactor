@@ -433,6 +433,38 @@ pub fn is_chromium_family(name: &str) -> bool {
     crate::engine::match_engine::is_family_root(name)
 }
 
+/// The macOS services Apollo boosts as a cooperative display-pipeline measure
+/// when swap starts growing. Every one of them is hard-protected against
+/// freeze and throttle; boosting them is the *point*, not an exception that
+/// slipped through — raising priority cannot damage a process the way pausing
+/// it can.
+///
+/// This list is the single source of truth for both ends of that carve-out:
+/// `decide_actions` emits boosts for exactly these names, and the reflex
+/// broker in `daemon_dispatch_tick` authorises exactly these names. They used
+/// to be two hand-maintained lists that had already drifted — the broker
+/// authorised a `WindowServer` pair nothing emits, and did not authorise
+/// `coreaudiod`, `mediaserverd` or `ControlCenter`, which it does. The
+/// mismatch is invisible while the broker sits in Shadow and turns into
+/// blocked audio boosts the moment it goes Active.
+///
+/// Exact match, case-sensitive, by design: substring matching would let any
+/// process whose name merely contains "Dock" inherit the authorisation.
+pub fn display_pipeline_boost_targets() -> &'static [&'static str] {
+    &[
+        "Dock",
+        "coreaudiod",
+        "mediaserverd",
+        "SystemUIServer",
+        "ControlCenter",
+    ]
+}
+
+/// See `display_pipeline_boost_targets`.
+pub fn is_display_pipeline_boost_target(name: &str) -> bool {
+    display_pipeline_boost_targets().contains(&name)
+}
+
 /// The Rust toolchain processes a build is made of: `cargo`, `rustc`, and the
 /// versioned/rustup-prefixed forms of both (`rustc-1.77`, `cargo-clippy`).
 ///
