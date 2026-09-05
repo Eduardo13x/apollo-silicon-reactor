@@ -1060,13 +1060,13 @@ pub fn execute_actions(
                     // FreezeProcess treats infra as a full skip (not a soft-throttle path).
                     // learned_interactive is treated as Unconditional: no foreground context
                     // at execute time (see policy_all pre-computation above).
-                    match crate::engine::safety::classify_protection_canonical(
+                    match crate::engine::safety::freeze_is_permitted(
                         name,
                         &policy_all,
                         policy_all_ac.as_deref(),
-                        false,
                     ) {
-                        ProtectionLevel::Unconditional => {
+                        Ok(()) => {}
+                        Err(crate::engine::safety::FreezeBlock::ProtectedProcess) => {
                             if critical_bg.iter().any(|p| name.contains(p)) {
                                 out.critical_background_skips += 1;
                             }
@@ -1074,20 +1074,11 @@ pub fn execute_actions(
                             block_reason = Some(BlockReason::ProtectedProcess);
                             return Ok(());
                         }
-                        ProtectionLevel::ConditionalForeground | ProtectionLevel::Unprotected => {}
-                    }
-                    // Capability check. `classify_protection_canonical` answers
-                    // "is this process protected", which is not the same
-                    // question as "may this process be frozen": the Chromium
-                    // IPC rule and the build-toolchain rule live in
-                    // `InterventionPolicy`, and until now only `decide_actions`
-                    // asked. The chokepoint that mediates every
-                    // `FreezeProcess` has to ask too, or the rule holds only
-                    // for actions that came through the decider.
-                    if !crate::engine::safety::can_freeze(name) {
-                        out.push_skip(format!("freeze-forbidden:{}", name));
-                        block_reason = Some(BlockReason::ProtectedProcess);
-                        return Ok(());
+                        Err(crate::engine::safety::FreezeBlock::CapabilityForbidden) => {
+                            out.push_skip(format!("freeze-forbidden:{}", name));
+                            block_reason = Some(BlockReason::ProtectedProcess);
+                            return Ok(());
+                        }
                     }
                     // ML/AMX protection: never freeze inference workloads.
                     if ml_pids.contains(pid) {
@@ -1626,21 +1617,28 @@ pub fn execute_actions(
                     }
                 }
                 RootAction::QuarantineDaemon { daemon, active, .. } => {
-                    // Guard: never quarantine protected/critical daemons.
-                    let dl = daemon.to_ascii_lowercase();
-                    let is_protected = protected
-                        .iter()
-                        .any(|p| dl.contains(&p.to_ascii_lowercase()))
-                        || critical_bg
-                            .iter()
-                            .any(|c| dl.contains(&c.to_ascii_lowercase()));
+                    // SIGSTOP must pass the same freeze chokepoint as FreezeProcess.
+                    // SIGCONT (release) is restorative and stays ungated so a
+                    // previous mis-quarantine can be undone.
+                    if *active
+                        && crate::engine::safety::freeze_is_permitted(
+                            daemon,
+                            &policy_all,
+                            policy_all_ac.as_deref(),
+                        )
+                        .is_err()
+                    {
+                        out.push_skip(format!("protected:{}", daemon));
+                        block_reason = Some(BlockReason::ProtectedProcess);
+                        return Ok(());
+                    }
                     // Validate daemon name: only alphanumeric, dots, hyphens, underscores.
                     let name_valid = !daemon.is_empty()
                         && daemon.len() <= 128
                         && daemon
                             .chars()
                             .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
-                    if !dry_run && !is_protected && name_valid {
+                    if !dry_run && name_valid {
                         let signal = if *active {
                             libc::SIGSTOP
                         } else {

@@ -1086,6 +1086,23 @@ pub fn mediate(
             }
         }
     }
+    // Step 1b: freeze protection. Callers set `require_not_protected` intending
+    // a veto; until now mediate() discarded that field. Only SigStop can
+    // damage; other effects ignore the flag.
+    if precondition.require_not_protected {
+        if let Effect::SigStop { pid, .. } = effect {
+            let blocked = match crate::engine::process_identity::proc_name_for_pid(*pid) {
+                Some(name) => crate::engine::safety::freeze_is_permitted(&name, &[], None)
+                    .err()
+                    .map(|_| name),
+                None => Some(format!("pid:{pid}")),
+            };
+            if let Some(name) = blocked {
+                lse.inc_mediator_block();
+                return Err(BlockReason::ProcessProtected { name });
+            }
+        }
+    }
     // Step 2: WAL — record intent BEFORE syscall (Gray & Reuter §11).
     // Placeholder: tracing::debug emits a structured log line. Phase B+ will
     // upgrade this to an append-only journal entry with fsync semantics on
@@ -1396,6 +1413,80 @@ mod tests {
             mediate(&e, &pre, &eff),
             Err(BlockReason::IdentityMismatch { pid, .. }) if pid == ghost_pid
         ));
+    }
+
+    #[test]
+    fn mediate_require_not_protected_blocks_sigstop_of_launchd() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static APPLIED: AtomicUsize = AtomicUsize::new(0);
+        struct CountingEffector;
+        impl Effector for CountingEffector {
+            fn apply(&self, _eff: &Effect) -> Result<Receipt, BlockReason> {
+                APPLIED.fetch_add(1, Ordering::SeqCst);
+                Ok(Receipt {
+                    timestamp_unix: 0,
+                    before: ReceiptSnapshot::default(),
+                    after: ReceiptSnapshot::default(),
+                    no_op: false,
+                    syscall_us: 0,
+                    applied_count: 1,
+                })
+            }
+        }
+
+        APPLIED.store(0, Ordering::SeqCst);
+        let e = Effect::SigStop {
+            pid: 1,
+            start_sec: 0,
+        };
+        let pre = PreCondition {
+            require_not_protected: true,
+            ..PreCondition::default()
+        };
+        match mediate(&e, &pre, &CountingEffector) {
+            Err(BlockReason::ProcessProtected { name }) => {
+                assert!(
+                    name == "launchd" || name.starts_with("pid:"),
+                    "expected launchd or fail-closed pid label, got {name}"
+                );
+            }
+            other => panic!("expected ProcessProtected, got {other:?}"),
+        }
+        assert_eq!(APPLIED.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn mediate_require_not_protected_ignored_for_non_freeze_effects() {
+        let eff = MockEffector {
+            no_op: false,
+            return_err: None,
+        };
+        let e = Effect::SigCont {
+            pid: 1,
+            start_sec: 0,
+        };
+        let pre = PreCondition {
+            require_not_protected: true,
+            ..PreCondition::default()
+        };
+        assert!(mediate(&e, &pre, &eff).is_ok());
+    }
+
+    #[test]
+    fn mediate_sigstop_without_flag_does_not_add_protection_veto() {
+        let eff = MockEffector {
+            no_op: false,
+            return_err: None,
+        };
+        let e = Effect::SigStop {
+            pid: 1,
+            start_sec: 0,
+        };
+        let pre = PreCondition {
+            require_not_protected: false,
+            ..PreCondition::default()
+        };
+        assert!(mediate(&e, &pre, &eff).is_ok());
     }
 
     #[test]

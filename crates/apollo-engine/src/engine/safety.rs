@@ -486,6 +486,38 @@ pub fn can_freeze(name: &str) -> bool {
     InterventionPolicy::for_name(name).allow_freeze
 }
 
+/// Why a freeze must not proceed. Distinct from `audit_types::BlockReason` so
+/// the thermal/turbo/chromium paths can skip locally without feeding
+/// `RefusalKind::Structural` (3600-cycle proposal suppression).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeBlock {
+    /// Hard / infra / learned-policy classifier said Unconditional.
+    ProtectedProcess,
+    /// `InterventionPolicy` withdrew freeze (Chromium IPC, active toolchain).
+    CapabilityForbidden,
+}
+
+/// Single freeze chokepoint: capability (`can_freeze`) plus the canonical
+/// classifier, including learned policy matched case-insensitively.
+///
+/// Thermal, turbo, Chromium renderer SIGSTOP, QuarantineDaemon, and the
+/// mediator's `require_not_protected` flag all ask this. Copying
+/// `is_protected_name` plus a case-sensitive `contains` is how Slack-vs-slack
+/// diverged.
+pub fn freeze_is_permitted(
+    name: &str,
+    policy_protected: &[String],
+    policy_protected_ac: Option<&aho_corasick::AhoCorasick>,
+) -> Result<(), FreezeBlock> {
+    if !can_freeze(name) {
+        return Err(FreezeBlock::CapabilityForbidden);
+    }
+    match classify_protection_canonical(name, policy_protected, policy_protected_ac, false) {
+        ProtectionLevel::Unconditional => Err(FreezeBlock::ProtectedProcess),
+        ProtectionLevel::ConditionalForeground | ProtectionLevel::Unprotected => Ok(()),
+    }
+}
+
 /// Returns true if Apollo MAY boost this process.
 /// Shortcut for `InterventionPolicy::for_name(name).allow_boost`.
 pub fn can_boost(name: &str) -> bool {

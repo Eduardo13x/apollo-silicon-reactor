@@ -25,7 +25,7 @@ use apollo_engine::engine::display_turbo::{DisplayTurbo, TurboAction};
 use apollo_engine::engine::foreground::ForegroundDetector;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::process_identity::ProcessIdentity;
-use apollo_engine::engine::safety::is_protected_name;
+use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::stability_oracle::StabilityOracle;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
 use chrono::Utc;
@@ -106,9 +106,10 @@ pub fn run_turbo_tick(
                 let name = process.name().to_string();
                 // Never freeze: foreground, OS/infra/dev-runtime/policy-protected,
                 // or Apollo itself. [Saltzer & Kaashoek 2009] Complete Mediation.
+                // freeze_is_permitted is case-insensitive for learned patterns;
+                // the previous name.contains(pattern) was not.
                 if Some(pid_u32) == fg_pid
-                    || is_protected_name(&name)
-                    || policy_protected.iter().any(|p| name.contains(p.as_str()))
+                    || freeze_is_permitted(&name, &policy_protected, None).is_err()
                     || name == "apollo-optimizerd"
                     || frozen_guard.contains_key(&pid_u32)
                 {

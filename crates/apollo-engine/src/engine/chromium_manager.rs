@@ -1505,9 +1505,20 @@ impl ChromiumManager {
     }
 
     /// Send SIGSTOP to a renderer process. Returns true if the signal succeeded.
+    ///
+    /// The kill sits behind `freeze_is_permitted`. ChromiumFamily has
+    /// `allow_freeze = false` (IPC scar), so this returns false for Brave /
+    /// Chrome helpers without signalling. Fail closed if the name cannot be
+    /// read: a nameless PID is not a license to freeze.
     pub fn freeze_renderer(pid: u32) -> bool {
         #[cfg(target_os = "macos")]
         {
+            let Some(name) = crate::engine::process_identity::proc_name_for_pid(pid) else {
+                return false;
+            };
+            if crate::engine::safety::freeze_is_permitted(&name, &[], None).is_err() {
+                return false;
+            }
             unsafe { libc::kill(pid as i32, libc::SIGSTOP) == 0 }
         }
         #[cfg(not(target_os = "macos"))]

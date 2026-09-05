@@ -5,8 +5,9 @@ haber vivido la investigación: cada fase trae la evidencia que la justifica, el
 archivo y la línea donde vive, el test que la cierra y la trampa concreta con la
 que ya me tropecé ahí.
 
-Estado a 2026-09-05: **F1 y el desajuste de carve-out D3 están hechos y
-commiteados** (`e83209a`, `0369c2c`). Falta F0, F2, F3, F4.
+Estado a 2026-09-05: **F0, F1 y el desajuste D3 están hechos.** Falta F2, F3, F4.
+F0 cierra `freeze_is_permitted` como chokepoint de SIGSTOP (thermal, turbo,
+chromium renderer, QuarantineDaemon, `require_not_protected` en `mediate`).
 
 ---
 
@@ -141,6 +142,16 @@ mientras el broker está en Shadow (≥500 ciclos). **Era un temporizador, no un
 bug latente.**
 
 Ahora ambos extremos leen `safety::display_pipeline_boost_targets()`.
+
+### F0 — mediación de SIGSTOP (este ciclo)
+
+`freeze_is_permitted` combina `can_freeze` y `classify_protection_canonical`
+(policy case-insensitive). Thermal, turbo, `freeze_renderer`, el tick de
+chromium y `QuarantineDaemon` preguntan antes de `libc::kill`.
+`mediate()` honra `require_not_protected` en `Effect::SigStop`. Los skips
+siguen locales: no alimentan el cooldown Structural de 3600 ciclos.
+
+Test: `crates/apollo-engine/tests/freeze_mediation_contract.rs`.
 
 ---
 

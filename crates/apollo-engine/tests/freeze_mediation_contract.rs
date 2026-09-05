@@ -1,0 +1,169 @@
+//! F0: every SIGSTOP path asks `freeze_is_permitted` with the same case
+//! folding as the canonical classifier. A case-sensitive policy `contains`
+//! is how a learned `"Slack"` protected one path and not another.
+
+use std::fs;
+use std::path::PathBuf;
+
+use apollo_engine::engine::audit_types::{BlockReason, DecisionReason};
+use apollo_engine::engine::execute_actions::execute_actions;
+use apollo_engine::engine::safety::{
+    can_freeze, classify_protection_canonical, freeze_is_permitted, FreezeBlock, ProtectionLevel,
+};
+use apollo_engine::engine::types::{CapabilityReport, RootAction};
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A name that is not hard-protected, not a Chromium family root, and not
+/// a build tool — so the only reason to deny freeze is the learned policy.
+const LEARNED_NAME: &str = "things";
+const LEARNED_PATTERN: &str = "Things";
+
+#[test]
+fn learned_policy_protects_case_insensitively() {
+    let policy = vec![LEARNED_PATTERN.to_string()];
+    assert_eq!(
+        classify_protection_canonical(LEARNED_NAME, &policy, None, false),
+        ProtectionLevel::Unconditional,
+        "canonical classifier is case-insensitive"
+    );
+    assert_eq!(
+        freeze_is_permitted(LEARNED_NAME, &policy, None),
+        Err(FreezeBlock::ProtectedProcess),
+        "freeze chokepoint must use that same folding, not name.contains(pattern)"
+    );
+    assert_eq!(
+        freeze_is_permitted(LEARNED_NAME, &[], None),
+        Ok(()),
+        "without the learned pattern the same name stays freezable"
+    );
+}
+
+#[test]
+fn chromium_family_cannot_be_frozen_through_the_chokepoint() {
+    assert!(!can_freeze("Brave"));
+    assert!(!can_freeze("Brave Helper (Renderer)"));
+    assert_eq!(
+        freeze_is_permitted("Brave Helper (Renderer)", &[], None),
+        Err(FreezeBlock::CapabilityForbidden)
+    );
+}
+
+#[test]
+fn freeze_renderer_asks_the_chokepoint_before_sigstop() {
+    let src =
+        fs::read_to_string(repo_root().join("crates/apollo-engine/src/engine/chromium_manager.rs"))
+            .expect("chromium_manager.rs");
+    let fn_start = src
+        .find("pub fn freeze_renderer")
+        .expect("freeze_renderer exists");
+    let body = &src[fn_start..];
+    let kill_at = body
+        .find("libc::kill")
+        .expect("freeze_renderer still issues libc::kill");
+    let permit_at = body
+        .find("freeze_is_permitted")
+        .expect("freeze_renderer must ask freeze_is_permitted");
+    assert!(
+        permit_at < kill_at,
+        "freeze_is_permitted must sit upstream of libc::kill in freeze_renderer"
+    );
+}
+
+#[test]
+fn thermal_turbo_and_chromium_tick_ask_the_chokepoint_before_sigstop() {
+    let thermal =
+        fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_thermal_freeze.rs"))
+            .expect("thermal");
+    let turbo =
+        fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_turbo_manager.rs"))
+            .expect("turbo");
+    for (label, src) in [("thermal", thermal.as_str()), ("turbo", turbo.as_str())] {
+        let kill_at = src
+            .find("libc::kill")
+            .unwrap_or_else(|| panic!("{label} must still contain libc::kill"));
+        let permit_at = src
+            .find("freeze_is_permitted")
+            .unwrap_or_else(|| panic!("{label} must call freeze_is_permitted"));
+        assert!(
+            permit_at < kill_at,
+            "{label}: freeze_is_permitted must appear before libc::kill"
+        );
+    }
+
+    let tick =
+        fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_chromium_tick.rs"))
+            .expect("chromium tick");
+    let call_at = tick
+        .find("ChromiumManager::freeze_renderer")
+        .expect("tick still calls freeze_renderer");
+    let permit_at = tick
+        .find("freeze_is_permitted")
+        .expect("tick must call freeze_is_permitted");
+    assert!(
+        permit_at < call_at,
+        "chromium tick: freeze_is_permitted must sit upstream of freeze_renderer"
+    );
+}
+
+#[test]
+fn quarantine_windowserver_does_not_signal() {
+    let journal = std::env::temp_dir().join("apollo-test-quarantine-windowserver.jsonl");
+    let mut frozen = std::collections::HashSet::new();
+    let caps = CapabilityReport {
+        can_taskpolicy: false,
+        can_sysctl: false,
+        can_memorystatus: false,
+        can_memory_pressure_send: false,
+        can_mdutil: false,
+        can_tmutil: false,
+        is_root: false,
+        p_core_count: Some(8),
+        e_core_count: Some(4),
+        unavailable: vec![],
+        memorystatus_probe: None,
+        task_for_pid_probe: None,
+    };
+    let outcomes = execute_actions(
+        vec![RootAction::QuarantineDaemon {
+            daemon: "WindowServer".to_string(),
+            active: true,
+            reason: "must never SIGSTOP WindowServer".to_string(),
+            decision_reason: DecisionReason::PressureContext,
+        }],
+        &caps,
+        &journal,
+        &mut frozen,
+        &[],
+        &[],
+        None,
+        None,
+        false,
+        0.0,
+        0.0,
+        None,
+        0.0,
+    );
+    assert_eq!(
+        outcomes.failures, 0,
+        "protected quarantine is a skip, not a syscall failure"
+    );
+    assert!(
+        matches!(
+            outcomes.audit_traces.as_slice(),
+            [apollo_engine::engine::audit_types::PolicyDecisionTrace {
+                applied: false,
+                block_reason: Some(BlockReason::ProtectedProcess),
+                ..
+            }]
+        ),
+        "got {:?}",
+        outcomes.audit_traces
+    );
+}

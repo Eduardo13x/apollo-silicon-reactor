@@ -8,7 +8,7 @@
 //! - Cooled: SIGCONT processes frozen by thermal (hysteresis via ThermalBailout)
 //!
 //! ## Safety
-//! - `is_protected_name` is the single truth point [Saltzer & Kaashoek 2009]
+//! - `freeze_is_permitted` is the single freeze chokepoint [Saltzer & Kaashoek 2009]
 //! - Max 80 freezes per cycle to bound per-cycle cost
 //!
 //! ## Ordering invariant
@@ -28,7 +28,7 @@ use apollo_engine::engine::decision_ledger::{
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::outcome_tracker::OutcomeTracker;
 use apollo_engine::engine::process_identity::ProcessIdentity;
-use apollo_engine::engine::safety::is_protected_name;
+use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::thermal_bailout::ThermalAction;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
 use chrono::Utc;
@@ -98,22 +98,21 @@ pub fn run_thermal_freeze(
             let pid_u32 = pid.as_u32();
             let name = process.name().to_string();
             let cpu = process.cpu_usage();
-            // Survival-bias closure: when is_protected_name blocks a freeze
+            // Survival-bias closure: when freeze_is_permitted blocks a freeze
             // candidate that otherwise qualified (cpu/foreground/duplicate
             // checks already passed), record the block so OutcomeTracker can
             // post-hoc infer whether the protection was a missed opportunity.
-            // Only the is_protected_name branch is recorded; the other
-            // skip reasons (foreground, already-frozen, apollo itself,
-            // policy-protected user pattern) are not learning signals.
+            // Local skip only — do not route this into learning_tick's
+            // Structural cooldown.
             //
             // [Bengio 2013] Counterfactual reasoning needs the unobserved
             // branch. SHADOW-MODE-ONLY — never used to auto-unblock.
+            let freeze_denied = freeze_is_permitted(&name, &policy_protected, None).is_err();
             if cpu <= cpu_threshold
                 && Some(pid_u32) != foreground_pid
                 && !frozen_guard.contains_key(&pid_u32)
                 && name != "apollo-optimizerd"
-                && !policy_protected.iter().any(|p| name.contains(p.as_str()))
-                && is_protected_name(&name)
+                && freeze_denied
             {
                 outcome_tracker.record_blocked("freeze", "is-protected-name", memory_pressure);
             }
@@ -122,10 +121,8 @@ pub fn run_thermal_freeze(
             }
             let block_detail = if Some(pid_u32) == foreground_pid {
                 Some("foreground process")
-            } else if is_protected_name(&name) {
+            } else if freeze_denied {
                 Some("protected process")
-            } else if policy_protected.iter().any(|p| name.contains(p.as_str())) {
-                Some("learned protected process")
             } else if name == "apollo-optimizerd" {
                 Some("self protection")
             } else {

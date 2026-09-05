@@ -33,6 +33,7 @@ use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::nars_belief::ArousalState;
 use apollo_engine::engine::process_classifier::ProcessSnapshot;
 use apollo_engine::engine::process_identity::ProcessIdentity;
+use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
 use apollo_engine::engine::window_sensor::WorkloadIntent;
 use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
@@ -637,6 +638,16 @@ pub fn run_chromium_tick(
                         estimated_mb = estimated_mb,
                         "chromium: freezing idle renderer"
                     );
+                    if freeze_is_permitted(name, &[], None).is_err() {
+                        chromium_mgr.confirm_freeze(*pid, false);
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            "freeze-not-permitted",
+                        ));
+                        continue;
+                    }
                     let ok = ChromiumManager::freeze_renderer(*pid);
                     // Confirm or roll back optimistic internal state from update().
                     // Keeps chromium_manager in sync with reality when SIGSTOP fails.
