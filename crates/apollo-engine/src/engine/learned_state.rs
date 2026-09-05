@@ -1888,6 +1888,13 @@ mod tests {
     use crate::engine::outcome_tracker::{ExperienceRecord, PatternWeight};
     use std::collections::HashMap;
 
+    /// `policy_rollback_executions_total` is a process-global LSE counter, and
+    /// lib tests share one process. Three tests here touch it — one asserts it
+    /// does *not* move, two make it move — so they take turns. Without this the
+    /// reader fails roughly one run in three, having observed a sibling's bump.
+    /// Poisoning is irrelevant: the lock orders access, it guards no invariant.
+    static ROLLBACK_EXECUTIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn make_ot_persisted() -> OutcomeTrackerPersisted {
         let mut weights = HashMap::new();
         // Process with signal: keep.
@@ -2973,6 +2980,9 @@ mod tests {
 
     #[test]
     fn policy_rollback_cooldown_blocks_subsequent_eval() {
+        let _serialized = ROLLBACK_EXECUTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // After mark_executed, the next call must return None even if
         // quality is still bad and new shifts were recorded. Prevents
         // rollback storms during a sustained-bad-quality regime.
@@ -3036,6 +3046,9 @@ mod tests {
     /// distinguishes Sprint 10 (log-only) from Sprint 11 (apply).
     #[test]
     fn auto_revert_restores_zone_alpha_after_low_quality() {
+        let _serialized = ROLLBACK_EXECUTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Construct a LearnedState with a learnable_params + an
         // already-populated guard with a recent ZoneAlpha shift.
         let mut state = LearnedState {
@@ -3180,6 +3193,9 @@ mod tests {
     #[test]
     fn poke_via_decay_reverts_zone_alpha_and_bumps_counter() {
         use std::sync::atomic::Ordering;
+        let _serialized = ROLLBACK_EXECUTIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut lp = LearnableParams::default();
         let pre = lp.zone_alpha;
         lp.zone_alpha = pre + 0.003; // simulate a meta-learn shift up
