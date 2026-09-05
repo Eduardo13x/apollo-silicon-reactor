@@ -316,7 +316,7 @@ impl ProcessInterventionClass {
         if crate::engine::match_engine::is_family_root(name) {
             return ProcessInterventionClass::ChromiumFamily;
         }
-        if matches_dev_runtime(name) {
+        if is_build_toolchain(name) || matches_dev_runtime(name) {
             return ProcessInterventionClass::BuildTool;
         }
         ProcessInterventionClass::Normal
@@ -399,8 +399,27 @@ impl InterventionPolicy {
     }
 
     /// Shortcut: get the policy directly from a process name.
+    ///
+    /// Unlike `for_class`, this is **not** a pure function of the class: while
+    /// a build is running it withdraws `allow_freeze` from the toolchain
+    /// itself. CLAUDE.md lists `rustc` / `cargo` under "Never freeze ... during
+    /// active builds"; until now nothing in the code said so, and `BuildTool`
+    /// carried the exact capabilities of `Normal`.
+    ///
+    /// The build flag is machine state, not caller context — every freeze path
+    /// sees the same answer without threading an argument through it. It can
+    /// only *remove* a capability, so a stale flag over-protects and never
+    /// under-protects.
     pub fn for_name(name: &str) -> Self {
-        Self::for_class(ProcessInterventionClass::for_name(name))
+        let class = ProcessInterventionClass::for_name(name);
+        let mut policy = Self::for_class(class);
+        if class == ProcessInterventionClass::BuildTool
+            && is_build_toolchain(name)
+            && crate::engine::shadow_signals::build_active()
+        {
+            policy.allow_freeze = false;
+        }
+        policy
     }
 }
 
@@ -412,6 +431,21 @@ impl InterventionPolicy {
 /// full policy; use this only when you need a fast boolean skip.
 pub fn is_chromium_family(name: &str) -> bool {
     crate::engine::match_engine::is_family_root(name)
+}
+
+/// The Rust toolchain processes a build is made of: `cargo`, `rustc`, and the
+/// versioned/rustup-prefixed forms of both (`rustc-1.77`, `cargo-clippy`).
+///
+/// `build_tracker::tick` counts exactly these to decide whether a build is
+/// running, and `InterventionPolicy::for_name` reads that same answer back to
+/// forbid the freeze. One predicate, both ends — CLAUDE.md's "never freeze
+/// `rustc` / `cargo` during active builds" cannot half-apply.
+///
+/// Deliberately exact rather than substring: `cargo-nextest` is the toolchain,
+/// `supercargo` is not.
+pub fn is_build_toolchain(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "cargo" || n == "rustc" || n.starts_with("cargo-") || n.starts_with("rustc-")
 }
 
 /// Returns true if Apollo MAY freeze this process.

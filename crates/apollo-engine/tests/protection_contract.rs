@@ -1,0 +1,194 @@
+//! The documented "Never freeze" list is a contract, not a comment.
+//!
+//! `CLAUDE.md` states, under Key Safety Constraints:
+//!
+//! > **Never freeze**: `kernel_task`, `launchd`, `WindowServer`,
+//! > `Spotlight (mds)`, `configd`, `Antigravity`, `Claude`,
+//! > `Brave/Chromium*`, `rustc` / `cargo` during active builds
+//!
+//! Nothing enforced it. Measured 2026-09-05 against
+//! `classify_protection_canonical` with the real embedded seed policy and
+//! `is_interactive = false` — the state of a CLI inside a terminal, where the
+//! window belongs to the terminal and not to the process:
+//!
+//! ```text
+//! claude       -> Unprotected      Antigravity -> Unprotected
+//! rustc        -> Unprotected      cargo       -> Unprotected
+//! WindowServer -> Unconditional
+//! ```
+//!
+//! Four of the documented entries were unprotected. The seed carried
+//! `claude.exe` — a Windows binary name in a macOS policy — and no
+//! `Antigravity` at all.
+//!
+//! This file exists so documentation and code cannot diverge in silence
+//! again. If a name is removed from the seed or from the hard list, a test
+//! here fails and names the entry.
+
+use apollo_engine::engine::safety::{classify_protection_canonical, ProtectionLevel};
+
+/// `build_active` is process-global. Integration tests in one binary share a
+/// process and run in parallel, so the two tests that move the flag take turns.
+/// Poisoning is irrelevant here — the guard protects a flag, not an invariant.
+static BUILD_FLAG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The seed the daemon actually embeds — not a fixture, the real file.
+fn seed_protected_patterns() -> Vec<String> {
+    let seed: serde_json::Value =
+        serde_json::from_str(include_str!("../policy_clean.json")).expect("seed policy parses");
+    seed["protected_patterns"]
+        .as_array()
+        .expect("protected_patterns is an array")
+        .iter()
+        .map(|v| v.as_str().expect("pattern is a string").to_string())
+        .collect()
+}
+
+/// Process names as they appear in the kernel's process table on macOS, for
+/// each entry of the documented list. `Spotlight (mds)` is documented by its
+/// human name and runs as `mds`; `Claude` runs lowercase as `claude`.
+const NEVER_FREEZE: &[(&str, &str)] = &[
+    ("kernel_task", "kernel_task"),
+    ("launchd", "launchd"),
+    ("WindowServer", "WindowServer"),
+    ("Spotlight (mds)", "mds"),
+    ("configd", "configd"),
+    ("Antigravity", "Antigravity"),
+    ("Claude", "claude"),
+];
+
+#[test]
+fn every_documented_never_freeze_entry_is_unconditionally_protected() {
+    let patterns = seed_protected_patterns();
+    let mut unprotected = Vec::new();
+    for (documented, process_name) in NEVER_FREEZE {
+        let level = classify_protection_canonical(process_name, &patterns, None, false);
+        if level != ProtectionLevel::Unconditional {
+            unprotected.push(format!(
+                "{documented} (runs as {process_name:?}) -> {level:?}"
+            ));
+        }
+    }
+    assert!(
+        unprotected.is_empty(),
+        "CLAUDE.md lists these as \"Never freeze\" and the classifier disagrees:\n  {}",
+        unprotected.join("\n  ")
+    );
+}
+
+/// The documented protection must not depend on the process owning a window.
+/// A CLI in a terminal never does, which is exactly how `claude` slipped
+/// through: with `is_interactive = true` it reached only
+/// `ConditionalForeground`, protected solely while in the foreground.
+#[test]
+fn never_freeze_protection_does_not_depend_on_having_a_window() {
+    let patterns = seed_protected_patterns();
+    for (documented, process_name) in NEVER_FREEZE {
+        for is_interactive in [false, true] {
+            assert_eq!(
+                classify_protection_canonical(process_name, &patterns, None, is_interactive),
+                ProtectionLevel::Unconditional,
+                "{documented} lost unconditional protection at is_interactive={is_interactive}"
+            );
+        }
+    }
+}
+
+/// A Windows binary name cannot protect a macOS process. `claude.exe` was in
+/// the seed for as long as the entry existed, and matched nothing.
+#[test]
+fn the_seed_carries_no_windows_binary_names() {
+    let patterns = seed_protected_patterns();
+    let offenders: Vec<&String> = patterns
+        .iter()
+        .filter(|p| p.to_ascii_lowercase().ends_with(".exe"))
+        .collect();
+    assert!(
+        offenders.is_empty(),
+        "seed contains Windows binary names, which can never match a macOS process: {offenders:?}"
+    );
+}
+
+/// The last clause of the documented list — `rustc` / `cargo` **during active
+/// builds** — had no representation in code at all. `BuildTool` carried the
+/// exact seven capabilities of `Normal`, so the class was a label.
+///
+/// The flag is process-global, so this test owns it: it is the only test in
+/// this file that touches `shadow_signals`, and it restores the default before
+/// returning.
+#[test]
+fn the_toolchain_cannot_be_frozen_while_a_build_runs() {
+    use apollo_engine::engine::safety::can_freeze;
+    use apollo_engine::engine::shadow_signals;
+
+    let _serialized = BUILD_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+
+    // Names `build_tracker` counts as a build, and one that only looks like it.
+    let toolchain = ["cargo", "rustc", "cargo-clippy", "rustc-1.77"];
+
+    shadow_signals::set_build_active(false);
+    for name in toolchain {
+        assert!(
+            can_freeze(name),
+            "{name} must stay freezable when no build is running — the rule is \
+             conditional, and an unconditional one would keep a stale cargo \
+             daemon protected forever"
+        );
+    }
+
+    shadow_signals::set_build_active(true);
+    for name in toolchain {
+        assert!(
+            !can_freeze(name),
+            "{name} is CLAUDE.md \"Never freeze ... during active builds\" and \
+             the capability matrix still allows it"
+        );
+    }
+    assert!(
+        can_freeze("supercargo"),
+        "the toolchain predicate must be exact, not a substring — a build must \
+         not confer protection on every process whose name contains \"cargo\""
+    );
+
+    shadow_signals::set_build_active(false);
+}
+
+/// The trigger and the rule must agree: every process name that makes the
+/// tracker declare a build must be a name the freeze rule protects. Otherwise
+/// the daemon can enter "build active" because of a process it will happily
+/// SIGSTOP a moment later.
+#[test]
+fn whatever_declares_a_build_is_a_process_the_build_rule_protects() {
+    use apollo_engine::engine::build_tracker::BuildTracker;
+    use apollo_engine::engine::safety::{can_freeze, is_build_toolchain};
+    use apollo_engine::engine::shadow_signals;
+
+    let _serialized = BUILD_FLAG.lock().unwrap_or_else(|e| e.into_inner());
+
+    for name in [
+        "cargo",
+        "rustc",
+        "cargo-nextest",
+        "rustc-1.77",
+        "supercargo",
+        "Antigravity",
+        "zsh",
+    ] {
+        let mut tracker = BuildTracker::new();
+        tracker.tick(&[(70_001, name)]);
+        if !tracker.build_active {
+            continue;
+        }
+        assert!(
+            is_build_toolchain(name),
+            "{name} put the tracker into build_active but the freeze rule does \
+             not recognise it as toolchain"
+        );
+        assert!(
+            !can_freeze(name),
+            "{name} declared the build and is still freezable during it"
+        );
+    }
+
+    shadow_signals::set_build_active(false);
+}

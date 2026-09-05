@@ -1076,6 +1076,19 @@ pub fn execute_actions(
                         }
                         ProtectionLevel::ConditionalForeground | ProtectionLevel::Unprotected => {}
                     }
+                    // Capability check. `classify_protection_canonical` answers
+                    // "is this process protected", which is not the same
+                    // question as "may this process be frozen": the Chromium
+                    // IPC rule and the build-toolchain rule live in
+                    // `InterventionPolicy`, and until now only `decide_actions`
+                    // asked. The chokepoint that mediates every
+                    // `FreezeProcess` has to ask too, or the rule holds only
+                    // for actions that came through the decider.
+                    if !crate::engine::safety::can_freeze(name) {
+                        out.push_skip(format!("freeze-forbidden:{}", name));
+                        block_reason = Some(BlockReason::ProtectedProcess);
+                        return Ok(());
+                    }
                     // ML/AMX protection: never freeze inference workloads.
                     if ml_pids.contains(pid) {
                         out.push_skip(format!("ml-protected:{}", name));

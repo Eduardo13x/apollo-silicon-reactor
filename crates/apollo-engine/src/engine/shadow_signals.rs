@@ -26,6 +26,16 @@ static P_OOM_30S_WRITTEN: AtomicBool = AtomicBool::new(false);
 static P_JANK_60S_WRITTEN: AtomicBool = AtomicBool::new(false);
 
 static THERMAL_EMERGENCY: AtomicBool = AtomicBool::new(false);
+/// A rustc/cargo build is running right now. Written once per cycle by
+/// `build_tracker::tick`, which is also the function that *counts* the
+/// toolchain processes — so "a build is active" and "this process is the
+/// build" can never drift apart.
+///
+/// Read by `safety::InterventionPolicy::for_name` to enforce the CLAUDE.md
+/// rule "never freeze rustc / cargo during active builds". A stale `true`
+/// (daemon stopped publishing) only over-protects, which is the safe
+/// direction; the default is `false`.
+static BUILD_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INTERRUPT_PHASE: AtomicU8 = AtomicU8::new(0);
 static MEMORY_REGIME_CORROBORATED: AtomicBool = AtomicBool::new(false);
 static MEMORY_REGIME_CORROBORATED_WRITTEN: AtomicBool = AtomicBool::new(false);
@@ -92,6 +102,17 @@ pub fn set_thermal_emergency(flag: bool) {
 
 pub fn get_thermal_emergency() -> bool {
     THERMAL_EMERGENCY.load(Ordering::Relaxed)
+}
+
+/// Single writer: `build_tracker::tick`. See `BUILD_ACTIVE`.
+pub fn set_build_active(active: bool) {
+    BUILD_ACTIVE.store(active, Ordering::Relaxed);
+}
+
+/// `false` until a daemon cycle publishes otherwise — a process that never
+/// runs the build tracker (CLI, tests) sees "no build", never a phantom one.
+pub fn build_active() -> bool {
+    BUILD_ACTIVE.load(Ordering::Relaxed)
 }
 
 pub fn set_interrupt_phase(phase: u8) {

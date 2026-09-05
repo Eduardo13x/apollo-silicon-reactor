@@ -86,9 +86,14 @@ impl BuildTracker {
 
         for &(_, name) in procs {
             let n = name.to_ascii_lowercase();
-            if n == "cargo" || n.starts_with("cargo-") {
+            // Same predicate the freeze rule uses, so "a build is running" and
+            // "this process is the build" cannot drift apart.
+            if !crate::engine::safety::is_build_toolchain(&n) {
+                continue;
+            }
+            if n.starts_with("cargo") {
                 self.cargo_count += 1;
-            } else if n == "rustc" || n.starts_with("rustc-") {
+            } else {
                 self.rustc_count += 1;
             }
         }
@@ -124,6 +129,9 @@ impl BuildTracker {
             self.phase = BuildPhase::Idle;
             self.build_progress = 0.0;
         }
+
+        // Publish for the freeze rule. Single writer, once per cycle.
+        crate::engine::shadow_signals::set_build_active(self.build_active);
     }
 
     fn estimate_progress(&self) -> f32 {
