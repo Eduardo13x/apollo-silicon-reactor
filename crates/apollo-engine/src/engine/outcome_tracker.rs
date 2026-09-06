@@ -174,6 +174,8 @@ struct PendingOutcome {
     /// legacy caller did not provide context and resolution-time context is
     /// used as a compatibility fallback.
     workload_at_action: u8,
+    fluidity_before: f64,
+    stall_before: f64,
 }
 
 // ── Survival-bias closure: blocked-action counterfactual learning ────────────
@@ -267,7 +269,7 @@ pub struct CuratedResolvedOutcome {
 
 /// A resolved decision+outcome record for queryable experience memory.
 /// Ring buffer of the last N records enables "what worked before?" queries.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperienceRecord {
     /// Process that was throttled.
     pub process_name: String,
@@ -275,7 +277,9 @@ pub struct ExperienceRecord {
     pub pressure_at_action: f64,
     /// Pressure drop observed 30s later (positive = pressure went down).
     pub pressure_drop: f64,
-    /// Whether the throttle was effective (drop ≥ 0.02).
+    /// Whether pressure dropped by the configured threshold (default ≥ 0.02).
+    /// One-dimensional by design: fluidity/stall live in the fields below and
+    /// must not be folded into this flag (F4a is observational).
     pub effective: bool,
     /// Workload at time of action (WorkloadMode encoded as u8).
     /// Used for workload-aware queries: records from the same workload
@@ -287,6 +291,13 @@ pub struct ExperienceRecord {
     /// must not guess what produced ambiguous evidence.
     #[serde(default)]
     pub action_type: Option<super::learning_pipeline::ActionKind>,
+    /// Fluidity change across the post-action window. Negative means worse.
+    /// Recorded only; no consumer may use this to change a decision (F4a).
+    #[serde(default)]
+    pub fluidity_delta: f64,
+    /// Stall-fraction change across the post-action window. Positive means worse.
+    #[serde(default)]
+    pub stall_fraction_delta: f64,
 }
 
 /// Ring buffer of experience records with similarity query.
@@ -478,6 +489,7 @@ impl ExperienceMemory {
                 effective: eff_count * 2 >= count, // majority vote
                 workload,
                 action_type,
+                ..Default::default()
             });
         }
     }
@@ -695,6 +707,11 @@ pub struct OutcomeTracker {
     /// Per-key Bayesian counts for the survival-bias closure. Key shape:
     /// `"<action_class>:<gate>"`. Persisted via OutcomeTrackerPersisted.
     pub blocked_patterns: HashMap<String, BlockedPattern>,
+    /// Last observed fluidity / stall. Copied onto pending actions; used at
+    /// close to fill `ExperienceRecord` damage terms. Never folded into
+    /// `effective`.
+    fluidity_now: f64,
+    stall_now: f64,
 }
 
 impl Default for OutcomeTracker {
@@ -725,7 +742,16 @@ impl OutcomeTracker {
             process_effect_time: HashMap::new(),
             pending_blocked: VecDeque::new(),
             blocked_patterns: HashMap::new(),
+            fluidity_now: 0.0,
+            stall_now: 0.0,
         }
+    }
+
+    /// Snapshot live perceptual damage terms. Call once per cycle before
+    /// recording or resolving actions. Does not affect Bayesian weights.
+    pub fn observe_perceptual(&mut self, fluidity: f64, stall_fraction: f64) {
+        self.fluidity_now = fluidity;
+        self.stall_now = stall_fraction;
     }
 
     /// Clear volatile post-cycle state after wake from sleep. Pre-sleep
@@ -845,6 +871,8 @@ impl OutcomeTracker {
             swap_gb_at_throttle: swap_gb,
             action_type,
             workload_at_action,
+            fluidity_before: self.fluidity_now,
+            stall_before: self.stall_now,
         });
 
         // Cap: si la cola crece demasiado, descarta los más viejos sin resolver.
@@ -1143,6 +1171,8 @@ impl OutcomeTracker {
                     outcome.workload_at_action
                 },
                 action_type: Some(outcome.action_type),
+                fluidity_delta: self.fluidity_now - outcome.fluidity_before,
+                stall_fraction_delta: self.stall_now - outcome.stall_before,
             });
 
             // Track per-process time-to-effect for adaptive wait (Phase 7).
@@ -2126,6 +2156,8 @@ mod tests {
             swap_gb_at_throttle: 0.0,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         // Also add throttle_count so weights exist.
         tracker.weights.insert(
@@ -2156,6 +2188,8 @@ mod tests {
             swap_gb_at_throttle: 0.0,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         tracker.weights.insert(
             "Dropbox".to_string(),
@@ -2319,6 +2353,7 @@ mod tests {
                 effective: true,
                 workload: 0,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         assert_eq!(mem.len(), 3);
@@ -2345,6 +2380,7 @@ mod tests {
                 effective: true,
                 workload: 0,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         assert!(mem.query_similar("Dropbox", 0.70).is_none());
@@ -2357,6 +2393,7 @@ mod tests {
             effective: true,
             workload: 0,
             action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+            ..Default::default()
         });
         let (avg_drop, confidence) = mem.query_similar("Dropbox", 0.70).unwrap();
         assert!((avg_drop - (0.05 + 0.05 + 0.03) / 3.0).abs() < 1e-6);
@@ -2375,6 +2412,7 @@ mod tests {
                 effective: true,
                 workload: 0,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         // 3 records at pressure 0.30 (too far from 0.70)
@@ -2386,6 +2424,7 @@ mod tests {
                 effective: false,
                 workload: 0,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         // Query at 0.70 should only match first 3.
@@ -2410,6 +2449,7 @@ mod tests {
                 effective: true,
                 workload: 1,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         // 3 records at workload=0 (idle), drop=0.02
@@ -2421,6 +2461,7 @@ mod tests {
                 effective: true,
                 workload: 0,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         // Standard query: all 6 records equally weighted
@@ -2447,6 +2488,7 @@ mod tests {
                 effective: true,
                 workload: 3,
                 action_type: Some(crate::engine::learning_pipeline::ActionKind::Throttle),
+                ..Default::default()
             });
         }
         assert!(mem
@@ -2467,6 +2509,7 @@ mod tests {
                 effective: false,
                 workload: 1,
                 action_type: Some(ActionKind::Throttle),
+                ..Default::default()
             });
             mem.push(ExperienceRecord {
                 process_name: "worker".into(),
@@ -2475,6 +2518,7 @@ mod tests {
                 effective: true,
                 workload: 1,
                 action_type: Some(ActionKind::Freeze),
+                ..Default::default()
             });
         }
 
@@ -2554,6 +2598,8 @@ mod tests {
             swap_gb_at_throttle: 1.0,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         tracker.pending.push_back(super::PendingOutcome {
             process_name: "App2".into(),
@@ -2563,6 +2609,8 @@ mod tests {
             swap_gb_at_throttle: 0.5,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         assert_eq!(tracker.pending.len(), 2);
         let batch = tracker.urgency_flush(0.70); // pressure dropped to 0.70
@@ -2681,6 +2729,8 @@ mod tests {
             swap_gb_at_throttle: 0.0,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         tracker.urgency_flush(0.70);
         // Should have tracked effect time for SlowApp
@@ -2773,6 +2823,8 @@ mod tests {
             swap_gb_at_throttle: 0.0,
             action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
             workload_at_action: u8::MAX,
+            fluidity_before: 0.0,
+            stall_before: 0.0,
         });
         tracker.weights.insert(
             "test_proc".into(),
@@ -3120,6 +3172,8 @@ mod tests {
                     swap_gb_at_throttle: 0.0,
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         // Use high current pressure so outcomes resolve as effective
@@ -3145,6 +3199,8 @@ mod tests {
                     swap_gb_at_throttle: 0.0,
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         tracker.tick(0.70); // pressure stayed same → drop=0 → NOT effective
@@ -3313,6 +3369,8 @@ mod tests {
                     swap_gb_at_throttle: 0.1, // minimal swap
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         routine.tick(0.40); // no drop → ineffective
@@ -3335,6 +3393,8 @@ mod tests {
                     swap_gb_at_throttle: 7.5, // near-full swap → max arousal
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         crisis.tick(0.90); // no drop → ineffective
@@ -3379,6 +3439,8 @@ mod tests {
                     swap_gb_at_throttle: 2.0,
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         tracker.tick(0.70); // 0.75→0.70 drop = effective
@@ -3399,6 +3461,8 @@ mod tests {
                     swap_gb_at_throttle: 5.0,
                     action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
                     workload_at_action: u8::MAX,
+                    fluidity_before: 0.0,
+                    stall_before: 0.0,
                 });
         }
         tracker.tick(0.70); // no drop = ineffective

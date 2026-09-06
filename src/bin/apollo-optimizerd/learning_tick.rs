@@ -212,6 +212,14 @@ pub fn run_learning_tick<'a>(
         nested_learner.tick_l0(signal_quality);
     }
 
+    // F4a: record fluidity/stall at action time and at outcome close.
+    // Observational only — `effective` stays pressure-drop.
+    {
+        let stall_fraction = state.metrics.lock_recover().metrics.stall_fraction;
+        lctx.outcome_tracker
+            .observe_perceptual(signal_digest.fluidity_score as f64, stall_fraction);
+    }
+
     // ── Outcome tracking: record pressure-reduction actions ──────────────────
     if exec_outcomes.throttles_applied > 0
         || exec_outcomes.freezes_applied > 0

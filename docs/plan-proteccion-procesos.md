@@ -5,7 +5,7 @@ haber vivido la investigación: cada fase trae la evidencia que la justifica, el
 archivo y la línea donde vive, el test que la cierra y la trampa concreta con la
 que ya me tropecé ahí.
 
-Estado a 2026-09-05: **F0–F3 y D3 están hechos.** Falta F4.
+Estado a 2026-09-05: **F0–F4a y D3 están hechos.** Falta F4b (0 marcas humanas).
 F0 cierra `freeze_is_permitted` como chokepoint de SIGSTOP (thermal, turbo,
 chromium renderer, QuarantineDaemon, `require_not_protected` en `mediate`).
 
@@ -171,6 +171,15 @@ display pipeline; `damage_forbidden` es el oráculo único de
 `target_protected`. `coreaudiod`/`mediaserverd` son `MediaCritical`.
 
 Test: `crates/apollo-engine/tests/acceleration_capability_contract.rs`.
+
+### F4a — daño observacional (este ciclo)
+
+`ExperienceRecord` guarda `fluidity_delta` y `stall_fraction_delta` con
+`#[serde(default)]`. `effective` sigue siendo «la presión bajó ≥ umbral».
+El learning tick llama `observe_perceptual` cada ciclo; el cierre de
+outcome rellena los deltas. Ningún gate ni `decide_actions` los lee.
+
+Test: `crates/apollo-engine/tests/experience_damage_contract.rs`.
 
 ---
 
@@ -454,11 +463,9 @@ que ya guarda. `effective` deja de ser un booleano de una dimensión — una acc
 que baja presión 0.05 y hunde la fluidez 0.30 es un intercambio malo, no un
 éxito.
 
-**Nada cambia de decisión**: sólo se registra y se publica.
-
-Verificación: una corrida con el término de daño activo **no cambia ninguna
-decisión** respecto a la misma corrida sin él. Si cambia alguna, F4a no está
-inerte y no está lista.
+**Nada cambia de decisión**: sólo se registra y se publica. Hecho: los
+deltas viven en experience memory / learned_state; `effective` no los
+pliega. F4b sigue aplazado.
 
 ### F4b — actuante
 

@@ -294,6 +294,7 @@ mod tests {
                     effective: i % 2 == 0,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
@@ -333,6 +334,7 @@ mod tests {
                     effective: true,
                     workload: 1,
                     action_type: Some(ActionKind::Freeze),
+                    ..Default::default()
                 });
             }
         }
@@ -381,6 +383,7 @@ mod tests {
                     effective: true,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
@@ -408,6 +411,7 @@ mod tests {
                     effective: true,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
@@ -434,6 +438,7 @@ mod tests {
                     effective: true,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
@@ -480,6 +485,7 @@ mod tests {
                     effective: true,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
@@ -506,6 +512,7 @@ mod tests {
                     effective: true,
                     workload: 0,
                     action_type: Some(ActionKind::Throttle),
+                    ..Default::default()
                 });
             }
         }
