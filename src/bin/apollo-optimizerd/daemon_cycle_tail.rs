@@ -37,6 +37,9 @@ use std::time::{Duration, Instant};
 use apollo_engine::collector::{SystemCollector, SystemSnapshot};
 use apollo_engine::engine::build_resource_policy::BuildResourceDecision;
 use apollo_engine::engine::build_tracker::BuildPhase;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, PredictionRecord,
@@ -191,6 +194,11 @@ pub struct ReflexModelSignals {
     pub mpc_recommendation: usize,
     pub causal_confidence: f64,
     pub markov_confidence: f64,
+    /// A bounded, one-cycle Survival advisory can only annotate an existing
+    /// acceleration candidate. It is not a confidence signal and cannot
+    /// create an admission by itself.
+    pub survival_interaction_qos_support: bool,
+    pub survival_interactive_io_support: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -199,6 +207,8 @@ struct ReflexReasoningAdvice {
     io_bias: ContextualActionBias,
     learned_ttl_band: Option<LeaseTtlBand>,
     sources: Vec<ReflexSource>,
+    survival_interaction_qos_support: bool,
+    survival_interactive_io_support: bool,
 }
 
 fn evaluate_reflex_reasoning(payload: ReflexReasoningPayload) -> ReflexReasoningAdvice {
@@ -231,6 +241,8 @@ fn evaluate_reflex_reasoning(payload: ReflexReasoningPayload) -> ReflexReasoning
             .contextual_action_bias("io_shaping:interactive_release", &payload.workload),
         learned_ttl_band,
         sources,
+        survival_interaction_qos_support: payload.signals.survival_interaction_qos_support,
+        survival_interactive_io_support: payload.signals.survival_interactive_io_support,
     }
 }
 
@@ -287,6 +299,18 @@ fn decide_acceleration_lanes(
     let decide = |controller: &mut AccelerationLeaseBroker,
                   action: ReflexActionKind,
                   bias: ContextualActionBias| {
+        // Survival is evidence-only support for a candidate that the normal
+        // interaction path has already created. It cannot alter bias, TTL,
+        // safety, primary source, or a decisive veto.
+        let mut supporting_sources = reasoning.sources.clone();
+        let survival_support = match action {
+            ReflexActionKind::InteractionQos => reasoning.survival_interaction_qos_support,
+            ReflexActionKind::InteractiveIoRelease => reasoning.survival_interactive_io_support,
+            _ => false,
+        };
+        if survival_support {
+            supporting_sources.push(ReflexSource::Survival);
+        }
         let decision = identity
             .and_then(|identity| {
                 ReflexIntent::new(
@@ -306,7 +330,7 @@ fn decide_acceleration_lanes(
             })
             .map(|intent| {
                 controller.admission.decide(
-                    &intent.with_advice(reflex_advice_from_bias(bias, &reasoning.sources)),
+                    &intent.with_advice(reflex_advice_from_bias(bias, &supporting_sources)),
                     safety,
                 )
             })
@@ -970,6 +994,8 @@ impl AccelerationLeaseBroker {
         metrics.metrics.reflex_vetoed_total = counters.vetoed;
         metrics.metrics.reflex_reverted_total = counters.reverted;
         metrics.metrics.reflex_failed_total = counters.failed;
+        metrics.metrics.reflex_members_applied_total = counters.members_applied;
+        metrics.metrics.reflex_members_reverted_total = counters.members_reverted;
         metrics.metrics.reflex_protected_blocked_total = counters.protected_blocked;
         metrics.metrics.reflex_last_decision_latency_us = counters.last_decision_latency_us;
         metrics.metrics.reflex_reasoning_submitted_total = reasoning.submitted;
@@ -1015,6 +1041,10 @@ impl AccelerationLeaseBroker {
 
     pub fn rollout_state(&self) -> &ReflexRolloutState {
         self.admission.rollout()
+    }
+
+    pub fn protected_admissions_total(&self) -> u64 {
+        self.admission.protected_admissions_total()
     }
 
     fn preview_ttl_band(
@@ -1478,6 +1508,7 @@ fn refresh_owned_effects(
 fn acquire_acceleration_lease(
     state: &SharedState,
     controller: &mut AccelerationLeaseBroker,
+    continuity_guardian: &mut ContinuityGuardian,
     io_shaper: &mut IoShaper,
     selection: AccelerationSelection,
     reason: InteractionReason,
@@ -1519,6 +1550,29 @@ fn acquire_acceleration_lease(
             continue;
         }
         if let Some(identity) = ProcessIdentity::from_pid(candidate.pid) {
+            if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                ActionRisk::SoftReversible,
+                DirectActionTarget {
+                    pid: candidate.pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Normal,
+            ) {
+                decision_events.push(acceleration_member_event(
+                    candidate.pid,
+                    &candidate.name,
+                    if selection.family.allows_explicit_task_qos() {
+                        AccelerationMemberEffect::TaskQos
+                    } else {
+                        AccelerationMemberEffect::IoPromotion
+                    },
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    blocker.as_str(),
+                ));
+                continue;
+            }
             let task_effect =
                 apollo_engine::engine::effect_ledger::AppliedEffect::TaskQoS { pid: candidate.pid };
             let nice_effect = apollo_engine::engine::effect_ledger::AppliedEffect::Nice {
@@ -1933,6 +1987,7 @@ fn acquire_acceleration_lease(
 fn update_acceleration_lease_inner(
     state: &SharedState,
     controller: &mut AccelerationLeaseBroker,
+    continuity_guardian: &mut ContinuityGuardian,
     fluidity_state: &FluidityState,
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
@@ -2010,9 +2065,16 @@ fn update_acceleration_lease_inner(
             start_sec: identity.start_sec,
             start_usec: identity.start_usec,
         });
-    let reasoning_advice = reasoning_identity
+    let mut reasoning_advice = reasoning_identity
         .map(|identity| controller.current_reasoning_advice(cycle, identity))
         .unwrap_or_default();
+    // Do not wait for the optional reasoning worker to echo a one-cycle
+    // advisory back. The direct flags are still consumed only by the existing
+    // candidate path below, so they cannot manufacture an acceleration.
+    reasoning_advice.survival_interaction_qos_support |=
+        model_signals.survival_interaction_qos_support;
+    reasoning_advice.survival_interactive_io_support |=
+        model_signals.survival_interactive_io_support;
     if let Some(identity) = reasoning_identity {
         controller.refresh_reasoning(
             cycle,
@@ -2202,14 +2264,30 @@ fn update_acceleration_lease_inner(
             // admission, identity, kill switch — and the lease is about to be
             // acquired. Offering here and nowhere earlier is what makes an
             // "eligible opportunity" mean one Apollo was going to take.
-            let canary_decision = state.micro_canary.lock_recover().offer(
-                ActuatorFamily::InteractionQos,
-                ActionClass::InteractionForeground,
-                ExplorationArm::InteractionQosStandard,
-                "interaction_qos:foreground@standard",
-                QOS_CANARY_POLICY_VERSION,
-                cycle,
-            );
+            let pair_gate_ready = {
+                let metrics = state.metrics.lock_recover();
+                apollo_engine::engine::micro_canary::pair_gate_allows_offer(
+                    metrics.metrics.microexperiment_endpoint_contract_ready,
+                    &metrics.metrics.microexperiment_pair_gate_blocker,
+                )
+            };
+            let canary_decision = if pair_gate_ready {
+                let stratum_hash = apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
+                    workload,
+                    ttl_decision.band.as_str(),
+                ]);
+                state.micro_canary.lock_recover().offer_with_stratum(
+                    ActuatorFamily::InteractionQos,
+                    ActionClass::InteractionForeground,
+                    ExplorationArm::InteractionQosStandard,
+                    "interaction_qos:foreground@standard",
+                    stratum_hash,
+                    QOS_CANARY_POLICY_VERSION,
+                    cycle,
+                )
+            } else {
+                apollo_engine::engine::micro_canary::ArmDecision::Proceed
+            };
             // One window for the arm served here. Its complement gets its own
             // window at its own opportunity; that is what the pair compares.
             canary_utility_windows = match &canary_decision {
@@ -2258,6 +2336,7 @@ fn update_acceleration_lease_inner(
             let (acquired, identity_recheck_failed) = acquire_acceleration_lease(
                 state,
                 controller,
+                continuity_guardian,
                 io_shaper,
                 selection,
                 reason,
@@ -2269,6 +2348,26 @@ fn update_acceleration_lease_inner(
                 cycle,
             );
             decision_events.extend_buffer(&acquired);
+            let treatment_mutated = controller
+                .active
+                .as_ref()
+                .is_some_and(|lease| lease.root_pid == selection_root_pid);
+            if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
+                &canary_decision,
+                treatment_mutated,
+            ) {
+                if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
+                    experiment_id,
+                    ..
+                } = canary_decision
+                {
+                    state
+                        .micro_canary
+                        .lock_recover()
+                        .abandon_not_comparable(experiment_id);
+                    canary_utility_windows = None;
+                }
+            }
             if let Some(approval) = exploration_approval {
                 if identity_recheck_failed {
                     decision_events
@@ -2280,10 +2379,7 @@ fn update_acceleration_lease_inner(
                     );
                     return (decision_events, canary_utility_windows);
                 }
-                let mutated = controller
-                    .active
-                    .as_ref()
-                    .is_some_and(|lease| lease.root_pid == selection_root_pid);
+                let mutated = treatment_mutated;
                 if mutated {
                     if let Some(metadata) = exploration_scheduler.commit_metadata(
                         approval.metadata.correlation,
@@ -2324,6 +2420,7 @@ fn update_acceleration_lease_inner(
 pub fn update_acceleration_lease(
     state: &SharedState,
     controller: &mut AccelerationLeaseBroker,
+    continuity_guardian: &mut ContinuityGuardian,
     fluidity_state: &FluidityState,
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
@@ -2348,6 +2445,7 @@ pub fn update_acceleration_lease(
     let (decision_events, canary_utility_windows) = update_acceleration_lease_inner(
         state,
         controller,
+        continuity_guardian,
         fluidity_state,
         thermal_action,
         foreground_pid,
@@ -3473,8 +3571,8 @@ pub struct MetricsHistoryInputs<'a> {
 /// way to attempt it was to bucket the whole log, which spans two months and
 /// 261 restarts and therefore measures code churn rather than aging.
 ///
-/// Deriving the fields here keeps them out of the `tracing::warn!` call and
-/// makes the saturation behaviour testable without a running daemon.
+/// Deriving the two fields here keeps them out of the `tracing::warn!` call
+/// and makes the saturation behaviour testable without a running daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StallContext {
     pub cycle: u64,
@@ -3490,6 +3588,9 @@ impl StallContext {
     pub fn new(cycle: u64, uptime: Duration, held_max_us: u64) -> Self {
         Self {
             cycle,
+            // A monotonic Instant cannot go backwards, but the value still
+            // has to survive a machine that has been up for years without
+            // wrapping into something meaningless.
             uptime_secs: uptime.as_secs(),
             held_max_us,
         }
@@ -3714,6 +3815,12 @@ pub fn wire_enriched_telemetry(
     m.metrics.stage_reason_signalintel_max_ms =
         ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalIntel));
     m.metrics.meta_confidence = inputs.cognitive_state.meta_cognition.meta_confidence;
+    m.metrics.meta_total_observations = inputs.cognitive_state.meta_cognition.total_observations();
+    m.metrics.meta_calibrated_subsystems = inputs
+        .cognitive_state
+        .meta_cognition
+        .calibrated_subsystems() as u64;
+    m.metrics.meta_calibration_ready = inputs.cognitive_state.meta_cognition.calibration_ready();
     m.metrics.humble_mode = inputs.cog_decision.humble_mode;
     m.metrics.adversarial_pass_rate =
         inputs.cognitive_state.adversarial.lifetime_pass_rate() as f32;
@@ -4195,6 +4302,8 @@ mod tests {
                 mpc_recommendation: 2,
                 causal_confidence: 0.90,
                 markov_confidence: 0.75,
+                survival_interaction_qos_support: true,
+                survival_interactive_io_support: true,
             },
         });
 
@@ -4202,6 +4311,9 @@ mod tests {
         assert!(advice.sources.contains(&ReflexSource::Mpc));
         assert!(advice.sources.contains(&ReflexSource::Causal));
         assert!(advice.sources.contains(&ReflexSource::Markov));
+        assert!(!advice.sources.contains(&ReflexSource::Survival));
+        assert!(advice.survival_interaction_qos_support);
+        assert!(advice.survival_interactive_io_support);
         assert_eq!(advice.learned_ttl_band, Some(LeaseTtlBand::Long));
         let bounded = reflex_advice_from_bias(advice.interaction_bias, &advice.sources);
         assert!(!bounded.authoritative);
@@ -4266,6 +4378,7 @@ mod tests {
                 authoritative: true,
                 ..ContextualActionBias::default()
             },
+            survival_interactive_io_support: true,
             ..ReflexReasoningAdvice::default()
         };
 
@@ -4283,5 +4396,77 @@ mod tests {
         assert!(lanes.nice);
         assert!(!lanes.io_release);
         assert_eq!(broker.admission.counters().vetoed, 1);
+    }
+
+    #[test]
+    fn survival_support_without_an_existing_identity_creates_no_reflex() {
+        let mut broker = AccelerationLeaseBroker::new(true, 500, "adaptive-multicore");
+        broker.admission = apollo_engine::engine::reflex::ReflexBroker::active_for_test();
+        let lanes = decide_acceleration_lanes(
+            &mut broker,
+            None,
+            InteractionReason::Input,
+            9,
+            1_600,
+            ReflexSafetyContext::default(),
+            &ReflexReasoningAdvice {
+                survival_interaction_qos_support: true,
+                survival_interactive_io_support: true,
+                ..ReflexReasoningAdvice::default()
+            },
+        );
+
+        assert!(!lanes.task_qos);
+        assert!(!lanes.nice);
+        assert!(!lanes.io_release);
+        assert_eq!(broker.admission.counters().proposed, 0);
+    }
+
+    #[test]
+    fn survival_support_cannot_cross_protected_or_thermal_gates() {
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_sec: 100,
+            start_usec: 7,
+            name: "Editor".to_string(),
+        };
+        let advice = ReflexReasoningAdvice {
+            survival_interaction_qos_support: true,
+            survival_interactive_io_support: true,
+            ..ReflexReasoningAdvice::default()
+        };
+        for safety in [
+            ReflexSafetyContext {
+                identity_present: true,
+                identity_start_nonzero: true,
+                identity_recheck_ok: true,
+                capability_available: true,
+                target_protected: true,
+                ..ReflexSafetyContext::default()
+            },
+            ReflexSafetyContext {
+                identity_present: true,
+                identity_start_nonzero: true,
+                identity_recheck_ok: true,
+                capability_available: true,
+                thermal_force_ecores: true,
+                ..ReflexSafetyContext::default()
+            },
+        ] {
+            let mut broker = AccelerationLeaseBroker::new(true, 500, "adaptive-multicore");
+            broker.admission = apollo_engine::engine::reflex::ReflexBroker::active_for_test();
+            let lanes = decide_acceleration_lanes(
+                &mut broker,
+                Some(&identity),
+                InteractionReason::Input,
+                10,
+                1_600,
+                safety,
+                &advice,
+            );
+            assert!(!lanes.task_qos);
+            assert!(!lanes.nice);
+            assert!(!lanes.io_release);
+        }
     }
 }

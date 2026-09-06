@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use apollo_engine::engine::continuity::{ContinuityBudget, ContinuityState};
 use apollo_engine::engine::cycle_snapshot::{CycleContextSnapshot, SnapshotId, SourceObservation};
 use apollo_engine::engine::event_mesh::{EventEnvelope, EventMesh, EventSource, LifecycleEvent};
 use apollo_engine::engine::network_flow::NetworkWorldObservation;
@@ -16,8 +17,10 @@ use apollo_engine::engine::world_state::{
 };
 
 use crate::adaptive_overhead::OverheadLevel;
+use crate::survival_evolution_tick::SurvivalPrearmAdvice;
 
 const SHADOW_CYCLES_REQUIRED: u64 = 500;
+const SURVIVAL_SIMULATION_MAX_PRESSURE: f64 = 0.70;
 
 /// Why one control sample was refused, as a single closed reason. The health
 /// gate and the operator-facing blocker used to be derived twice, with
@@ -105,6 +108,7 @@ pub struct ValueSchedulerTickInput<'a> {
     pub cycle: u64,
     pub overhead_level: OverheadLevel,
     pub allow_speculation: bool,
+    pub continuity_budget: ContinuityBudget,
     pub holt_cadence: u64,
     pub page_reclaim_cadence: u64,
     pub pressure: f64,
@@ -124,6 +128,18 @@ pub struct ValueSchedulerTickInput<'a> {
     pub p95_cycle_ms: f64,
     pub holt_cost_ms: f64,
     pub page_reclaim_cost_ms: f64,
+    /// True only while the Survival engine has one closed, local episode that
+    /// has not yet been sent to an optional simulation worker.
+    pub survival_simulation_pending: bool,
+    /// Worker estimate supplied by the Survival adapter. Invalid or absent
+    /// estimates fall back to the job descriptor's bounded static floor.
+    pub survival_simulation_cost_ms: f64,
+    /// One-cycle advisory emitted by Survival on the preceding daemon cycle.
+    /// It is validated only after this tick has published its current world.
+    pub survival_prearm_advice: Option<&'a SurvivalPrearmAdvice>,
+    /// Current Survival invalidation generation. A prior-cycle advisory must
+    /// match it exactly; world identity alone is not authority after reset.
+    pub survival_prearm_generation: u64,
     pub webflow_events: &'a [WebFlowEvent],
     pub webflow_observation: Option<WebWorldObservation>,
     pub network_observation: Option<NetworkWorldObservation>,
@@ -163,6 +179,13 @@ pub struct ValueSchedulerTickMetrics {
     pub unhealthy_latency_total: u64,
     pub unhealthy_kill_switch_total: u64,
     pub unhealthy_sleeping_total: u64,
+    pub survival_prearm_would_apply_total: u64,
+    pub survival_prearm_applied_total: u64,
+    pub survival_prearm_rejected_total: u64,
+    pub survival_prearm_would_apply: u64,
+    pub survival_prearm_applied: u64,
+    pub survival_prearm_rejected: u64,
+    pub survival_prearm_advice: Option<SurvivalPrearmAdvice>,
     pub world_snapshot: Option<Arc<WorldStateSnapshot>>,
 }
 
@@ -191,6 +214,9 @@ pub struct ValueSchedulerRuntime {
     handoff_connected: bool,
     handoff_jobs: [bool; MAX_JOBS],
     pending_handoff: Option<SchedulerHandoffBatch>,
+    survival_prearm_would_apply_total: u64,
+    survival_prearm_applied_total: u64,
+    survival_prearm_rejected_total: u64,
 }
 
 impl ValueSchedulerRuntime {
@@ -247,6 +273,9 @@ impl ValueSchedulerRuntime {
             handoff_connected: false,
             handoff_jobs: [false; MAX_JOBS],
             pending_handoff: None,
+            survival_prearm_would_apply_total: 0,
+            survival_prearm_applied_total: 0,
+            survival_prearm_rejected_total: 0,
         }
     }
 
@@ -479,11 +508,43 @@ impl ValueSchedulerRuntime {
             },
         );
 
+        let mut survival_prearm_would_apply = 0;
+        let mut survival_prearm_applied = 0;
+        let mut survival_prearm_rejected = 0;
+        let accepted_survival_advice = match input.survival_prearm_advice {
+            Some(advice)
+                if advice.generation == input.survival_prearm_generation
+                    && advice.is_valid_for(world.identity, input.cycle) =>
+            {
+                Some(advice.clone())
+            }
+            Some(_) => {
+                self.survival_prearm_rejected_total =
+                    self.survival_prearm_rejected_total.saturating_add(1);
+                survival_prearm_rejected = 1;
+                None
+            }
+            None => None,
+        };
+
         let mut scheduler_inputs = SchedulerInputs::default();
         scheduler_inputs.level = map_level(input.overhead_level);
         scheduler_inputs.kill_switch = input.kill_switch;
         scheduler_inputs.sleeping = input.sleeping;
         set_due_jobs(&mut scheduler_inputs, &input);
+        apply_continuity_restrictions(&mut scheduler_inputs, &input.continuity_budget);
+        if let Some(advice) = accepted_survival_advice.as_ref() {
+            if self.scheduler.phase() == SchedulerPhase::Shadow {
+                self.survival_prearm_would_apply_total =
+                    self.survival_prearm_would_apply_total.saturating_add(1);
+                survival_prearm_would_apply = 1;
+            } else {
+                apply_survival_restrictions(&mut scheduler_inputs, advice);
+                self.survival_prearm_applied_total =
+                    self.survival_prearm_applied_total.saturating_add(1);
+                survival_prearm_applied = 1;
+            }
+        }
         if self.handoff_connected {
             for job in JobId::ALL {
                 if !self.handoff_jobs[job.index()] {
@@ -501,6 +562,11 @@ impl ValueSchedulerRuntime {
             JobId::PageReclaimRefresh,
             input.page_reclaim_cost_ms,
         );
+        set_cost(
+            &mut scheduler_inputs,
+            JobId::SurvivalSimulation,
+            input.survival_simulation_cost_ms,
+        );
         scheduler_inputs.set_signal(
             JobId::GpuImagination,
             if input.allow_speculation { 0.8 } else { 0.0 },
@@ -510,6 +576,14 @@ impl ValueSchedulerRuntime {
             if input.interaction_active { 1.0 } else { 0.4 },
         );
         scheduler_inputs.set_signal(JobId::WorldModelRefresh, input.pressure.clamp(0.0, 1.0));
+        scheduler_inputs.set_signal(
+            JobId::SurvivalSimulation,
+            if survival_simulation_allowed(&input) {
+                1.0
+            } else {
+                0.0
+            },
+        );
 
         let plan = self.scheduler.plan(&snapshot, scheduler_inputs);
         let health = classify_sample(
@@ -589,6 +663,13 @@ impl ValueSchedulerRuntime {
             unhealthy_latency_total: self.unhealthy_reasons[4],
             unhealthy_kill_switch_total: self.unhealthy_reasons[5],
             unhealthy_sleeping_total: self.unhealthy_reasons[6],
+            survival_prearm_would_apply_total: self.survival_prearm_would_apply_total,
+            survival_prearm_applied_total: self.survival_prearm_applied_total,
+            survival_prearm_rejected_total: self.survival_prearm_rejected_total,
+            survival_prearm_would_apply,
+            survival_prearm_applied,
+            survival_prearm_rejected,
+            survival_prearm_advice: accepted_survival_advice,
             world_snapshot: Some(Arc::clone(&world)),
         }
     }
@@ -610,6 +691,9 @@ impl ValueSchedulerRuntime {
             unhealthy_latency_total: self.unhealthy_reasons[4],
             unhealthy_kill_switch_total: self.unhealthy_reasons[5],
             unhealthy_sleeping_total: self.unhealthy_reasons[6],
+            survival_prearm_would_apply_total: self.survival_prearm_would_apply_total,
+            survival_prearm_applied_total: self.survival_prearm_applied_total,
+            survival_prearm_rejected_total: self.survival_prearm_rejected_total,
             ..ValueSchedulerTickMetrics::default()
         }
     }
@@ -785,6 +869,68 @@ fn set_due_jobs(inputs: &mut SchedulerInputs, tick: &ValueSchedulerTickInput<'_>
         tick.cycle.is_multiple_of(100),
     );
     inputs.set_due(JobId::TelemetryFlush, tick.cycle.is_multiple_of(20));
+    inputs.set_due(JobId::SurvivalSimulation, survival_simulation_allowed(tick));
+}
+
+fn apply_survival_restrictions(inputs: &mut SchedulerInputs, advice: &SurvivalPrearmAdvice) {
+    if advice.cancel_optional {
+        for job in JobId::ALL {
+            inputs.set_due(job, false);
+        }
+    } else if advice.reduce_speculation {
+        for job in [
+            JobId::GpuImagination,
+            JobId::HardwarePrediction,
+            JobId::SurvivalSimulation,
+        ] {
+            inputs.set_due(job, false);
+        }
+    }
+    if advice.tune_budget {
+        inputs.level = match inputs.level {
+            SchedulerLevel::Nominal => SchedulerLevel::Guarded,
+            SchedulerLevel::Guarded | SchedulerLevel::Constrained => SchedulerLevel::Constrained,
+        };
+    }
+}
+
+fn apply_continuity_restrictions(inputs: &mut SchedulerInputs, budget: &ContinuityBudget) {
+    let continuity_sensitive = matches!(
+        budget.state,
+        ContinuityState::Protected | ContinuityState::Emergency | ContinuityState::Recovery
+    );
+    if !continuity_sensitive && !budget.deep_models_parked {
+        return;
+    }
+
+    inputs.level = SchedulerLevel::Constrained;
+    for job in [
+        JobId::WorldModelRefresh,
+        JobId::GpuImagination,
+        JobId::AisRuntimeRefresh,
+        JobId::HardwarePrediction,
+        JobId::HoltWintersRefresh,
+        JobId::PageReclaimRefresh,
+        JobId::PlannerAdviceRefresh,
+        JobId::PeriodicLearningMaintenance,
+        JobId::SurvivalSimulation,
+    ] {
+        inputs.set_due(job, false);
+    }
+}
+
+fn survival_simulation_allowed(tick: &ValueSchedulerTickInput<'_>) -> bool {
+    tick.survival_simulation_pending
+        && tick.allow_speculation
+        && tick.profile_matches
+        && !tick.kill_switch
+        && !tick.sleeping
+        && tick.pressure.is_finite()
+        && tick.pressure_age <= Duration::from_secs(10)
+        && tick.pressure < SURVIVAL_SIMULATION_MAX_PRESSURE
+        && tick.p95_cycle_ms.is_finite()
+        && tick.p95_cycle_ms < 75.0
+        && thermal_q(tick.thermal_level).is_some_and(|level| level < 6_667)
 }
 
 fn set_cost(inputs: &mut SchedulerInputs, job: JobId, milliseconds: f64) {
@@ -958,11 +1104,25 @@ mod tests {
         assert_eq!(runtime.unhealthy_reasons[5], 1);
     }
 
-    fn input(cycle: u64) -> ValueSchedulerTickInput<'static> {
+    fn input<'a>(cycle: u64) -> ValueSchedulerTickInput<'a> {
         ValueSchedulerTickInput {
             cycle,
             overhead_level: OverheadLevel::Nominal,
             allow_speculation: true,
+            continuity_budget: ContinuityBudget {
+                state: ContinuityState::Nominal,
+                reason: "test".to_string(),
+                rollout_phase: apollo_engine::engine::continuity::ContinuityRolloutPhase::Shadow,
+                adaptive_budget_enforced: false,
+                reason_budget_ms: 100,
+                max_workers: 2,
+                optional_rss_bytes: 32 * 1024 * 1024,
+                persistence_allowed: true,
+                speculation_allowed: true,
+                deep_models_parked: false,
+                max_soft_actions: 2,
+                fallback_poll: Duration::from_secs(10),
+            },
             holt_cadence: 1,
             page_reclaim_cadence: 10,
             pressure: 0.39,
@@ -982,6 +1142,10 @@ mod tests {
             p95_cycle_ms: 35.0,
             holt_cost_ms: 0.1,
             page_reclaim_cost_ms: 0.2,
+            survival_simulation_pending: false,
+            survival_simulation_cost_ms: 0.0,
+            survival_prearm_advice: None,
+            survival_prearm_generation: 1,
             webflow_events: &[],
             webflow_observation: None,
             network_observation: None,
@@ -996,6 +1160,202 @@ mod tests {
         assert!(metrics.selected_jobs > 0);
         assert_eq!(runtime.scheduler.phase(), SchedulerPhase::Shadow);
         assert_eq!(runtime.scheduler.metrics().in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn shadow_counts_valid_survival_advice_without_changing_optional_plan() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.tick(input(1));
+        let advice = survival_advice(runtime.world_publisher.latest().identity, 2);
+        let mut tick = input(2);
+        tick.survival_prearm_advice = Some(&advice);
+        let metrics = runtime.tick(tick);
+
+        assert_eq!(metrics.phase, "shadow");
+        assert_eq!(metrics.survival_prearm_would_apply_total, 1);
+        assert_eq!(metrics.survival_prearm_applied_total, 0);
+        assert!(metrics.survival_prearm_advice.is_some());
+        assert!(runtime.take_handoff().is_none());
+    }
+
+    #[test]
+    fn active_survival_advice_only_restricts_due_jobs_and_budget() {
+        let identity = WorldIdentity {
+            daemon_epoch: 7,
+            revision: 2,
+            workload_id: 11,
+            capability_revision: 3,
+            thermal_revision: 5,
+            process_revision: 7,
+            session_revision: 9,
+            ..WorldIdentity::default()
+        };
+        let mut advice = survival_advice(identity, 20);
+        advice.reduce_speculation = true;
+        advice.tune_budget = true;
+        let mut inputs = SchedulerInputs::with_due_jobs(
+            SchedulerLevel::Nominal,
+            &[
+                JobId::GpuImagination,
+                JobId::HardwarePrediction,
+                JobId::SurvivalSimulation,
+                JobId::WorldModelRefresh,
+            ],
+        );
+        apply_survival_restrictions(&mut inputs, &advice);
+
+        assert_eq!(inputs.level, SchedulerLevel::Guarded);
+        assert!(!inputs.due[JobId::GpuImagination.index()]);
+        assert!(!inputs.due[JobId::HardwarePrediction.index()]);
+        assert!(!inputs.due[JobId::SurvivalSimulation.index()]);
+        assert!(inputs.due[JobId::WorldModelRefresh.index()]);
+
+        advice.cancel_optional = true;
+        apply_survival_restrictions(&mut inputs, &advice);
+        assert!(JobId::ALL.into_iter().all(|job| !inputs.due[job.index()]));
+    }
+
+    #[test]
+    fn stale_or_paused_survival_advice_is_rejected_before_scheduler_restrictions() {
+        let identity = WorldIdentity {
+            daemon_epoch: 7,
+            revision: 10,
+            workload_id: 11,
+            capability_revision: 3,
+            thermal_revision: 5,
+            process_revision: 7,
+            session_revision: 9,
+            ..WorldIdentity::default()
+        };
+        let advice = survival_advice(identity, 12);
+        let mut stale = identity;
+        stale.revision = 13;
+        assert!(!advice.is_valid_for(stale, 12));
+        let mut sleeping = identity;
+        sleeping.sleeping = true;
+        assert!(!advice.is_valid_for(sleeping, 11));
+        let mut changed_capability = identity;
+        changed_capability.capability_revision = 4;
+        assert!(!advice.is_valid_for(changed_capability, 11));
+
+        let mut tick = input(11);
+        tick.survival_prearm_advice = Some(&advice);
+        tick.survival_prearm_generation = 2;
+        let metrics = ValueSchedulerRuntime::with_epoch(7).tick(tick);
+        assert_eq!(metrics.survival_prearm_rejected, 1);
+        assert!(metrics.survival_prearm_advice.is_none());
+    }
+
+    fn survival_advice(identity: WorldIdentity, valid_through_cycle: u64) -> SurvivalPrearmAdvice {
+        SurvivalPrearmAdvice {
+            identity,
+            generation: 1,
+            strategy_id: 1,
+            source_episode_id: Some(1),
+            recurrence_episode_id: 2,
+            context_match_q: 9_000,
+            strategy_uncertainty_q: 1_000,
+            advised_cycle: valid_through_cycle.saturating_sub(1),
+            valid_through_cycle,
+            cancel_optional: false,
+            reduce_speculation: false,
+            tune_budget: false,
+            interaction_qos_support: false,
+            interactive_io_support: false,
+            temporal_boost_support: false,
+        }
+    }
+
+    #[test]
+    fn survival_simulation_stays_observational_while_scheduler_is_shadow() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::SurvivalSimulation]);
+        let mut tick = input(1);
+        tick.survival_simulation_pending = true;
+        let metrics = runtime.tick(tick);
+
+        assert_eq!(metrics.phase, "shadow");
+        assert!(runtime.take_handoff().is_none());
+        assert_eq!(runtime.scheduler.metrics().in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn disconnected_survival_job_never_receives_a_permit() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::HardwarePrediction]);
+        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
+            let mut tick = input(cycle);
+            tick.survival_simulation_pending = true;
+            runtime.tick(tick);
+        }
+
+        let mut tick = input(510);
+        tick.survival_simulation_pending = true;
+        runtime.tick(tick);
+        let handoff = runtime.take_handoff().expect("hardware-only handoff");
+        assert!(handoff
+            .permits()
+            .iter()
+            .all(|permit| permit.job_id() != JobId::SurvivalSimulation));
+    }
+
+    #[test]
+    fn connected_pending_survival_work_requires_active_and_healthy_conditions() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::SurvivalSimulation]);
+        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
+            let mut tick = input(cycle);
+            tick.survival_simulation_pending = true;
+            runtime.tick(tick);
+        }
+
+        let mut active = input(SHADOW_CYCLES_REQUIRED + 1);
+        active.survival_simulation_pending = true;
+        let metrics = runtime.tick(active);
+        let handoff = runtime.take_handoff().expect("survival handoff");
+        assert_eq!(metrics.phase, "active");
+        assert_eq!(handoff.len(), 1);
+        assert_eq!(handoff.permits()[0].job_id(), JobId::SurvivalSimulation);
+
+        let mut pressured = input(SHADOW_CYCLES_REQUIRED + 2);
+        pressured.survival_simulation_pending = true;
+        pressured.pressure = 0.9;
+        runtime.tick(pressured);
+        assert!(runtime.take_handoff().is_none());
+    }
+
+    #[test]
+    fn survival_due_gate_refuses_kill_sleep_and_pressure() {
+        let mut inputs = SchedulerInputs::default();
+        let mut tick = input(1);
+        tick.survival_simulation_pending = true;
+        set_due_jobs(&mut inputs, &tick);
+        assert!(inputs.due[JobId::SurvivalSimulation.index()]);
+
+        for rejected in [
+            {
+                let mut value = input(2);
+                value.survival_simulation_pending = true;
+                value.kill_switch = true;
+                value
+            },
+            {
+                let mut value = input(3);
+                value.survival_simulation_pending = true;
+                value.sleeping = true;
+                value
+            },
+            {
+                let mut value = input(4);
+                value.survival_simulation_pending = true;
+                value.pressure = 0.9;
+                value
+            },
+        ] {
+            let mut inputs = SchedulerInputs::default();
+            set_due_jobs(&mut inputs, &rejected);
+            assert!(!inputs.due[JobId::SurvivalSimulation.index()]);
+        }
     }
 
     #[test]
@@ -1062,6 +1422,48 @@ mod tests {
         assert!(!optional_job_allowed(true, true, false));
         assert!(optional_job_allowed(true, true, true));
         assert!(!optional_job_allowed(true, false, true));
+    }
+
+    #[test]
+    fn continuity_parks_deep_optional_jobs_but_preserves_reflex_and_telemetry() {
+        use apollo_engine::engine::continuity::{
+            ContinuityBudget, ContinuityRolloutPhase, ContinuityState,
+        };
+
+        let mut inputs = SchedulerInputs::nominal_all_due();
+        let budget = ContinuityBudget {
+            state: ContinuityState::Protected,
+            reason: "media-active".to_string(),
+            rollout_phase: ContinuityRolloutPhase::Shadow,
+            adaptive_budget_enforced: false,
+            reason_budget_ms: 20,
+            max_workers: 1,
+            optional_rss_bytes: 0,
+            persistence_allowed: false,
+            speculation_allowed: false,
+            deep_models_parked: false,
+            max_soft_actions: 2,
+            fallback_poll: Duration::from_secs(10),
+        };
+
+        apply_continuity_restrictions(&mut inputs, &budget);
+
+        assert!(inputs.due[JobId::ReflexReasoningRefresh.index()]);
+        assert!(inputs.due[JobId::TelemetryFlush.index()]);
+        for job in [
+            JobId::WorldModelRefresh,
+            JobId::GpuImagination,
+            JobId::AisRuntimeRefresh,
+            JobId::HardwarePrediction,
+            JobId::HoltWintersRefresh,
+            JobId::PageReclaimRefresh,
+            JobId::PlannerAdviceRefresh,
+            JobId::PeriodicLearningMaintenance,
+            JobId::SurvivalSimulation,
+        ] {
+            assert!(!inputs.due[job.index()], "{job:?} must be parked");
+        }
+        assert_eq!(inputs.level, SchedulerLevel::Constrained);
     }
 
     #[test]

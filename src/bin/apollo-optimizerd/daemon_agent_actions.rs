@@ -212,8 +212,15 @@ pub fn run_agent_actions(
             }
             bg_procs.sort_by(|a, b| b.memory_usage.cmp(&a.memory_usage));
             for proc in &bg_procs {
+                let Some(identity) =
+                    apollo_engine::engine::process_identity::ProcessIdentity::from_pid(proc.pid)
+                else {
+                    continue;
+                };
                 new_actions.push(RootAction::SetMemorystatus {
                     pid: proc.pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
                     priority: -1,
                     reason: "predictive-agent: proactive purge hint".to_string(),
                     decision_reason: DecisionReason::PressureContext,

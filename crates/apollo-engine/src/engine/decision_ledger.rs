@@ -6,6 +6,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::engine::exploration_scheduler::ExplorationMetadata;
+use crate::engine::survival_evolution::SafeActionClass;
 
 pub const MAX_PENDING_DECISIONS: usize = 192;
 pub const MAX_RECENT_DECISIONS: usize = 64;
@@ -30,6 +31,73 @@ const MAX_REASON_CHARS: usize = 160;
 )]
 #[serde(transparent)]
 pub struct DecisionId(pub u64);
+
+/// Numeric provenance attached to an otherwise-authorized decision. It lets
+/// Survival Evolution later join an existing action to the incident and
+/// strategy that supported it, without granting the action any new authority.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct SurvivalSupportTag {
+    pub installation_id: u64,
+    pub daemon_epoch: u64,
+    pub capability_revision: u64,
+    pub session_revision: u64,
+    pub generation: u64,
+    pub strategy_id: u64,
+    pub source_episode_id: u64,
+    pub recurrence_episode_id: u64,
+    #[serde(default = "default_survival_action_class")]
+    pub action_class: SafeActionClass,
+    pub advised_cycle: u64,
+    pub valid_through_cycle: u64,
+    pub context_match_q: u16,
+    pub strategy_uncertainty_q: u16,
+}
+
+impl Default for SurvivalSupportTag {
+    fn default() -> Self {
+        Self {
+            installation_id: 0,
+            daemon_epoch: 0,
+            capability_revision: 0,
+            session_revision: 0,
+            generation: 0,
+            strategy_id: 0,
+            source_episode_id: 0,
+            recurrence_episode_id: 0,
+            action_class: default_survival_action_class(),
+            advised_cycle: 0,
+            valid_through_cycle: 0,
+            context_match_q: 0,
+            strategy_uncertainty_q: 0,
+        }
+    }
+}
+
+impl SurvivalSupportTag {
+    fn valid(&self) -> bool {
+        self.installation_id > 0
+            && self.daemon_epoch > 0
+            && self.capability_revision > 0
+            && self.session_revision > 0
+            && self.generation > 0
+            && self.strategy_id > 0
+            && self.source_episode_id > 0
+            && self.recurrence_episode_id > 0
+            && self.advised_cycle > 0
+            && self.valid_through_cycle >= self.advised_cycle
+            && self.context_match_q <= 10_000
+            && self.strategy_uncertainty_q <= 10_000
+    }
+
+    fn sanitized(self) -> Option<Self> {
+        self.valid().then_some(self)
+    }
+}
+
+fn default_survival_action_class() -> SafeActionClass {
+    SafeActionClass::CancelOptionalCompute
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -184,6 +252,10 @@ pub struct DecisionProposal {
     pub predictions: Vec<PredictionRecord>,
     pub adviser_contributions: Vec<AdviserContribution>,
     pub exploration: Option<ExplorationMetadata>,
+    /// Advisory provenance only. The ledger does not consult this metadata
+    /// when determining lifecycle, actuator eligibility, or learning authority.
+    #[serde(default)]
+    pub survival_support: Option<SurvivalSupportTag>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -199,6 +271,8 @@ pub struct DecisionEnvelope {
     pub predictions: Vec<PredictionRecord>,
     pub adviser_contributions: Vec<AdviserContribution>,
     pub exploration: Option<ExplorationMetadata>,
+    #[serde(default)]
+    pub survival_support: Option<SurvivalSupportTag>,
     pub lifecycle: DecisionLifecycle,
     pub terminal_reason: String,
     /// Provenance for terminal outcomes that do not carry an execution
@@ -329,6 +403,13 @@ impl ActuatorDecisionEvent {
         self
     }
 
+    /// Attach bounded advisory provenance to an action that this event already
+    /// represents. Invalid tags are omitted at ledger admission.
+    pub fn with_survival_support(mut self, support: SurvivalSupportTag) -> Self {
+        self.proposal.survival_support = Some(support);
+        self
+    }
+
     pub fn set_cycle(&mut self, cycle: u64) {
         self.proposal.proposed_cycle = cycle;
         self.observed_cycle = cycle;
@@ -412,6 +493,14 @@ impl CycleDecisionEvents {
 
     pub fn as_slice(&self) -> &[ActuatorDecisionEvent] {
         &self.events
+    }
+
+    /// Mutate retained events in insertion order without changing the
+    /// cycle's capacity or drop accounting.
+    pub fn for_each_event_mut(&mut self, mut visit: impl FnMut(&mut ActuatorDecisionEvent)) {
+        for event in &mut self.events {
+            visit(event);
+        }
     }
 
     /// Attach forecasts captured before execution to matching terminal
@@ -747,6 +836,9 @@ impl DecisionLedger {
                 .take(MAX_ADVISER_CONTRIBUTIONS)
                 .collect(),
             exploration: proposal.exploration,
+            survival_support: proposal
+                .survival_support
+                .and_then(SurvivalSupportTag::sanitized),
             lifecycle: DecisionLifecycle::Proposed,
             terminal_attribution: None,
             terminal_reason: String::new(),
@@ -1087,6 +1179,9 @@ impl DecisionEnvelope {
             .map(AdviserContribution::bounded)
             .take(MAX_ADVISER_CONTRIBUTIONS)
             .collect();
+        self.survival_support = self
+            .survival_support
+            .and_then(SurvivalSupportTag::sanitized);
         self.terminal_reason = bounded_text(&self.terminal_reason, MAX_REASON_CHARS);
         self.terminal_attribution =
             self.terminal_attribution
@@ -1355,10 +1450,29 @@ mod tests {
         ActuatorDecisionOutcome, AdviserContribution, BinaryPredictionTarget, CandidateAlternative,
         CycleDecisionEvents, DecisionEnvelope, DecisionId, DecisionLedger, DecisionLifecycle,
         DecisionProposal, ExecutionDisposition, ExecutionReceipt, PredictionRecord,
-        ReceiptAttribution, ResolvedDecisionEpisode, MAX_ADVISER_CONTRIBUTIONS,
+        ReceiptAttribution, ResolvedDecisionEpisode, SurvivalSupportTag, MAX_ADVISER_CONTRIBUTIONS,
         MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS, MAX_PENDING_DECISIONS,
         MAX_PREDICTIONS,
     };
+    use crate::engine::survival_evolution::SafeActionClass;
+
+    fn valid_survival_support() -> SurvivalSupportTag {
+        SurvivalSupportTag {
+            installation_id: 7,
+            daemon_epoch: 11,
+            capability_revision: 13,
+            session_revision: 17,
+            generation: 19,
+            strategy_id: 23,
+            source_episode_id: 29,
+            recurrence_episode_id: 31,
+            action_class: SafeActionClass::InteractionQos,
+            advised_cycle: 37,
+            valid_through_cycle: 41,
+            context_match_q: 8_500,
+            strategy_uncertainty_q: 1_500,
+        }
+    }
 
     #[test]
     fn applied_decision_completes_its_lifecycle() {
@@ -1929,6 +2043,41 @@ mod tests {
     }
 
     #[test]
+    fn cycle_event_mutation_preserves_order_and_drop_accounting() {
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "first:action",
+            "first-target",
+            7,
+            ActuatorDecisionOutcome::Pending,
+            "test",
+            "first",
+        ));
+        events.push(ActuatorDecisionEvent::local(
+            "second:action",
+            "second-target",
+            7,
+            ActuatorDecisionOutcome::Applied,
+            "test",
+            "second",
+        ));
+        events.record_dropped(3);
+
+        let mut visited = 0;
+        events.for_each_event_mut(|event| {
+            visited += 1;
+            event.detail.push_str(":annotated");
+        });
+
+        assert_eq!(visited, 2);
+        assert_eq!(events.dropped_total(), 3);
+        assert_eq!(events.as_slice()[0].proposal.action_key, "first:action");
+        assert_eq!(events.as_slice()[1].proposal.action_key, "second:action");
+        assert_eq!(events.as_slice()[0].detail, "first:annotated");
+        assert_eq!(events.as_slice()[1].detail, "second:annotated");
+    }
+
+    #[test]
     fn imported_cycle_event_cannot_gain_local_learning_authority() {
         let mut events = CycleDecisionEvents::default();
         assert!(events.push(ActuatorDecisionEvent::imported(
@@ -2049,6 +2198,128 @@ mod tests {
         assert_eq!(episodes[0].settled_cycle, 9);
         assert!(episodes[0].authority_eligible);
         assert!(ledger.pending_for_correlation(41).is_none());
+    }
+
+    #[test]
+    fn survival_support_roundtrips_through_a_pending_ledger() {
+        let mut ledger = DecisionLedger::new();
+        let support = valid_survival_support();
+        let id = ledger.propose(DecisionProposal {
+            action_key: "interaction_qos:foreground".to_string(),
+            proposed_cycle: 37,
+            survival_support: Some(support.clone()),
+            ..DecisionProposal::default()
+        });
+
+        let persisted = serde_json::to_string(&ledger).expect("serialize ledger");
+        let restored: DecisionLedger = serde_json::from_str(&persisted).expect("restore ledger");
+
+        assert_eq!(
+            restored
+                .pending(id)
+                .and_then(|envelope| envelope.survival_support.as_ref()),
+            Some(&support)
+        );
+    }
+
+    #[test]
+    fn invalid_or_expired_survival_support_is_omitted() {
+        let invalid_tags = [
+            SurvivalSupportTag {
+                installation_id: 0,
+                ..valid_survival_support()
+            },
+            SurvivalSupportTag {
+                valid_through_cycle: 36,
+                ..valid_survival_support()
+            },
+            SurvivalSupportTag {
+                context_match_q: 10_001,
+                ..valid_survival_support()
+            },
+        ];
+
+        for support in invalid_tags {
+            let mut ledger = DecisionLedger::new();
+            let id = ledger.propose(DecisionProposal {
+                proposed_cycle: 37,
+                survival_support: Some(support),
+                ..DecisionProposal::default()
+            });
+            assert!(ledger
+                .pending(id)
+                .is_some_and(|envelope| envelope.survival_support.is_none()));
+        }
+    }
+
+    #[test]
+    fn pending_reverted_completion_preserves_original_survival_support() {
+        let mut ledger = DecisionLedger::new();
+        let support = valid_survival_support();
+        let mut launched = CycleDecisionEvents::default();
+        launched.push(
+            ActuatorDecisionEvent::local(
+                "interaction_qos:foreground",
+                "app-class",
+                37,
+                ActuatorDecisionOutcome::Pending,
+                "qos",
+                "lease started",
+            )
+            .with_correlation(71)
+            .with_survival_support(support.clone()),
+        );
+        assert!(ledger.ingest_cycle_events(&mut launched).is_empty());
+        let pending_id = ledger
+            .pending_for_correlation(71)
+            .expect("pending lease must retain the decision id");
+
+        let mut terminal_support = valid_survival_support();
+        terminal_support.strategy_id = 999;
+        let mut reverted = CycleDecisionEvents::default();
+        reverted.push(
+            ActuatorDecisionEvent::local(
+                "interaction_qos:foreground",
+                "app-class",
+                41,
+                ActuatorDecisionOutcome::Reverted,
+                "qos",
+                "lease ended",
+            )
+            .with_correlation(71)
+            .with_survival_support(terminal_support),
+        );
+
+        let episodes = ledger.ingest_cycle_events(&mut reverted);
+        assert_eq!(episodes.len(), 1);
+        assert_eq!(episodes[0].id, pending_id);
+        assert_eq!(episodes[0].envelope.survival_support, Some(support));
+    }
+
+    #[test]
+    fn survival_support_does_not_change_authority_eligibility() {
+        let event = ActuatorDecisionEvent::local(
+            "interaction_qos:foreground",
+            "app-class",
+            37,
+            ActuatorDecisionOutcome::Applied,
+            "qos",
+            "applied",
+        );
+        let mut without_support = DecisionLedger::new();
+        let mut without_events = CycleDecisionEvents::default();
+        without_events.push(event.clone());
+        let without = without_support.ingest_cycle_events(&mut without_events);
+
+        let mut with_support = DecisionLedger::new();
+        let mut with_events = CycleDecisionEvents::default();
+        with_events.push(event.with_survival_support(valid_survival_support()));
+        let with = with_support.ingest_cycle_events(&mut with_events);
+
+        assert_eq!(without.len(), 1);
+        assert_eq!(with.len(), 1);
+        assert_eq!(without[0].authority_eligible, with[0].authority_eligible);
+        assert!(with[0].authority_eligible);
     }
 
     #[test]

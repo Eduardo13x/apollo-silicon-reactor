@@ -19,6 +19,28 @@ use std::time::{Duration, Instant};
 
 use crate::engine::proc_taskinfo::{get_proc_path, get_rusage_info, list_all_pids};
 
+#[cfg(target_os = "macos")]
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    fn IsSecureEventInputEnabled() -> u8;
+}
+
+/// Public macOS signal used to keep mutable experiments away from password
+/// entry. `None` means the platform cannot establish the state, so callers can
+/// fail closed without pretending Secure Input is inactive.
+pub fn secure_event_input_state() -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: this is a parameterless, process-global query exported by the
+        // public CarbonEvents API since macOS 10.3.
+        Some(unsafe { IsSecureEventInputEnabled() != 0 })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// How long a scan result stays valid before the proc table is re-scanned.
 /// 6s balances detection latency (screen shares last minutes) against the
 /// ~2-4ms scan cost on the daemon hot path (p95 budget 100ms).
@@ -187,6 +209,14 @@ mod tests {
         let first = cache.check();
         assert!(cache.last_check.is_some());
         assert_eq!(cache.cached, first);
+    }
+
+    #[test]
+    fn secure_event_input_probe_is_available_on_macos() {
+        #[cfg(target_os = "macos")]
+        assert!(secure_event_input_state().is_some());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(secure_event_input_state(), None);
     }
 
     #[test]

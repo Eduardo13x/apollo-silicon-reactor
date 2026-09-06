@@ -178,6 +178,7 @@ pub fn run_learning_tick<'a>(
     skills_path: &str,
     nested_learner: &mut NestedLearner,
     in_sleep: bool,
+    persistence_allowed: bool,
     // ODE swap saturation urgency [0,1] for T_sat penalty (Cable E).
     ode_t_sat_urgency: f64,
     maintenance_state: &MaintenanceState,
@@ -613,7 +614,10 @@ pub fn run_learning_tick<'a>(
         // [Kleppmann 2017] DDIA Ch.3 — log compaction via size-triggered rotation.
         for name in &batch.effective_names {
             if let Some(w) = lctx.outcome_tracker.weights.get(name) {
-                if (w.throttle_count == 3 || w.throttle_count == 4) && w.is_high_value() {
+                if persistence_allowed
+                    && (w.throttle_count == 3 || w.throttle_count == 4)
+                    && w.is_high_value()
+                {
                     let pressure = snapshot.pressure.memory_pressure;
                     let workload = format!("{:?}", workload_mode).to_lowercase();
                     let entry = format!(
@@ -633,7 +637,7 @@ pub fn run_learning_tick<'a>(
             }
         }
         // Opportunistic rotation: every 100 cycles, check size and rotate if > 64 KiB.
-        if cycle_count.is_multiple_of(100) {
+        if persistence_allowed && cycle_count.is_multiple_of(100) {
             let novel_path = apollo_engine::engine::daemon_helpers::novel_patterns_path();
             if let Ok(meta) = std::fs::metadata(novel_path) {
                 if meta.len() > 64 * 1024 {
@@ -960,7 +964,9 @@ pub fn run_learning_tick<'a>(
     // ── Predictive agent: observe outcome + MPC feedback ────────────────────
     lctx.predictive_agent
         .observe_outcome(snapshot.pressure.memory_pressure);
-    lctx.predictive_agent.maybe_persist();
+    if persistence_allowed {
+        lctx.predictive_agent.maybe_persist();
+    }
     // MPC feedback: tell MPC what happened after its recommendation.
     lctx.signal_intel.mpc_feedback(
         signal_digest.mpc_recommendation,
@@ -973,7 +979,7 @@ pub fn run_learning_tick<'a>(
     // written at 33KB/s — pushing total daemon writes past macOS's 24.86KB/s
     // daily budget. 300 cycles reduces this component to ~11KB/s.
     // Also skipped while in_sleep: no point persisting while system is asleep.
-    if !in_sleep && cycle_count.is_multiple_of(300) {
+    if periodic_persistence_due(cycle_count, in_sleep, persistence_allowed) {
         learning_pipeline.flush_remaining(
             lctx.outcome_tracker,
             lctx.causal_graph,
@@ -1082,10 +1088,22 @@ pub fn run_learning_tick<'a>(
     }
 }
 
+fn periodic_persistence_due(cycle_count: u64, in_sleep: bool, allowed: bool) -> bool {
+    allowed && !in_sleep && cycle_count.is_multiple_of(300)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
+
+    #[test]
+    fn periodic_persistence_waits_for_a_healthy_continuity_window() {
+        assert!(periodic_persistence_due(300, false, true));
+        assert!(!periodic_persistence_due(300, false, false));
+        assert!(!periodic_persistence_due(300, true, true));
+        assert!(!periodic_persistence_due(299, false, true));
+    }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;
     use chrono::Utc;

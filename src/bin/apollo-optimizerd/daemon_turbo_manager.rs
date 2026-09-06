@@ -14,6 +14,9 @@ use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::engine::background_collectors::PressureCollector;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_helpers::{
     unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state,
 };
@@ -80,6 +83,7 @@ pub fn run_turbo_tick(
     pressure_collector: &PressureCollector,
     frozen_state_path: &Path,
     stability_oracle: &mut StabilityOracle,
+    continuity_guardian: &mut ContinuityGuardian,
     is_on_battery: bool,
     cycle: u64,
 ) -> TurboTickOutput {
@@ -148,6 +152,47 @@ pub fn run_turbo_tick(
                     ));
                     break;
                 }
+                let Some(identity) = ProcessIdentity::from_pid(pid_u32) else {
+                    output.decision_events.push(turbo_freeze_event(
+                        pid_u32,
+                        &name,
+                        cycle,
+                        ActuatorDecisionOutcome::Blocked,
+                        "process identity unavailable",
+                    ));
+                    continue;
+                };
+                if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                    ActionRisk::Disruptive,
+                    DirectActionTarget {
+                        pid: pid_u32,
+                        start_sec: identity.start_sec,
+                        start_usec: identity.start_usec,
+                    },
+                    AuthorityPurpose::Normal,
+                ) {
+                    output.decision_events.push(turbo_freeze_event(
+                        pid_u32,
+                        &name,
+                        cycle,
+                        ActuatorDecisionOutcome::Blocked,
+                        blocker.as_str(),
+                    ));
+                    if blocker == ContinuityBlocker::DisruptiveSettling {
+                        break;
+                    }
+                    continue;
+                }
+                if !identity.is_still_valid() {
+                    output.decision_events.push(turbo_freeze_event(
+                        pid_u32,
+                        &name,
+                        cycle,
+                        ActuatorDecisionOutcome::Blocked,
+                        "process identity changed before SIGSTOP",
+                    ));
+                    continue;
+                }
                 if unsafe { libc::kill(pid_u32 as i32, libc::SIGSTOP) } == 0 {
                     display_turbo.record_turbo_freeze(pid_u32);
                     frozen_guard.insert(
@@ -158,9 +203,7 @@ pub fn run_turbo_tick(
                             pressure_at_freeze: pressure_collector.latest().memory_pressure,
                             process_name: Some(name.clone()),
                             // A3: capture start_sec for identity check on unfreeze.
-                            start_sec: ProcessIdentity::from_pid(pid_u32)
-                                .map(|pi| pi.start_sec)
-                                .unwrap_or(0),
+                            start_sec: identity.start_sec,
                             original_jetsam_priority: None,
                         },
                     );

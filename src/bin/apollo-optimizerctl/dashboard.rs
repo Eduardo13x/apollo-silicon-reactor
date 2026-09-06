@@ -236,6 +236,15 @@ fn compact_counter(n: u64) -> String {
     }
 }
 
+fn compact_proposer(proposer: &str) -> String {
+    match proposer {
+        "actuation-broker" => "act-broker".to_string(),
+        "interaction-specialist" => "interact-spec".to_string(),
+        value if value.chars().count() <= 15 => value.to_string(),
+        value => format!("{}~", value.chars().take(14).collect::<String>()),
+    }
+}
+
 // ── Box drawing ──
 
 fn render_blockers(blockers: &[BlockerScore]) -> Vec<String> {
@@ -473,19 +482,24 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             ));
         }
         lines.push(format!(
-            "R-act  P{} A{} real{} sh{}",
+            "R-int  P{} A{} O{} V{} sh{}",
             compact_counter(m.reflex_proposed_total),
             compact_counter(m.reflex_admitted_total),
-            compact_counter(m.reflex_applied_total),
+            compact_counter(m.reflex_omitted_total),
+            compact_counter(m.reflex_vetoed_total),
             compact_counter(m.reflex_shadowed_total),
         ));
         lines.push(format!(
-            "       O{} no{} V{} R{} F{}",
-            compact_counter(m.reflex_omitted_total),
+            "R-eff  real{} no{} F{} R{}",
+            compact_counter(m.reflex_applied_total),
             compact_counter(m.reflex_noop_total),
-            compact_counter(m.reflex_vetoed_total),
-            compact_counter(m.reflex_reverted_total),
             compact_counter(m.reflex_failed_total),
+            compact_counter(m.reflex_reverted_total),
+        ));
+        lines.push(format!(
+            "R-tgt  A{} R{}",
+            compact_counter(m.reflex_members_applied_total),
+            compact_counter(m.reflex_members_reverted_total),
         ));
         lines.push(format!(
             "       fast {}us",
@@ -498,6 +512,50 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             compact_counter(m.reflex_reasoning_dropped_total),
             compact_counter(m.reflex_reasoning_last_result_age_cycles),
             compact_counter(m.reflex_reasoning_last_latency_us),
+        ));
+    }
+
+    if !m.continuity_state.is_empty() {
+        lines.push(format!(
+            "Cont   {} {} W{} {}ms",
+            m.continuity_state,
+            if m.continuity_budget_enforced {
+                m.continuity_rollout_phase.as_str()
+            } else {
+                "hard"
+            },
+            m.continuity_max_workers,
+            m.continuity_reason_budget_ms,
+        ));
+        if !m.continuity_reason.is_empty() {
+            lines.push(format!(
+                "       why {}",
+                m.continuity_reason.chars().take(20).collect::<String>()
+            ));
+        }
+        lines.push(format!(
+            "Work   {} rss{}M persist{}",
+            if m.continuity_deep_models_parked {
+                "parked"
+            } else {
+                "running"
+            },
+            m.continuity_optional_rss_bytes / (1024 * 1024),
+            if m.continuity_persistence_allowed {
+                "+"
+            } else {
+                "-"
+            },
+        ));
+        lines.push(format!(
+            "Purge  {} cb:{} B{}",
+            if m.continuity_purge_authority == "required" {
+                "req"
+            } else {
+                m.continuity_purge_authority.as_str()
+            },
+            m.continuity_purge_circuit,
+            compact_counter(m.continuity_purges_blocked_total),
         ));
     }
 
@@ -619,8 +677,16 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             "" => "unavailable",
             other => other,
         };
+        let ml_requested = match m.coreml_requested_backend.as_str() {
+            "cpu-and-neural-engine" => "cpu+ane",
+            "cpu-only" => "cpu",
+            "all" => "all",
+            "" => "unavailable",
+            other => other,
+        };
+        lines.push(format!("ML     req:{ml_requested}"));
         lines.push(format!(
-            "ML     cfg:{} E{}/{}",
+            "       cfg:{} E{}/{}",
             ml_backend,
             compact_counter(m.fabric_evaluation_total),
             compact_counter(m.fabric_eligible_total),
@@ -674,19 +740,19 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
         // Exposure and evidence side by side. They were the same number until
         // the gate was corrected, and printing only one of them is how a lab
         // that had measured nothing looked like a lab making progress.
-        lines.push(format!(
-            "       seen{} meas{}",
-            compact_counter(m.microexperiment_shadow_would_open_total),
-            compact_counter(m.microexperiment_shadow_measurements_proven_total),
-        ));
         if m.microexperiment_rollout_required > 0 {
             lines.push(format!(
-                "       gate {}/{} boot{}",
+                "       Mk gate{}/{} boot{}",
                 compact_counter(m.microexperiment_rollout_progress),
                 compact_counter(m.microexperiment_rollout_required),
                 compact_counter(m.microexperiment_restored_progress_at_boot),
             ));
         }
+        lines.push(format!(
+            "       QoS proto{} Nat{}",
+            compact_counter(m.microexperiment_protocol_pairs_validated),
+            compact_counter(m.microexperiment_shadow_measurements_proven_total),
+        ));
         if m.microexperiment_progress_resets_total > 0 {
             lines.push(format!(
                 "       reset{} {}",
@@ -759,16 +825,20 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
                 compact_counter(m.microexperiment_rollback_failed_total),
             ));
         }
-        if !m.microexperiment_blocker.is_empty()
-            && m.microexperiment_blocker != "shadow-observed"
-            && m.microexperiment_blocker != "no-candidates"
+        let lab_blocker = if !m.microexperiment_pair_gate_blocker.is_empty()
+            && m.microexperiment_pair_gate_blocker != "ready"
+        {
+            m.microexperiment_pair_gate_blocker.as_str()
+        } else {
+            m.microexperiment_blocker.as_str()
+        };
+        if !lab_blocker.is_empty()
+            && lab_blocker != "shadow-observed"
+            && lab_blocker != "no-candidates"
         {
             lines.push(format!(
                 "       block {}",
-                m.microexperiment_blocker
-                    .chars()
-                    .take(20)
-                    .collect::<String>()
+                lab_blocker.chars().take(20).collect::<String>()
             ));
         }
     }
@@ -793,6 +863,13 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             m.ais_optimization_opportunity * 100.0
         ));
         lines.push(format!("       L {:.0}%", m.ais_learning * 100.0));
+    } else {
+        let learning = if m.ais_learning.is_finite() {
+            m.ais_learning.clamp(0.0, 1.0) * 100.0
+        } else {
+            0.0
+        };
+        lines.push(format!("AIS    pending L{learning:.0}%"));
     }
     if m.learning_bronze_total > 0 {
         lines.push(format!(
@@ -957,6 +1034,19 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
                     compact_counter(m.webflow_schema_rejected_total),
                 ));
             }
+        }
+        if m.webflow_vitals_duplicates_total > 0
+            || m.webflow_vitals_out_of_order_total > 0
+            || m.webflow_vitals_resets_total > 0
+            || m.webflow_vitals_evictions_total > 0
+        {
+            lines.push(format!(
+                "       norm d{} o{} r{} e{}",
+                compact_counter(m.webflow_vitals_duplicates_total),
+                compact_counter(m.webflow_vitals_out_of_order_total),
+                compact_counter(m.webflow_vitals_resets_total),
+                compact_counter(m.webflow_vitals_evictions_total),
+            ));
         }
         // Transport cost, browser clock only. `cold` is the MV3 service-worker
         // wake count: the segment that decides whether a per-interaction fast
@@ -1653,17 +1743,30 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             m.markov_prediction_confidence * 100.0,
             timing,
         ));
-        lines.push(format!(
-            "       {}",
-            if m.markov_prewarm_blocker.is_empty() {
-                m.markov_prewarm_admission.as_str()
-            } else {
-                m.markov_prewarm_blocker.as_str()
-            }
-            .chars()
-            .take(24)
-            .collect::<String>()
-        ));
+        if m.markov_prewarm_blocker == "resource-gate" && !m.markov_resource_gate_detail.is_empty()
+        {
+            lines.push(format!(
+                "       gate {} n{} age{}",
+                m.markov_resource_gate_detail,
+                compact_counter(m.markov_resource_consecutive_blocked),
+                compact_counter(
+                    m.cycles
+                        .saturating_sub(m.markov_resource_last_opportunity_cycle)
+                ),
+            ));
+        } else {
+            lines.push(format!(
+                "       {}",
+                if m.markov_prewarm_blocker.is_empty() {
+                    m.markov_prewarm_admission.as_str()
+                } else {
+                    m.markov_prewarm_blocker.as_str()
+                }
+                .chars()
+                .take(24)
+                .collect::<String>()
+            ));
+        }
         lines.push(format!(
             "Mk-H 5s{:.0} 30s{:.0} 2m{:.0} 10m{:.0}",
             m.markov_prediction_5s * 100.0,
@@ -1694,21 +1797,20 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
     let mut lines = vec![bold(&q_header("🎯", "DECIDE"))];
 
     // MetaCognition
-    let humble = m.meta_confidence < 0.40;
-    let meta_label = if humble {
-        "HUMBLE"
-    } else if m.meta_confidence > 0.70 {
-        "CONFIDENT"
+    if m.meta_calibration_ready {
+        lines.push(format!(
+            "MetaCal {:.0}% n{} s{}",
+            m.meta_confidence * 100.0,
+            compact_counter(m.meta_total_observations),
+            compact_counter(m.meta_calibrated_subsystems),
+        ));
     } else {
-        "NORMAL"
-    };
-    let meta_emoji = if humble { "🤔" } else { "🎯" };
-    lines.push(format!(
-        "Meta   {} {} {:.0}%",
-        meta_emoji,
-        meta_label,
-        m.meta_confidence * 100.0
-    ));
+        lines.push(format!(
+            "MetaCal pending n{} s{}",
+            compact_counter(m.meta_total_observations),
+            compact_counter(m.meta_calibrated_subsystems),
+        ));
+    }
 
     // Arousal
     let arousal_pct = (m.arousal_level * 100.0) as i32;
@@ -1722,7 +1824,7 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
     ));
 
     // Workload + confidence
-    lines.push(format!("Conf   {:.0}%", m.ml_confidence * 100.0));
+    lines.push(format!("WorkConf {:.0}%", m.ml_confidence * 100.0));
 
     // FG app
     if let Some(fg) = &m.foreground_app {
@@ -1863,7 +1965,7 @@ fn render_act_q(status: &DaemonStatus) -> Vec<String> {
         if !m.last_episode_proposer.is_empty() {
             lines.push(format!(
                 "By     {} p{:+.1}%",
-                m.last_episode_proposer.chars().take(15).collect::<String>(),
+                compact_proposer(&m.last_episode_proposer),
                 m.last_episode_predicted_gain * 100.0,
             ));
         }
@@ -2175,6 +2277,59 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
         .collect()
 }
 
+fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
+    use apollo_engine::engine::survival_evolution::{
+        SurvivalBlocker, SurvivalLifecycle, SurvivalReadiness,
+    };
+
+    let survival = &status.metrics.survival_evolution;
+    let phase = if survival.blocker == SurvivalBlocker::WorkerBusy {
+        "simulating"
+    } else if survival.readiness == SurvivalReadiness::Prearm {
+        "prearm"
+    } else {
+        match survival.lifecycle {
+            SurvivalLifecycle::Idle => "idle",
+            SurvivalLifecycle::Active => "recording",
+            SurvivalLifecycle::Recovering => "recovering",
+        }
+    };
+    let readiness = match survival.readiness {
+        SurvivalReadiness::Shadow => "shadow",
+        SurvivalReadiness::Prearm => "prearm",
+    };
+    let blocker = match survival.blocker {
+        SurvivalBlocker::None => "none",
+        SurvivalBlocker::ShadowWarmup => "warmup",
+        SurvivalBlocker::ActiveIncident => "active-incident",
+        SurvivalBlocker::Recovering => "recovering",
+        SurvivalBlocker::NoClosedEpisode => "no-closed-episode",
+        SurvivalBlocker::WorkerBusy => "worker-busy",
+        SurvivalBlocker::KillSwitch => "kill-switch",
+        SurvivalBlocker::Sleeping => "sleeping",
+        SurvivalBlocker::StaleResult => "stale-result",
+        SurvivalBlocker::HealthRegression => "health-regression",
+    };
+    // `m` is deliberately ordered available/consumed/decisive. A source in
+    // the first mask alone did not influence a simulation result.
+    vec![bounded_learning_line(format!(
+        "SurvE {phase}/{readiness} b:{blocker} g:{}/{} h:{}/{} p:{}/{}/{}/{} m:{:02x}/{:02x}/{:02x} at:{}/{}",
+        compact_counter(survival.validated_components_total),
+        compact_counter(survival.whole_strategy_gold_total),
+        compact_counter(survival.health_regressions_total),
+        compact_counter(survival.recovery_summaries_total),
+        compact_counter(survival.prearm_intents_total),
+        compact_counter(survival.prearm_would_apply_total),
+        compact_counter(survival.prearm_applied_total),
+        compact_counter(survival.prearm_rejected_total),
+        status.metrics.survival_model_advice_available_source_mask,
+        status.metrics.survival_model_advice_consumed_source_mask,
+        status.metrics.survival_model_advice_decisive_source_mask,
+        compact_counter(status.metrics.survival_model_advice_attached_total),
+        compact_counter(status.metrics.survival_model_advice_rejected_total),
+    ))]
+}
+
 // ── 📋 VERDICT band (cognitive) ──────────────────────────────────────────────
 fn render_verdict_band(status: &DaemonStatus) -> Vec<String> {
     let m = &status.metrics;
@@ -2281,6 +2436,7 @@ pub fn render_dashboard_v2(status: &DaemonStatus) -> String {
         render_chromium_band(status),
         render_consumers_band(status),
         render_learning_band(status),
+        render_survival_evolution_band(status),
         render_blockers(&status.last_blockers),
         render_verdict_band(status),
     ];
@@ -2331,6 +2487,66 @@ mod tests {
             metrics: RuntimeMetrics::default(),
             frozen_processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn survival_evolution_band_is_compact_and_owner_named() {
+        let mut status = dashboard_status();
+        status.metrics.survival_evolution.lifecycle =
+            apollo_engine::engine::survival_evolution::SurvivalLifecycle::Recovering;
+        status.metrics.survival_evolution.blocker =
+            apollo_engine::engine::survival_evolution::SurvivalBlocker::Recovering;
+        status.metrics.survival_evolution.validated_components_total = 12;
+        status.metrics.survival_evolution.whole_strategy_gold_total = 3;
+        let lines = render_survival_evolution_band(&status);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("SurvE"));
+        assert!(lines[0].contains("g:12/3"));
+        assert!(display_width(&lines[0]) <= CW);
+        assert!(!lines[0].to_ascii_lowercase().contains("decision_id"));
+    }
+
+    #[test]
+    fn survival_evolution_band_compacts_long_lived_prearm_counters() {
+        let mut status = dashboard_status();
+        let survival = &mut status.metrics.survival_evolution;
+        survival.prearm_intents_total = 9_999_999;
+        survival.prearm_would_apply_total = 8_888_888;
+        survival.prearm_applied_total = 7_777_777;
+        survival.prearm_rejected_total = 6_666_666;
+
+        let line = render_survival_evolution_band(&status).pop().unwrap();
+        assert!(line.contains("p:10M/9M/8M/7M"));
+        assert!(display_width(&line) <= CW);
+    }
+
+    #[test]
+    fn survival_evolution_band_separates_available_from_consumed_and_decisive() {
+        let mut status = dashboard_status();
+        status.metrics.survival_model_advice_available_source_mask = 0x05;
+        status.metrics.survival_model_advice_consumed_source_mask = 0x01;
+        status.metrics.survival_model_advice_decisive_source_mask = 0x01;
+        status.metrics.survival_model_advice_attached_total = 3;
+        status.metrics.survival_model_advice_rejected_total = 2;
+
+        let line = render_survival_evolution_band(&status).pop().unwrap();
+        assert!(line.contains("m:05/01/01"));
+        assert!(line.contains("at:3/2"));
+        assert!(display_width(&line) <= CW);
+    }
+
+    #[test]
+    fn survival_evolution_band_exposes_health_regression_and_recovery_count() {
+        let mut status = dashboard_status();
+        status.metrics.survival_evolution.blocker =
+            apollo_engine::engine::survival_evolution::SurvivalBlocker::HealthRegression;
+        status.metrics.survival_evolution.health_regressions_total = 3;
+        status.metrics.survival_evolution.recovery_summaries_total = 2;
+
+        let line = render_survival_evolution_band(&status).pop().unwrap();
+        assert!(line.contains("b:health-regression"));
+        assert!(line.contains("h:3/2"));
+        assert!(display_width(&line) <= CW);
     }
 
     #[test]
@@ -2517,9 +2733,7 @@ mod tests {
         let act = render_act_q(&status);
         assert!(act.iter().any(|line| line == "Ep#7 gold q94%"));
         assert!(act.iter().any(|line| line == "Gain   S+2.0 H+8.0 AU+5.0%"));
-        assert!(act
-            .iter()
-            .any(|line| line == "By     interaction-spe p+4.0%"));
+        assert!(act.iter().any(|line| line == "By     interact-spec p+4.0%"));
 
         status.metrics.last_episode_id = u64::MAX;
         status.metrics.last_episode_action = "predictive-prearm:Browser".to_string();
@@ -2690,6 +2904,13 @@ mod tests {
         status.metrics.microexperiment_shadow_would_open_total = 2_000;
         status.metrics.microexperiment_open_pairs = 0;
         status.metrics.microexperiment_pair_gold_total = 0;
+        status.metrics.microexperiment_rollout_progress = 0;
+        status.metrics.microexperiment_rollout_required = 8;
+        status.metrics.microexperiment_causal_pairs_consumed = 0;
+        status.metrics.microexperiment_protocol_pairs_validated = 8;
+        status
+            .metrics
+            .microexperiment_shadow_measurements_proven_total = 170;
         status.metrics.world_model_dynamics_action_models = 255;
         status.metrics.world_model_dynamics_phase = "trusted".to_string();
         status.metrics.world_model_dynamics_authoritative_models = 21;
@@ -2699,6 +2920,8 @@ mod tests {
         status.metrics.world_model_dynamics_validation_mae = 0.05;
 
         let think = render_think_q(&status);
+        assert!(think.iter().any(|line| line == "       Mk gate0/8 boot0"));
+        assert!(think.iter().any(|line| line == "       QoS proto8 Nat170"));
         let over: Vec<_> = think
             .iter()
             .filter(|line| display_width(line) > QW)
@@ -3202,6 +3425,7 @@ mod tests {
         status.metrics.fabric_submitted_total = 14;
         status.metrics.fabric_cancelled_total = 1;
         status.metrics.coreml_configured_backend = "cpu-and-neural-engine".to_string();
+        status.metrics.coreml_requested_backend = "cpu-and-neural-engine".to_string();
         status.metrics.fabric_evaluation_total = 8;
         status.metrics.fabric_eligible_total = 10;
         status.metrics.coreml_ane_observation = "unsupported".to_string();
@@ -3215,7 +3439,8 @@ mod tests {
         // `cfg:` marks the backend as configuration, and the ANE column says
         // the evidence is missing rather than showing a glyph the reader would
         // resolve to "fine" or "broken".
-        assert!(think.iter().any(|line| line == "ML     cfg:cpu+ane E8/10"));
+        assert!(think.iter().any(|line| line == "ML     req:cpu+ane"));
+        assert!(think.iter().any(|line| line == "       cfg:cpu+ane E8/10"));
         assert!(think.iter().any(|line| line == "       ANE unobservable"));
         assert!(think
             .iter()
@@ -3240,6 +3465,8 @@ mod tests {
         status.metrics.reflex_vetoed_total = 1;
         status.metrics.reflex_reverted_total = 1;
         status.metrics.reflex_failed_total = 0;
+        status.metrics.reflex_members_applied_total = 5;
+        status.metrics.reflex_members_reverted_total = 2;
         status.metrics.reflex_last_decision_latency_us = 7;
         status.metrics.reflex_reasoning_submitted_total = 5;
         status.metrics.reflex_reasoning_completed_total = 4;
@@ -3257,8 +3484,9 @@ mod tests {
 
         let think = render_think_q(&status);
         assert!(think.iter().any(|line| line == "Reflex shadow 123/500"));
-        assert!(think.iter().any(|line| line == "R-act  P9 A3 real2 sh6"));
-        assert!(think.iter().any(|line| line == "       O4 no2 V1 R1 F0"));
+        assert!(think.iter().any(|line| line == "R-int  P9 A3 O4 V1 sh6"));
+        assert!(think.iter().any(|line| line == "R-eff  real2 no2 F0 R1"));
+        assert!(think.iter().any(|line| line == "R-tgt  A5 R2"));
         assert!(think.iter().any(|line| line == "       fast 7us"));
         assert!(think.iter().any(|line| line == "R-deep W4/5 d1 age2 39us"));
         assert!(think
@@ -3268,6 +3496,77 @@ mod tests {
             .iter()
             .any(|line| line == "       eff multi W4/4 utility"));
         assert!(think.iter().any(|line| line == "WM-S   V0 rank3"));
+        assert!(think.iter().all(|line| display_width(line) <= QW));
+    }
+
+    #[test]
+    fn meta_calibration_does_not_render_default_identity_as_confidence() {
+        let mut status = dashboard_status();
+        status.metrics.meta_confidence = 1.0;
+        status.metrics.meta_calibration_ready = false;
+        status.metrics.meta_total_observations = 9;
+        status.metrics.meta_calibrated_subsystems = 0;
+        let pending = render_decide_q(&status);
+        assert!(pending.iter().any(|line| line == "MetaCal pending n9 s0"));
+        assert!(pending.iter().any(|line| line.starts_with("WorkConf ")));
+        assert!(pending.iter().all(|line| !line.contains("CONFIDENT 100%")));
+
+        status.metrics.meta_calibration_ready = true;
+        status.metrics.meta_confidence = 0.89;
+        status.metrics.meta_total_observations = 42;
+        status.metrics.meta_calibrated_subsystems = 2;
+        let ready = render_decide_q(&status);
+        assert!(ready.iter().any(|line| line == "MetaCal 89% n42 s2"));
+    }
+
+    #[test]
+    fn markov_resource_gate_names_the_authority_that_blocked_it() {
+        let mut status = dashboard_status();
+        status.metrics.markov_prediction_app = "Brave Browser".to_string();
+        status.metrics.markov_prediction_confidence = 0.80;
+        status.metrics.markov_prewarm_blocker = "resource-gate".to_string();
+        status.metrics.markov_resource_gate_detail = "continuity".to_string();
+        status.metrics.markov_resource_consecutive_blocked = 17;
+        status.metrics.cycles = 1_250;
+        status.metrics.markov_resource_last_opportunity_cycle = 1_200;
+
+        let think = render_think_q(&status);
+        assert!(think
+            .iter()
+            .any(|line| line == "       gate continuity n17 age50"));
+    }
+
+    #[test]
+    fn proposer_abbreviation_never_turns_broker_into_broke() {
+        assert_eq!(compact_proposer("actuation-broker"), "act-broker");
+        assert_eq!(compact_proposer("interaction-specialist"), "interact-spec");
+    }
+
+    #[test]
+    fn dashboard_explains_continuity_budget_and_purge_authority() {
+        let mut status = dashboard_status();
+        status.metrics.continuity_state = "protected".to_string();
+        status.metrics.continuity_reason = "media-active".to_string();
+        status.metrics.continuity_rollout_phase = "shadow".to_string();
+        status.metrics.continuity_budget_enforced = false;
+        status.metrics.continuity_reason_budget_ms = 20;
+        status.metrics.continuity_max_workers = 1;
+        status.metrics.continuity_optional_rss_bytes = 0;
+        status.metrics.continuity_persistence_allowed = false;
+        status.metrics.continuity_deep_models_parked = false;
+        status.metrics.continuity_purge_authority = "required".to_string();
+        status.metrics.continuity_purge_circuit = "open".to_string();
+        status.metrics.continuity_purges_blocked_total = 42;
+
+        let think = render_think_q(&status);
+        assert!(think
+            .iter()
+            .any(|line| line == "Cont   protected hard W1 20ms"));
+        assert!(think.iter().any(|line| line == "       why media-active"));
+        assert!(think
+            .iter()
+            .any(|line| line == "Work   running rss0M persist-"));
+        assert!(think.iter().any(|line| line == "Purge  req cb:open B42"));
         assert!(think.iter().all(|line| display_width(line) <= QW));
     }
 
@@ -3484,6 +3783,18 @@ mod tests {
             .iter()
             .any(|line| line == "Delib  cal S1 c78% G24 g3 F1"));
         assert!(think.iter().any(|line| line == "S2>S1  G12 +8/-2 n2 c66%"));
+        assert!(think.iter().all(|line| display_width(line) <= QW));
+    }
+
+    #[test]
+    fn think_quadrant_keeps_ais_visible_while_score_is_pending() {
+        let mut status = dashboard_status();
+        status.metrics.ais_score = 0.0;
+        status.metrics.ais_learning = 0.9008;
+
+        let think = render_think_q(&status);
+
+        assert!(think.iter().any(|line| line == "AIS    pending L90%"));
         assert!(think.iter().all(|line| display_width(line) <= QW));
     }
 

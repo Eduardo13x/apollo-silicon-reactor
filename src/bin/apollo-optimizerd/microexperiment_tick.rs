@@ -30,12 +30,20 @@ pub struct MicroexperimentTickInput<'a> {
     pub markov_applied: u64,
     pub workload: &'a str,
     pub inherited_safe: bool,
-    /// Operator opt-in. Absent by default; without it the lab stays in Shadow.
+    pub continuity_safe: bool,
+    pub budget_available: bool,
+    pub profile_matches: bool,
+    /// Legacy source name for operator opt-in. Without it the lab stays in
+    /// Shadow and can observe, but cannot issue a mutable pair.
     pub experiments_enabled: bool,
-    /// Privacy posture is known and currently permits mutation.
+    /// Legacy source name for privacy signal freshness. This is distinct from
+    /// the operator opt-in above.
     pub privacy_known: bool,
+    pub secure_input_known: bool,
     pub secure_input: bool,
     pub screen_capture: bool,
+    /// Legacy source name retained for callers. It reports any active media,
+    /// including audio or video, rather than camera-only activity.
     pub camera_active: bool,
     pub sensitive_context: bool,
 }
@@ -44,6 +52,13 @@ pub struct MicroexperimentTickInput<'a> {
 pub struct MicroexperimentTickMetrics {
     pub phase: String,
     pub blocker: String,
+    /// Exact pair-gate cause, or `ready` when all mutable-pair gates pass.
+    pub pair_gate_blocker: String,
+    pub operator_opted_in: bool,
+    pub privacy_signal_fresh: bool,
+    pub secure_input_known: bool,
+    pub secure_input_active: bool,
+    pub media_active: bool,
     pub restore: String,
     /// Progress toward the current phase gate, and the threshold it needs.
     pub rollout_progress: u64,
@@ -210,13 +225,26 @@ impl MicroexperimentRuntime {
     }
 
     pub fn tick(&mut self, input: MicroexperimentTickInput<'_>) -> MicroexperimentTickOutput {
+        let gates = PairGates {
+            experiments_enabled: input.experiments_enabled,
+            privacy_known: input.privacy_known,
+            secure_input_known: input.secure_input_known,
+            secure_input: input.secure_input,
+            screen_capture: input.screen_capture,
+            camera_active: input.camera_active,
+            sensitive_context: input.sensitive_context,
+            inherited_safe: input.inherited_safe,
+            continuity_safe: input.continuity_safe,
+            budget_available: input.budget_available,
+            profile_matches: input.profile_matches,
+        };
         let current = CounterBaseline {
             interaction_activations: input.interaction_activations,
             markov_applied: input.markov_applied,
         };
         let Some(previous) = self.counters.replace(current) else {
             return MicroexperimentTickOutput {
-                metrics: self.metrics("no-candidates"),
+                metrics: self.metrics("no-candidates", gates),
                 ..MicroexperimentTickOutput::default()
             };
         };
@@ -278,21 +306,17 @@ impl MicroexperimentRuntime {
         let mut output = self.tick_controlled(MicroexperimentControlledInput {
             cycle: input.cycle,
             monotonic_millis: self.started_at.elapsed().as_millis() as u64,
-            gates: PairGates {
-                experiments_enabled: input.experiments_enabled,
-                privacy_known: input.privacy_known,
-                secure_input: input.secure_input,
-                screen_capture: input.screen_capture,
-                camera_active: input.camera_active,
-                sensitive_context: input.sensitive_context,
-                inherited_safe: input.inherited_safe,
-            },
+            gates,
             endpoint_contract_ready,
             candidates: &candidates,
             observations: &observations,
         });
         if !input.inherited_safe && !candidates.is_empty() {
-            output.metrics.blocker = "safety-gate".to_string();
+            output.metrics.blocker = gates
+                .status()
+                .blocker_label()
+                .unwrap_or("safety-gate")
+                .to_string();
         } else if uncatalogued > 0 && candidates.is_empty() {
             output.metrics.blocker = "candidate-outside-catalog".to_string();
         }
@@ -326,11 +350,12 @@ impl MicroexperimentRuntime {
         let mut invalidations =
             self.lab
                 .advance_cycle(input.cycle, input.monotonic_millis, effective_gates);
+        let gate_status = effective_gates.status();
         let mut closures = Vec::new();
         let mut blocker = if !input.endpoint_contract_ready {
             "endpoint-wiring-required"
-        } else if !effective_gates.allows_pair() {
-            "safety-or-privacy-gate"
+        } else if !gate_status.allows_pair() {
+            gate_status.blocker_label().unwrap_or("pair-gate-blocked")
         } else {
             "no-candidates"
         };
@@ -367,17 +392,22 @@ impl MicroexperimentRuntime {
         let mut opened = 0_u64;
         let mut shadowed = 0_u64;
         let mut sampled_out = 0_u64;
+        let mut authority_excluded = false;
         for candidate in input.candidates.iter().cloned() {
             match self
                 .lab
                 .consider_candidate(candidate, effective_gates, input.monotonic_millis)
             {
                 Ok(CandidateDisposition::Shadow(_)) => shadowed = shadowed.saturating_add(1),
+                Ok(CandidateDisposition::AuthorityExcluded) => {
+                    authority_excluded = true;
+                    blocker = "family-observational-only";
+                }
                 Ok(CandidateDisposition::CanarySkipped) => {
                     sampled_out = sampled_out.saturating_add(1)
                 }
                 Ok(CandidateDisposition::Opened(_)) => opened = opened.saturating_add(1),
-                Err(error) => blocker = blocker_for_candidate_error(error),
+                Err(error) => blocker = blocker_for_candidate_error(error, effective_gates),
             }
         }
 
@@ -400,6 +430,8 @@ impl MicroexperimentRuntime {
                 "pair-opened"
             } else if shadowed > 0 {
                 "shadow-warming"
+            } else if authority_excluded {
+                "family-observational-only"
             } else if sampled_out > 0 {
                 "canary-sampling"
             } else {
@@ -408,7 +440,7 @@ impl MicroexperimentRuntime {
         }
         let pair_gold = self.lab.drain_pair_gold();
         MicroexperimentTickOutput {
-            metrics: self.metrics(blocker),
+            metrics: self.metrics(blocker, input.gates),
             directives,
             invalidations,
             closures,
@@ -420,11 +452,18 @@ impl MicroexperimentRuntime {
         self.lab.persisted()
     }
 
-    fn metrics(&self, blocker: &str) -> MicroexperimentTickMetrics {
+    fn metrics(&self, blocker: &str, gates: PairGates) -> MicroexperimentTickMetrics {
         let metrics = self.lab.metrics();
+        let gate_status = gates.status();
         MicroexperimentTickMetrics {
             phase: self.lab.phase().as_str().to_string(),
             blocker: blocker.to_string(),
+            pair_gate_blocker: gate_status.blocker_label().unwrap_or("ready").to_string(),
+            operator_opted_in: gate_status.operator_opted_in,
+            privacy_signal_fresh: gate_status.privacy_signal_fresh,
+            secure_input_known: gate_status.secure_input_known,
+            secure_input_active: gate_status.secure_input_active,
+            media_active: gate_status.media_active,
             restore: self.restore.to_string(),
             rollout_progress: self.lab.rollout_progress().0,
             rollout_required: self.lab.rollout_progress().1,
@@ -526,9 +565,12 @@ fn stratum_hash(workload: &str, family: u8) -> u64 {
         .max(1)
 }
 
-fn blocker_for_candidate_error(error: LabError) -> &'static str {
+fn blocker_for_candidate_error(error: LabError, gates: PairGates) -> &'static str {
     match error {
-        LabError::Gate => "safety-or-privacy-gate",
+        LabError::Gate => gates
+            .status()
+            .blocker_label()
+            .unwrap_or("pair-gate-blocked"),
         LabError::Origin => "candidate-origin-mismatch",
         LabError::Catalog => "candidate-outside-catalog",
         LabError::Capacity => "pair-capacity",
@@ -568,6 +610,12 @@ pub fn publish_microexperiment_metrics(
     out.microexperiment_rollout_progress = micro_metrics.rollout_progress;
     out.microexperiment_rollout_required = micro_metrics.rollout_required;
     out.microexperiment_blocker = micro_metrics.blocker;
+    out.microexperiment_pair_gate_blocker = micro_metrics.pair_gate_blocker;
+    out.microexperiment_operator_opted_in = micro_metrics.operator_opted_in;
+    out.microexperiment_privacy_signal_fresh = micro_metrics.privacy_signal_fresh;
+    out.microexperiment_secure_input_known = micro_metrics.secure_input_known;
+    out.microexperiment_secure_input_active = micro_metrics.secure_input_active;
+    out.microexperiment_media_active = micro_metrics.media_active;
     out.microexperiment_restore = micro_metrics.restore;
     out.microexperiment_restored_progress_at_boot = micro_metrics.restored_progress_at_boot;
     out.microexperiment_progress_resets_total = micro_metrics.progress_resets_total;
@@ -628,6 +676,12 @@ mod tests {
         let m = MicroexperimentTickMetrics {
             phase: "shadow".to_string(),
             blocker: "none".to_string(),
+            pair_gate_blocker: "media-active".to_string(),
+            operator_opted_in: true,
+            privacy_signal_fresh: true,
+            secure_input_known: true,
+            secure_input_active: true,
+            media_active: true,
             restore: "restored".to_string(),
             rollout_progress: 11,
             rollout_required: 12,
@@ -661,6 +715,12 @@ mod tests {
         assert_eq!(out.microexperiment_completed_pairs_valid, 24);
         assert_eq!(out.microexperiment_interrupted_pairs, 25);
         assert_eq!(out.microexperiment_shadow_would_open_total, 17);
+        assert_eq!(out.microexperiment_pair_gate_blocker, "media-active");
+        assert!(out.microexperiment_operator_opted_in);
+        assert!(out.microexperiment_privacy_signal_fresh);
+        assert!(out.microexperiment_secure_input_known);
+        assert!(out.microexperiment_secure_input_active);
+        assert!(out.microexperiment_media_active);
     }
 
     use super::*;
@@ -685,8 +745,12 @@ mod tests {
             markov_applied: 0,
             workload: "interactive",
             inherited_safe: true,
+            continuity_safe: true,
+            budget_available: true,
+            profile_matches: true,
             experiments_enabled: false,
             privacy_known: false,
+            secure_input_known: true,
             secure_input: false,
             screen_capture: false,
             camera_active: false,
@@ -702,6 +766,82 @@ mod tests {
             privacy_known: true,
             ..input(cycle)
         }
+    }
+
+    #[test]
+    fn precise_gate_diagnostics_preserve_shadow_only_authority() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        let markov = candidate(
+            1,
+            origin(),
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            ExplorationContext::Background,
+            7,
+        )
+        .expect("catalogued Markov candidate");
+        let gates = PairGates {
+            experiments_enabled: false,
+            privacy_known: true,
+            ..PairGates::healthy_enabled()
+        };
+        let output = runtime.tick_controlled(MicroexperimentControlledInput {
+            cycle: 1,
+            monotonic_millis: 1,
+            gates,
+            endpoint_contract_ready: true,
+            candidates: &[markov],
+            observations: &[],
+        });
+
+        assert_eq!(output.metrics.blocker, "operator-opt-in-required");
+        assert!(!output.metrics.operator_opted_in);
+        assert!(output.metrics.privacy_signal_fresh);
+        assert!(output
+            .directives
+            .iter()
+            .all(|directive| directive.observe_only));
+        assert_eq!(output.metrics.rollout_progress, 0);
+        assert_eq!(output.metrics.causal_pairs_consumed, 0);
+    }
+
+    #[test]
+    fn endpoint_readiness_does_not_rewrite_operator_or_pair_gate_status() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        let output = runtime.tick_controlled(MicroexperimentControlledInput {
+            cycle: 1,
+            monotonic_millis: 1,
+            gates: PairGates::healthy_enabled(),
+            endpoint_contract_ready: false,
+            candidates: &[],
+            observations: &[],
+        });
+
+        assert_eq!(output.metrics.blocker, "endpoint-wiring-required");
+        assert_eq!(output.metrics.pair_gate_blocker, "ready");
+        assert!(output.metrics.operator_opted_in);
+    }
+
+    #[test]
+    fn legacy_camera_input_is_published_as_media_activity() {
+        let mut runtime = MicroexperimentRuntime::new(origin(), None);
+        let output = runtime.tick_controlled(MicroexperimentControlledInput {
+            cycle: 1,
+            monotonic_millis: 1,
+            gates: PairGates {
+                experiments_enabled: true,
+                privacy_known: true,
+                camera_active: true,
+                ..PairGates::healthy_enabled()
+            },
+            endpoint_contract_ready: true,
+            candidates: &[],
+            observations: &[],
+        });
+
+        assert_eq!(output.metrics.blocker, "media-active");
+        assert!(output.metrics.media_active);
     }
 
     #[test]
@@ -891,7 +1031,7 @@ mod tests {
             .metrics;
         assert_eq!(metrics.phase, "shadow");
         assert_eq!(metrics.open_pairs, 0);
-        assert_eq!(metrics.blocker, "safety-or-privacy-gate");
+        assert_eq!(metrics.blocker, "privacy-signal-stale");
         assert!(runtime.control_withhold_requests().is_empty());
     }
 
@@ -999,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn causal_phases_keep_the_standard_qos_arm() {
+    fn causal_phases_keep_qos_as_observational_protocol_evidence() {
         let mut runtime = MicroexperimentRuntime::new(origin(), None);
         runtime
             .lab
@@ -1013,12 +1153,8 @@ mod tests {
             ..opted_in(2)
         });
 
-        assert!(!output.directives.is_empty());
-        assert!(output.directives.iter().all(|directive| {
-            directive.action_key == "interaction_qos:foreground@standard"
-                && directive.treatment_arm == ExplorationArm::InteractionQosStandard
-                && !directive.observe_only
-        }));
+        assert!(output.directives.is_empty());
+        assert_eq!(output.metrics.blocker, "family-observational-only");
     }
 
     #[test]
@@ -1100,19 +1236,16 @@ mod tests {
         runtime
             .lab
             .force_phase_for_test(apollo_engine::engine::microexperiment_lab::LabPhase::Active);
-        let candidate = PairCandidate {
-            sequence: 10,
-            origin: origin(),
-            family: ActuatorFamily::InteractionQos,
-            action_class: ActionClass::InteractionForeground,
-            treatment_arm: ExplorationArm::InteractionQosStandard,
-            context: ExplorationContext::Interactive,
-            action_key: "interaction_qos:foreground@standard".to_string(),
-            stratum_hash: 11,
-            horizon_cycles: 4,
-            washout_cycles: 2,
-            minimum_effect_micros: 500,
-        };
+        let candidate = candidate(
+            10,
+            origin(),
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            ExplorationContext::Background,
+            11,
+        )
+        .expect("catalogued Markov candidate");
         let output = runtime.tick_controlled(MicroexperimentControlledInput {
             cycle: 10,
             monotonic_millis: 10,

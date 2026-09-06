@@ -147,6 +147,7 @@ fn safety_identity_and_dedup_precede_admission() {
     );
     assert_eq!(broker.counters().protected_blocked, 1);
     assert_eq!(broker.counters().protected_admitted, 0);
+    assert_eq!(broker.protected_admissions_total(), 0);
 
     let mut recycled = safe();
     recycled.identity_recheck_ok = false;
@@ -284,6 +285,22 @@ fn reasoning_identity(pid: u32, start_sec: u64) -> ReasoningIdentity {
     }
 }
 
+fn submit_reasoning_fixture(
+    worker: &LatestReasoningWorker<u64, u64>,
+    cycle: u64,
+    identity: ReasoningIdentity,
+    payload: u64,
+) {
+    let deadline = Instant::now() + WORKER_PUBLISH_TIMEOUT;
+    while !worker.submit(ReasoningSnapshot::new(cycle, identity, payload)) {
+        assert!(
+            Instant::now() < deadline,
+            "reasoning fixture could not enter the non-blocking mailbox"
+        );
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn reasoning_mailbox_overwrites_pending_work_with_latest_snapshot() {
     let gate = Arc::new((Mutex::new(false), Condvar::new()));
@@ -302,10 +319,10 @@ fn reasoning_mailbox_overwrites_pending_work_with_latest_snapshot() {
     })
     .expect("worker starts");
     let identity = reasoning_identity(42, 100);
-    worker.submit(ReasoningSnapshot::new(1, identity, 1));
+    submit_reasoning_fixture(&worker, 1, identity, 1);
     std::thread::sleep(Duration::from_millis(10));
-    worker.submit(ReasoningSnapshot::new(2, identity, 2));
-    worker.submit(ReasoningSnapshot::new(3, identity, 3));
+    submit_reasoning_fixture(&worker, 2, identity, 2);
+    submit_reasoning_fixture(&worker, 3, identity, 3);
 
     {
         let (lock, condvar) = &*gate;
@@ -366,7 +383,7 @@ fn reasoning_worker_never_publishes_running_work_superseded_by_a_newer_identity(
     .expect("worker starts");
     let first_identity = reasoning_identity(42, 100);
     let latest_identity = reasoning_identity(42, 101);
-    assert!(worker.submit(ReasoningSnapshot::new(1, first_identity, 1)));
+    submit_reasoning_fixture(&worker, 1, first_identity, 1);
 
     {
         let (lock, condvar) = &*gates;
@@ -377,7 +394,7 @@ fn reasoning_worker_never_publishes_running_work_superseded_by_a_newer_identity(
                 .unwrap_or_else(|error| error.into_inner());
         }
     }
-    assert!(worker.submit(ReasoningSnapshot::new(3, latest_identity, 3)));
+    submit_reasoning_fixture(&worker, 3, latest_identity, 3);
     {
         let (lock, condvar) = &*gates;
         let mut gates = lock.lock().unwrap_or_else(|error| error.into_inner());
@@ -419,7 +436,7 @@ fn reasoning_results_accept_age_two_and_reject_age_three_or_other_identity() {
     let worker = LatestReasoningWorker::spawn("reflex-freshness", |value: u64| value + 1)
         .expect("worker starts");
     let identity = reasoning_identity(42, 100);
-    worker.submit(ReasoningSnapshot::new(8, identity, 9));
+    submit_reasoning_fixture(&worker, 8, identity, 9);
     let deadline = Instant::now() + WORKER_PUBLISH_TIMEOUT;
     while !matches!(worker.latest_for(8, identity), ReasoningLookup::Fresh(_)) {
         assert!(Instant::now() < deadline, "reasoning result not published");
@@ -445,7 +462,7 @@ fn rejected_reasoning_results_are_discarded_after_one_observation() {
     let stale_worker = LatestReasoningWorker::spawn("reflex-stale-discard", |value: u64| value)
         .expect("worker starts");
     let identity = reasoning_identity(42, 100);
-    stale_worker.submit(ReasoningSnapshot::new(1, identity, 9));
+    submit_reasoning_fixture(&stale_worker, 1, identity, 9);
     let deadline = Instant::now() + WORKER_PUBLISH_TIMEOUT;
     while !matches!(
         stale_worker.latest_for(1, identity),
@@ -467,7 +484,7 @@ fn rejected_reasoning_results_are_discarded_after_one_observation() {
     let mismatch_worker =
         LatestReasoningWorker::spawn("reflex-identity-discard", |value: u64| value)
             .expect("worker starts");
-    mismatch_worker.submit(ReasoningSnapshot::new(8, identity, 9));
+    submit_reasoning_fixture(&mismatch_worker, 8, identity, 9);
     let deadline = Instant::now() + WORKER_PUBLISH_TIMEOUT;
     while mismatch_worker.stats().completed == 0 {
         assert!(Instant::now() < deadline, "reasoning result not published");
@@ -490,7 +507,7 @@ fn reasoning_freshness_probe_never_reports_age_above_two_cycles() {
     let worker = LatestReasoningWorker::spawn("reflex-age-probe", |value: u64| value)
         .expect("worker starts");
     let identity = reasoning_identity(42, 100);
-    worker.submit(ReasoningSnapshot::new(8, identity, 9));
+    submit_reasoning_fixture(&worker, 8, identity, 9);
     let deadline = Instant::now() + WORKER_PUBLISH_TIMEOUT;
     while worker.stats().completed == 0 {
         assert!(Instant::now() < deadline, "reasoning result not published");

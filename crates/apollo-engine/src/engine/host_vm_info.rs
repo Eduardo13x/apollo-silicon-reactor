@@ -265,7 +265,7 @@ pub fn read_vm_stats() -> Option<VmPageStats> {
 /// Replaces the `purge` subprocess. `sync()` flushes dirty buffers to disk,
 /// then `kern.memorystatus_vm_pressure_send=1` tells the kernel to reclaim
 /// cached pages.
-pub fn trigger_purge() {
+pub fn trigger_purge(_authority: crate::engine::continuity::PurgeAuthority) {
     unsafe {
         libc::sync();
     }

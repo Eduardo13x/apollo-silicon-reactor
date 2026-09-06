@@ -12,23 +12,25 @@
 //!   active media re-fault frames from SSD causing audio glitches and video
 //!   stutter. UserContext.audio_active/call_in_progress/has_sleep_assertion
 //!   are sticky 60s-window signals (pmset assertions).
-//! - Build-active bypass (caller passes bool from BuildTracker)
-//! - Reads + writes shared last_any_purge_at (30 min)
+//! - Preserves legacy gate diagnostics for compatibility and replay tests
+//! - Never submits global reclaim; ContinuityGuardian owns emergency authority
 
+#[cfg(test)]
 use std::sync::atomic::Ordering;
 
 use apollo_engine::collector::SystemSnapshot;
 use apollo_engine::engine::coreaudio_active::AudioActivitySnapshot;
-use apollo_engine::engine::daemon_helpers::{
-    AsyncCommandMetric, AsyncCommandQueue, AsyncCommandSubmission, AsyncCommandSubmitError,
-};
+use apollo_engine::engine::daemon_helpers::AsyncCommandQueue;
+#[cfg(test)]
+use apollo_engine::engine::daemon_helpers::AsyncCommandSubmission;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
 };
 use apollo_engine::engine::lse_counters::LockFreeMetrics;
 use apollo_engine::engine::maintenance_state::MaintenanceState;
-use apollo_engine::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
-use apollo_engine::engine::shadow_signals;
+use apollo_engine::engine::memory_regime::MemoryRegime;
+#[cfg(test)]
+use apollo_engine::engine::memory_regime::MemoryRegimeEvidence;
 use apollo_engine::engine::user_context::UserContext;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +87,7 @@ fn maintenance_output(
     }
 }
 
+#[cfg(test)]
 fn maintenance_pending_output(
     fired: bool,
     cycle: u64,
@@ -95,13 +98,6 @@ fn maintenance_pending_output(
     MaintenanceTickOutput {
         fired,
         decision_events,
-    }
-}
-
-fn submit_error_outcome(error: AsyncCommandSubmitError) -> ActuatorDecisionOutcome {
-    match error {
-        AsyncCommandSubmitError::Full => ActuatorDecisionOutcome::Blocked,
-        AsyncCommandSubmitError::WorkerUnavailable => ActuatorDecisionOutcome::Failed,
     }
 }
 
@@ -252,205 +248,26 @@ fn run_maintenance_tick_with_audio(
 #[allow(clippy::too_many_arguments)]
 fn run_maintenance_tick_with_audio_decisions(
     snap: &SystemSnapshot,
-    ctx: &UserContext,
+    _ctx: &UserContext,
     state: &mut MaintenanceState,
-    lf_metrics: &LockFreeMetrics,
-    build_active: bool,
-    bus_saturated: bool,
-    audio_snapshot: AudioActivitySnapshot,
+    _lf_metrics: &LockFreeMetrics,
+    _build_active: bool,
+    _bus_saturated: bool,
+    _audio_snapshot: AudioActivitySnapshot,
     cycle: u64,
-    async_commands: &AsyncCommandQueue,
+    _async_commands: &AsyncCommandQueue,
 ) -> MaintenanceTickOutput {
     state.push_swap_delta(snap.pressure.swap_delta_bytes_per_sec);
-    // The commitment gate below reads shared evidence rather than raw swap
-    // bytes. A cycle whose evidence is `Unknown` escalates nothing, which is
-    // the same fail-closed rule the rest of the regime model follows.
-    // B.4: advance the Schmitt trigger before should_fire reads it — from the
-    // same pressure that gate will judge, not from the boosted one.
     state.tick_pressure_band(purge_gate_pressure(snap));
+    state.push_thrashing(snap.pressure.thrashing_score);
 
-    // Gate F (2026-05-12): emergency thrashing-triggered purge bypass.
-    // The normal maintenance gate requires idle_long + 1800s rate-limit,
-    // both legitimate for "background maintenance". But the 180s stress
-    // test revealed Apollo's generic-pressure response gap: thrashing
-    // sustained at 22k while pressure peaked 0.75 (below survival 0.85),
-    // user-visible "system unresponsive" with no Apollo action available.
-    //
-    // Emergency path: thrashing > 25k for ≥3 cycles AND no media/call AND
-    // build_active false → purge bypass with 300s cooldown (not 1800s).
-    // Critical non-media path may use a sustained 50k streak. Any positive
-    // media guard requires a genuinely predicted OOM before purge is allowed.
-    // [Camacho 2007] predictive control under sustained flow-crisis must
-    // override level gates that are tuned for level thresholds.
-    let thrash = snap.pressure.thrashing_score;
-    state.push_thrashing(thrash);
-    let p_oom_30s = shadow_signals::get_p_oom_30s().unwrap_or(0.0);
-    // Compose direct HAL with pmset/user context. A root LaunchDaemon cannot
-    // observe login-session default devices, so unavailable HAL is treated as
-    // uncertainty and blocks automatic purge instead of pretending silence.
-    let physical_pressure = if snap.pressure.memory_pressure_raw > 0.0 {
-        snap.pressure.memory_pressure_raw
-    } else {
-        snap.pressure.memory_pressure
-    };
-    // The EMERGENCY purge gets the ACTUAL call signal, not high_bw. Its
-    // internal logic already handles storms correctly: a genuine call gets
-    // glitch protection (purge only on predicted OOM), while a non-call thrash
-    // STREAK (consecutive_thrash_50k_cycles >= 10) still purges for relief.
-    // Passing high_bw here (the 2026-06-15 regression) gave storms the call
-    // treatment — blocking the streak relief → thrash strangled to 69k.
-    let media_guard = automatic_purge_media_guard(ctx, audio_snapshot);
-    let emergency = emergency_thrashing_purge_allowed(
-        thrash,
-        p_oom_30s,
-        physical_pressure,
-        ctx,
-        state,
-        build_active,
-        bus_saturated,
-        media_guard.active,
-    );
-    // Phase 1 (fixed 2026-06-15): the gentler NORMAL purge holds off during a
-    // TRANSIENT high-volume workload (call or fault-in storm). The survival
-    // escape inside is_high_bw_workload_active yields once physical pressure
-    // crosses the floor, and the emergency streak path above is the relief
-    // backstop, so this can no longer strangle.
-    let high_bw_workload = apollo_engine::engine::coreaudio_active::is_high_bw_workload_active(
-        snap.pressure.refault_delta_per_sec,
-        physical_pressure,
-    );
-    let mut emergency_submit_error = None;
-    if emergency {
-        match async_commands.submit_purge(
-            "predictive_purge:maintenance",
-            "emergency-thrashing",
-            "maintenance-purge",
-            AsyncCommandMetric::MaintenancePurge,
-        ) {
-            Ok(submission) => {
-                state.mark_purged();
-                state.mark_compressor_flushing(snap.pressure.swap_delta_bytes_per_sec < 0.0);
-                tracing::info!(
-                    thrashing = thrash as u64,
-                    pressure = snap.pressure.memory_pressure,
-                    "maintenance: emergency thrashing-bypass purge queued"
-                );
-                return maintenance_pending_output(true, cycle, &submission);
-            }
-            Err(error) => emergency_submit_error = Some(error),
-        }
-    }
-
-    // Normal-path hard guard: a live full-duplex call blocks the background
-    // purge regardless of the (possibly stale) pmset audio_active flag. The
-    // normal path is "background maintenance" — it has no business stalling a
-    // call. Counted under the idle aggregate, same as the MediaActive skip.
-    if high_bw_workload {
-        lf_metrics
-            .maintenance_purge_skipped_idle_total
-            .fetch_add(1, Ordering::Relaxed);
-        return maintenance_output(
-            false,
-            cycle,
-            "high-bandwidth-workload",
-            emergency_submit_error
-                .map(submit_error_outcome)
-                .unwrap_or(ActuatorDecisionOutcome::Blocked),
-            emergency_submit_error.map_or_else(
-                || "high-bandwidth workload gate".to_string(),
-                |error| format!("emergency purge queue rejected: {error}"),
-            ),
-        );
-    }
-
-    match should_fire_with_media_guard(
-        snap,
-        ctx,
-        state,
-        build_active,
-        bus_saturated,
-        media_guard.active,
-    ) {
-        None => {
-            match async_commands.submit_purge(
-                "predictive_purge:maintenance",
-                "normal-maintenance",
-                "maintenance-purge",
-                AsyncCommandMetric::MaintenancePurge,
-            ) {
-                Ok(submission) => {
-                    state.mark_purged();
-                    state.mark_compressor_flushing(snap.pressure.swap_delta_bytes_per_sec < 0.0);
-                    maintenance_pending_output(true, cycle, &submission)
-                }
-                Err(error) => maintenance_output(
-                    false,
-                    cycle,
-                    "normal-maintenance",
-                    submit_error_outcome(error),
-                    format!("purge queue rejected: {error}"),
-                ),
-            }
-        }
-        Some(reason) => {
-            if reason == SkipReason::MediaActive && media_guard.active {
-                tracing::debug!(
-                    source = media_guard.source,
-                    "maintenance: media guard skipped purge"
-                );
-            }
-            // B.4: split counters disambiguate the legacy aggregate (which
-            // keeps incrementing as the sum for dashboard continuity).
-            match reason {
-                SkipReason::PressureLow => {
-                    lf_metrics
-                        .maintenance_purge_skipped_pressure_low_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                SkipReason::PressureSurvival => {
-                    lf_metrics
-                        .maintenance_purge_skipped_pressure_survival_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                SkipReason::PressureRisingEdge => {
-                    lf_metrics
-                        .maintenance_purge_skipped_rising_edge_total
-                        .fetch_add(1, Ordering::Relaxed);
-                }
-                _ => {}
-            }
-            let counter = match reason {
-                SkipReason::PressureLow
-                | SkipReason::PressureSurvival
-                | SkipReason::PressureRisingEdge => {
-                    &lf_metrics.maintenance_purge_skipped_pressure_total
-                }
-                SkipReason::SwapFloor => &lf_metrics.maintenance_purge_skipped_swap_floor_total,
-                SkipReason::Growing => &lf_metrics.maintenance_purge_skipped_growing_total,
-                SkipReason::Idle | SkipReason::PostWake | SkipReason::MediaActive => {
-                    &lf_metrics.maintenance_purge_skipped_idle_total
-                }
-                SkipReason::BuildMode => &lf_metrics.maintenance_purge_skipped_build_mode_total,
-                SkipReason::RateLimit => &lf_metrics.maintenance_purge_skipped_rate_limit_total,
-                SkipReason::BusSaturated => {
-                    &lf_metrics.maintenance_purge_skipped_bus_saturated_total
-                }
-            };
-            counter.fetch_add(1, Ordering::Relaxed);
-            maintenance_output(
-                false,
-                cycle,
-                "normal-maintenance",
-                emergency_submit_error
-                    .map(submit_error_outcome)
-                    .unwrap_or(ActuatorDecisionOutcome::Blocked),
-                emergency_submit_error.map_or_else(
-                    || format!("{reason:?}"),
-                    |error| format!("emergency purge queue rejected: {error}"),
-                ),
-            )
-        }
-    }
+    maintenance_output(
+        false,
+        cycle,
+        "disabled-by-continuity-policy",
+        ActuatorDecisionOutcome::Blocked,
+        "automatic maintenance purge disabled by ContinuityGuardian",
+    )
 }
 
 fn emergency_thrashing_purge_allowed(
@@ -1222,14 +1039,14 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_tick_never_spawns_purge_when_hal_is_unobservable() {
+    fn maintenance_tick_reports_continuity_policy_before_hal_fallback() {
         let snap = synth_snap(0.70, 3_000_000_000, 4_000_000_000);
         let ctx = idle_ctx();
         let mut state = make_ready_state();
         let metrics = LockFreeMetrics::new();
         let async_commands = AsyncCommandQueue::new();
 
-        assert!(!run_maintenance_tick_with_audio(
+        let output = run_maintenance_tick_with_audio_decisions(
             &snap,
             &ctx,
             &mut state,
@@ -1237,14 +1054,23 @@ mod tests {
             false,
             false,
             AudioActivitySnapshot::default(),
+            88,
             &async_commands,
-        ));
+        );
+
+        assert!(!output.fired);
         assert_eq!(metrics.maintenance_purge_total.load(Ordering::Relaxed), 0);
         assert_eq!(
             metrics
                 .maintenance_purge_skipped_idle_total
                 .load(Ordering::Relaxed),
-            1
+            0,
+            "continuity policy must not pretend HAL fallback was the primary blocker"
+        );
+        assert_eq!(output.decision_events.len(), 1);
+        assert_eq!(
+            output.decision_events.as_slice()[0].proposal.target,
+            "disabled-by-continuity-policy"
         );
     }
 

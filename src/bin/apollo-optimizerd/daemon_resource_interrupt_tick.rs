@@ -7,8 +7,13 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use apollo_engine::engine::actuation_broker::{ActuationBroker, ActuationRequest, BrokerMode};
+use apollo_engine::engine::actuation_broker::{
+    ActuationBroker, ActuationRequest, BrokerContinuity, BrokerMode,
+};
 use apollo_engine::engine::audit_types::DecisionReason;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_helpers::write_frozen_state;
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
@@ -42,6 +47,7 @@ pub struct ResourceInterruptExecutor<'a> {
     pub dry_run: bool,
     pub cycle: u64,
     pub memory_pressure: f64,
+    pub continuity_guardian: &'a mut ContinuityGuardian,
 }
 
 impl ResourceInterruptExecutor<'_> {
@@ -202,6 +208,22 @@ impl ResourceInterruptExecutor<'_> {
                 "protected process at main-loop execution boundary",
             );
         }
+        if let Err(blocker) = self.continuity_guardian.authorize_direct_effect(
+            ActionRisk::SoftReversible,
+            DirectActionTarget {
+                pid,
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
+            },
+            AuthorityPurpose::Normal,
+        ) {
+            return self.single(
+                action_key,
+                pid,
+                ActuatorDecisionOutcome::Blocked,
+                format!("continuity-guardian:{}", blocker.as_str()),
+            );
+        }
 
         let (outcome, detail, effect) = if self.caps.can_taskpolicy {
             let effect = Effect::SetMachPolicy {
@@ -324,6 +346,10 @@ impl ResourceInterruptExecutor<'_> {
                 thrashing_score: 0.0,
                 coalition_guard: None,
                 cpu_pegged_fraction: 0.0,
+                continuity: BrokerContinuity::Guarded {
+                    guardian: self.continuity_guardian,
+                    purpose: AuthorityPurpose::Normal,
+                },
             });
         let broker_event = execution.outcomes.decision_events.as_slice().first();
         let outcome = broker_event
@@ -434,6 +460,22 @@ impl ResourceInterruptExecutor<'_> {
         };
 
         let (outcome, detail, resolved) = if mach_owned {
+            if let Err(blocker) = self.continuity_guardian.authorize_direct_effect(
+                ActionRisk::Restorative,
+                DirectActionTarget {
+                    pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Restore,
+            ) {
+                return self.single(
+                    action_key,
+                    pid,
+                    ActuatorDecisionOutcome::Blocked,
+                    format!("continuity-guardian:{}", blocker.as_str()),
+                );
+            }
             let effect = Effect::SetMachPolicy {
                 pid,
                 start_sec: identity.start_sec,
@@ -462,6 +504,22 @@ impl ResourceInterruptExecutor<'_> {
                 ),
             }
         } else if darwin_owned {
+            if let Err(blocker) = self.continuity_guardian.authorize_direct_effect(
+                ActionRisk::Restorative,
+                DirectActionTarget {
+                    pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Restore,
+            ) {
+                return self.single(
+                    action_key,
+                    pid,
+                    ActuatorDecisionOutcome::Blocked,
+                    format!("continuity-guardian:{}", blocker.as_str()),
+                );
+            }
             if apply_io_tier(pid, IOTier::Standard) {
                 (
                     ActuatorDecisionOutcome::Reverted,
@@ -606,6 +664,22 @@ impl ResourceInterruptExecutor<'_> {
             pid_identity: Some((pid, identity.start_sec)),
             ..PreCondition::default()
         };
+        if let Err(blocker) = self.continuity_guardian.authorize_direct_effect(
+            ActionRisk::Restorative,
+            DirectActionTarget {
+                pid,
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
+            },
+            AuthorityPurpose::Restore,
+        ) {
+            return self.single(
+                action_key,
+                pid,
+                ActuatorDecisionOutcome::Blocked,
+                format!("continuity-guardian:{}", blocker.as_str()),
+            );
+        }
         match mediate(&effect, &precondition, &SignalEffector) {
             Ok(receipt) if receipt.applied_count > 0 => {
                 self.finish_unfreeze(pid, entry.as_ref());

@@ -6,8 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
@@ -16,13 +16,24 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, ContinuityIdentity, DirectActionTarget,
+    PurgeAuthority,
+};
 use crate::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
 };
-use crate::engine::policy_store::{append_jsonl, write_json, LearnedPolicy};
+use crate::engine::installation_identity::InstallationId;
+use crate::engine::policy_store::{
+    append_jsonl, write_json, write_json_transactional, LearnedPolicy,
+};
 use crate::engine::power_management::PowerManager;
 use crate::engine::process_identity::ProcessIdentity;
 use crate::engine::profile_governor::{GovernorPersisted, ProfileGovernor};
+use crate::engine::survival_evolution::{
+    sanitize_persisted_json, sanitize_persisted_state, SurvivalEvolutionPersisted,
+    MAX_PERSISTED_STATE_BYTES,
+};
 use crate::engine::types::{
     FreezeSource, FrozenEntry, FrozenPidEntry, FrozenStatePersisted, HardPath, OptimizationProfile,
     ProfileTransition, RuntimeMetrics,
@@ -33,6 +44,7 @@ use crate::engine::types::{
 pub const FREEZE_TTL_SECS: i64 = 3 * 60;
 pub const ASYNC_COMMAND_QUEUE_CAPACITY: usize = 32;
 const ASYNC_COMMAND_PENDING_CAPACITY: usize = ASYNC_COMMAND_QUEUE_CAPACITY * 2 + 1;
+const SURVIVAL_CHECKPOINT_CHANNEL_CAPACITY: usize = 1;
 
 /// Seed policy embedded at compile time — guarantees Brave, Claude, Warp, etc.
 /// are always in interactive_patterns even on fresh installs or corrupt disk policy.
@@ -66,6 +78,14 @@ pub fn socket_path() -> &'static str {
 /// Baked in by `apollo-engine`'s build script, which is why this accessor
 /// exists at all: `env!` resolves against the crate whose `build.rs` emitted
 /// the variable, so the daemon — a separate crate — cannot read it directly.
+///
+/// Added 2026-08-23. Nothing published let anyone tell which commit a running
+/// daemon came from. `strings` finds no marker, and the fields a change adds
+/// are usually plain struct members that leave no literal in the binary, so
+/// verifying a deploy meant inferring provenance from file timestamps. It got
+/// worse than that: `apollo-deploy-gate.sh` runs `codesign --force --sign -`
+/// on each candidate before installing, so the installed binary does not even
+/// hash-match the one that was built.
 pub const fn build_commit() -> &'static str {
     match option_env!("APOLLO_BUILD_COMMIT") {
         Some(c) => c,
@@ -133,6 +153,214 @@ pub fn metrics_path() -> &'static str {
     } else {
         "/tmp/apollo-runtime_metrics.json"
     }
+}
+
+/// Dedicated checkpoint path for bounded Survival Evolution history. The
+/// runtime owns all asynchronous writes; callers never persist from a cycle.
+pub fn survival_evolution_path() -> &'static str {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        std::env::var("APOLLO_SURVIVAL_EVOLUTION_PATH").unwrap_or_else(|_| {
+            if is_root() {
+                "/var/lib/apollo/survival_evolution.json".to_string()
+            } else {
+                "/tmp/apollo-survival_evolution.json".to_string()
+            }
+        })
+    })
+}
+
+pub fn survival_evolution_previous_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("survival_evolution.json");
+    path.with_file_name(format!("{file_name}.previous"))
+}
+
+fn read_survival_evolution_checkpoint(path: &Path) -> Option<SurvivalEvolutionPersisted> {
+    HardPath::verify_no_symlink(path).ok()?;
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if !metadata.file_type().is_file() || metadata.len() > MAX_PERSISTED_STATE_BYTES as u64 {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_PERSISTED_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_PERSISTED_STATE_BYTES {
+        return None;
+    }
+    sanitize_persisted_json(&bytes).ok()
+}
+
+pub fn load_survival_evolution_state(
+    path: &Path,
+    origin: InstallationId,
+    capability_revision: u64,
+    context_schema_version: u16,
+) -> SurvivalEvolutionPersisted {
+    for candidate in [path.to_path_buf(), survival_evolution_previous_path(path)] {
+        if let Some(mut state) = read_survival_evolution_checkpoint(&candidate) {
+            state.retain_authority_for(origin, capability_revision, context_schema_version);
+            return state;
+        }
+    }
+    SurvivalEvolutionPersisted::default()
+}
+
+enum SurvivalCheckpointCommand {
+    Checkpoint(SurvivalEvolutionPersisted),
+    Flush(SurvivalEvolutionPersisted, Sender<bool>),
+}
+
+/// Dedicated bounded writer for Survival Evolution history. Checkpoints are
+/// best-effort and never block the daemon's observation path; shutdown uses
+/// `flush` to wait for one final transactional write.
+pub struct SurvivalEvolutionWriter {
+    sender: SyncSender<SurvivalCheckpointCommand>,
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    dropped: std::sync::Arc<AtomicU64>,
+    failures: std::sync::Arc<AtomicU64>,
+}
+
+impl SurvivalEvolutionWriter {
+    pub fn new(path: PathBuf) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(SURVIVAL_CHECKPOINT_CHANNEL_CAPACITY);
+        let pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = std::sync::Arc::new(AtomicU64::new(0));
+        let failures = std::sync::Arc::new(AtomicU64::new(0));
+        let worker_pending = std::sync::Arc::clone(&pending);
+        let worker_failures = std::sync::Arc::clone(&failures);
+        std::thread::Builder::new()
+            .name("apollo-survival-checkpoint".to_string())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    match command {
+                        SurvivalCheckpointCommand::Checkpoint(state) => {
+                            if !write_survival_evolution_checkpoint(&path, &state) {
+                                worker_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            worker_pending.store(false, Ordering::Release);
+                        }
+                        SurvivalCheckpointCommand::Flush(state, acknowledge) => {
+                            let success = write_survival_evolution_checkpoint(&path, &state);
+                            if !success {
+                                worker_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let _ = acknowledge.send(success);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn survival checkpoint writer");
+        Self {
+            sender,
+            pending,
+            dropped,
+            failures,
+        }
+    }
+
+    pub fn try_submit(&self, state: SurvivalEvolutionPersisted) -> bool {
+        let Ok(state) = compact_survival_checkpoint(state) else {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        if self.pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        match self
+            .sender
+            .try_send(SurvivalCheckpointCommand::Checkpoint(state))
+        {
+            Ok(()) => true,
+            Err(_) => {
+                self.pending.store(false, Ordering::Release);
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+
+    pub fn flush(&self, state: SurvivalEvolutionPersisted, timeout: Duration) -> bool {
+        let Ok(state) = compact_survival_checkpoint(state) else {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let (acknowledge, result) = mpsc::channel();
+        let mut command = Some(SurvivalCheckpointCommand::Flush(state, acknowledge));
+        loop {
+            match self
+                .sender
+                .try_send(command.take().expect("flush command retained"))
+            {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    command = Some(returned);
+                    if started.elapsed() >= timeout {
+                        self.dropped.fetch_add(1, Ordering::Relaxed);
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    self.failures.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        }
+        let remaining = timeout.checked_sub(started.elapsed()).unwrap_or_default();
+        let success = result.recv_timeout(remaining).unwrap_or(false);
+        if !success {
+            self.failures.fetch_add(1, Ordering::Relaxed);
+        }
+        success
+    }
+
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn failure_total(&self) -> u64 {
+        self.failures.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    fn paused_for_test(path: PathBuf) -> (Self, Receiver<SurvivalCheckpointCommand>) {
+        let _ = path;
+        let (sender, receiver) = mpsc::sync_channel(SURVIVAL_CHECKPOINT_CHANNEL_CAPACITY);
+        (
+            Self {
+                sender,
+                pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                dropped: std::sync::Arc::new(AtomicU64::new(0)),
+                failures: std::sync::Arc::new(AtomicU64::new(0)),
+            },
+            receiver,
+        )
+    }
+}
+
+fn compact_survival_checkpoint(
+    state: SurvivalEvolutionPersisted,
+) -> Result<SurvivalEvolutionPersisted, ()> {
+    let state = sanitize_persisted_state(state).map_err(|_| ())?;
+    let fits = serde_json::to_vec_pretty(&state)
+        .map(|bytes| bytes.len() <= MAX_PERSISTED_STATE_BYTES)
+        .unwrap_or(false);
+    fits.then_some(state).ok_or(())
+}
+
+fn write_survival_evolution_checkpoint(path: &Path, state: &SurvivalEvolutionPersisted) -> bool {
+    let Ok(state) = compact_survival_checkpoint(state.clone()) else {
+        return false;
+    };
+    write_json_transactional(path, &state, Some(0o600)).is_ok()
 }
 
 pub fn reflex_state_path() -> &'static str {
@@ -965,6 +1193,7 @@ pub fn apply_reversible_background_jetsam(
     expected_name: Option<&str>,
     ttl: Duration,
     owner: &'static str,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> Result<ReversibleJetsamOutcome, String> {
     use crate::engine::effect_ledger::{
         record_global, refresh_global_if_justification, AppliedEffect,
@@ -978,6 +1207,17 @@ pub fn apply_reversible_background_jetsam(
     if !identity.matches(expected_name, identity.start_sec, identity.start_usec) {
         return Ok(ReversibleJetsamOutcome::Stale);
     }
+    continuity_guardian
+        .authorize_direct_effect(
+            ActionRisk::Disruptive,
+            DirectActionTarget {
+                pid,
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
+            },
+            AuthorityPurpose::Normal,
+        )
+        .map_err(|blocker| format!("continuity-guardian:{}", blocker.as_str()))?;
 
     let prior = jetsam_control::get_priority(pid)
         .ok_or_else(|| format!("jetsam priority unreadable for pid {pid}"))?;
@@ -1042,6 +1282,7 @@ pub enum AsyncCommandMetric {
     MaintenancePurge,
     SurvivalPurge,
     CliPurge,
+    ContinuityPurge,
     Spotlight,
     Test,
 }
@@ -1077,6 +1318,8 @@ pub struct AsyncCommandCompletionStats {
     pub maintenance_purges_applied: u64,
     pub survival_purges_applied: u64,
     pub cli_purges_applied: u64,
+    pub continuity_purges_applied: u64,
+    pub continuity_purges_failed: u64,
     pub spotlight_applied: u64,
 }
 
@@ -1094,6 +1337,12 @@ impl AsyncCommandCompletionStats {
         self.cli_purges_applied = self
             .cli_purges_applied
             .saturating_add(other.cli_purges_applied);
+        self.continuity_purges_applied = self
+            .continuity_purges_applied
+            .saturating_add(other.continuity_purges_applied);
+        self.continuity_purges_failed = self
+            .continuity_purges_failed
+            .saturating_add(other.continuity_purges_failed);
         self.spotlight_applied = self
             .spotlight_applied
             .saturating_add(other.spotlight_applied);
@@ -1104,6 +1353,7 @@ impl AsyncCommandCompletionStats {
 pub enum AsyncCommandSubmitError {
     Full,
     WorkerUnavailable,
+    InvalidAuthority,
 }
 
 impl std::fmt::Display for AsyncCommandSubmitError {
@@ -1111,6 +1361,7 @@ impl std::fmt::Display for AsyncCommandSubmitError {
         formatter.write_str(match self {
             Self::Full => "asynchronous command queue full",
             Self::WorkerUnavailable => "asynchronous command worker unavailable",
+            Self::InvalidAuthority => "purge authority invalid or already consumed",
         })
     }
 }
@@ -1143,6 +1394,7 @@ pub struct AsyncCommandQueue {
     jobs: SyncSender<AsyncCommandJob>,
     completions: Receiver<AsyncCommandCompletion>,
     next_correlation_id: AtomicU64,
+    last_purge_authority_nonce: AtomicU64,
     pending: RefCell<Vec<AsyncCommandSubmission>>,
     shutdown_finalized: Cell<bool>,
 }
@@ -1165,6 +1417,7 @@ impl AsyncCommandQueue {
             jobs: job_tx,
             completions: completion_rx,
             next_correlation_id: AtomicU64::new(1),
+            last_purge_authority_nonce: AtomicU64::new(0),
             pending: RefCell::new(Vec::with_capacity(ASYNC_COMMAND_PENDING_CAPACITY)),
             shutdown_finalized: Cell::new(false),
         }
@@ -1172,11 +1425,28 @@ impl AsyncCommandQueue {
 
     pub fn submit_purge(
         &self,
+        authority: PurgeAuthority,
+        identity: ContinuityIdentity,
+        now_ms: u64,
         action_key: &str,
         target: &str,
         source: &str,
         metric: AsyncCommandMetric,
     ) -> Result<AsyncCommandSubmission, AsyncCommandSubmitError> {
+        if !authority.validates(identity, now_ms) {
+            return Err(AsyncCommandSubmitError::InvalidAuthority);
+        }
+        let nonce = authority.nonce();
+        if nonce == 0
+            || self
+                .last_purge_authority_nonce
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |previous| {
+                    (nonce > previous).then_some(nonce)
+                })
+                .is_err()
+        {
+            return Err(AsyncCommandSubmitError::InvalidAuthority);
+        }
         self.submit(AsyncCommandKind::Purge, action_key, target, source, metric)
     }
 
@@ -1286,6 +1556,11 @@ impl AsyncCommandQueue {
             self.pending.borrow_mut().swap_remove(pending_index);
             stats.completed = stats.completed.saturating_add(1);
             stats.failed = stats.failed.saturating_add(u64::from(!completion.success));
+            if !completion.success
+                && completion.submission.metric == AsyncCommandMetric::ContinuityPurge
+            {
+                stats.continuity_purges_failed = stats.continuity_purges_failed.saturating_add(1);
+            }
             if completion.success {
                 match completion.submission.metric {
                     AsyncCommandMetric::MaintenancePurge => {
@@ -1298,6 +1573,10 @@ impl AsyncCommandQueue {
                     }
                     AsyncCommandMetric::CliPurge => {
                         stats.cli_purges_applied = stats.cli_purges_applied.saturating_add(1);
+                    }
+                    AsyncCommandMetric::ContinuityPurge => {
+                        stats.continuity_purges_applied =
+                            stats.continuity_purges_applied.saturating_add(1);
                     }
                     AsyncCommandMetric::Spotlight => {
                         stats.spotlight_applied = stats.spotlight_applied.saturating_add(1);
@@ -1603,6 +1882,53 @@ mod tests {
     }
 
     #[test]
+    fn purge_handoff_rejects_an_expired_continuity_authority() {
+        let identity = crate::engine::continuity::ContinuityIdentity {
+            cycle: 1,
+            daemon_epoch: 7,
+            capability_revision: 11,
+            monotonic_ms: 100,
+        };
+        let mut guardian = ContinuityGuardian::new(identity);
+        let authority = guardian
+            .corroborate_emergency(
+                identity,
+                crate::engine::continuity::EmergencyEvidence {
+                    pressure_sample_fresh: true,
+                    raw_pressure: 0.95,
+                    kernel_critical: true,
+                    memory_regime: crate::engine::memory_regime::MemoryRegimeEvidence {
+                        regime: crate::engine::memory_regime::MemoryRegime::Crisis,
+                        generation: 1,
+                        confidence: 1.0,
+                        normalized_score: 0.95,
+                        swap_fraction_of_ram: 0.8,
+                        swap_growth_fraction_per_minute: 0.02,
+                        adverse_flow: true,
+                        sustained: true,
+                        vm_work_saturation: Some(1.0),
+                    },
+                    p_oom_30s: 0.95,
+                },
+            )
+            .expect("corroborated emergency authority");
+        let commands = AsyncCommandQueue::new();
+
+        assert_eq!(
+            commands.submit_purge(
+                authority,
+                identity,
+                2_101,
+                "continuity:emergency-purge",
+                "host",
+                "continuity-guardian",
+                AsyncCommandMetric::ContinuityPurge,
+            ),
+            Err(AsyncCommandSubmitError::InvalidAuthority)
+        );
+    }
+
+    #[test]
     fn shutdown_expires_inflight_command_and_ignores_late_completion() {
         let commands = AsyncCommandQueue::new();
         let submission = commands
@@ -1807,6 +2133,7 @@ mod tests {
             Some("definitely-not-this-test-process"),
             Duration::from_secs(1),
             "test: wrong process identity",
+            &mut crate::engine::continuity::ContinuityGuardian::new(Default::default()),
         )
         .expect("identity rejection is a normal stale outcome");
         assert_eq!(outcome, ReversibleJetsamOutcome::Stale);
@@ -1877,5 +2204,196 @@ mod tests {
         let _guard = sentinel_test_lock();
         remove_crash_sentinel();
         remove_crash_sentinel(); // must not panic
+    }
+
+    #[test]
+    fn survival_checkpoint_is_private_and_loads_previous_when_primary_is_corrupt() {
+        let unique = format!(
+            "apollo-survival-checkpoint-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let directory = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("survival_evolution.json");
+        let state = crate::engine::survival_evolution::SurvivalEvolutionPersisted::default();
+        let writer = SurvivalEvolutionWriter::new(path.clone());
+
+        assert!(writer.flush(state.clone(), Duration::from_secs(1)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+
+        let previous = survival_evolution_previous_path(&path);
+        fs::write(&previous, serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::write(&path, b"{not-json").unwrap();
+        assert_eq!(
+            load_survival_evolution_state(
+                &path,
+                crate::engine::installation_identity::InstallationId::UNKNOWN,
+                0,
+                crate::engine::survival_evolution::SURVIVAL_CONTEXT_SCHEMA_VERSION,
+            ),
+            state
+        );
+
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn survival_checkpoint_rejects_oversize_and_counts_a_bounded_channel_drop() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survival_evolution.json");
+        let (writer, _held_receiver) = SurvivalEvolutionWriter::paused_for_test(path);
+        let state = crate::engine::survival_evolution::SurvivalEvolutionPersisted::default();
+
+        assert!(writer.try_submit(state.clone()));
+        assert!(!writer.try_submit(state));
+        assert_eq!(writer.dropped_total(), 1);
+    }
+
+    fn compactable_survival_checkpoint_state(
+    ) -> crate::engine::survival_evolution::SurvivalEvolutionPersisted {
+        use crate::engine::decision_ledger::DecisionId;
+        use crate::engine::survival_evolution::{
+            DecisionDisposition, EpisodeClosure, IncidentFingerprint, IncidentKind,
+            ProjectedDecision, SurvivalEpisode, SurvivalFrame, MAX_DECISIONS_PER_EPISODE,
+            MAX_EPISODES, MAX_FRAMES,
+        };
+
+        let fingerprint = IncidentFingerprint {
+            kind: IncidentKind::Memory,
+            workload_hash: 1,
+            feature_digest_q: 1,
+        };
+        let episodes = (1..=MAX_EPISODES)
+            .map(|index| {
+                let id = index as u64;
+                let started_cycle = id * 10_000;
+                SurvivalEpisode {
+                    id,
+                    fingerprint,
+                    capture_started_cycle: started_cycle,
+                    incident_started_cycle: started_cycle,
+                    last_observed_cycle: started_cycle + MAX_FRAMES as u64,
+                    closed_cycle: Some(started_cycle + MAX_FRAMES as u64),
+                    authority_eligible: false,
+                    health_at_start: None,
+                    health_at_close: None,
+                    recovery_started_mono_ms: None,
+                    relapse_count: 0,
+                    started_mono_ms: started_cycle,
+                    closed_mono_ms: Some(started_cycle + MAX_FRAMES as u64),
+                    peak_severity_q: 9_000,
+                    frames: (0..MAX_FRAMES)
+                        .map(|frame| SurvivalFrame {
+                            capture_cycle: started_cycle + frame as u64,
+                            monotonic_ms: started_cycle + frame as u64,
+                            incident_mask: u16::from(frame == 0),
+                            peak_severity_q: 9_000,
+                            workload_hash: 1,
+                            feature_digest_q: 1,
+                        })
+                        .collect(),
+                    decisions: (0..MAX_DECISIONS_PER_EPISODE)
+                        .map(|decision| ProjectedDecision {
+                            decision_id: DecisionId(id * 1_000 + decision as u64),
+                            disposition: DecisionDisposition::Applied,
+                            authority_eligible: false,
+                            proposed_cycle: started_cycle + 1,
+                            observed_cycle: started_cycle + decision as u64 + 2,
+                            observed_mono_ms: started_cycle + decision as u64 + 2,
+                            survival_support: None,
+                        })
+                        .collect(),
+                    model_advice: None,
+                    recovery_summary: None,
+                    closure: Some(EpisodeClosure::Closed),
+                }
+            })
+            .collect();
+        crate::engine::survival_evolution::SurvivalEvolutionPersisted {
+            schema_version: 1,
+            episodes,
+            strategies: Vec::new(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn survival_checkpoint_writer_compacts_a_state_before_enqueue_and_write() {
+        let state = compactable_survival_checkpoint_state();
+        assert!(
+            serde_json::to_vec(&state).unwrap().len()
+                > crate::engine::survival_evolution::MAX_PERSISTED_STATE_BYTES
+        );
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survival_evolution.json");
+        let (paused_writer, receiver) = SurvivalEvolutionWriter::paused_for_test(path.clone());
+        assert!(paused_writer.try_submit(state.clone()));
+        let SurvivalCheckpointCommand::Checkpoint(compacted) = receiver
+            .recv_timeout(Duration::from_secs(1))
+            .expect("compacted checkpoint")
+        else {
+            panic!("expected checkpoint command");
+        };
+        assert!(
+            serde_json::to_vec(&compacted).unwrap().len()
+                <= crate::engine::survival_evolution::MAX_PERSISTED_STATE_BYTES
+        );
+
+        let writer = SurvivalEvolutionWriter::new(path.clone());
+        assert!(writer.flush(state, Duration::from_secs(1)));
+        let bytes = fs::read(path).unwrap();
+        assert!(bytes.len() <= crate::engine::survival_evolution::MAX_PERSISTED_STATE_BYTES);
+        assert!(sanitize_persisted_json(&bytes).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn survival_checkpoint_loader_rejects_symlink_and_oversize_input() {
+        use std::os::unix::fs::symlink;
+
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("target.json");
+        let path = directory.path().join("survival_evolution.json");
+        let state = crate::engine::survival_evolution::SurvivalEvolutionPersisted::default();
+        fs::write(&target, serde_json::to_vec(&state).unwrap()).unwrap();
+        symlink(&target, &path).unwrap();
+
+        assert_eq!(
+            load_survival_evolution_state(
+                &path,
+                crate::engine::installation_identity::InstallationId::UNKNOWN,
+                0,
+                crate::engine::survival_evolution::SURVIVAL_CONTEXT_SCHEMA_VERSION,
+            ),
+            crate::engine::survival_evolution::SurvivalEvolutionPersisted::default()
+        );
+
+        fs::remove_file(&path).unwrap();
+        fs::write(
+            &path,
+            vec![b'x'; crate::engine::survival_evolution::MAX_PERSISTED_STATE_BYTES + 1],
+        )
+        .unwrap();
+        assert_eq!(
+            load_survival_evolution_state(
+                &path,
+                crate::engine::installation_identity::InstallationId::UNKNOWN,
+                0,
+                crate::engine::survival_evolution::SURVIVAL_CONTEXT_SCHEMA_VERSION,
+            ),
+            crate::engine::survival_evolution::SurvivalEvolutionPersisted::default()
+        );
     }
 }

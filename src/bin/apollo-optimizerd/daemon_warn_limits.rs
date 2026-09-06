@@ -15,10 +15,14 @@
 use std::collections::{HashMap, HashSet};
 
 use apollo_engine::engine::coalition::CoalitionTracker;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::jetsam_control;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::process_classifier::ProcessSnapshot;
+use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::process_tree::ProcessTree;
 
 use crate::process_enrichment;
@@ -59,6 +63,7 @@ pub fn run_warn_limits(
     state: &SharedState,
     heuristic_critical_pids: &HashSet<u32>,
     warn_limit_pids: &mut HashMap<u32, u8>,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> Vec<AppliedWarnLimit> {
     let mut applied = Vec::new();
     let swap_active = swap_used_bytes > 256 * 1024 * 1024;
@@ -108,6 +113,26 @@ pub fn run_warn_limits(
                 && snap.secs_since_user_interaction > 60
                 && snap.mach_port_count > 5000;
             if is_hoarder || is_bg_renderer || is_port_leaker {
+                let Some(identity) = ProcessIdentity::from_pid(snap.pid) else {
+                    continue;
+                };
+                if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                    ActionRisk::Disruptive,
+                    DirectActionTarget {
+                        pid: snap.pid,
+                        start_sec: identity.start_sec,
+                        start_usec: identity.start_usec,
+                    },
+                    AuthorityPurpose::Normal,
+                ) {
+                    if blocker == ContinuityBlocker::DisruptiveSettling {
+                        break;
+                    }
+                    continue;
+                }
+                if !identity.is_still_valid() {
+                    continue;
+                }
                 let ratio = if snap.is_translated { 3u64 } else { 4u64 };
                 let warn_mb = (snap.rss_bytes * ratio / 5 / 1024 / 1024) as i32;
                 let warn_mb = warn_mb.max(32);

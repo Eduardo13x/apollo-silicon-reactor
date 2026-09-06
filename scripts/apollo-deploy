@@ -178,9 +178,19 @@ service_bootout() {
         ;;
     esac
     /bin/launchctl bootout "$LABEL" 2>/dev/null || true
+
+    # launchd may acknowledge bootout before the job has fully left its
+    # namespace. Replacing artifacts while that teardown is still visible can
+    # make the following bootstrap fail with the opaque I/O error (code 5).
+    attempt=1
+    while /bin/launchctl print "$LABEL" >/dev/null 2>&1; do
+        [ "$attempt" -lt 15 ] || return 1
+        attempt=$((attempt + 1))
+        /bin/sleep 1
+    done
 }
 
-service_bootstrap() {
+service_bootstrap_once() {
     if [ "$TEST_MODE" -eq 1 ]; then
         attempts_file="$ROOT/service-bootstrap-attempts"
         attempts=0
@@ -189,15 +199,28 @@ service_bootstrap() {
             case "$attempts" in ''|*[!0-9]*) return 1 ;; esac
         fi
         echo $((attempts + 1)) > "$attempts_file" || return 1
+        failures_file="$ROOT/bootstrap-failures-remaining"
+        if regular "$failures_file"; then
+            remaining=$(/bin/cat "$failures_file")
+            case "$remaining" in ''|*[!0-9]*) return 1 ;; esac
+            if [ "$remaining" -gt 0 ]; then
+                echo $((remaining - 1)) > "$failures_file" || return 1
+                return 1
+            fi
+        fi
         [ ! -e "$ROOT/fail-bootstrap" ]
     else
-        attempt=1
-        while ! /bin/launchctl bootstrap system "$PLIST"; do
-            [ "$attempt" -lt 3 ] || return 1
-            attempt=$((attempt + 1))
-            /bin/sleep 2
-        done
+        /bin/launchctl bootstrap system "$PLIST"
     fi
+}
+
+service_bootstrap() {
+    attempt=1
+    while ! service_bootstrap_once; do
+        [ "$attempt" -lt 30 ] || return 1
+        attempt=$((attempt + 1))
+        [ "$TEST_MODE" -eq 1 ] || /bin/sleep 2
+    done
 }
 
 context_service_bootstrap() {

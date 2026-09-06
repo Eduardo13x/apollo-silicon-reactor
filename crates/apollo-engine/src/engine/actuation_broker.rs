@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::engine::active_coalition_envelope::CoalitionGuard;
+use crate::engine::continuity::{AuthorityPurpose, ContinuityGuardian};
 use crate::engine::daemon_helpers::AsyncCommandQueue;
 use crate::engine::decision_ledger::ActuatorDecisionOutcome;
 use crate::engine::execute_actions::{
@@ -49,6 +50,17 @@ pub struct ActuationRequest<'a> {
     pub thrashing_score: f64,
     pub coalition_guard: Option<&'a CoalitionGuard<'a>>,
     pub cpu_pegged_fraction: f64,
+    pub continuity: BrokerContinuity<'a>,
+}
+
+pub enum BrokerContinuity<'a> {
+    Guarded {
+        guardian: &'a mut ContinuityGuardian,
+        purpose: AuthorityPurpose,
+    },
+    /// Only valid when the broker itself is dry-run or denied. A live root
+    /// broker refuses unguarded mutations.
+    Observational,
 }
 
 #[derive(Debug)]
@@ -90,7 +102,7 @@ impl ActuationBroker {
         self.mode
     }
 
-    pub fn execute(self, request: ActuationRequest<'_>) -> BrokerExecution {
+    pub fn execute(self, mut request: ActuationRequest<'_>) -> BrokerExecution {
         let requests = request.actions.len() as u64;
         if self.mode == BrokerMode::Denied || request.actions.len() > MAX_ACTIONS_PER_BATCH {
             let reason = if self.mode == BrokerMode::Denied {
@@ -120,7 +132,53 @@ impl ActuationBroker {
             };
         }
 
-        let outcomes = execute_actions(
+        let mut continuity_events = Vec::new();
+        let mut continuity_rejected = 0u64;
+        match &mut request.continuity {
+            BrokerContinuity::Guarded { guardian, purpose } => {
+                let mut admitted = Vec::with_capacity(request.actions.len());
+                for action in request.actions.drain(..) {
+                    match guardian.authorize_root_action(&action, *purpose) {
+                        Ok(_) => admitted.push(action),
+                        Err(blocker) => {
+                            continuity_rejected = continuity_rejected.saturating_add(1);
+                            continuity_events.push(decision_event_for_root_action(
+                                &action,
+                                ActuatorDecisionOutcome::Blocked,
+                                format!("continuity-guardian:{}", blocker.as_str()),
+                            ));
+                        }
+                    }
+                }
+                request.actions = admitted;
+            }
+            BrokerContinuity::Observational if self.mode == BrokerMode::InProcessRoot => {
+                let reason = "actuation broker denied: continuity authority missing";
+                let mut outcomes = ExecuteOutcomes {
+                    failures: requests,
+                    last_error: Some(reason.to_string()),
+                    ..ExecuteOutcomes::default()
+                };
+                for action in &request.actions {
+                    outcomes
+                        .decision_events
+                        .push(decision_event_for_root_action(
+                            action,
+                            ActuatorDecisionOutcome::Rejected,
+                            reason.to_string(),
+                        ));
+                }
+                return BrokerExecution {
+                    outcomes,
+                    requests,
+                    rejected: requests,
+                    mode: BrokerMode::Denied,
+                };
+            }
+            BrokerContinuity::Observational => {}
+        }
+
+        let mut outcomes = execute_actions(
             request.actions,
             request.caps,
             request.journal_path,
@@ -135,10 +193,11 @@ impl ActuationBroker {
             request.coalition_guard,
             request.cpu_pegged_fraction,
         );
+        outcomes.decision_events.extend(continuity_events);
         BrokerExecution {
             outcomes,
             requests,
-            rejected: 0,
+            rejected: continuity_rejected,
             mode: self.mode,
         }
     }
@@ -213,6 +272,7 @@ mod tests {
             thrashing_score: 0.0,
             coalition_guard: None,
             cpu_pegged_fraction: 0.0,
+            continuity: BrokerContinuity::Observational,
         });
 
         assert_eq!(execution.outcomes.decision_events.len(), 1);

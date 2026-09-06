@@ -13,14 +13,15 @@
 //! ## Ordering invariant
 //! Must run AFTER signal_digest is available and BEFORE neuromodulator / decide_actions.
 
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_engine::collector::SystemSnapshot;
 use apollo_engine::engine::chromium_manager::ChromiumManager;
+use apollo_engine::engine::continuity::ContinuityGuardian;
+#[cfg(test)]
+use apollo_engine::engine::daemon_helpers::AsyncCommandSubmission;
 use apollo_engine::engine::daemon_helpers::{
-    apply_reversible_background_jetsam, AsyncCommandMetric, AsyncCommandQueue,
-    AsyncCommandSubmission, AsyncCommandSubmitError, ReversibleJetsamOutcome,
+    apply_reversible_background_jetsam, AsyncCommandQueue, ReversibleJetsamOutcome,
 };
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
@@ -41,14 +42,17 @@ use apollo_engine::engine::signal_intelligence::SignalIntelligence;
 /// maintenance_state.last_any_purge_at. This is the asymmetric design:
 /// survival writes the shared timestamp but NEVER reads it, so a recent
 /// maintenance purge cannot block a real OOM-imminent purge.
-static SURVIVAL_LOCAL_COOLDOWN: Mutex<Option<Instant>> = Mutex::new(None);
-
 const SURVIVAL_JETSAM_OWNER: &str = "survival: chromium jetsam BACKGROUND";
 const SURVIVAL_JETSAM_TTL: Duration = Duration::from_secs(90);
 
 #[derive(Debug, Default)]
 pub struct SurvivalTickOutput {
     pub decision_events: CycleDecisionEvents,
+    /// Observational projection for Survival Evolution. These values reuse the
+    /// existing survival calculation and never add a new crisis threshold.
+    pub active: bool,
+    pub real_overflow: bool,
+    pub severity: f64,
 }
 
 fn should_enter_survival(
@@ -82,6 +86,7 @@ fn survival_event(
     ActuatorDecisionEvent::local(action_key, target, cycle, outcome, "survival-mode", detail)
 }
 
+#[cfg(test)]
 fn survival_pending_event(
     submission: &AsyncCommandSubmission,
     cycle: u64,
@@ -93,6 +98,7 @@ fn apply_survival_jetsam_demotions(
     chromium_mgr: &ChromiumManager,
     cycle: u64,
     decision_events: &mut CycleDecisionEvents,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> u64 {
     let mut applied = 0u64;
     for (pid, name) in chromium_mgr.survival_jetsam_candidates() {
@@ -101,6 +107,7 @@ fn apply_survival_jetsam_demotions(
             Some(&name),
             SURVIVAL_JETSAM_TTL,
             SURVIVAL_JETSAM_OWNER,
+            continuity_guardian,
         ) {
             Ok(ReversibleJetsamOutcome::Applied) => {
                 applied = applied.saturating_add(1);
@@ -180,8 +187,9 @@ pub fn run_survival_tick(
     swap_growth_streak: &mut u32,
     state: &SharedState,
     chromium_mgr: &mut ChromiumManager,
-    maintenance_state: &mut MaintenanceState,
-    async_commands: &AsyncCommandQueue,
+    _maintenance_state: &mut MaintenanceState,
+    _async_commands: &AsyncCommandQueue,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> SurvivalTickOutput {
     let mut output = SurvivalTickOutput::default();
     let survival_mode = should_enter_survival(
@@ -194,6 +202,12 @@ pub fn run_survival_tick(
     // Overflow guard: only record when real pressure (≥ 0.60). Swap storms at
     // 36-42% were poisoning the guard with false positives.
     let real_overflow = survival_mode && snapshot.pressure.memory_pressure >= 0.60;
+    output.real_overflow = real_overflow;
+    output.severity = snapshot
+        .pressure
+        .memory_pressure
+        .max(signal_digest.p_oom_30s)
+        .clamp(0.0, 1.0);
     if real_overflow {
         let heavy: Vec<String> = snapshot
             .top_processes
@@ -246,6 +260,7 @@ pub fn run_survival_tick(
             snapshot.pressure.swap_total_bytes,
             physical_memory_bytes,
         );
+    output.active = survival_active;
     if survival_active {
         let now = std::time::SystemTime::now();
         let mut guard = state.metrics.lock_recover();
@@ -263,8 +278,12 @@ pub fn run_survival_tick(
         // Jetsam demotion: mark non-foreground Chromium renderers as BACKGROUND
         // with an exact-prior ledger entry. The 90s lease is refreshed while
         // survival remains active and automatically restores afterward.
-        let demoted =
-            apply_survival_jetsam_demotions(chromium_mgr, cycle_count, &mut output.decision_events);
+        let demoted = apply_survival_jetsam_demotions(
+            chromium_mgr,
+            cycle_count,
+            &mut output.decision_events,
+            continuity_guardian,
+        );
         if demoted > 0 {
             state
                 .metrics
@@ -273,64 +292,22 @@ pub fn run_survival_tick(
                 .chromium_jetsam_demotions_total += demoted;
         }
 
-        // Last-resort page reclaim: spawn `purge` when swap crosses 80% of
-        // exhaustion threshold. Survival reads its OWN local cooldown only —
-        // asymmetric: never gated by shared maintenance_state.last_any_purge_at.
+        // Legacy observability only. Survival no longer owns a second purge
+        // authority; ContinuityGuardian evaluates the full corroborated crisis
+        // contract once per cycle and serializes global interventions.
         let threshold = swap_exhaustion_threshold_bytes_for_ram(
             snapshot.pressure.swap_total_bytes,
             physical_memory_bytes,
         );
         let swap_used = snapshot.pressure.swap_used_bytes;
         if swap_used as f64 >= threshold as f64 * 0.80 {
-            let mut local = SURVIVAL_LOCAL_COOLDOWN
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let can_purge = local
-                .map(|t: Instant| t.elapsed() >= Duration::from_secs(600))
-                .unwrap_or(true);
-            if can_purge {
-                match async_commands.submit_purge(
-                    "predictive_purge:survival",
-                    "host",
-                    "survival-mode",
-                    AsyncCommandMetric::SurvivalPurge,
-                ) {
-                    Ok(submission) => {
-                        *local = Some(Instant::now());
-                        // Write shared timestamp so maintenance_tick yields.
-                        // Survival itself does NOT read this field — asymmetric.
-                        maintenance_state.mark_purged();
-                        maintenance_state.mark_compressor_flushing(
-                            snapshot.pressure.swap_delta_bytes_per_sec < 0.0,
-                        );
-                        output
-                            .decision_events
-                            .push(survival_pending_event(&submission, cycle_count));
-                    }
-                    Err(error) => {
-                        output.decision_events.push(survival_event(
-                            "predictive_purge:survival",
-                            "host",
-                            cycle_count,
-                            match error {
-                                AsyncCommandSubmitError::Full => ActuatorDecisionOutcome::Blocked,
-                                AsyncCommandSubmitError::WorkerUnavailable => {
-                                    ActuatorDecisionOutcome::Failed
-                                }
-                            },
-                            format!("survival purge queue rejected: {error}"),
-                        ));
-                    }
-                }
-            } else {
-                output.decision_events.push(survival_event(
-                    "predictive_purge:survival",
-                    "host",
-                    cycle_count,
-                    ActuatorDecisionOutcome::Blocked,
-                    "survival purge cooldown",
-                ));
-            }
+            output.decision_events.push(survival_event(
+                "predictive_purge:survival",
+                "host",
+                cycle_count,
+                ActuatorDecisionOutcome::Blocked,
+                "disabled-by-continuity-policy",
+            ));
         }
     }
 

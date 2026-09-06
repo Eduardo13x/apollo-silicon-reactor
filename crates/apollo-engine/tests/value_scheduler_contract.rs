@@ -88,11 +88,12 @@ fn fixed_registry_has_exact_bounds_and_no_duplicate_jobs() {
             JobId::PlannerAdviceRefresh,
             JobId::PeriodicLearningMaintenance,
             JobId::TelemetryFlush,
+            JobId::SurvivalSimulation,
         ]
     );
     let ids: HashSet<_> = JobId::ALL.into_iter().collect();
     assert_eq!(ids.len(), JobId::ALL.len());
-    assert_eq!(JobId::ALL.len(), 10);
+    assert_eq!(JobId::ALL.len(), 11);
 
     fn visit(job: JobId, visiting: &mut [bool; MAX_JOBS], visited: &mut [bool; MAX_JOBS]) {
         let index = job.index();

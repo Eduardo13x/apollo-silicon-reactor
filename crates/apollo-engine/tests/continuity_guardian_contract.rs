@@ -1,0 +1,539 @@
+use std::time::Duration;
+
+use apollo_engine::engine::action_types::RootAction;
+use apollo_engine::engine::audit_types::DecisionReason;
+use apollo_engine::engine::capability_graph::{
+    CapabilityGraph, CapabilityId, CapabilityNode, CapabilityState, CapacityUnit,
+};
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, ContinuityIdentity,
+    ContinuityInput, ContinuityOutcomeSample, ContinuityRolloutPhase, ContinuityState,
+    DirectActionTarget, EmergencyEvidence, PurgeCircuitState,
+};
+use apollo_engine::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+fn graph(memory_gib: u64, workers: u64, revision: u64) -> CapabilityGraph {
+    CapabilityGraph::try_new(
+        revision,
+        "test-platform",
+        vec![
+            CapabilityNode::capacity(
+                CapabilityId::CpuInteractive,
+                CapabilityState::Verified,
+                Some(workers),
+                CapacityUnit::Workers,
+            ),
+            CapabilityNode::capacity(
+                CapabilityId::CpuUtility,
+                CapabilityState::Verified,
+                Some(workers),
+                CapacityUnit::Workers,
+            ),
+            CapabilityNode::capacity(
+                CapabilityId::UnifiedMemory,
+                CapabilityState::Verified,
+                Some(memory_gib * GIB),
+                CapacityUnit::Bytes,
+            ),
+        ],
+    )
+    .expect("valid capability graph")
+}
+
+fn identity(cycle: u64, now_ms: u64) -> ContinuityIdentity {
+    ContinuityIdentity {
+        cycle,
+        daemon_epoch: 7,
+        capability_revision: 11,
+        monotonic_ms: now_ms,
+    }
+}
+
+fn healthy(cycle: u64, now_ms: u64) -> ContinuityInput {
+    ContinuityInput {
+        identity: identity(cycle, now_ms),
+        pressure_fresh: true,
+        thermal_fresh: true,
+        context_fresh: true,
+        p95_cycle_ms: 40.0,
+        idle_cpu_percent: 0.4,
+        ..ContinuityInput::default()
+    }
+}
+
+fn crisis() -> MemoryRegimeEvidence {
+    MemoryRegimeEvidence {
+        regime: MemoryRegime::Crisis,
+        generation: 44,
+        confidence: 1.0,
+        normalized_score: 0.95,
+        swap_fraction_of_ram: 0.8,
+        swap_growth_fraction_per_minute: 0.02,
+        adverse_flow: true,
+        sustained: true,
+        vm_work_saturation: Some(1.0),
+    }
+}
+
+fn boost(pid: u32) -> RootAction {
+    RootAction::BoostProcess {
+        pid,
+        name: format!("process-{pid}"),
+        reason: "test".to_string(),
+        decision_reason: DecisionReason::InteractiveFocus,
+        start_sec: 10,
+        start_usec: 2,
+    }
+}
+
+fn freeze(pid: u32) -> RootAction {
+    RootAction::freeze_full(
+        pid,
+        format!("process-{pid}"),
+        "test",
+        10,
+        2,
+        DecisionReason::PressureContext,
+    )
+}
+
+#[test]
+fn startup_and_wake_hold_recovery_for_thirty_stable_seconds() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(1, 0)).state,
+        ContinuityState::Recovery
+    );
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(2, 29_999)).state,
+        ContinuityState::Recovery
+    );
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(3, 30_000)).state,
+        ContinuityState::Nominal
+    );
+
+    guardian.note_wake(identity(4, 31_000));
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(4, 31_000)).state,
+        ContinuityState::Recovery
+    );
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(5, 61_000)).state,
+        ContinuityState::Nominal
+    );
+}
+
+#[test]
+fn stale_or_sensitive_context_escalates_immediately_and_recovers_slowly() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+
+    let mut stale = healthy(2, 31_000);
+    stale.pressure_fresh = false;
+    let protected = guardian.observe_preflight(&graph, stale);
+    assert_eq!(protected.state, ContinuityState::Protected);
+    assert_eq!(protected.reason, "pressure-stale");
+    assert!(!protected.speculation_allowed);
+
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(3, 31_001)).state,
+        ContinuityState::Protected
+    );
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(4, 61_001)).state,
+        ContinuityState::Nominal
+    );
+
+    for mut sensitive in [healthy(5, 62_000), healthy(6, 63_000), healthy(7, 64_000)] {
+        match sensitive.identity.cycle {
+            5 => sensitive.media_active = true,
+            6 => sensitive.visual_contention = true,
+            _ => {
+                sensitive.interactive_build = true;
+                sensitive.stutter_risk = true;
+            }
+        }
+        assert_eq!(
+            guardian.observe_preflight(&graph, sensitive).state,
+            ContinuityState::Protected
+        );
+        guardian.observe_preflight(
+            &graph,
+            healthy(
+                sensitive.identity.cycle + 100,
+                sensitive.identity.monotonic_ms + 30_000,
+            ),
+        );
+    }
+}
+
+#[test]
+fn capability_budget_scales_without_chip_names_and_remains_bounded() {
+    let mut eight = ContinuityGuardian::new(identity(0, 0));
+    let mut sixteen = ContinuityGuardian::new(identity(0, 0));
+    let mut thirty_two = ContinuityGuardian::new(identity(0, 0));
+    let b8 = eight.observe_preflight(&graph(8, 2, 11), healthy(1, 30_000));
+    let b16 = sixteen.observe_preflight(&graph(16, 4, 11), healthy(1, 30_000));
+    let b32 = thirty_two.observe_preflight(&graph(32, 8, 11), healthy(1, 30_000));
+
+    assert!(b8.max_workers <= b16.max_workers);
+    assert!(b16.max_workers <= b32.max_workers);
+    assert!(b8.optional_rss_bytes <= b16.optional_rss_bytes);
+    assert!(b16.optional_rss_bytes <= b32.optional_rss_bytes);
+    assert!(b32.max_workers <= 4);
+    assert!(b32.optional_rss_bytes <= 64 * 1024 * 1024);
+}
+
+#[test]
+fn protected_allows_only_restorative_and_two_soft_actions() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    let mut input = healthy(1, 30_000);
+    input.media_active = true;
+    guardian.observe_preflight(&graph, input);
+
+    assert_eq!(
+        ActionRisk::for_root_action(&boost(1)),
+        ActionRisk::SoftReversible
+    );
+    assert_eq!(
+        ActionRisk::for_root_action(&freeze(2)),
+        ActionRisk::Disruptive
+    );
+    let thaw = RootAction::unfreeze_full(
+        3,
+        "process-3",
+        "restore",
+        10,
+        2,
+        DecisionReason::PressureContext,
+    );
+    assert_eq!(ActionRisk::for_root_action(&thaw), ActionRisk::Restorative);
+
+    assert!(guardian
+        .authorize_root_action(&boost(1), AuthorityPurpose::Normal)
+        .is_ok());
+    assert!(guardian
+        .authorize_root_action(&boost(2), AuthorityPurpose::Normal)
+        .is_ok());
+    assert_eq!(
+        guardian.authorize_root_action(&boost(3), AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::SoftActionBudget)
+    );
+    assert_eq!(
+        guardian.authorize_root_action(&freeze(4), AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::ProtectedState)
+    );
+    assert!(guardian
+        .authorize_root_action(&thaw, AuthorityPurpose::Restore)
+        .is_ok());
+}
+
+#[test]
+fn one_target_and_one_disruptive_settlement_are_enforced() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+
+    assert!(guardian
+        .authorize_root_action(&boost(8), AuthorityPurpose::Normal)
+        .is_ok());
+    assert_eq!(
+        guardian.authorize_root_action(&freeze(8), AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::TargetAlreadyModified)
+    );
+    assert!(guardian
+        .authorize_root_action(&freeze(9), AuthorityPurpose::Normal)
+        .is_ok());
+    assert_eq!(
+        guardian.authorize_root_action(&freeze(10), AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::DisruptiveSettling)
+    );
+}
+
+#[test]
+fn purge_authority_is_serialized_with_every_global_disruption() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+
+    assert!(guardian
+        .authorize_root_action(&freeze(9), AuthorityPurpose::Normal)
+        .is_ok());
+    assert!(guardian
+        .corroborate_emergency(
+            identity(1, 30_000),
+            EmergencyEvidence {
+                pressure_sample_fresh: true,
+                raw_pressure: 0.91,
+                kernel_critical: false,
+                memory_regime: crisis(),
+                p_oom_30s: 0.91,
+            },
+        )
+        .is_none());
+    assert_eq!(guardian.counters().stacked_actions_prevented, 1);
+
+    guardian.observe_preflight(&graph, healthy(2, 60_001));
+    assert!(guardian
+        .manual_purge_authority(identity(2, 60_001))
+        .is_some());
+    assert_eq!(
+        guardian.authorize_root_action(&freeze(10), AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::DisruptiveSettling)
+    );
+}
+
+#[test]
+fn manual_purge_cannot_bypass_a_protected_workload() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    let mut media = healthy(1, 30_000);
+    media.media_active = true;
+    guardian.observe_preflight(&graph, media);
+
+    assert!(guardian
+        .manual_purge_authority(identity(1, 30_000))
+        .is_none());
+    assert_eq!(guardian.counters().purge_blocked, 1);
+}
+
+#[test]
+fn direct_effects_share_the_same_target_and_state_budget() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    let mut protected = healthy(1, 30_000);
+    protected.media_active = true;
+    guardian.observe_preflight(&graph, protected);
+    let target = DirectActionTarget {
+        pid: 77,
+        start_sec: 10,
+        start_usec: 2,
+    };
+
+    assert!(guardian
+        .authorize_direct_effect(ActionRisk::SoftReversible, target, AuthorityPurpose::Normal)
+        .is_ok());
+    assert_eq!(
+        guardian.authorize_direct_effect(ActionRisk::Disruptive, target, AuthorityPurpose::Normal),
+        Err(ContinuityBlocker::ProtectedState)
+    );
+    assert!(guardian
+        .authorize_direct_effect(ActionRisk::Restorative, target, AuthorityPurpose::Restore)
+        .is_ok());
+    assert_eq!(
+        guardian.authorize_direct_effect(
+            ActionRisk::SoftReversible,
+            DirectActionTarget {
+                pid: 78,
+                start_sec: 0,
+                start_usec: 0,
+            },
+            AuthorityPurpose::Normal,
+        ),
+        Err(ContinuityBlocker::IdentityMismatch)
+    );
+}
+
+#[test]
+fn automatic_page_reclaim_is_disabled_by_continuity_policy() {
+    assert!(!apollo_engine::engine::page_reclaim::PageReclaim::automatic_policy_enabled());
+}
+
+#[test]
+fn emergency_requires_every_independent_piece_of_fresh_evidence() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+    let mut evidence = EmergencyEvidence {
+        pressure_sample_fresh: true,
+        raw_pressure: 0.91,
+        kernel_critical: false,
+        memory_regime: crisis(),
+        p_oom_30s: 0.91,
+    };
+
+    evidence.pressure_sample_fresh = false;
+    assert!(guardian
+        .corroborate_emergency(identity(1, 30_000), evidence.clone())
+        .is_none());
+    evidence.pressure_sample_fresh = true;
+    evidence.p_oom_30s = 0.79;
+    assert!(guardian
+        .corroborate_emergency(identity(1, 30_000), evidence.clone())
+        .is_none());
+    evidence.p_oom_30s = 0.91;
+    evidence.memory_regime.adverse_flow = false;
+    assert!(guardian
+        .corroborate_emergency(identity(1, 30_000), evidence.clone())
+        .is_none());
+    evidence.memory_regime = crisis();
+
+    let authority = guardian
+        .corroborate_emergency(identity(1, 30_000), evidence)
+        .expect("fully corroborated crisis mints exactly one authority");
+    assert_eq!(guardian.state(), ContinuityState::Emergency);
+    assert!(authority.is_automatic());
+    assert!(guardian
+        .corroborate_emergency(
+            identity(1, 30_000),
+            EmergencyEvidence {
+                pressure_sample_fresh: true,
+                raw_pressure: 0.95,
+                kernel_critical: true,
+                memory_regime: crisis(),
+                p_oom_30s: 0.95,
+            },
+        )
+        .is_none());
+}
+
+#[test]
+fn manual_purge_is_typed_and_harmful_outcome_opens_circuit() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+    let authority = guardian
+        .manual_purge_authority(identity(1, 30_000))
+        .expect("manual authority");
+    assert!(!authority.is_automatic());
+
+    guardian.begin_purge_outcome(
+        authority,
+        ContinuityOutcomeSample {
+            pressure: 0.90,
+            swap_bytes: 4 * GIB,
+            p95_ms: 40.0,
+            jitter_ms: 2.0,
+            refaults_per_sec: 1_000.0,
+            media_underruns: 0,
+        },
+    );
+    guardian.observe_purge_outcome(
+        60_000,
+        ContinuityOutcomeSample {
+            pressure: 0.88,
+            swap_bytes: 3 * GIB,
+            p95_ms: 70.0,
+            jitter_ms: 5.0,
+            refaults_per_sec: 2_000.0,
+            media_underruns: 1,
+        },
+    );
+    assert!(matches!(
+        guardian.purge_circuit_state(60_000),
+        PurgeCircuitState::Open { .. }
+    ));
+}
+
+#[test]
+fn purge_outcomes_are_sampled_once_at_five_fifteen_and_thirty_seconds() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 30_000));
+    let authority = guardian
+        .manual_purge_authority(identity(1, 30_000))
+        .expect("manual authority");
+    let baseline = ContinuityOutcomeSample {
+        pressure: 0.9,
+        swap_bytes: 1024,
+        p95_ms: 40.0,
+        jitter_ms: 2.0,
+        refaults_per_sec: 100.0,
+        media_underruns: 0,
+    };
+    guardian.begin_purge_outcome(authority, baseline);
+
+    assert!(guardian.observe_purge_outcome(34_999, baseline).is_none());
+    assert_eq!(
+        guardian
+            .observe_purge_outcome(35_000, baseline)
+            .expect("5s sample")
+            .horizon_ms,
+        5_000
+    );
+    assert!(guardian.observe_purge_outcome(40_000, baseline).is_none());
+    assert_eq!(
+        guardian
+            .observe_purge_outcome(45_000, baseline)
+            .expect("15s sample")
+            .horizon_ms,
+        15_000
+    );
+    assert!(guardian.observe_purge_outcome(55_000, baseline).is_none());
+    assert_eq!(
+        guardian
+            .observe_purge_outcome(60_000, baseline)
+            .expect("30s sample")
+            .horizon_ms,
+        30_000
+    );
+    assert!(guardian.observe_purge_outcome(61_000, baseline).is_none());
+}
+
+#[test]
+fn quiescence_parks_only_after_rollout_and_event_wakes_immediately() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+    for case in 1..=5_000 {
+        let cycle = 520 + case;
+        guardian.observe_preflight(&graph, healthy(cycle, 1_000_000 + case * 1_000));
+        if guardian.rollout_phase() == ContinuityRolloutPhase::Active {
+            break;
+        }
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Active);
+
+    let budget = guardian.observe_preflight(&graph, healthy(6_000, 6_100_000));
+    assert_eq!(budget.state, ContinuityState::Quiescent);
+    assert!(budget.deep_models_parked);
+    assert_eq!(budget.fallback_poll, Duration::from_secs(10));
+
+    let mut event = healthy(6_001, 6_100_001);
+    event.wake_event = true;
+    event.useful_proposals = true;
+    let awake = guardian.observe_preflight(&graph, event);
+    assert_eq!(awake.state, ContinuityState::Nominal);
+    assert!(!awake.deep_models_parked);
+}
+
+#[test]
+fn adaptive_budget_rolls_back_to_shadow_on_p95_regression_over_baseline() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+
+    let mut regressed = healthy(521, 1_040_100);
+    regressed.p95_cycle_ms = 50.0;
+    guardian.observe_preflight(&graph, regressed);
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+}
+
+#[test]
+fn shadow_health_window_restarts_after_stutter() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=500 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    let mut stutter = healthy(501, 1_002_000);
+    stutter.stutter_risk = true;
+    guardian.observe_preflight(&graph, stutter);
+    for cycle in 502..=520 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+}

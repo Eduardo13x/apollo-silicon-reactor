@@ -45,6 +45,9 @@ use std::time::{Duration, Instant};
 use apollo_engine::collector::{SystemCollector, SystemSnapshot};
 // spotlight_set_indexing import removed 2026-05-08: Apollo no longer
 // touches mdutil automatically (user-reported Finder beachball regression).
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
@@ -53,6 +56,7 @@ use apollo_engine::engine::llm_inference_mode::{LlmInferenceDetector, LlmProcess
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::mach_qos::SchedulingTier;
 use apollo_engine::engine::process_classifier::ProcessSnapshot;
+use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::safety::{
     cached_policy_protected_ac, classify_protection_canonical, is_user_interactive_app,
     ProtectionLevel,
@@ -118,6 +122,7 @@ fn llm_policy_error_outcome(
 fn apply_llm_pcore_preference(
     state: &SharedState,
     process: &LlmProcess,
+    continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
 ) -> ActuatorDecisionEvent {
     use apollo_engine::engine::effect_ledger::{
@@ -157,6 +162,23 @@ fn apply_llm_pcore_preference(
             cycle,
             ActuatorDecisionOutcome::NoOp,
             "existing Foreground tier lease refreshed",
+        );
+    }
+    if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+        ActionRisk::SoftReversible,
+        DirectActionTarget {
+            pid: process.pid,
+            start_sec: identity.start_sec,
+            start_usec: identity.start_usec,
+        },
+        AuthorityPurpose::Normal,
+    ) {
+        return llm_policy_event(
+            process.pid,
+            &process.name,
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            blocker.as_str(),
         );
     }
 
@@ -229,6 +251,7 @@ pub fn run_llm_inference_mode_tick(
     is_root: bool,
     foreground_pid: Option<u32>,
     thermal_action: &ThermalAction,
+    continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
 ) -> LlmInferenceOutcome {
     let llm_boost = {
@@ -243,7 +266,12 @@ pub fn run_llm_inference_mode_tick(
     let mut decision_events = CycleDecisionEvents::default();
     if let Some(process) = llm_detector.observed_primary() {
         if llm_pcore_preference_allowed(process.pid, foreground_pid, thermal_action) {
-            decision_events.push(apply_llm_pcore_preference(state, process, cycle));
+            decision_events.push(apply_llm_pcore_preference(
+                state,
+                process,
+                continuity_guardian,
+                cycle,
+            ));
         } else {
             decision_events.push(llm_policy_event(
                 process.pid,
@@ -288,6 +316,7 @@ pub fn apply_rt_boost_foreground(
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
     rt_boosted_pid: &mut Option<u32>,
+    continuity_guardian: &mut ContinuityGuardian,
 ) {
     if thermal_action.phase >= CoolingPhase::Phase3Aggressive {
         return;
@@ -300,8 +329,22 @@ pub fn apply_rt_boost_foreground(
                 qos.clear_realtime_boost(old_pid);
             }
             // Apply RT boost to new foreground.
+            let permitted = ProcessIdentity::from_pid(fg_pid).is_some_and(|identity| {
+                continuity_guardian
+                    .authorize_direct_effect(
+                        ActionRisk::SoftReversible,
+                        DirectActionTarget {
+                            pid: fg_pid,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Normal,
+                    )
+                    .is_ok()
+                    && identity.is_still_valid()
+            });
             let mut qos = state.mach_qos.lock_recover();
-            if qos.set_realtime_boost(fg_pid) {
+            if permitted && qos.set_realtime_boost(fg_pid) {
                 *rt_boosted_pid = Some(fg_pid);
             } else {
                 *rt_boosted_pid = None;
@@ -371,6 +414,7 @@ pub fn enforce_wakeup_budget(
     wake_storm: &mut WakeStormDetector,
     heuristic_critical_pids: &HashSet<u32>,
     foreground_pid: Option<u32>,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> Vec<WakePattern> {
     let storms = wake_storm.detect_storms();
     let storm_pids: HashSet<u32> = storms.iter().map(|s| s.pid).collect();
@@ -384,11 +428,45 @@ pub fn enforce_wakeup_budget(
         let severity = wake_storm.get_severity(storm.wakeups_per_second);
         match severity {
             StormSeverity::Critical | StormSeverity::High => {
-                qos.set_app_nap(storm.pid, true);
+                let Some(identity) = ProcessIdentity::from_pid(storm.pid) else {
+                    continue;
+                };
+                if continuity_guardian
+                    .authorize_direct_effect(
+                        ActionRisk::Disruptive,
+                        DirectActionTarget {
+                            pid: storm.pid,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Normal,
+                    )
+                    .is_ok()
+                    && identity.is_still_valid()
+                {
+                    qos.set_app_nap(storm.pid, true);
+                }
             }
             StormSeverity::Medium => {
                 // E-core routing without full App Nap suppression.
-                qos.set_tier(storm.pid, SchedulingTier::Background);
+                let Some(identity) = ProcessIdentity::from_pid(storm.pid) else {
+                    continue;
+                };
+                if continuity_guardian
+                    .authorize_direct_effect(
+                        ActionRisk::Disruptive,
+                        DirectActionTarget {
+                            pid: storm.pid,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Normal,
+                    )
+                    .is_ok()
+                    && identity.is_still_valid()
+                {
+                    qos.set_tier(storm.pid, SchedulingTier::Background);
+                }
             }
             StormSeverity::Low => {
                 // Below threshold: monitor only, no intervention.
@@ -434,6 +512,7 @@ pub fn apply_app_nap_scheduling(
     llm_active: bool,
     in_wake_suppression: bool,
     storms: &[WakePattern],
+    continuity_guardian: &mut ContinuityGuardian,
 ) {
     if llm_active || in_wake_suppression {
         let appnap_policy = state
@@ -483,7 +562,24 @@ pub fn apply_app_nap_scheduling(
             }
             // Skip if already app-napped (dedup).
             if !qos.is_app_napped(pid_u32) {
-                qos.set_app_nap(pid_u32, true);
+                let Some(identity) = ProcessIdentity::from_pid(pid_u32) else {
+                    continue;
+                };
+                if continuity_guardian
+                    .authorize_direct_effect(
+                        ActionRisk::Disruptive,
+                        DirectActionTarget {
+                            pid: pid_u32,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Normal,
+                    )
+                    .is_ok()
+                    && identity.is_still_valid()
+                {
+                    qos.set_app_nap(pid_u32, true);
+                }
             }
         }
     } else {

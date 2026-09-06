@@ -210,15 +210,90 @@ pub struct PairCandidate {
     pub minimum_effect_micros: i64,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PairGateBlocker {
+    InheritedSafety,
+    ContinuityProtected,
+    BudgetUnavailable,
+    ProfileMismatch,
+    PrivacySignalStale,
+    SecureInputUnavailable,
+    SecureInputActive,
+    ScreenCaptureActive,
+    MediaActive,
+    SensitiveContext,
+    OperatorOptInRequired,
+}
+
+impl PairGateBlocker {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            // Keep the established safety label stable for existing status
+            // consumers while the remaining causes become distinguishable.
+            Self::InheritedSafety => "safety-gate",
+            Self::ContinuityProtected => "continuity-protected",
+            Self::BudgetUnavailable => "budget-unavailable",
+            Self::ProfileMismatch => "profile-mismatch",
+            Self::PrivacySignalStale => "privacy-signal-stale",
+            Self::SecureInputUnavailable => "secure-input-unavailable",
+            Self::SecureInputActive => "secure-input-active",
+            Self::ScreenCaptureActive => "screen-capture-active",
+            Self::MediaActive => "media-active",
+            Self::SensitiveContext => "sensitive-context-active",
+            Self::OperatorOptInRequired => "operator-opt-in-required",
+        }
+    }
+}
+
+/// The diagnostic view of `PairGates`.
+///
+/// This names the old source fields by their actual responsibility without
+/// changing admission: an operator opt-in and fresh privacy signals are still
+/// both required for a mutable pair.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairGateStatus {
+    pub operator_opted_in: bool,
+    pub privacy_signal_fresh: bool,
+    pub secure_input_known: bool,
+    pub secure_input_active: bool,
+    pub screen_capture_active: bool,
+    pub media_active: bool,
+    pub sensitive_context_active: bool,
+    pub inherited_safe: bool,
+    pub continuity_safe: bool,
+    pub budget_available: bool,
+    pub profile_matches: bool,
+    pub primary_blocker: Option<PairGateBlocker>,
+}
+
+impl PairGateStatus {
+    pub fn allows_pair(self) -> bool {
+        self.primary_blocker.is_none()
+    }
+
+    pub fn blocker_label(self) -> Option<&'static str> {
+        self.primary_blocker.map(PairGateBlocker::as_str)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairGates {
+    /// Legacy source name for the operator's explicit experiment opt-in.
     pub experiments_enabled: bool,
+    /// Legacy source name for freshness of the privacy signal, not consent.
     pub privacy_known: bool,
+    pub secure_input_known: bool,
     pub secure_input: bool,
     pub screen_capture: bool,
+    /// Legacy source name retained for callers. It represents active media of
+    /// any kind, including audio or video, rather than camera-only activity.
     pub camera_active: bool,
     pub sensitive_context: bool,
     pub inherited_safe: bool,
+    pub continuity_safe: bool,
+    pub budget_available: bool,
+    pub profile_matches: bool,
 }
 
 impl PairGates {
@@ -226,22 +301,62 @@ impl PairGates {
         Self {
             experiments_enabled: true,
             privacy_known: true,
+            secure_input_known: true,
             secure_input: false,
             screen_capture: false,
             camera_active: false,
             sensitive_context: false,
             inherited_safe: true,
+            continuity_safe: true,
+            budget_available: true,
+            profile_matches: true,
+        }
+    }
+
+    pub fn status(self) -> PairGateStatus {
+        let primary_blocker = if !self.inherited_safe {
+            Some(PairGateBlocker::InheritedSafety)
+        } else if !self.continuity_safe {
+            Some(PairGateBlocker::ContinuityProtected)
+        } else if !self.budget_available {
+            Some(PairGateBlocker::BudgetUnavailable)
+        } else if !self.profile_matches {
+            Some(PairGateBlocker::ProfileMismatch)
+        } else if !self.privacy_known {
+            Some(PairGateBlocker::PrivacySignalStale)
+        } else if !self.secure_input_known {
+            Some(PairGateBlocker::SecureInputUnavailable)
+        } else if self.secure_input {
+            Some(PairGateBlocker::SecureInputActive)
+        } else if self.screen_capture {
+            Some(PairGateBlocker::ScreenCaptureActive)
+        } else if self.camera_active {
+            Some(PairGateBlocker::MediaActive)
+        } else if self.sensitive_context {
+            Some(PairGateBlocker::SensitiveContext)
+        } else if !self.experiments_enabled {
+            Some(PairGateBlocker::OperatorOptInRequired)
+        } else {
+            None
+        };
+        PairGateStatus {
+            operator_opted_in: self.experiments_enabled,
+            privacy_signal_fresh: self.privacy_known,
+            secure_input_known: self.secure_input_known,
+            secure_input_active: self.secure_input,
+            screen_capture_active: self.screen_capture,
+            media_active: self.camera_active,
+            sensitive_context_active: self.sensitive_context,
+            inherited_safe: self.inherited_safe,
+            continuity_safe: self.continuity_safe,
+            budget_available: self.budget_available,
+            profile_matches: self.profile_matches,
+            primary_blocker,
         }
     }
 
     pub fn allows_pair(self) -> bool {
-        self.experiments_enabled
-            && self.privacy_known
-            && !self.secure_input
-            && !self.screen_capture
-            && !self.camera_active
-            && !self.sensitive_context
-            && self.inherited_safe
+        self.status().allows_pair()
     }
 }
 
@@ -250,11 +365,15 @@ impl Default for PairGates {
         Self {
             experiments_enabled: false,
             privacy_known: false,
+            secure_input_known: false,
             secure_input: false,
             screen_capture: false,
             camera_active: false,
             sensitive_context: false,
             inherited_safe: false,
+            continuity_safe: false,
+            budget_available: false,
+            profile_matches: false,
         }
     }
 }
@@ -270,6 +389,9 @@ pub struct PairAssignment {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CandidateDisposition {
     Shadow(PairAssignment),
+    /// The candidate remains observable protocol evidence, but this family is
+    /// not allowed to inherit Markov's mutable Lab rollout authority.
+    AuthorityExcluded,
     CanarySkipped,
     Opened(PairAssignment),
 }
@@ -1242,6 +1364,22 @@ impl MicroexperimentLab {
             self.note_progress_reset(dropped, "clock-regression-candidate");
         }
         self.rollout.last_monotonic_millis = now_millis;
+
+        if self.rollout.phase != LabPhase::Shadow
+            && candidate.family != ActuatorFamily::MarkovPrewarm
+        {
+            self.metrics.proposed_total = self.metrics.proposed_total.saturating_add(1);
+            if !gates.allows_pair() {
+                return Err(LabError::Gate);
+            }
+            if candidate.origin != self.origin {
+                return Err(LabError::Origin);
+            }
+            validate_candidate(&candidate)?;
+            self.metrics.eligible_total = self.metrics.eligible_total.saturating_add(1);
+            self.advance_rollout(now_millis, gates.allows_pair());
+            return Ok(CandidateDisposition::AuthorityExcluded);
+        }
 
         let disposition = match self.rollout.phase {
             LabPhase::Shadow => {
@@ -2297,6 +2435,20 @@ mod rollout_tests {
         }
     }
 
+    fn qos_candidate(sequence: u64) -> PairCandidate {
+        candidate(sequence)
+    }
+
+    fn markov_candidate(sequence: u64) -> PairCandidate {
+        let mut candidate = candidate(sequence);
+        candidate.family = ActuatorFamily::MarkovPrewarm;
+        candidate.action_class = ActionClass::MarkovPredictedApp;
+        candidate.treatment_arm = ExplorationArm::MarkovCacheOnly;
+        candidate.context = ExplorationContext::Background;
+        candidate.action_key = "markov_prewarm:predicted_app".to_string();
+        candidate
+    }
+
     fn endpoint(
         candidate: &PairCandidate,
         directive: &PairDirective,
@@ -2323,7 +2475,11 @@ mod rollout_tests {
                     ArmKind::Treatment => ExecutionClosure::Applied,
                 },
                 horizon: HorizonClosure::Complete,
-                rollback: RollbackClosure::Succeeded,
+                rollback: if candidate.family == ActuatorFamily::MarkovPrewarm {
+                    RollbackClosure::NotRequiredNonKernel
+                } else {
+                    RollbackClosure::Succeeded
+                },
                 utility_micros,
             },
         }
@@ -2394,6 +2550,103 @@ mod rollout_tests {
         let mut lab = MicroexperimentLab::cold_start(origin());
         lab.rollout.phase = LabPhase::Active;
         lab
+    }
+
+    #[test]
+    fn pair_gate_status_separates_operator_opt_in_from_privacy_freshness() {
+        let gates = PairGates {
+            experiments_enabled: false,
+            privacy_known: false,
+            ..PairGates::healthy_enabled()
+        };
+
+        let status = gates.status();
+        assert!(!status.operator_opted_in);
+        assert!(!status.privacy_signal_fresh);
+        assert_eq!(
+            status.primary_blocker,
+            Some(PairGateBlocker::PrivacySignalStale)
+        );
+        assert!(!status.allows_pair());
+        assert!(!gates.allows_pair());
+    }
+
+    #[test]
+    fn unknown_secure_input_state_fails_closed_before_mutable_pairs() {
+        let gates = PairGates {
+            secure_input_known: false,
+            ..PairGates::healthy_enabled()
+        };
+
+        assert_eq!(
+            gates.status().blocker_label(),
+            Some("secure-input-unavailable")
+        );
+        assert!(!gates.allows_pair());
+    }
+
+    #[test]
+    fn global_markov_phase_never_grants_qos_mutation_authority() {
+        let mut lab = active_lab();
+        let qos = qos_candidate(1);
+        assert_eq!(
+            lab.consider_candidate(qos, PairGates::healthy_enabled(), 1),
+            Ok(CandidateDisposition::AuthorityExcluded)
+        );
+        assert!(lab
+            .issue_ready_arms(2, PairGates::healthy_enabled())
+            .is_empty());
+
+        let markov = markov_candidate(2);
+        assert!(matches!(
+            lab.consider_candidate(markov, PairGates::healthy_enabled(), 2),
+            Ok(CandidateDisposition::Opened(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_camera_source_is_reported_as_media_activity() {
+        let gates = PairGates {
+            camera_active: true,
+            ..PairGates::healthy_enabled()
+        };
+
+        let status = gates.status();
+        assert!(status.media_active);
+        assert_eq!(status.primary_blocker, Some(PairGateBlocker::MediaActive));
+        assert_eq!(status.blocker_label(), Some("media-active"));
+        assert!(!gates.allows_pair());
+    }
+
+    #[test]
+    fn continuity_budget_and_profile_have_distinct_blockers() {
+        assert_eq!(
+            PairGates {
+                continuity_safe: false,
+                ..PairGates::healthy_enabled()
+            }
+            .status()
+            .blocker_label(),
+            Some("continuity-protected")
+        );
+        assert_eq!(
+            PairGates {
+                budget_available: false,
+                ..PairGates::healthy_enabled()
+            }
+            .status()
+            .blocker_label(),
+            Some("budget-unavailable")
+        );
+        assert_eq!(
+            PairGates {
+                profile_matches: false,
+                ..PairGates::healthy_enabled()
+            }
+            .status()
+            .blocker_label(),
+            Some("profile-mismatch")
+        );
     }
 
     #[test]
@@ -2567,7 +2820,7 @@ mod rollout_tests {
         // current phase, so in Canary it does not surface this value.
         let banked = 460;
 
-        let candidate = candidate(9_001);
+        let candidate = markov_candidate(9_001);
         let assignment = match lab
             .consider_candidate(candidate.clone(), PairGates::healthy_enabled(), 1_000)
             .unwrap()
@@ -2616,7 +2869,7 @@ mod rollout_tests {
         // arms. Any future change that lets a reported pair expire would make
         // the reclassification above unsafe, and this test would fail first.
         let mut lab = lab_in_canary_with_progress(120);
-        let candidate = candidate(9_100);
+        let candidate = markov_candidate(9_100);
         match lab
             .consider_candidate(candidate.clone(), PairGates::healthy_enabled(), 1_000)
             .unwrap()
@@ -2673,7 +2926,7 @@ mod rollout_tests {
         let mut lab = lab_in_canary_with_progress(300);
         let mut last = lab.rollout_progress().0;
         for round in 0..3u64 {
-            let candidate = candidate(9_200 + round);
+            let candidate = markov_candidate(9_200 + round);
             if let Ok(CandidateDisposition::Opened(_)) = lab.consider_candidate(
                 candidate,
                 PairGates::healthy_enabled(),
@@ -2704,7 +2957,7 @@ mod rollout_tests {
     #[test]
     fn an_unbound_expiry_survives_the_persistence_round_trip() {
         let mut lab = lab_in_canary_with_progress(460);
-        let candidate = candidate(9_300);
+        let candidate = markov_candidate(9_300);
         let _ = lab.consider_candidate(candidate, PairGates::healthy_enabled(), 1_000);
         if let Some(directive) = lab
             .issue_ready_arms(1_001, PairGates::healthy_enabled())
@@ -2740,7 +2993,7 @@ mod rollout_tests {
         lab.advance_cycle(2, 11, PairGates::healthy_enabled());
         assert_eq!(lab.phase(), LabPhase::Canary);
 
-        let candidate = candidate(3);
+        let candidate = markov_candidate(3);
         let assignment = match lab
             .consider_candidate(candidate.clone(), PairGates::healthy_enabled(), 11)
             .unwrap()
@@ -3128,7 +3381,7 @@ mod rollout_tests {
         // And with the phase still Shadow, a Markov candidate cannot open a
         // real pair — the authority was never transferred.
         let disposition = lab
-            .consider_candidate(candidate(1), PairGates::healthy_enabled(), 200_000)
+            .consider_candidate(markov_candidate(1), PairGates::healthy_enabled(), 200_000)
             .expect("candidate considered");
         assert!(
             matches!(disposition, CandidateDisposition::Shadow(_)),
@@ -3745,7 +3998,11 @@ mod rollout_tests {
         let mut lab = active_lab();
         for seq in 1..=9u64 {
             let assignment = match lab
-                .consider_candidate(candidate(seq), PairGates::healthy_enabled(), seq * 10)
+                .consider_candidate(
+                    markov_candidate(seq),
+                    PairGates::healthy_enabled(),
+                    seq * 10,
+                )
                 .expect("pair opens in Active")
             {
                 CandidateDisposition::Opened(assignment) => assignment,

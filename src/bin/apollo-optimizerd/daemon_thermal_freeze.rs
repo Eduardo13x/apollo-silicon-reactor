@@ -18,6 +18,9 @@
 use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_helpers::{
     unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state,
 };
@@ -77,6 +80,7 @@ pub fn run_thermal_freeze(
     memory_pressure: f64,
     frozen_state_path: &Path,
     outcome_tracker: &mut OutcomeTracker,
+    continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
 ) -> ThermalFreezeOutput {
     let mut output = ThermalFreezeOutput::default();
@@ -174,6 +178,47 @@ pub fn run_thermal_freeze(
                 ));
                 break;
             }
+            let Some(identity) = ProcessIdentity::from_pid(pid_u32) else {
+                output.decision_events.push(thermal_freeze_event(
+                    pid_u32,
+                    &name,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    "process identity unavailable",
+                ));
+                continue;
+            };
+            if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                ActionRisk::Disruptive,
+                DirectActionTarget {
+                    pid: pid_u32,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Normal,
+            ) {
+                output.decision_events.push(thermal_freeze_event(
+                    pid_u32,
+                    &name,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    blocker.as_str(),
+                ));
+                if blocker == ContinuityBlocker::DisruptiveSettling {
+                    break;
+                }
+                continue;
+            }
+            if !identity.is_still_valid() {
+                output.decision_events.push(thermal_freeze_event(
+                    pid_u32,
+                    &name,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    "process identity changed before SIGSTOP",
+                ));
+                continue;
+            }
             if unsafe { libc::kill(pid_u32 as i32, libc::SIGSTOP) } == 0 {
                 frozen_guard.insert(
                     pid_u32,
@@ -182,9 +227,7 @@ pub fn run_thermal_freeze(
                         source: FreezeSource::ThermalPreThrottle,
                         pressure_at_freeze: memory_pressure,
                         process_name: Some(name.clone()),
-                        start_sec: ProcessIdentity::from_pid(pid_u32)
-                            .map(|pi| pi.start_sec)
-                            .unwrap_or(0),
+                        start_sec: identity.start_sec,
                         original_jetsam_priority: None,
                     },
                 );

@@ -852,7 +852,11 @@ impl AisRuntimeWorker {
 
     /// Poll a completed score without blocking and schedule the next refresh.
     /// Cycle 1 gives the dashboard a fast warm start from persisted evidence.
-    fn poll_and_schedule(&mut self, cycle_count: u64) -> Option<AisScore> {
+    fn poll_and_schedule(
+        &mut self,
+        cycle_count: u64,
+        allow_periodic_refresh: bool,
+    ) -> Option<AisScore> {
         let mut latest = None;
         loop {
             match self.result_rx.try_recv() {
@@ -870,8 +874,14 @@ impl AisRuntimeWorker {
             }
         }
 
-        let due = cycle_count == 1 || cycle_count.is_multiple_of(AIS_COMPUTE_EVERY_N_CYCLES);
-        if due && !self.request_in_flight {
+        // The one-time warm start is status telemetry, not deep reasoning: it
+        // runs off-thread even when Continuity parks optional models. Periodic
+        // refreshes still obey the continuity budget so AIS cannot compete
+        // with media, builds or recovery merely to keep its number fresh.
+        let warm_start_due = cycle_count == 1;
+        let periodic_refresh_due = cycle_count.is_multiple_of(AIS_COMPUTE_EVERY_N_CYCLES);
+        let should_schedule = warm_start_due || (allow_periodic_refresh && periodic_refresh_due);
+        if should_schedule && !self.request_in_flight {
             match self.request_tx.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) => self.request_in_flight = true,
                 Err(TrySendError::Disconnected(())) => self.request_in_flight = false,
@@ -909,9 +919,11 @@ pub fn merge_cycle_metrics<'a>(
     metrics_path: &Path,
     cycle_count: u64,
     in_sleep: bool,
+    optional_work_allowed: bool,
+    persistence_allowed: bool,
 ) {
     // File parsing happens on the AIS worker; this poll is non-blocking.
-    let ais_snapshot = ais_worker.poll_and_schedule(cycle_count);
+    let ais_snapshot = ais_worker.poll_and_schedule(cycle_count, optional_work_allowed);
 
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.boosts_applied += exec_outcomes.boosts_applied;
@@ -981,7 +993,9 @@ pub fn merge_cycle_metrics<'a>(
                 pg.timeline.pop_front();
             }
         }
-        append_timeline(timeline_path, &transition);
+        if persistence_allowed {
+            append_timeline(timeline_path, &transition);
+        }
     }
     *override_was_active = governor_decision.override_active;
 
@@ -1011,7 +1025,7 @@ pub fn merge_cycle_metrics<'a>(
     // Actualizar métricas del overflow guard antes de escribir.
     metrics.metrics.overflow_events_total = lctx.overflow_guard.history.total_overflows;
     // Retained is not the same number as total: `record_event` never prunes,
-    // so this says how much is actually carried and walked, while
+    // so this says how much is actually being carried and walked, while
     // `total_overflows` only says how many ever happened.
     metrics.metrics.overflow_events_retained = lctx.overflow_guard.retained_event_count() as u64;
     // Build provenance, so a running daemon can be asked which commit it is
@@ -1055,7 +1069,7 @@ pub fn merge_cycle_metrics<'a>(
         metrics.metrics.ais_pareto_balanced = s.pareto_balanced;
     }
 
-    let should_write = should_snapshot_metrics(cycle_count, in_sleep);
+    let should_write = should_snapshot_metrics(cycle_count, in_sleep, persistence_allowed);
     // Clone only when a write is due. Previously RuntimeMetrics (including
     // vectors and deques) was cloned on 24 cycles out of 25 and discarded.
     let metrics_snapshot = if should_write {
@@ -1081,8 +1095,10 @@ pub fn merge_cycle_metrics<'a>(
     }
 }
 
-fn should_snapshot_metrics(cycle_count: u64, in_sleep: bool) -> bool {
-    !in_sleep && cycle_count.is_multiple_of(METRICS_DISK_WRITE_EVERY_N_CYCLES)
+fn should_snapshot_metrics(cycle_count: u64, in_sleep: bool, persistence_allowed: bool) -> bool {
+    persistence_allowed
+        && !in_sleep
+        && cycle_count.is_multiple_of(METRICS_DISK_WRITE_EVERY_N_CYCLES)
 }
 
 #[cfg(test)]
@@ -1094,9 +1110,10 @@ mod tests {
 
     #[test]
     fn metrics_snapshot_is_cloned_only_on_write_cycles() {
-        assert!(!should_snapshot_metrics(24, false));
-        assert!(should_snapshot_metrics(25, false));
-        assert!(!should_snapshot_metrics(25, true));
+        assert!(!should_snapshot_metrics(24, false, true));
+        assert!(should_snapshot_metrics(25, false, true));
+        assert!(!should_snapshot_metrics(25, true, true));
+        assert!(!should_snapshot_metrics(25, false, false));
     }
 
     #[test]
@@ -1223,7 +1240,7 @@ mod tests {
             release_tx.send(()).unwrap();
         });
         let started = Instant::now();
-        assert!(worker.poll_and_schedule(1).is_none());
+        assert!(worker.poll_and_schedule(1, true).is_none());
         assert!(
             started.elapsed() < Duration::from_millis(100),
             "AIS scheduling blocked on the worker computation"
@@ -1233,7 +1250,7 @@ mod tests {
 
         let deadline = Instant::now() + Duration::from_secs(1);
         let result = loop {
-            if let Some(score) = worker.poll_and_schedule(2) {
+            if let Some(score) = worker.poll_and_schedule(2, true) {
                 break score;
             }
             assert!(
@@ -1243,6 +1260,20 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         };
         assert!(result.total.is_finite());
+    }
+
+    #[test]
+    fn ais_worker_warm_starts_while_optional_models_are_parked() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut worker = AisRuntimeWorker::spawn_with(move || {
+            started_tx.send(()).unwrap();
+            Some(compute_ais(&AisInput::default()))
+        });
+
+        assert!(worker.poll_and_schedule(1, false).is_none());
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("AIS warm start must not depend on the deep-model budget");
     }
 
     #[test]

@@ -1516,7 +1516,19 @@ pub fn execute_actions(
                         }
                     }
                 }
-                RootAction::SetMemorystatus { pid, .. } => {
+                RootAction::SetMemorystatus {
+                    pid,
+                    start_sec,
+                    start_usec,
+                    ..
+                } => {
+                    if *start_sec == 0
+                        || !ProcessIdentity::verify(*pid, None, *start_sec, *start_usec)
+                    {
+                        out.push_skip(format!("stale-memorystatus-identity:pid={pid}"));
+                        block_reason = Some(BlockReason::PidRecycled);
+                        return Ok(());
+                    }
                     // Coalition guard: never pressure a PID whose coalition
                     // is in the active fg envelope. memorystatus_vm_pressure_send
                     // forces the target to drop caches; doing this to a
@@ -1575,10 +1587,11 @@ pub fn execute_actions(
                             use crate::engine::memory_relief::ReliefMechanism;
                             let ok = match mechanism {
                                 ReliefMechanism::PressureSendSysctl => {
-                                    sysctl_write_i32_with_timeout(
-                                        "kern.memorystatus_vm_pressure_send",
-                                        *pid as i32,
-                                    )
+                                    // Global pressure-send is not a per-PID
+                                    // actuator despite accepting a PID value.
+                                    // Only ContinuityGuardian's typed purge
+                                    // path may invoke it.
+                                    false
                                 }
                                 ReliefMechanism::PurgeableRegions => {
                                     // Reclaims only regions the process itself
@@ -2139,9 +2152,12 @@ mod tests {
     #[test]
     fn unsupported_memory_pressure_channel_is_not_counted_as_applied() {
         let pid = std::process::id();
+        let identity = ProcessIdentity::from_pid(pid).expect("test process identity");
         let outcomes = run(
             vec![RootAction::SetMemorystatus {
                 pid,
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
                 priority: -1,
                 reason: "test unsupported kernel channel".to_string(),
                 decision_reason: DecisionReason::PressureContext,
@@ -2349,7 +2365,7 @@ mod tests {
     }
 
     #[test]
-    fn memorystatus_syscall_failure_is_an_exact_failed_receipt() {
+    fn memorystatus_stale_identity_is_an_exact_blocked_receipt() {
         let mut caps = make_caps();
         caps.can_memory_pressure_send = true;
         let journal = std::env::temp_dir().join("apollo-test-memorystatus-failure.jsonl");
@@ -2358,6 +2374,8 @@ mod tests {
         let outcomes = execute_actions(
             vec![RootAction::SetMemorystatus {
                 pid: GHOST_PID,
+                start_sec: 1,
+                start_usec: 1,
                 priority: -1,
                 reason: "force missing-pid write".to_string(),
                 decision_reason: DecisionReason::PressureContext,
@@ -2376,10 +2394,10 @@ mod tests {
             0.0,
         );
 
-        assert_eq!(outcomes.failures, 1);
+        assert_eq!(outcomes.failures, 0);
         assert_eq!(
             outcomes.decision_events.as_slice()[0].outcome,
-            ActuatorDecisionOutcome::Failed
+            ActuatorDecisionOutcome::Blocked
         );
     }
 

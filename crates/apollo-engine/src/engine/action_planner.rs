@@ -367,6 +367,8 @@ mod tests {
             throttle(2),
             RootAction::SetMemorystatus {
                 pid: 1,
+                start_sec: 0,
+                start_usec: 0,
                 priority: 10,
                 reason: "test".to_string(),
                 decision_reason: reason(),

@@ -50,6 +50,12 @@ struct Lane {
     available: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy)]
+enum CoreMlStartup {
+    Native,
+    CpuOracle,
+}
+
 struct SharedStatus {
     workers_active: AtomicU64,
     qos_failures: AtomicU64,
@@ -69,6 +75,17 @@ pub struct HeterogeneousExecutor {
 
 impl HeterogeneousExecutor {
     pub fn spawn() -> Self {
+        Self::spawn_with_coreml(CoreMlStartup::Native)
+    }
+
+    /// Keeps executor contract tests independent of an installed Core ML model
+    /// and its cold-start compilation time.
+    #[doc(hidden)]
+    pub fn spawn_with_cpu_oracle_for_test() -> Self {
+        Self::spawn_with_coreml(CoreMlStartup::CpuOracle)
+    }
+
+    fn spawn_with_coreml(coreml_startup: CoreMlStartup) -> Self {
         let (result_tx, result_rx) = mpsc::sync_channel(RESULT_QUEUE_CAPACITY);
         let status = Arc::new(SharedStatus {
             workers_active: AtomicU64::new(0),
@@ -79,9 +96,14 @@ impl HeterogeneousExecutor {
             coreml: Mutex::new(CoreMlPredictor::cpu_oracle().status()),
         });
         Self {
-            cpu_latency: spawn_lane(ComputeBackendId::CpuLatency, &result_tx, &status),
-            cpu_utility: spawn_lane(ComputeBackendId::CpuUtility, &result_tx, &status),
-            coreml: spawn_lane(ComputeBackendId::CoreMl, &result_tx, &status),
+            cpu_latency: spawn_lane(ComputeBackendId::CpuLatency, None, &result_tx, &status),
+            cpu_utility: spawn_lane(ComputeBackendId::CpuUtility, None, &result_tx, &status),
+            coreml: spawn_lane(
+                ComputeBackendId::CoreMl,
+                Some(coreml_startup),
+                &result_tx,
+                &status,
+            ),
             result_rx,
             status,
         }
@@ -140,6 +162,7 @@ impl Default for HeterogeneousExecutor {
 
 fn spawn_lane(
     backend: ComputeBackendId,
+    coreml_startup: Option<CoreMlStartup>,
     result_tx: &SyncSender<ExecutorResult>,
     status: &Arc<SharedStatus>,
 ) -> Lane {
@@ -160,7 +183,10 @@ fn spawn_lane(
             if !set_worker_qos(backend) {
                 status.qos_failures.fetch_add(1, Ordering::Relaxed);
             }
-            let predictor = (backend == ComputeBackendId::CoreMl).then(CoreMlPredictor::new);
+            let predictor = coreml_startup.map(|startup| match startup {
+                CoreMlStartup::Native => CoreMlPredictor::new(),
+                CoreMlStartup::CpuOracle => CoreMlPredictor::cpu_oracle(),
+            });
             if let Some(predictor) = predictor.as_ref() {
                 *status
                     .coreml

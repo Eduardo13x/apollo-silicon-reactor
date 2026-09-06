@@ -173,6 +173,10 @@ pub enum RootAction {
         reason: String,
         #[serde(default = "default_decision_reason")]
         decision_reason: crate::engine::audit_types::DecisionReason,
+        #[serde(default)]
+        start_sec: u64,
+        #[serde(default)]
+        start_usec: u64,
     },
     ToggleSpotlight {
         enabled: bool,
@@ -345,7 +349,12 @@ impl RootAction {
                 start_usec,
                 ..
             } => Some((*pid, Some(name.as_str()), *start_sec, *start_usec)),
-            RootAction::SetMemorystatus { pid, .. } => Some((*pid, None, 0, 0)),
+            RootAction::SetMemorystatus {
+                pid,
+                start_sec,
+                start_usec,
+                ..
+            } => Some((*pid, None, *start_sec, *start_usec)),
             RootAction::SetSysctl(_)
             | RootAction::ToggleSpotlight { .. }
             | RootAction::QuarantineDaemon { .. } => None,
@@ -441,11 +450,17 @@ impl RootAction {
         reason: impl Into<String>,
         decision_reason: crate::engine::audit_types::DecisionReason,
     ) -> Self {
+        let (start_sec, start_usec) =
+            crate::engine::process_identity::ProcessIdentity::from_pid(pid)
+                .map(|identity| (identity.start_sec, identity.start_usec))
+                .unwrap_or((0, 0));
         RootAction::SetMemorystatus {
             pid,
             priority,
             reason: reason.into(),
             decision_reason,
+            start_sec,
+            start_usec,
         }
     }
 

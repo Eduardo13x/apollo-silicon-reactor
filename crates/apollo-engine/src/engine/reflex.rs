@@ -71,6 +71,7 @@ pub enum ReflexSource {
     Mpc,
     Causal,
     Gpu,
+    Survival,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +493,12 @@ impl ReflexBroker {
 
     pub fn counters(&self) -> &ReflexCounters {
         &self.counters
+    }
+
+    /// Exposes only the cumulative protected-admission safety invariant to
+    /// external health observers; callers cannot mutate broker counters.
+    pub fn protected_admissions_total(&self) -> u64 {
+        self.counters.protected_admitted
     }
 
     pub fn record_applied(&mut self, count: u64) {

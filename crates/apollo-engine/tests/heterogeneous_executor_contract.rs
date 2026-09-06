@@ -42,9 +42,13 @@ fn wait_until_ready(executor: &HeterogeneousExecutor) {
     assert_eq!(executor.status().workers_active, 3);
 }
 
+fn executor() -> HeterogeneousExecutor {
+    HeterogeneousExecutor::spawn_with_cpu_oracle_for_test()
+}
+
 #[test]
 fn cpu_and_coreml_lanes_execute_off_thread_with_bounded_outputs() {
-    let executor = HeterogeneousExecutor::spawn();
+    let executor = executor();
     wait_until_ready(&executor);
     for (id, backend) in [
         (1, ComputeBackendId::CpuLatency),
@@ -79,7 +83,7 @@ fn cpu_and_coreml_lanes_execute_off_thread_with_bounded_outputs() {
 
 #[test]
 fn metal_remains_an_external_advisory_lane() {
-    let executor = HeterogeneousExecutor::spawn();
+    let executor = executor();
     assert_eq!(
         executor.try_submit(job(1, ComputeBackendId::Metal)),
         ExecutorSubmitOutcome::Unavailable
@@ -88,7 +92,7 @@ fn metal_remains_an_external_advisory_lane() {
 
 #[test]
 fn coreml_result_queue_drops_are_attributed_to_the_backend() {
-    let executor = HeterogeneousExecutor::spawn();
+    let executor = executor();
     wait_until_ready(&executor);
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut id = 100_u64;

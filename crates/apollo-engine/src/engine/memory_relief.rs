@@ -76,9 +76,11 @@ pub fn select_relief_mechanism(caps: &CapabilityReport) -> Option<ReliefMechanis
 /// resolves to `PurgeableRegions`, which only reclaims memory the target
 /// process already marked discardable and leaves nothing to undo.
 pub fn select_self_contained_relief(caps: &CapabilityReport) -> Option<ReliefMechanism> {
-    select_relief_mechanism(caps)
-        .filter(|mechanism| !mechanism.leaves_persistent_state())
-        .or_else(|| task_for_pid_usable(caps).then_some(ReliefMechanism::PurgeableRegions))
+    // Global pressure-send is self-contained in a cleanup sense, but it is
+    // not target-contained: the kernel may reclaim well beyond this PID. It
+    // now requires ContinuityGuardian purge authority and therefore cannot be
+    // selected by a per-process RootAction.
+    task_for_pid_usable(caps).then_some(ReliefMechanism::PurgeableRegions)
 }
 
 /// `task_for_pid` fails for ad-hoc-signed binaries even as root, so a live
@@ -201,6 +203,16 @@ mod tests {
         );
         assert!(!ReliefMechanism::PurgeableRegions.leaves_persistent_state());
         assert!(!ReliefMechanism::PressureSendSysctl.leaves_persistent_state());
+    }
+
+    #[test]
+    fn pressure_send_never_hides_inside_a_per_process_action() {
+        let mut c = caps();
+        c.can_memory_pressure_send = true;
+        assert_eq!(
+            select_self_contained_relief(&c),
+            Some(ReliefMechanism::PurgeableRegions)
+        );
     }
 
     /// The daemon's hot path builds capabilities without write probes, so an

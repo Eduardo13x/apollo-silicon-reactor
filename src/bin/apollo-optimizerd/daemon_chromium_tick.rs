@@ -19,6 +19,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use apollo_engine::engine::chromium_manager::{ChromiumAction, ChromiumManager};
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_helpers::{
     apply_reversible_background_jetsam, write_frozen_state, ReversibleJetsamOutcome,
 };
@@ -206,6 +209,7 @@ pub fn run_chromium_tick(
     external_4k_attached: bool,
     world_model: &WorldModel,
     workload: &str,
+    continuity_guardian: &mut ContinuityGuardian,
 ) -> ChromiumTickOutput {
     let mut output = ChromiumTickOutput::default();
     // Step 2 (2026-05-11): conditional SIGSTOP enablement on crisis only.
@@ -425,6 +429,36 @@ pub fn run_chromium_tick(
                     name = name.as_str(),
                     "chromium: E-core demotion for background renderer"
                 );
+                let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
+                    identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                }) else {
+                    chromium_mgr.confirm_ecore_demotion(*pid, false);
+                    output.decision_events.push(chromium_event(
+                        action,
+                        cycle_count,
+                        ActuatorDecisionOutcome::Blocked,
+                        "stale process identity",
+                    ));
+                    continue;
+                };
+                if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                    ActionRisk::SoftReversible,
+                    DirectActionTarget {
+                        pid: *pid,
+                        start_sec: identity.start_sec,
+                        start_usec: identity.start_usec,
+                    },
+                    AuthorityPurpose::Normal,
+                ) {
+                    chromium_mgr.confirm_ecore_demotion(*pid, false);
+                    output.decision_events.push(chromium_event(
+                        action,
+                        cycle_count,
+                        ActuatorDecisionOutcome::Blocked,
+                        format!("continuity-guardian:{}", blocker.as_str()),
+                    ));
+                    continue;
+                }
                 // RAM Switch-4 (2026-06-03): route chromium E-core demotion
                 // through MachPolicyEffector. Mediator chokepoint accounts
                 // for the dispatch via mediator_blocks/postcondition counters
@@ -435,10 +469,14 @@ pub fn run_chromium_tick(
                 );
                 let eff = apollo_engine::engine::mediator::Effect::SetMachPolicy {
                     pid: *pid,
-                    start_sec: 0,
+                    start_sec: identity.start_sec,
                     policy: apollo_engine::engine::mediator::MachPolicyKind::Background,
                 };
-                let pre = apollo_engine::engine::mediator::PreCondition::default();
+                let pre = apollo_engine::engine::mediator::PreCondition {
+                    pid_identity: Some((*pid, identity.start_sec)),
+                    require_not_protected: true,
+                    ..apollo_engine::engine::mediator::PreCondition::default()
+                };
                 let result = apollo_engine::engine::mediator::mediate(&eff, &pre, &effector);
                 let confirmed = result.as_ref().is_ok_and(|receipt| {
                     receipt.after.mach_policy
@@ -495,7 +533,13 @@ pub fn run_chromium_tick(
                 }
                 const OWNER: &str = "chromium visible background: jetsam BACKGROUND";
                 const TTL: std::time::Duration = std::time::Duration::from_secs(30);
-                match apply_reversible_background_jetsam(*pid, Some(name), TTL, OWNER) {
+                match apply_reversible_background_jetsam(
+                    *pid,
+                    Some(name),
+                    TTL,
+                    OWNER,
+                    continuity_guardian,
+                ) {
                     Ok(ReversibleJetsamOutcome::Applied) => {
                         output.decision_events.push(chromium_event(
                             action,
@@ -564,6 +608,36 @@ pub fn run_chromium_tick(
                     ));
                     continue;
                 }
+                let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
+                    identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                }) else {
+                    chromium_mgr.confirm_purge_observation(*pid, false);
+                    output.decision_events.push(chromium_event(
+                        action,
+                        cycle_count,
+                        ActuatorDecisionOutcome::Blocked,
+                        "stale process identity",
+                    ));
+                    continue;
+                };
+                if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                    ActionRisk::SoftReversible,
+                    DirectActionTarget {
+                        pid: *pid,
+                        start_sec: identity.start_sec,
+                        start_usec: identity.start_usec,
+                    },
+                    AuthorityPurpose::Normal,
+                ) {
+                    chromium_mgr.confirm_purge_observation(*pid, false);
+                    output.decision_events.push(chromium_event(
+                        action,
+                        cycle_count,
+                        ActuatorDecisionOutcome::Blocked,
+                        format!("continuity-guardian:{}", blocker.as_str()),
+                    ));
+                    continue;
+                }
                 // RAM Switch-5 (2026-06-03): route through PurgeableEffector
                 // via mediator chokepoint. The effector internally walks
                 // purgeable VM regions and issues madvise; the no_op signal
@@ -577,10 +651,14 @@ pub fn run_chromium_tick(
                 let effector = apollo_engine::engine::mediator::PurgeableEffector;
                 let eff = apollo_engine::engine::mediator::Effect::PurgeHint {
                     pid: *pid,
-                    start_sec: 0,
+                    start_sec: identity.start_sec,
                     target_bytes: 0,
                 };
-                let pre = apollo_engine::engine::mediator::PreCondition::default();
+                let pre = apollo_engine::engine::mediator::PreCondition {
+                    pid_identity: Some((*pid, identity.start_sec)),
+                    require_not_protected: true,
+                    ..apollo_engine::engine::mediator::PreCondition::default()
+                };
                 let receipt = apollo_engine::engine::mediator::mediate(&eff, &pre, &effector);
                 let purged: u32 = match &receipt {
                     Ok(r) if !r.no_op => 1, // 1 = "at least one region purged"
@@ -632,6 +710,36 @@ pub fn run_chromium_tick(
                     name,
                     estimated_mb,
                 } => {
+                    let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
+                        identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                    }) else {
+                        chromium_mgr.confirm_freeze(*pid, false);
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            "stale process identity",
+                        ));
+                        continue;
+                    };
+                    if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                        ActionRisk::Disruptive,
+                        DirectActionTarget {
+                            pid: *pid,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Normal,
+                    ) {
+                        chromium_mgr.confirm_freeze(*pid, false);
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            format!("continuity-guardian:{}", blocker.as_str()),
+                        ));
+                        continue;
+                    }
                     tracing::info!(
                         pid = pid,
                         name = name.as_str(),
@@ -670,9 +778,7 @@ pub fn run_chromium_tick(
                                 source: FreezeSource::ChromiumManager,
                                 pressure_at_freeze: memory_pressure_at_freeze,
                                 process_name: Some(name.clone()),
-                                start_sec: ProcessIdentity::from_pid(*pid)
-                                    .map(|pi| pi.start_sec)
-                                    .unwrap_or(0),
+                                start_sec: identity.start_sec,
                                 original_jetsam_priority: None,
                             });
                             frozen_state_changed = true;
@@ -680,6 +786,35 @@ pub fn run_chromium_tick(
                     }
                 }
                 ChromiumAction::ThawRenderer { pid, name } => {
+                    let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
+                        identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                    }) else {
+                        chromium_mgr.confirm_thaw(*pid, false);
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            "stale process identity",
+                        ));
+                        continue;
+                    };
+                    if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                        ActionRisk::Restorative,
+                        DirectActionTarget {
+                            pid: *pid,
+                            start_sec: identity.start_sec,
+                            start_usec: identity.start_usec,
+                        },
+                        AuthorityPurpose::Restore,
+                    ) {
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            format!("continuity-guardian:{}", blocker.as_str()),
+                        ));
+                        continue;
+                    }
                     tracing::info!(
                         pid = pid,
                         name = name.as_str(),
@@ -706,12 +841,15 @@ pub fn run_chromium_tick(
                             );
                         let mach_eff = apollo_engine::engine::mediator::Effect::SetMachPolicy {
                             pid: *pid,
-                            start_sec: 0,
+                            start_sec: identity.start_sec,
                             policy: apollo_engine::engine::mediator::MachPolicyKind::Default,
                         };
                         let qos_result = apollo_engine::engine::mediator::mediate(
                             &mach_eff,
-                            &apollo_engine::engine::mediator::PreCondition::default(),
+                            &apollo_engine::engine::mediator::PreCondition {
+                                pid_identity: Some((*pid, identity.start_sec)),
+                                ..apollo_engine::engine::mediator::PreCondition::default()
+                            },
                             &mach_effector,
                         )
                         .map(|receipt| receipt.no_op)

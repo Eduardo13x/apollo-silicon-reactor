@@ -76,6 +76,8 @@ fn fixture_sequence() -> Vec<RootAction> {
         ),
         RootAction::SetMemorystatus {
             pid: 1003,
+            start_sec: 10,
+            start_usec: 20,
             priority: -1,
             reason: "decide:hint".into(),
             decision_reason: DecisionReason::MemoryBudget,
@@ -123,6 +125,8 @@ fn fixture_sequence() -> Vec<RootAction> {
         ),
         RootAction::SetMemorystatus {
             pid: 4002,
+            start_sec: 14,
+            start_usec: 25,
             priority: -1,
             reason: "agent:proactive".into(),
             decision_reason: DecisionReason::MemoryBudget,
@@ -130,12 +134,16 @@ fn fixture_sequence() -> Vec<RootAction> {
         // (5) paging_hints: 2 memorystatus hints.
         RootAction::SetMemorystatus {
             pid: 5001,
+            start_sec: 15,
+            start_usec: 26,
             priority: -1,
             reason: "paging:hint".into(),
             decision_reason: DecisionReason::MemoryBudget,
         },
         RootAction::SetMemorystatus {
             pid: 5002,
+            start_sec: 16,
+            start_usec: 27,
             priority: -1,
             reason: "paging:hint".into(),
             decision_reason: DecisionReason::MemoryBudget,

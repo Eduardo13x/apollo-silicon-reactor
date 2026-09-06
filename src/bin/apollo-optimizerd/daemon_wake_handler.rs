@@ -28,18 +28,15 @@ fn clear_expired_windows(state: &mut WakeRuntimeState, now: chrono::DateTime<Utc
         .post_wake_grace_until
         .as_ref()
         .is_some_and(|deadline| deadline <= &now);
-    let reclaim_expired = state
-        .post_wake_reclaim_until
-        .as_ref()
-        .is_some_and(|deadline| deadline <= &now);
+    let retired_reclaim_window_present = state.post_wake_reclaim_until.is_some();
 
     if grace_expired {
         state.post_wake_grace_until = None;
     }
-    if reclaim_expired {
+    if retired_reclaim_window_present {
         state.post_wake_reclaim_until = None;
     }
-    grace_expired || reclaim_expired
+    grace_expired || retired_reclaim_window_present
 }
 
 /// Run one wake-detection tick.
@@ -81,15 +78,9 @@ pub fn run_wake_tick(
         process_guard.wake_state.last_wake_at = Some(now_wall);
         process_guard.wake_state.post_wake_grace_until =
             Some(now_wall + ChronoDuration::seconds(60));
-        // 2026-05-12: opposite-of-grace — engage AGGRESSIVE post-wake page
-        // reclaim window. After sleep, file-backed cache + stale daemons
-        // hold 1-2 GB on M1 8GB that the user already paid for hours ago.
-        // The 90s reclaim window overlaps with the 60s grace window so
-        // initial unfreeze (grace path) does not race against purge, then
-        // continues for 30s past grace to mop up cold daemon residency.
-        // page_reclaim.tick() reads this and bypasses its pressure floor.
-        process_guard.wake_state.post_wake_reclaim_until =
-            Some(now_wall + ChronoDuration::seconds(90));
+        // Global reclaim after wake is retired. Cold caches are useful and a
+        // wake is a sensitive recovery period, not evidence of OOM.
+        process_guard.wake_state.post_wake_reclaim_until = None;
         grace_active = true;
         wake_state_changed = true;
 
@@ -182,14 +173,14 @@ mod tests {
     }
 
     #[test]
-    fn clear_expired_windows_preserves_active_deadlines() {
+    fn retired_reclaim_window_is_cleared_even_if_legacy_deadline_is_active() {
         let now = Utc::now();
         let mut state = wake_state(now);
         state.post_wake_grace_until = Some(now + ChronoDuration::seconds(60));
         state.post_wake_reclaim_until = Some(now + ChronoDuration::seconds(90));
 
-        assert!(!clear_expired_windows(&mut state, now));
+        assert!(clear_expired_windows(&mut state, now));
         assert!(state.post_wake_grace_until.is_some());
-        assert!(state.post_wake_reclaim_until.is_some());
+        assert!(state.post_wake_reclaim_until.is_none());
     }
 }

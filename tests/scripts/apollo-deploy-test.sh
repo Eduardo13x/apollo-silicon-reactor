@@ -402,6 +402,21 @@ test_deploy_waits_for_transient_runtime_readiness() (
         "deployed daemon after transient readiness"
 )
 
+test_deploy_retries_transient_service_bootstrap_failures() (
+    set -eu
+    new_fixture
+    printf '%s\n' 4 > "$root/bootstrap-failures-remaining"
+
+    deploy_fixture
+
+    assert_file_content "$root/bootstrap-failures-remaining" 0 \
+        "transient bootstrap failures remaining"
+    assert_eq 5 "$(/bin/cat "$root/service-bootstrap-attempts")" \
+        "transient bootstrap attempts"
+    assert_file_content "$root/usr/local/libexec/apollo-optimizerd" daemon-new \
+        "deployed daemon after transient bootstrap failures"
+)
+
 test_mid_copy_failure_restores_complete_previous_release() (
     set -eu
     new_fixture
@@ -493,6 +508,8 @@ run_test "deploy rejects a staged model hash mismatch before changes" \
     test_deploy_rejects_a_staged_model_hash_mismatch_before_changes
 run_test "deploy waits for transient runtime readiness" \
     test_deploy_waits_for_transient_runtime_readiness
+run_test "deploy retries transient service bootstrap failures" \
+    test_deploy_retries_transient_service_bootstrap_failures
 run_test "mid-copy failure restores the complete previous release" \
     test_mid_copy_failure_restores_complete_previous_release
 run_test "rollback rejects a malformed manifest" \

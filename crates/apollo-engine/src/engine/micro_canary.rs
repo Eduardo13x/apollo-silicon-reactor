@@ -66,6 +66,35 @@ pub const BURST_TTL_CYCLES: u64 = 5_000;
 pub const MAX_OPEN_PER_FAMILY: usize = 1;
 pub const MAX_OPEN_GLOBAL: usize = 2;
 
+/// A canary may sample only when the shared Microexperiment pair authority is
+/// fully open. Empty/legacy status fails closed; enabling the canary is not a
+/// substitute for Continuity, privacy, budget or operator consent.
+pub fn pair_gate_allows_offer(endpoint_contract_ready: bool, blocker: &str) -> bool {
+    endpoint_contract_ready && blocker == "ready"
+}
+
+/// Stable, privacy-safe context identity for canary strata. Callers pass only
+/// local class labels; the raw labels never enter persisted canary state.
+pub fn opaque_stratum_hash(parts: &[&str]) -> u64 {
+    parts
+        .iter()
+        .flat_map(|part| part.as_bytes().iter().chain(std::iter::once(&0xff)))
+        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x1000_0000_01b3)
+        })
+        .max(1)
+}
+
+/// A control window is comparable once the holdout is honoured. A treatment
+/// window exists only after the intended mutation actually landed.
+pub fn arm_has_comparable_window(decision: &ArmDecision, treatment_mutated: bool) -> bool {
+    match decision {
+        ArmDecision::Proceed => false,
+        ArmDecision::WithholdAsControl { .. } => true,
+        ArmDecision::Treatment { .. } => treatment_mutated,
+    }
+}
+
 /// Cycles an experiment may stay open before both arms are abandoned.
 pub const EXPERIMENT_HORIZON_CYCLES: u64 = 240;
 
@@ -113,6 +142,9 @@ pub struct MicroCanaryMetrics {
     pub refused_family: u64,
     /// Draws refused because the kill switch is off.
     pub refused_disabled: u64,
+    /// Offers without a stable context identity. They cannot be paired safely.
+    #[serde(default)]
+    pub refused_context: u64,
     /// Experiments where both arms settled and the pair assembled.
     pub pairs_completed: u64,
     /// Experiments abandoned at their horizon with an arm missing.
@@ -175,6 +207,8 @@ struct OpenExperiment {
     action_class: ActionClass,
     arm: ExplorationArm,
     canonical_key: String,
+    #[serde(default)]
+    stratum_hash: u64,
     policy_version: u32,
     treatment_correlation: ProbeCorrelation,
     control_correlation: ProbeCorrelation,
@@ -339,12 +373,35 @@ impl MicroCanary {
     /// makes something eligible; it only decides whether to withhold something
     /// that was going to happen anyway.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub fn offer(
         &mut self,
         family: ActuatorFamily,
         action_class: ActionClass,
         arm: ExplorationArm,
         canonical_key: &str,
+        policy_version: u32,
+        cycle: u64,
+    ) -> ArmDecision {
+        self.offer_with_stratum(
+            family,
+            action_class,
+            arm,
+            canonical_key,
+            1,
+            policy_version,
+            cycle,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn offer_with_stratum(
+        &mut self,
+        family: ActuatorFamily,
+        action_class: ActionClass,
+        arm: ExplorationArm,
+        canonical_key: &str,
+        stratum_hash: u64,
         policy_version: u32,
         cycle: u64,
     ) -> ArmDecision {
@@ -357,6 +414,10 @@ impl MicroCanary {
             self.metrics.refused_family = self.metrics.refused_family.saturating_add(1);
             return ArmDecision::Proceed;
         }
+        if stratum_hash == 0 {
+            self.metrics.refused_context = self.metrics.refused_context.saturating_add(1);
+            return ArmDecision::Proceed;
+        }
         // An experiment already waiting for its other half claims this
         // opportunity before any new draw. This is what makes a pair a
         // comparison: arm A was measured over the interval after *its*
@@ -364,7 +425,7 @@ impl MicroCanary {
         // different one. Opening both windows at a single opportunity would
         // subtract one system-wide utility delta from itself, which is zero by
         // construction and describes an action that was never taken.
-        if let Some(pending) = self.serve_pending_complement(family, canonical_key) {
+        if let Some(pending) = self.serve_pending_complement(family, canonical_key, stratum_hash) {
             return pending;
         }
         // Draw first, budget second: a budget-refused draw must still consume
@@ -403,6 +464,7 @@ impl MicroCanary {
             action_class,
             arm,
             canonical_key: canonical_key.to_string(),
+            stratum_hash,
             policy_version,
             treatment_correlation,
             control_correlation,
@@ -459,12 +521,16 @@ impl MicroCanary {
         &mut self,
         family: ActuatorFamily,
         canonical_key: &str,
+        stratum_hash: u64,
     ) -> Option<ArmDecision> {
         let id = self
             .open
             .iter()
             .find(|e| {
-                e.family == family && e.canonical_key == canonical_key && !e.complement_served
+                e.family == family
+                    && e.canonical_key == canonical_key
+                    && e.stratum_hash == stratum_hash
+                    && !e.complement_served
             })
             .map(|e| e.experiment_id)?;
         let decision = self.complementary_arm(id)?;
@@ -756,6 +822,7 @@ impl MicroCanary {
         out.canary_refused_budget = m.refused_budget;
         out.canary_refused_family = m.refused_family;
         out.canary_refused_disabled = m.refused_disabled;
+        out.canary_refused_context = m.refused_context;
         out.canary_treatment_issued = m.treatment_issued;
         out.canary_control_issued = m.control_issued;
         out.canary_control_honoured = m.control_honoured;
@@ -1187,6 +1254,15 @@ mod tests {
             3,
             11,
         );
+        c.offer_with_stratum(
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            "markov_prewarm:predicted_app@cache_only",
+            0,
+            3,
+            12,
+        );
         let mut out = crate::engine::types::RuntimeMetrics::default();
         c.publish(&mut out);
 
@@ -1194,6 +1270,7 @@ mod tests {
         assert_eq!(out.canary_eligible_seen, c.metrics().eligible_seen);
         assert_eq!(out.canary_sampled, 1);
         assert_eq!(out.canary_refused_family, 1);
+        assert_eq!(out.canary_refused_context, 1);
         assert_eq!(out.canary_control_honoured, 1);
         assert_eq!(out.canary_arms_withheld, 1);
         assert_eq!(
@@ -1934,5 +2011,67 @@ mod tests {
             "a control must come from a deliberate holdout"
         );
         assert_eq!(pair.effect_micros(), 60, "100 treatment - 40 control");
+    }
+
+    #[test]
+    fn canary_enablement_never_replaces_the_shared_pair_gate() {
+        assert!(pair_gate_allows_offer(true, "ready"));
+        assert!(!pair_gate_allows_offer(false, "ready"));
+        for blocker in [
+            "",
+            "operator-opt-in-required",
+            "privacy-signal-stale",
+            "continuity-protected",
+            "budget-unavailable",
+            "media-active",
+        ] {
+            assert!(!pair_gate_allows_offer(true, blocker), "{blocker}");
+        }
+    }
+
+    #[test]
+    fn complement_requires_the_same_context_stratum() {
+        let mut c = canary();
+        c.arm_burst(1, 0);
+        let first = c.offer_with_stratum(
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            "markov_prewarm:predicted_app@cache_only",
+            11,
+            3,
+            1,
+        );
+        assert_ne!(first, ArmDecision::Proceed);
+        let wrong_context = c.offer_with_stratum(
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            "markov_prewarm:predicted_app@cache_only",
+            22,
+            3,
+            2,
+        );
+        assert_eq!(wrong_context, ArmDecision::Proceed);
+        let complement = c.offer_with_stratum(
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            "markov_prewarm:predicted_app@cache_only",
+            11,
+            3,
+            3,
+        );
+        assert_ne!(complement, ArmDecision::Proceed);
+    }
+
+    #[test]
+    fn treatment_window_requires_a_real_mutation() {
+        let decision = ArmDecision::Treatment {
+            experiment_id: ExperimentId::new(1, 1).unwrap(),
+            correlation: ProbeCorrelation(1),
+        };
+        assert!(!arm_has_comparable_window(&decision, false));
+        assert!(arm_has_comparable_window(&decision, true));
     }
 }

@@ -553,6 +553,468 @@ impl fmt::Display for WebFlowValidationError {
 
 impl std::error::Error for WebFlowValidationError {}
 
+/// Maximum number of browser/tab/navigation baselines retained by the
+/// cumulative Web Vitals normalizer. The extension already bounds its own
+/// navigation state; this independent bound protects the daemon from a
+/// producer that rotates identities indefinitely.
+pub const MAX_WEB_VITALS_NAVIGATIONS: usize = 128;
+
+/// Identity of one cumulative Web Vitals series. A navigation id alone is not
+/// sufficient: browser and tab sessions can be recycled independently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WebVitalsNavigationKey {
+    pub browser_session_id: OpaqueId,
+    pub tab_session_id: OpaqueId,
+    pub navigation_id: OpaqueId,
+}
+
+impl WebVitalsNavigationKey {
+    pub const fn new(
+        browser_session_id: OpaqueId,
+        tab_session_id: OpaqueId,
+        navigation_id: OpaqueId,
+    ) -> Self {
+        Self {
+            browser_session_id,
+            tab_session_id,
+            navigation_id,
+        }
+    }
+
+    pub const fn from_event(event: &WebFlowEvent) -> Self {
+        Self::new(
+            event.browser_session_id,
+            event.tab_session_id,
+            event.navigation_id,
+        )
+    }
+}
+
+/// Cumulative counters carried by a WebFlow snapshot. Non-cumulative gauges
+/// such as LCP, INP and transfer timing deliberately do not belong here: a
+/// later snapshot cannot be subtracted from them safely.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebVitalsSnapshot {
+    pub interaction_count: Option<u32>,
+    pub interactions_dropped: Option<u32>,
+    pub input_delay_total_ms: Option<u32>,
+    pub processing_total_ms: Option<u32>,
+    pub presentation_total_ms: Option<u32>,
+}
+
+impl WebVitalsSnapshot {
+    pub const fn from_metrics(metrics: &WebFlowMetrics) -> Self {
+        Self {
+            interaction_count: metrics.interaction_count,
+            interactions_dropped: metrics.interactions_dropped,
+            input_delay_total_ms: metrics.input_delay_total_ms,
+            processing_total_ms: metrics.processing_total_ms,
+            presentation_total_ms: metrics.presentation_total_ms,
+        }
+    }
+
+    /// Aggregate total of the components actually reported by this snapshot.
+    /// Missing capabilities remain missing instead of being treated as a
+    /// measured zero.
+    pub fn component_total_ms(self) -> Option<u32> {
+        let mut total = 0u32;
+        let mut observed = false;
+        for value in [
+            self.input_delay_total_ms,
+            self.processing_total_ms,
+            self.presentation_total_ms,
+        ] {
+            if let Some(value) = value {
+                observed = true;
+                total = total.saturating_add(value);
+            }
+        }
+        if observed {
+            Some(total)
+        } else {
+            None
+        }
+    }
+
+    fn has_counter_regression(self, previous: Self) -> bool {
+        [
+            (self.interaction_count, previous.interaction_count),
+            (self.interactions_dropped, previous.interactions_dropped),
+        ]
+        .into_iter()
+        .any(|(current, prior)| match (current, prior) {
+            (Some(current), Some(prior)) => current < prior,
+            _ => false,
+        })
+    }
+}
+
+impl From<&WebFlowMetrics> for WebVitalsSnapshot {
+    fn from(metrics: &WebFlowMetrics) -> Self {
+        Self::from_metrics(metrics)
+    }
+}
+
+/// Normalized increments derived from one cumulative Web Vitals series.
+/// Components are always reconciled as one aggregate; `component_total_ms`
+/// is the only total a consumer should use for the component breakdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebVitalsDelta {
+    pub key: WebVitalsNavigationKey,
+    pub sequence: u64,
+    pub interaction_count: Option<u32>,
+    pub interactions_dropped: Option<u32>,
+    pub input_delay_total_ms: Option<u32>,
+    pub processing_total_ms: Option<u32>,
+    pub presentation_total_ms: Option<u32>,
+}
+
+impl WebVitalsDelta {
+    pub fn component_total_ms(self) -> Option<u32> {
+        WebVitalsSnapshot {
+            interaction_count: None,
+            interactions_dropped: None,
+            input_delay_total_ms: self.input_delay_total_ms,
+            processing_total_ms: self.processing_total_ms,
+            presentation_total_ms: self.presentation_total_ms,
+        }
+        .component_total_ms()
+    }
+
+    pub fn has_activity(self) -> bool {
+        self.interaction_count.is_some_and(|value| value > 0)
+            || self.interactions_dropped.is_some_and(|value| value > 0)
+            || self.input_delay_total_ms.is_some_and(|value| value > 0)
+            || self.processing_total_ms.is_some_and(|value| value > 0)
+            || self.presentation_total_ms.is_some_and(|value| value > 0)
+    }
+
+    /// Re-express the delta using the existing WebFlow metric shape without
+    /// adding fields to the wire schema. Non-cumulative gauges are absent by
+    /// design because this value represents an increment, not a snapshot.
+    pub fn to_metrics(self) -> WebFlowMetrics {
+        WebFlowMetrics {
+            interaction_count: self.interaction_count,
+            interactions_dropped: self.interactions_dropped,
+            input_delay_total_ms: self.input_delay_total_ms,
+            processing_total_ms: self.processing_total_ms,
+            presentation_total_ms: self.presentation_total_ms,
+            ..WebFlowMetrics::default()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebVitalsSnapshotResult {
+    /// A positive increment is ready for downstream consumers.
+    Delta(WebVitalsDelta),
+    /// The first snapshot established a baseline but carried no activity.
+    Baseline,
+    /// A fresh sequence carried no positive increment.
+    NoChange,
+    /// A fresh sequence regressed one or more counters; it became the new
+    /// baseline and intentionally produced no fabricated delta.
+    Reset,
+    Duplicate,
+    OutOfOrder,
+    InvalidSequence,
+    InvalidEvent,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WebVitalsTrackerCounters {
+    pub accepted: u64,
+    pub invalid: u64,
+    pub deltas_emitted: u64,
+    pub baselines_created: u64,
+    pub no_change: u64,
+    pub duplicates: u64,
+    pub out_of_order: u64,
+    pub counter_regressions: u64,
+    pub resets: u64,
+    pub evictions: u64,
+    pub clears: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WebVitalsNavigationBaseline {
+    key: WebVitalsNavigationKey,
+    sequence: u64,
+    snapshot: WebVitalsSnapshot,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawWebVitalsDelta {
+    interaction_count: Option<u64>,
+    interactions_dropped: Option<u64>,
+    components: [Option<u64>; 3],
+}
+
+impl WebVitalsSnapshot {
+    fn delta_from(self, previous: Self) -> RawWebVitalsDelta {
+        RawWebVitalsDelta {
+            interaction_count: cumulative_delta(self.interaction_count, previous.interaction_count),
+            interactions_dropped: cumulative_delta(
+                self.interactions_dropped,
+                previous.interactions_dropped,
+            ),
+            components: [
+                cumulative_delta(self.input_delay_total_ms, previous.input_delay_total_ms),
+                cumulative_delta(self.processing_total_ms, previous.processing_total_ms),
+                cumulative_delta(self.presentation_total_ms, previous.presentation_total_ms),
+            ],
+        }
+    }
+}
+
+fn cumulative_delta(current: Option<u32>, previous: Option<u32>) -> Option<u64> {
+    match current {
+        Some(current) => Some(match previous {
+            // Individual browser timing components can move between buckets
+            // when a longer entry replaces the prior representative. The
+            // aggregate decides whether the producer reset; a component that
+            // moved downward contributes zero before deterministic
+            // reconciliation to that aggregate delta.
+            Some(previous) => u64::from(current.saturating_sub(previous)),
+            None => u64::from(current),
+        }),
+        None => None,
+    }
+}
+
+/// Reconcile component increments to the aggregate increment using integer
+/// arithmetic. Valid monotonic snapshots take the fast path where the values
+/// already sum exactly. The proportional path is a deterministic guard for a
+/// saturated or partially populated producer: it only scales measured values
+/// down and uses largest remainder with lower component index as the tie-break.
+fn reconcile_component_deltas(
+    raw: [Option<u64>; 3],
+    aggregate_total_ms: Option<u64>,
+) -> [Option<u32>; 3] {
+    let raw_total = raw
+        .into_iter()
+        .flatten()
+        .fold(0u64, |total, value| total.saturating_add(value));
+    let target = aggregate_total_ms.unwrap_or(raw_total).min(raw_total);
+    if target == raw_total {
+        return raw.map(|value| value.map(|value| value.min(u64::from(u32::MAX)) as u32));
+    }
+    if raw_total == 0 {
+        return raw.map(|value| value.map(|_| 0));
+    }
+
+    let mut scaled = [0u64; 3];
+    let mut remainders = [0u128; 3];
+    let mut base_total = 0u64;
+    for (index, value) in raw.into_iter().enumerate() {
+        if let Some(value) = value {
+            let numerator = u128::from(value) * u128::from(target);
+            scaled[index] = (numerator / u128::from(raw_total)) as u64;
+            remainders[index] = numerator % u128::from(raw_total);
+            base_total = base_total.saturating_add(scaled[index]);
+        }
+    }
+
+    let mut remainder = target.saturating_sub(base_total);
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|left, right| {
+        remainders[*right]
+            .cmp(&remainders[*left])
+            .then_with(|| left.cmp(right))
+    });
+    for index in order {
+        if remainder == 0 {
+            break;
+        }
+        if raw[index].is_some() {
+            scaled[index] = scaled[index].saturating_add(1);
+            remainder -= 1;
+        }
+    }
+
+    [
+        raw[0].map(|_| scaled[0].min(u64::from(u32::MAX)) as u32),
+        raw[1].map(|_| scaled[1].min(u64::from(u32::MAX)) as u32),
+        raw[2].map(|_| scaled[2].min(u64::from(u32::MAX)) as u32),
+    ]
+}
+
+/// Bounded normalizer for cumulative Web Vitals snapshots. It is deliberately
+/// independent from the v2 transport structs so callers can use it at the
+/// single ingress boundary before dashboard, perception and learning consume
+/// the data.
+#[derive(Debug, Default)]
+pub struct WebVitalsSnapshotTracker {
+    baselines: VecDeque<WebVitalsNavigationBaseline>,
+    counters: WebVitalsTrackerCounters,
+}
+
+impl WebVitalsSnapshotTracker {
+    pub fn new() -> Self {
+        Self {
+            baselines: VecDeque::with_capacity(MAX_WEB_VITALS_NAVIGATIONS),
+            counters: WebVitalsTrackerCounters::default(),
+        }
+    }
+
+    pub fn record_event(&mut self, event: &WebFlowEvent) -> WebVitalsSnapshotResult {
+        if event.validate().is_err() {
+            self.counters.invalid = self.counters.invalid.saturating_add(1);
+            return WebVitalsSnapshotResult::InvalidEvent;
+        }
+        self.record(
+            WebVitalsNavigationKey::from_event(event),
+            event.sequence,
+            WebVitalsSnapshot::from_metrics(&event.metrics),
+        )
+    }
+
+    pub fn normalize(
+        &mut self,
+        key: WebVitalsNavigationKey,
+        sequence: u64,
+        snapshot: WebVitalsSnapshot,
+    ) -> WebVitalsSnapshotResult {
+        self.record(key, sequence, snapshot)
+    }
+
+    pub fn record(
+        &mut self,
+        key: WebVitalsNavigationKey,
+        sequence: u64,
+        snapshot: WebVitalsSnapshot,
+    ) -> WebVitalsSnapshotResult {
+        if sequence == 0 {
+            self.counters.invalid = self.counters.invalid.saturating_add(1);
+            return WebVitalsSnapshotResult::InvalidSequence;
+        }
+
+        if let Some(index) = self
+            .baselines
+            .iter()
+            .position(|baseline| baseline.key == key)
+        {
+            let baseline = self.baselines[index];
+            if sequence == baseline.sequence {
+                self.counters.duplicates = self.counters.duplicates.saturating_add(1);
+                return WebVitalsSnapshotResult::Duplicate;
+            }
+            if sequence < baseline.sequence {
+                self.counters.out_of_order = self.counters.out_of_order.saturating_add(1);
+                return WebVitalsSnapshotResult::OutOfOrder;
+            }
+
+            let aggregate_regressed = match (
+                snapshot.component_total_ms(),
+                baseline.snapshot.component_total_ms(),
+            ) {
+                (Some(current), Some(previous)) => current < previous,
+                _ => false,
+            };
+            let regressed =
+                snapshot.has_counter_regression(baseline.snapshot) || aggregate_regressed;
+            self.counters.accepted = self.counters.accepted.saturating_add(1);
+            if regressed {
+                self.counters.counter_regressions =
+                    self.counters.counter_regressions.saturating_add(1);
+                self.counters.resets = self.counters.resets.saturating_add(1);
+                self.replace_baseline(index, key, sequence, snapshot);
+                return WebVitalsSnapshotResult::Reset;
+            }
+
+            let raw = snapshot.delta_from(baseline.snapshot);
+            let aggregate_delta = match (
+                snapshot.component_total_ms(),
+                baseline.snapshot.component_total_ms(),
+            ) {
+                (Some(current), Some(previous)) => Some(u64::from(current - previous)),
+                (Some(current), None) => Some(u64::from(current)),
+                _ => None,
+            };
+            let components = reconcile_component_deltas(raw.components, aggregate_delta);
+            let delta = WebVitalsDelta {
+                key,
+                sequence,
+                interaction_count: raw
+                    .interaction_count
+                    .map(|value| value.min(u64::from(u32::MAX)) as u32),
+                interactions_dropped: raw
+                    .interactions_dropped
+                    .map(|value| value.min(u64::from(u32::MAX)) as u32),
+                input_delay_total_ms: components[0],
+                processing_total_ms: components[1],
+                presentation_total_ms: components[2],
+            };
+            self.replace_baseline(index, key, sequence, snapshot);
+            if delta.has_activity() {
+                self.counters.deltas_emitted = self.counters.deltas_emitted.saturating_add(1);
+                WebVitalsSnapshotResult::Delta(delta)
+            } else {
+                self.counters.no_change = self.counters.no_change.saturating_add(1);
+                WebVitalsSnapshotResult::NoChange
+            }
+        } else {
+            self.counters.accepted = self.counters.accepted.saturating_add(1);
+            self.counters.baselines_created = self.counters.baselines_created.saturating_add(1);
+            if self.baselines.len() == MAX_WEB_VITALS_NAVIGATIONS {
+                self.baselines.pop_front();
+                self.counters.evictions = self.counters.evictions.saturating_add(1);
+            }
+            self.baselines.push_back(WebVitalsNavigationBaseline {
+                key,
+                sequence,
+                snapshot,
+            });
+            // Extension snapshots are cumulative for the current navigation.
+            // The first one may already contain its whole history, so counting
+            // it as an increment would attribute work that happened before the
+            // daemon began observing the navigation.
+            WebVitalsSnapshotResult::Baseline
+        }
+    }
+
+    fn replace_baseline(
+        &mut self,
+        index: usize,
+        key: WebVitalsNavigationKey,
+        sequence: u64,
+        snapshot: WebVitalsSnapshot,
+    ) {
+        let baseline = self
+            .baselines
+            .remove(index)
+            .expect("baseline index found before replacement");
+        debug_assert_eq!(baseline.key, key);
+        self.baselines.push_back(WebVitalsNavigationBaseline {
+            key,
+            sequence,
+            snapshot,
+        });
+    }
+
+    pub fn len(&self) -> usize {
+        self.baselines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.baselines.is_empty()
+    }
+
+    pub const fn counters(&self) -> WebVitalsTrackerCounters {
+        self.counters
+    }
+
+    /// Forget all navigation baselines while retaining diagnostic counters.
+    /// This is the lifecycle hook for sleep, session changes and kill-switch
+    /// resets; callers can immediately start a new series at sequence one.
+    pub fn clear(&mut self) -> usize {
+        let cleared = self.baselines.len();
+        self.baselines.clear();
+        self.counters.clears = self.counters.clears.saturating_add(1);
+        cleared
+    }
+}
+
 #[cfg(test)]
 mod schema_v2_tests {
     use super::*;
@@ -890,5 +1352,218 @@ mod producer_identity_tests {
             event.validate(),
             Err(WebFlowValidationError::MetricOutOfRange)
         );
+    }
+}
+
+#[cfg(test)]
+mod web_vitals_normalization_tests {
+    use super::*;
+
+    fn opaque(byte: u8) -> OpaqueId {
+        OpaqueId::new([byte.max(1); 16]).expect("nonzero opaque id")
+    }
+
+    fn key(byte: u8) -> WebVitalsNavigationKey {
+        WebVitalsNavigationKey::new(opaque(byte), opaque(byte + 1), opaque(byte + 2))
+    }
+
+    fn snapshot(
+        interactions: u32,
+        input_delay: u32,
+        processing: u32,
+        presentation: u32,
+    ) -> WebVitalsSnapshot {
+        WebVitalsSnapshot {
+            interaction_count: Some(interactions),
+            interactions_dropped: Some(0),
+            input_delay_total_ms: Some(input_delay),
+            processing_total_ms: Some(processing),
+            presentation_total_ms: Some(presentation),
+        }
+    }
+
+    fn delta(result: WebVitalsSnapshotResult) -> WebVitalsDelta {
+        match result {
+            WebVitalsSnapshotResult::Delta(delta) => delta,
+            other => panic!("expected delta, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cumulative_snapshots_establish_a_baseline_then_emit_only_new_measurement() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let first = tracker.record(key(1), 1, snapshot(2, 3, 5, 7));
+        let second = delta(tracker.record(key(1), 2, snapshot(5, 10, 15, 27)));
+
+        assert_eq!(first, WebVitalsSnapshotResult::Baseline);
+
+        assert_eq!(second.interaction_count, Some(3));
+        assert_eq!(second.input_delay_total_ms, Some(7));
+        assert_eq!(second.processing_total_ms, Some(10));
+        assert_eq!(second.presentation_total_ms, Some(20));
+        assert_eq!(second.component_total_ms(), Some(37));
+    }
+
+    #[test]
+    fn duplicate_sequence_is_ignored_without_refreshing_the_baseline() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let first = tracker.record(key(1), 1, snapshot(1, 2, 3, 4));
+        let duplicate = tracker.record(key(1), 1, snapshot(9, 20, 30, 40));
+        let next = delta(tracker.record(key(1), 2, snapshot(2, 4, 6, 8)));
+
+        assert_eq!(first, WebVitalsSnapshotResult::Baseline);
+        assert_eq!(duplicate, WebVitalsSnapshotResult::Duplicate);
+        assert_eq!(next.interaction_count, Some(1));
+        assert_eq!(next.component_total_ms(), Some(9));
+        assert_eq!(tracker.counters().duplicates, 1);
+    }
+
+    #[test]
+    fn out_of_order_sequence_is_ignored_without_rewinding_state() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let _ = tracker.record(key(1), 2, snapshot(2, 4, 6, 8));
+        let stale = tracker.record(key(1), 1, snapshot(1, 2, 3, 4));
+        let next = delta(tracker.record(key(1), 3, snapshot(3, 6, 9, 12)));
+
+        assert_eq!(stale, WebVitalsSnapshotResult::OutOfOrder);
+        assert_eq!(next.interaction_count, Some(1));
+        assert_eq!(next.input_delay_total_ms, Some(2));
+        assert_eq!(next.processing_total_ms, Some(3));
+        assert_eq!(next.presentation_total_ms, Some(4));
+        assert_eq!(tracker.counters().out_of_order, 1);
+    }
+
+    #[test]
+    fn counter_regression_resets_the_baseline_and_emits_no_false_delta() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let _ = tracker.record(key(1), 1, snapshot(8, 10, 20, 30));
+        let reset = tracker.record(key(1), 2, snapshot(2, 3, 4, 5));
+        let after_reset = delta(tracker.record(key(1), 3, snapshot(3, 5, 7, 9)));
+
+        assert_eq!(reset, WebVitalsSnapshotResult::Reset);
+        assert_eq!(after_reset.interaction_count, Some(1));
+        assert_eq!(after_reset.input_delay_total_ms, Some(2));
+        assert_eq!(after_reset.processing_total_ms, Some(3));
+        assert_eq!(after_reset.presentation_total_ms, Some(4));
+        assert_eq!(tracker.counters().counter_regressions, 1);
+        assert_eq!(tracker.counters().resets, 1);
+    }
+
+    #[test]
+    fn navigation_identity_isolated_by_browser_tab_and_navigation() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let first_key = key(1);
+        let second_key = WebVitalsNavigationKey::new(opaque(1), opaque(2), opaque(9));
+
+        let first = tracker.record(first_key, 1, snapshot(4, 8, 12, 16));
+        let second = tracker.record(second_key, 1, snapshot(2, 3, 5, 7));
+
+        assert_eq!(first, WebVitalsSnapshotResult::Baseline);
+        assert_eq!(second, WebVitalsSnapshotResult::Baseline);
+        assert_eq!(tracker.len(), 2);
+    }
+
+    #[test]
+    fn tracker_evicts_oldest_navigation_at_the_bound() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        for byte in 1..=MAX_WEB_VITALS_NAVIGATIONS as u8 {
+            let _ = tracker.record(key(byte), 1, snapshot(1, 1, 1, 1));
+        }
+        assert_eq!(tracker.len(), MAX_WEB_VITALS_NAVIGATIONS);
+
+        let _ = tracker.record(key(250), 1, snapshot(1, 1, 1, 1));
+        let evicted_baseline = tracker.record(key(1), 1, snapshot(2, 2, 2, 2));
+
+        assert_eq!(tracker.len(), MAX_WEB_VITALS_NAVIGATIONS);
+        assert_eq!(evicted_baseline, WebVitalsSnapshotResult::Baseline);
+        assert_eq!(tracker.counters().evictions, 2);
+    }
+
+    #[test]
+    fn clear_forgets_baselines_but_preserves_diagnostics() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let _ = tracker.record(key(1), 1, snapshot(1, 1, 1, 1));
+        assert_eq!(tracker.clear(), 1);
+
+        let after_clear = tracker.record(key(1), 1, snapshot(5, 5, 5, 5));
+
+        assert_eq!(after_clear, WebVitalsSnapshotResult::Baseline);
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(tracker.counters().clears, 1);
+    }
+
+    #[test]
+    fn component_reconciliation_is_deterministic_and_preserves_the_total() {
+        let raw = [Some(2), Some(3), Some(5)];
+        let first = reconcile_component_deltas(raw, Some(5));
+        let second = reconcile_component_deltas(raw, Some(5));
+
+        assert_eq!(first, [Some(1), Some(2), Some(2)]);
+        assert_eq!(first, second);
+        assert_eq!(first.into_iter().flatten().sum::<u32>(), 5);
+    }
+
+    #[test]
+    fn component_redistribution_is_a_delta_when_the_aggregate_still_grows() {
+        let mut tracker = WebVitalsSnapshotTracker::new();
+        let _ = tracker.record(key(1), 1, snapshot(2, 10, 20, 30));
+
+        let shifted = delta(tracker.record(key(1), 2, snapshot(3, 5, 30, 50)));
+
+        assert_eq!(shifted.interaction_count, Some(1));
+        assert_eq!(shifted.input_delay_total_ms, Some(0));
+        assert_eq!(shifted.processing_total_ms, Some(8));
+        assert_eq!(shifted.presentation_total_ms, Some(17));
+        assert_eq!(shifted.component_total_ms(), Some(25));
+        assert_eq!(tracker.counters().counter_regressions, 0);
+    }
+
+    #[test]
+    fn event_adapter_keeps_wire_event_unchanged_while_normalizing_metrics() {
+        let event = WebFlowEvent {
+            schema_version: WEBFLOW_SCHEMA_VERSION,
+            browser_session_id: opaque(1),
+            tab_session_id: opaque(2),
+            navigation_id: opaque(3),
+            sequence: 7,
+            phase: WebFlowPhase::Settled,
+            source: WebFlowSource::ExtensionVitals,
+            site_bucket: None,
+            metrics: WebFlowMetrics {
+                interaction_count: Some(4),
+                input_delay_total_ms: Some(8),
+                processing_total_ms: Some(12),
+                presentation_total_ms: Some(16),
+                ..WebFlowMetrics::default()
+            },
+            transport: WebFlowTransport::default(),
+            producer_kind: ProducerKind::ChromiumExtension,
+            extension_version: None,
+            bridge_version: None,
+            feature_capabilities: FeatureCapabilities::default(),
+        };
+        let mut tracker = WebVitalsSnapshotTracker::new();
+
+        assert_eq!(
+            tracker.record_event(&event),
+            WebVitalsSnapshotResult::Baseline
+        );
+        let mut second_event = event.clone();
+        second_event.sequence = 8;
+        second_event.metrics.interaction_count = Some(6);
+        second_event.metrics.input_delay_total_ms = Some(12);
+        second_event.metrics.processing_total_ms = Some(18);
+        second_event.metrics.presentation_total_ms = Some(24);
+        let normalized = match tracker.record_event(&second_event) {
+            WebVitalsSnapshotResult::Delta(delta) => delta,
+            other => panic!("expected delta, got {other:?}"),
+        };
+
+        assert_eq!(normalized.key.browser_session_id, event.browser_session_id);
+        assert_eq!(normalized.sequence, second_event.sequence);
+        assert_eq!(event.schema_version, WEBFLOW_SCHEMA_VERSION);
+        assert_eq!(event.metrics.interaction_count, Some(4));
+        assert_eq!(normalized.interaction_count, Some(2));
+        assert_eq!(normalized.component_total_ms(), Some(18));
     }
 }

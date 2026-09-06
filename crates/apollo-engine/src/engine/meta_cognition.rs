@@ -282,6 +282,22 @@ impl MetaCognition {
         self.total_observations
     }
 
+    /// Number of subsystem trackers old enough to contribute to aggregate
+    /// calibration. This is readiness, not a claim that their calibration is
+    /// good: a mature but inaccurate tracker still counts here.
+    pub fn calibrated_subsystems(&self) -> usize {
+        self.subsystems
+            .iter()
+            .filter(|(_, tracker)| tracker.observations >= MIN_OBS_FOR_ECE)
+            .count()
+    }
+
+    /// Whether `meta_confidence` is backed by at least one eligible tracker.
+    /// Before this point the default 1.0 is an identity value, not confidence.
+    pub fn calibration_ready(&self) -> bool {
+        self.calibrated_subsystems() > 0
+    }
+
     /// Miscalibration direction for a specific subsystem.
     /// Positive = overconfident, negative = underconfident.
     pub fn subsystem_miscalibration(&self, subsystem: SubsystemId) -> Option<f32> {
@@ -534,6 +550,25 @@ mod tests {
         }
         m.tick();
         assert!(!m.humble_mode, "Not enough data to trigger humble mode");
+    }
+
+    #[test]
+    fn calibration_readiness_stays_pending_until_one_subsystem_is_eligible() {
+        let mut m = MetaCognition::new();
+        assert!(!m.calibration_ready());
+        assert_eq!(m.calibrated_subsystems(), 0);
+
+        for _ in 0..9 {
+            m.observe(SubsystemId::RlAgent, 0.5, 0.5);
+        }
+        m.tick();
+        assert!(!m.calibration_ready());
+        assert_eq!(m.calibrated_subsystems(), 0);
+
+        m.observe(SubsystemId::RlAgent, 0.5, 0.5);
+        m.tick();
+        assert!(m.calibration_ready());
+        assert_eq!(m.calibrated_subsystems(), 1);
     }
 
     #[test]

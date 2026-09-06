@@ -594,6 +594,8 @@ mod tests {
 
         let setmem = RootAction::SetMemorystatus {
             pid: 200,
+            start_sec: 0,
+            start_usec: 0,
             priority: -1,
             reason: "r".to_string(),
             decision_reason: DecisionReason::MemoryBudget,

@@ -4,6 +4,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::engine::survival_evolution::SurvivalEvolutionStatus;
 use crate::engine::usage_model::{UsageEntrySummary, UsageTopReport};
 
 /// Centralized utility for hardened file system operations to prevent TOCTOU and symlink attacks.
@@ -606,6 +607,18 @@ pub struct RuntimeMetrics {
     pub webflow_last_event_at_ms: u64,
     #[serde(default)]
     pub webflow_capabilities_bits: u32,
+    /// Cumulative-snapshot normalization diagnostics. These prove that browser
+    /// totals and perceptual episodes are derived once at ingress.
+    #[serde(default)]
+    pub webflow_vitals_deltas_total: u64,
+    #[serde(default)]
+    pub webflow_vitals_duplicates_total: u64,
+    #[serde(default)]
+    pub webflow_vitals_out_of_order_total: u64,
+    #[serde(default)]
+    pub webflow_vitals_resets_total: u64,
+    #[serde(default)]
+    pub webflow_vitals_evictions_total: u64,
     /// Phase 0B observational state. None of it grants causal authority: these
     /// are counts of what was seen, and the classification names what the
     /// window supports saying rather than what caused it.
@@ -789,6 +802,15 @@ pub struct RuntimeMetrics {
     pub apollo_overhead_reason_budget_ms: u64,
     #[serde(default)]
     pub apollo_overhead_speculation_allowed: bool,
+    /// Raw decision from the self-overhead governor, before Continuity is
+    /// combined with it. Kept separate so a blocked accelerator can name the
+    /// authority that actually stopped it.
+    #[serde(default)]
+    pub apollo_overhead_policy_speculation_allowed: bool,
+    /// Freshness of the physical pressure sample used by Continuity and
+    /// speculative accelerators. Stale samples fail closed.
+    #[serde(default)]
+    pub memory_pressure_sample_fresh: bool,
     #[serde(default)]
     pub apollo_overhead_constrained_cycles: u64,
     #[serde(default)]
@@ -803,6 +825,48 @@ pub struct RuntimeMetrics {
     pub apollo_overhead_holt_skips_total: u64,
     #[serde(default)]
     pub apollo_overhead_page_reclaim_skips_total: u64,
+    /// Central continuity authority. These fields describe the live budget
+    /// that all optional work and host mutations must obey.
+    #[serde(default)]
+    pub continuity_state: String,
+    #[serde(default)]
+    pub continuity_reason: String,
+    #[serde(default)]
+    pub continuity_rollout_phase: String,
+    #[serde(default)]
+    pub continuity_budget_enforced: bool,
+    #[serde(default)]
+    pub continuity_reason_budget_ms: u64,
+    #[serde(default)]
+    pub continuity_max_workers: u64,
+    #[serde(default)]
+    pub continuity_optional_rss_bytes: u64,
+    #[serde(default)]
+    pub continuity_persistence_allowed: bool,
+    #[serde(default)]
+    pub continuity_speculation_allowed: bool,
+    #[serde(default)]
+    pub continuity_deep_models_parked: bool,
+    #[serde(default)]
+    pub continuity_wake_reason: String,
+    #[serde(default)]
+    pub continuity_actions_blocked_total: u64,
+    #[serde(default)]
+    pub continuity_stacked_actions_prevented_total: u64,
+    #[serde(default)]
+    pub continuity_purges_blocked_total: u64,
+    #[serde(default)]
+    pub continuity_purge_authority: String,
+    #[serde(default)]
+    pub continuity_purge_circuit: String,
+    #[serde(default)]
+    pub continuity_purge_improvements_total: u64,
+    #[serde(default)]
+    pub continuity_purge_regressions_total: u64,
+    #[serde(default)]
+    pub continuity_last_purge_outcome: String,
+    #[serde(default)]
+    pub maintenance_purge_policy: String,
     /// Learned, workload-local early warning for microstutter precursors.
     /// It may only tighten the fixed safety envelope, never relax it.
     #[serde(default)]
@@ -974,6 +1038,18 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub microexperiment_blocker: String,
     #[serde(default)]
+    pub microexperiment_pair_gate_blocker: String,
+    #[serde(default)]
+    pub microexperiment_operator_opted_in: bool,
+    #[serde(default)]
+    pub microexperiment_privacy_signal_fresh: bool,
+    #[serde(default)]
+    pub microexperiment_secure_input_known: bool,
+    #[serde(default)]
+    pub microexperiment_secure_input_active: bool,
+    #[serde(default)]
+    pub microexperiment_media_active: bool,
+    #[serde(default)]
     pub microexperiment_restore: String,
     #[serde(default)]
     pub microexperiment_proposed_total: u64,
@@ -985,9 +1061,9 @@ pub struct RuntimeMetrics {
     pub microexperiment_shadow_would_open_total: u64,
     #[serde(default)]
     pub microexperiment_open_pairs: u64,
-    /// EVIDENCE. Shadow pairs closed on a valid observed control endpoint —
-    /// the quantity that actually gates promotion out of Shadow. Distinct from
-    /// `microexperiment_shadow_would_open_total`, which is exposure.
+    /// Natural Shadow observations closed on a valid observed endpoint. This
+    /// proves the observational path, but grants no Markov authority and does
+    /// not gate promotion out of Shadow.
     #[serde(default)]
     pub microexperiment_shadow_measurements_proven_total: u64,
     #[serde(default)]
@@ -1056,6 +1132,8 @@ pub struct RuntimeMetrics {
     pub canary_refused_family: u64,
     #[serde(default)]
     pub canary_refused_disabled: u64,
+    #[serde(default)]
+    pub canary_refused_context: u64,
     /// Arms handed to the caller. `control_issued` counts real actions
     /// withheld from the machine — the size of the intervention.
     #[serde(default)]
@@ -1520,6 +1598,12 @@ pub struct RuntimeMetrics {
     pub reflex_reverted_total: u64,
     #[serde(default)]
     pub reflex_failed_total: u64,
+    /// Effect cardinality is distinct from intent/receipt cardinality: one
+    /// admitted coordinated action can touch several verified members.
+    #[serde(default)]
+    pub reflex_members_applied_total: u64,
+    #[serde(default)]
+    pub reflex_members_reverted_total: u64,
     #[serde(default)]
     pub reflex_protected_blocked_total: u64,
     #[serde(default)]
@@ -2226,10 +2310,10 @@ pub struct RuntimeMetrics {
     pub metrics_lock_held_max_us: u64,
     /// Seconds since this daemon process started its main loop.
     ///
-    /// The operator reports degradation "around 100 thousand cycles", and
-    /// nothing published let anyone place an observation against process age.
-    /// `cycles` alone cannot: it resets on restart and says nothing about
-    /// wall-clock aging when the cadence adapts.
+    /// Added 2026-08-23: the operator reports degradation "around 100 thousand
+    /// cycles", and nothing published let anyone place an observation against
+    /// process age. `cycles` alone cannot — it resets on restart and says
+    /// nothing about wall-clock aging when the cadence adapts.
     #[serde(default)]
     pub daemon_uptime_secs: u64,
     /// The commit this binary was built from, or "unknown" outside a git
@@ -2314,6 +2398,14 @@ pub struct RuntimeMetrics {
     /// MetaCognition meta_confidence [0,1].
     #[serde(default)]
     pub meta_confidence: f32,
+    /// Evidence behind `meta_confidence`. Until ready, the 1.0 default is an
+    /// identity value and must not be rendered as confidence.
+    #[serde(default)]
+    pub meta_total_observations: u64,
+    #[serde(default)]
+    pub meta_calibrated_subsystems: u64,
+    #[serde(default)]
+    pub meta_calibration_ready: bool,
     /// MetaCognition humble mode active.
     #[serde(default)]
     pub humble_mode: bool,
@@ -3342,6 +3434,23 @@ pub struct RuntimeMetrics {
     pub markov_prewarm_admission: String,
     #[serde(default)]
     pub markov_prewarm_blocker: String,
+    /// Exact authority behind the compatible umbrella `resource-gate`.
+    #[serde(default)]
+    pub markov_resource_gate_detail: String,
+    #[serde(default)]
+    pub markov_resource_pressure_blocked_total: u64,
+    #[serde(default)]
+    pub markov_resource_continuity_blocked_total: u64,
+    #[serde(default)]
+    pub markov_resource_overhead_blocked_total: u64,
+    #[serde(default)]
+    pub markov_resource_consecutive_blocked: u64,
+    #[serde(default)]
+    pub markov_resource_last_opportunity_cycle: u64,
+    #[serde(default)]
+    pub markov_resource_last_allowed_cycle: u64,
+    #[serde(default)]
+    pub markov_resource_starvation_active: bool,
     /// Transition-local prewarm calibration. Quarantine suppresses only the
     /// speculative accelerator; prediction learning continues normally.
     #[serde(default)]
@@ -3477,6 +3586,23 @@ pub struct RuntimeMetrics {
     // `boosts_applied + thread_qos_applied` quantifies the capability gap.
     #[serde(default)]
     pub effect_decay_phantom_enroll_skipped_total: u64,
+    /// Shadow-only Survival Evolution observability. This does not grant
+    /// action authority and old runtime JSON deserializes to its idle default.
+    #[serde(default)]
+    pub survival_evolution: SurvivalEvolutionStatus,
+    /// Last model-advice masks, in available/consumed/decisive order. They are
+    /// independent so a visible source is never mistaken for one that changed
+    /// the selected simulation strategy.
+    #[serde(default)]
+    pub survival_model_advice_available_source_mask: u16,
+    #[serde(default)]
+    pub survival_model_advice_consumed_source_mask: u16,
+    #[serde(default)]
+    pub survival_model_advice_decisive_source_mask: u16,
+    #[serde(default)]
+    pub survival_model_advice_attached_total: u64,
+    #[serde(default)]
+    pub survival_model_advice_rejected_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -3881,6 +4007,21 @@ mod tests {
     }
 
     #[test]
+    fn legacy_runtime_metrics_default_survival_evolution_status() {
+        let legacy: RuntimeMetrics = serde_json::from_str("{\"cycles\":7}").unwrap();
+        assert_eq!(legacy.survival_evolution.last_observed_cycle, 0);
+        assert!(!legacy.survival_evolution.source_availability.memory);
+        assert_eq!(legacy.survival_model_advice_available_source_mask, 0);
+        assert_eq!(legacy.survival_model_advice_consumed_source_mask, 0);
+        assert_eq!(legacy.survival_model_advice_decisive_source_mask, 0);
+        assert_eq!(legacy.survival_model_advice_attached_total, 0);
+        assert_eq!(legacy.survival_model_advice_rejected_total, 0);
+        assert_eq!(legacy.survival_evolution.health_regressions_total, 0);
+        assert_eq!(legacy.survival_evolution.recovery_summaries_total, 0);
+        assert!(legacy.survival_evolution.last_recovery_summary.is_none());
+    }
+
+    #[test]
     fn last_actions_summary_distinguishes_cycle_from_totals() {
         let mut m = RuntimeMetrics {
             boosts_applied: 61,
@@ -3993,6 +4134,8 @@ mod tests {
     fn identity_fields_set_memorystatus_has_pid_no_name() {
         let a = RootAction::SetMemorystatus {
             pid: 500,
+            start_sec: 0,
+            start_usec: 0,
             priority: -1,
             reason: "purge hint".into(),
             decision_reason: DecisionReason::PressureContext,

@@ -49,6 +49,9 @@ pub struct HeterogeneousTickInput {
     /// hardcoded 0.0 until the network observation was routed here.
     pub io_pressure: f64,
     pub optional_allowed: bool,
+    /// Hard ContinuityGuardian veto. Unlike an ordinary scheduler miss, this
+    /// cannot be reopened by the fabric's healthy-lane recovery heuristic.
+    pub continuity_blocked: bool,
     /// True when the adaptive overhead governor itself permits speculation.
     /// Distinguishes "the budget said no" from "this job was not due this
     /// cycle", which `optional_allowed` alone conflates.
@@ -234,7 +237,8 @@ impl HeterogeneousRuntime {
         let promotion_healthy = p95_healthy && rss_healthy && idle_cpu_healthy;
         if input.optional_allowed {
             self.optional_recovery_streak = OPTIONAL_RECOVERY_CYCLES;
-        } else if input.optional_recovery_healthy
+        } else if !input.continuity_blocked
+            && input.optional_recovery_healthy
             && promotion_healthy
             && input.thermal_nominal
             && !input.world.identity.kill_switch
@@ -277,13 +281,16 @@ impl HeterogeneousRuntime {
         );
         self.metrics.ane_observation = executor_status.coreml.ane_observation.as_str().to_string();
 
-        let blocked = !optional_allowed
+        let blocked = input.continuity_blocked
+            || !optional_allowed
             || !input.thermal_nominal
             || input.world.identity.kill_switch
             || input.world.identity.sleeping
             || input.pressure >= 0.55
             || !promotion_healthy;
-        self.metrics.blocker = if !optional_allowed {
+        self.metrics.blocker = if input.continuity_blocked {
+            "continuity-protected"
+        } else if !optional_allowed {
             // Steady state on a healthy host is "this job was not due this
             // cycle", not a budget denial. Reporting both as overhead-budget
             // made a working fabric look permanently throttled.
@@ -700,6 +707,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
+            continuity_blocked: false,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -727,6 +735,7 @@ mod tests {
             interaction: 0.5,
             io_pressure,
             optional_allowed,
+            continuity_blocked: false,
             budget_allows_speculation: budget,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -971,6 +980,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
+            continuity_blocked: false,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -992,6 +1002,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
+            continuity_blocked: false,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -1059,6 +1070,7 @@ mod tests {
                 interaction: 0.5,
                 io_pressure: 0.0,
                 optional_allowed: false,
+                continuity_blocked: false,
                 budget_allows_speculation: false,
                 optional_recovery_healthy: true,
                 thermal_nominal: true,
@@ -1075,11 +1087,29 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: false,
+            continuity_blocked: false,
             budget_allows_speculation: false,
             optional_recovery_healthy: true,
             thermal_nominal: true,
         });
         assert_ne!(recovered.blocker, "overhead-budget");
         assert!(recovered.submitted_total > 0);
+    }
+
+    #[test]
+    fn continuity_veto_cannot_be_reopened_by_optional_lane_recovery() {
+        let initial = world(1);
+        let mut runtime = HeterogeneousRuntime::new(&initial);
+        warm_baseline(&mut runtime, 35.0);
+        let mut last = HeterogeneousTickMetrics::default();
+        for revision in 2..=100 {
+            let mut input = tick_input(0.0, false, false);
+            input.world = world(revision);
+            input.continuity_blocked = true;
+            input.optional_recovery_healthy = true;
+            last = runtime.tick(input);
+        }
+        assert_eq!(last.blocker, "continuity-protected");
+        assert_eq!(last.submitted_total, 0);
     }
 }

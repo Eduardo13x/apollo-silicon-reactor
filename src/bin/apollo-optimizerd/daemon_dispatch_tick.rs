@@ -15,8 +15,11 @@ use apollo_engine::collector::{SystemCollector, SystemSnapshot};
 use apollo_engine::engine::action_planner::{
     plan_actions, GpuRankInfluence, IntentEvidence, PlanReport, PlanningContext,
 };
-use apollo_engine::engine::actuation_broker::{ActuationBroker, ActuationRequest};
+use apollo_engine::engine::actuation_broker::{
+    ActuationBroker, ActuationRequest, BrokerContinuity,
+};
 use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
+use apollo_engine::engine::continuity::{AuthorityPurpose, ContinuityGuardian};
 use apollo_engine::engine::daemon_helpers::{write_frozen_state, AsyncCommandQueue};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
@@ -37,8 +40,8 @@ use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::lse_counters::LockFreeMetrics;
 use apollo_engine::engine::recently_applied::{CachedActionKind, RecentlyApplied};
 use apollo_engine::engine::reflex::{
-    ReflexActionKind, ReflexDecision, ReflexIntent, ReflexRolloutPhase, ReflexSafetyContext,
-    ReflexSource, ReflexTarget, ReflexTrigger,
+    ReflexActionKind, ReflexAdvice, ReflexDecision, ReflexIntent, ReflexRolloutPhase,
+    ReflexSafetyContext, ReflexSource, ReflexTarget, ReflexTrigger,
 };
 use apollo_engine::engine::swap_reclaim::SwapRisk;
 use apollo_engine::engine::telemetry_medallion::DecisionAttribution;
@@ -890,7 +893,11 @@ fn boost_omission_capable(
         && !recovery_required
 }
 
-fn temporal_boost_intent(action: &RootAction, cycle: u64) -> Option<ReflexIntent> {
+fn temporal_boost_intent(
+    action: &RootAction,
+    cycle: u64,
+    survival_support: bool,
+) -> Option<ReflexIntent> {
     let RootAction::BoostProcess {
         pid,
         name,
@@ -910,7 +917,7 @@ fn temporal_boost_intent(action: &RootAction, cycle: u64) -> Option<ReflexIntent
         DecisionReason::MLWorkload => ReflexTrigger::BuildStart,
         _ => ReflexTrigger::Input,
     };
-    ReflexIntent::new(
+    let intent = ReflexIntent::new(
         ReflexActionKind::TemporalBoost,
         Some(ReflexTarget {
             pid: *pid,
@@ -923,7 +930,17 @@ fn temporal_boost_intent(action: &RootAction, cycle: u64) -> Option<ReflexIntent
         cycle,
         12_000,
     )
-    .ok()
+    .ok()?;
+    Some(if survival_support {
+        // Annotation only: the pre-existing Boost remains deterministic with
+        // the exact same target, trigger, TTL, and admission gates.
+        intent.with_advice(ReflexAdvice {
+            sources: vec![ReflexSource::Survival],
+            ..ReflexAdvice::default()
+        })
+    } else {
+        intent
+    })
 }
 
 /// Exact cooperative display exceptions. These are boosts of protected macOS
@@ -1035,6 +1052,10 @@ pub struct DispatchTickInput<'a> {
     pub exploration_scheduler: &'a mut ExplorationScheduler,
     pub telemetry_medallion: &'a mut TelemetryMedallion,
     pub reflex_broker: Option<&'a mut ReflexBroker>,
+    pub continuity_guardian: &'a mut ContinuityGuardian,
+    /// One-cycle Survival support for an already-planned temporal boost.
+    /// This is an annotation only; dispatch never synthesizes a boost.
+    pub survival_temporal_boost_support: bool,
     pub exploration_environment: &'a mut dyn FnMut() -> (ExplorationGates, TimePoint),
 }
 
@@ -1151,6 +1172,8 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         exploration_scheduler,
         telemetry_medallion,
         mut reflex_broker,
+        continuity_guardian,
+        survival_temporal_boost_support,
         exploration_environment,
     } = input;
 
@@ -1315,7 +1338,9 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             if !matches!(action, RootAction::BoostProcess { .. }) {
                 return true;
             }
-            let Some(intent) = temporal_boost_intent(action, cycle_count) else {
+            let Some(intent) =
+                temporal_boost_intent(action, cycle_count, survival_temporal_boost_support)
+            else {
                 return broker.phase() == ReflexRolloutPhase::Shadow;
             };
             let gates = (exploration_environment)().0;
@@ -1543,6 +1568,10 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             coalition_guard,
             cpu_pegged_fraction,
             async_commands,
+            continuity: BrokerContinuity::Guarded {
+                guardian: continuity_guardian,
+                purpose: AuthorityPurpose::Restore,
+            },
         })
     } else {
         // Circuit Closed or HalfOpen: run normally, then report outcome.
@@ -1559,6 +1588,10 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             coalition_guard,
             cpu_pegged_fraction,
             async_commands,
+            continuity: BrokerContinuity::Guarded {
+                guardian: continuity_guardian,
+                purpose: AuthorityPurpose::Normal,
+            },
         });
         // Report outcome to circuit breaker.
         {
@@ -1840,6 +1873,7 @@ mod tests {
         let mut telemetry_medallion = TelemetryMedallion::new(
             apollo_engine::engine::installation_identity::InstallationId(1),
         );
+        let mut continuity_guardian = ContinuityGuardian::new(Default::default());
         let mut exploration_environment = || {
             (
                 ExplorationGates::healthy(),
@@ -1883,6 +1917,8 @@ mod tests {
             exploration_scheduler: &mut exploration_scheduler,
             telemetry_medallion: &mut telemetry_medallion,
             reflex_broker: None,
+            continuity_guardian: &mut continuity_guardian,
+            survival_temporal_boost_support: false,
             exploration_environment: &mut exploration_environment,
         };
 
@@ -2219,6 +2255,8 @@ mod tests {
     fn sm_status(pid: u32) -> RootAction {
         RootAction::SetMemorystatus {
             pid,
+            start_sec: 0,
+            start_usec: 0,
             priority: -1,
             reason: format!("test pid {}", pid),
             decision_reason: DecisionReason::MemoryBudget,
@@ -2284,7 +2322,7 @@ mod tests {
             start_sec: 100,
             start_usec: 7,
         };
-        let intent = temporal_boost_intent(&action, 31).expect("boost intent");
+        let intent = temporal_boost_intent(&action, 31, false).expect("boost intent");
 
         assert_eq!(intent.action, ReflexActionKind::TemporalBoost);
         assert_eq!(intent.trigger, ReflexTrigger::Input);
@@ -2306,8 +2344,44 @@ mod tests {
         let safety = reflex_boost_safety(&action, ExplorationGates::healthy());
 
         assert!(!safety.target_protected);
-        let intent = temporal_boost_intent(&action, 31).expect("display intent");
+        let intent = temporal_boost_intent(&action, 31, false).expect("display intent");
         assert_eq!(intent.trigger, ReflexTrigger::WindowOperation);
+    }
+
+    #[test]
+    fn survival_only_marks_an_existing_temporal_boost() {
+        let action = RootAction::BoostProcess {
+            pid: 42,
+            name: "Editor".to_string(),
+            reason: "interactive focus boost".to_string(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 100,
+            start_usec: 7,
+        };
+        let baseline = temporal_boost_intent(&action, 31, false).expect("baseline intent");
+        let supported = temporal_boost_intent(&action, 31, true).expect("supported intent");
+
+        assert_eq!(supported.action, baseline.action);
+        assert_eq!(supported.target, baseline.target);
+        assert_eq!(supported.trigger, baseline.trigger);
+        assert_eq!(supported.primary_source, baseline.primary_source);
+        assert_eq!(supported.ttl_ms, baseline.ttl_ms);
+        assert_eq!(supported.advice.score, 0.0);
+        assert!(supported.advice.sources.contains(&ReflexSource::Survival));
+        assert!(temporal_boost_intent(
+            &RootAction::ThrottleProcess {
+                pid: 42,
+                name: "Editor".to_string(),
+                reason: "not a boost".to_string(),
+                aggressive: false,
+                decision_reason: DecisionReason::PressureContext,
+                start_sec: 100,
+                start_usec: 7,
+            },
+            31,
+            true,
+        )
+        .is_none());
     }
 
     #[test]

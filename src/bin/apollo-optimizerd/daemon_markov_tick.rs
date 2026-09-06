@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::engine::cache_warmer::CacheWarmer;
 use apollo_engine::engine::coalition::CoalitionTracker;
+use apollo_engine::engine::continuity::{
+    ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
+};
 use apollo_engine::engine::daemon_helpers::{unfreeze_pids_verified_outcome, write_frozen_state};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
@@ -48,10 +51,69 @@ use crate::daemon_cycle_tail::ReflexBroker;
 
 const TEMPORAL_PREWARM_COOLDOWN_SECS: u64 = 120;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkovResourceGateBlocker {
+    Pressure,
+    Continuity,
+    Overhead,
+    Ready,
+}
+
+impl MarkovResourceGateBlocker {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pressure => "pressure-or-stale",
+            Self::Continuity => "continuity",
+            Self::Overhead => "overhead-budget",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarkovResourceGateStatus {
+    pressure_allowed: bool,
+    continuity_allowed: bool,
+    overhead_allowed: bool,
+}
+
+impl MarkovResourceGateStatus {
+    pub const fn evaluate(
+        pressure_allowed: bool,
+        continuity_allowed: bool,
+        overhead_allowed: bool,
+    ) -> Self {
+        Self {
+            pressure_allowed,
+            continuity_allowed,
+            overhead_allowed,
+        }
+    }
+
+    pub const fn blocker(self) -> MarkovResourceGateBlocker {
+        if !self.pressure_allowed {
+            MarkovResourceGateBlocker::Pressure
+        } else if !self.continuity_allowed {
+            MarkovResourceGateBlocker::Continuity
+        } else if !self.overhead_allowed {
+            MarkovResourceGateBlocker::Overhead
+        } else {
+            MarkovResourceGateBlocker::Ready
+        }
+    }
+
+    pub const fn allowed(self) -> bool {
+        matches!(self.blocker(), MarkovResourceGateBlocker::Ready)
+    }
+}
+
 pub struct MarkovTickOutput {
     pub temporal_hour: u8,
     pub temporal_weekday: u8,
     pub decision_events: CycleDecisionEvents,
+    /// Numeric-only evidence from the prediction already computed in this
+    /// tick. It deliberately omits applications and transition fingerprints.
+    pub survival_evidence: MarkovSurvivalEvidence,
     /// The utility window for the arm the micro-canary served this cycle.
     /// Returned rather than opened here, because the medallion lives in the
     /// daemon loop and widening a fourteen-parameter signature to reach it
@@ -60,6 +122,47 @@ pub struct MarkovTickOutput {
     /// One window, not two: the other arm gets its own window at its own
     /// opportunity. Opening both here would measure a single interval twice.
     pub canary_utility_windows: Option<CanaryWindowRequest>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MarkovSurvivalEvidence {
+    pub available: bool,
+    pub probability_q: u16,
+    pub confidence_within_30s_q: u16,
+    pub timing_window_open: bool,
+    pub admission_allowed: bool,
+    pub acceleration_allowed: bool,
+}
+
+impl MarkovSurvivalEvidence {
+    pub fn from_prediction_window(
+        available: bool,
+        probability: f64,
+        confidence_within_30s: f64,
+        timing_window_open: bool,
+        admission_allowed: bool,
+        acceleration_allowed: bool,
+    ) -> Self {
+        if !available {
+            return Self::default();
+        }
+        Self {
+            available: true,
+            probability_q: quantize_markov_unit(probability),
+            confidence_within_30s_q: quantize_markov_unit(confidence_within_30s),
+            timing_window_open,
+            admission_allowed,
+            acceleration_allowed,
+        }
+    }
+}
+
+fn quantize_markov_unit(value: f64) -> u16 {
+    if value.is_finite() {
+        (value.clamp(0.0, 1.0) * 10_000.0).round() as u16
+    } else {
+        0
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -431,21 +534,27 @@ pub fn run_markov_tick(
     frozen_state_path: &Path,
     world_model: &WorldModel,
     reflex_broker: &mut ReflexBroker,
+    continuity_guardian: &mut ContinuityGuardian,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
 ) -> MarkovTickOutput {
     let mut canary_utility_windows: Option<CanaryWindowRequest> = None;
     let mut decision_events = CycleDecisionEvents::default();
+    let mut survival_evidence = MarkovSurvivalEvidence::default();
     // Fight-hunt fix (2026-06-10): prefetch is a luxury. Under pressure the
     // maintenance/survival paths are EVICTING file cache while these
     // warm_pid calls fault pages back in — Apollo fighting itself,
     // amplifying thrashing. Gate all speculative cache warming on pressure.
     let now = Instant::now();
-    let (cache_warm_allowed, fluidity_degraded, app_launching, calibration_context, workload) = {
+    let (resource_gate, fluidity_degraded, app_launching, calibration_context, workload) = {
         let m = state.metrics.lock_recover();
         let pressure = m.metrics.memory_pressure;
         (
-            cache_warm_allowed_at(pressure) && m.metrics.apollo_overhead_speculation_allowed,
+            MarkovResourceGateStatus::evaluate(
+                m.metrics.memory_pressure_sample_fresh && cache_warm_allowed_at(pressure),
+                m.metrics.continuity_speculation_allowed,
+                m.metrics.apollo_overhead_policy_speculation_allowed,
+            ),
             m.metrics.fluidity_degraded,
             m.metrics.app_launching,
             PrewarmContext::new(
@@ -457,6 +566,7 @@ pub fn run_markov_tick(
             m.metrics.current_workload.clone(),
         )
     };
+    let cache_warm_allowed = resource_gate.allowed();
 
     // A foreground transition starts a new sampling episode. Resolve the old
     // passive forecast first, then permit one forecast for the new source app.
@@ -766,12 +876,9 @@ pub fn run_markov_tick(
             world_model.contextual_action_bias("markov_prewarm:predicted_app", &workload);
         let probability_floor = contextual_prewarm_probability_floor(contextual_bias);
         let prediction_eligible = prediction_window_open(pred.probability, time_to_switch);
-        let base_eligible = prewarm_window_open(
-            pred.probability,
-            time_to_switch,
-            cache_warm_allowed,
-            probability_floor,
-        );
+        let resource_candidate_eligible =
+            prewarm_window_open(pred.probability, time_to_switch, true, probability_floor);
+        let base_eligible = resource_candidate_eligible && cache_warm_allowed;
         let predicted_pid = find_running_pid(collector, &pred.app_name);
         let identity = predicted_pid.and_then(ProcessIdentity::from_pid);
         let (request_gates, request_now) = exploration_environment();
@@ -879,6 +986,7 @@ pub fn run_markov_tick(
                 }
             }
         }
+        let mut starvation_started = false;
         {
             let mut metrics = state.metrics.lock_recover();
             metrics.metrics.markov_prediction_app = pred.app_name.clone();
@@ -895,6 +1003,45 @@ pub fn run_markov_tick(
             metrics.metrics.markov_prewarm_quarantined = admission == PrewarmAdmission::Quarantined;
             metrics.metrics.markov_prewarm_admission = admission.as_str().to_string();
             metrics.metrics.markov_prewarm_blocker = blocker.to_string();
+            metrics.metrics.markov_resource_gate_detail =
+                resource_gate.blocker().as_str().to_string();
+            if resource_candidate_eligible {
+                metrics.metrics.markov_resource_last_opportunity_cycle = cycle_count;
+                match resource_gate.blocker() {
+                    MarkovResourceGateBlocker::Ready => {
+                        metrics.metrics.markov_resource_consecutive_blocked = 0;
+                        metrics.metrics.markov_resource_last_allowed_cycle = cycle_count;
+                        metrics.metrics.markov_resource_starvation_active = false;
+                    }
+                    MarkovResourceGateBlocker::Pressure => {
+                        metrics.metrics.markov_resource_pressure_blocked_total = metrics
+                            .metrics
+                            .markov_resource_pressure_blocked_total
+                            .saturating_add(1);
+                    }
+                    MarkovResourceGateBlocker::Continuity => {
+                        metrics.metrics.markov_resource_continuity_blocked_total = metrics
+                            .metrics
+                            .markov_resource_continuity_blocked_total
+                            .saturating_add(1);
+                    }
+                    MarkovResourceGateBlocker::Overhead => {
+                        metrics.metrics.markov_resource_overhead_blocked_total = metrics
+                            .metrics
+                            .markov_resource_overhead_blocked_total
+                            .saturating_add(1);
+                    }
+                }
+                if !resource_gate.allowed() {
+                    metrics.metrics.markov_resource_consecutive_blocked = metrics
+                        .metrics
+                        .markov_resource_consecutive_blocked
+                        .saturating_add(1);
+                    starvation_started = metrics.metrics.markov_resource_consecutive_blocked == 500;
+                    metrics.metrics.markov_resource_starvation_active =
+                        metrics.metrics.markov_resource_consecutive_blocked >= 500;
+                }
+            }
             metrics.metrics.markov_prewarm_reliability = focus_markov
                 .prewarm_reliability_with_context(source_app, &pred.app_name, calibration_context);
             metrics.metrics.markov_prewarm_context_trials = focus_markov.prewarm_context_trials(
@@ -927,6 +1074,14 @@ pub fn run_markov_tick(
                     .saturating_add(1);
             }
         }
+        if starvation_started {
+            apollo_engine::engine::daemon_helpers::audit_log(&serde_json::json!({
+                "event": "markov_resource_gate_starvation",
+                "blocker": resource_gate.blocker().as_str(),
+                "blocked_candidates": 500,
+                "safety_relaxed": false,
+            }));
+        }
 
         let late_recheck_failed = exploration_approval.as_ref().is_some_and(|approval| {
             let (fresh_gates, _) = exploration_environment();
@@ -950,6 +1105,26 @@ pub fn run_markov_tick(
             }
             prewarm_eligible = false;
         }
+        // Resource conditions can change while identity and exploration are
+        // being checked. Re-read them immediately before a canary can withhold
+        // or the warmer can touch the target; the earlier snapshot remains
+        // useful telemetry but is not final authority.
+        let late_resource_gate = current_markov_resource_gate(state);
+        if !late_resource_gate.allowed() {
+            if let Some(approval) = exploration_approval.take() {
+                exploration_scheduler.cancel(
+                    approval.metadata.correlation,
+                    apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::Cancelled,
+                );
+            }
+            prewarm_eligible = false;
+            blocker = "resource-gate";
+            let mut metrics = state.metrics.lock_recover();
+            metrics.metrics.markov_prewarm_eligible = false;
+            metrics.metrics.markov_prewarm_blocker = blocker.to_string();
+            metrics.metrics.markov_resource_gate_detail =
+                late_resource_gate.blocker().as_str().to_string();
+        }
 
         // Micro-canary. Offered here and nowhere earlier: at this point every
         // normal gate has passed — eligibility, the specialist, the late
@@ -963,19 +1138,34 @@ pub fn run_markov_tick(
         //
         // The assignment still precedes the action: this runs before the block
         // below, and both utility windows open before `observe`.
-        let canary_decision =
-            if markov_prewarm.is_none() && prewarm_eligible && predicted_pid.is_some() {
-                state.micro_canary.lock_recover().offer(
-                    ActuatorFamily::MarkovPrewarm,
-                    ActionClass::MarkovPredictedApp,
-                    ExplorationArm::MarkovCacheOnly,
-                    "markov_prewarm:predicted_app@cache_only",
-                    MICRO_CANARY_POLICY_VERSION,
-                    cycle_count,
-                )
-            } else {
-                apollo_engine::engine::micro_canary::ArmDecision::Proceed
-            };
+        let pair_gate_ready = {
+            let metrics = state.metrics.lock_recover();
+            apollo_engine::engine::micro_canary::pair_gate_allows_offer(
+                metrics.metrics.microexperiment_endpoint_contract_ready,
+                &metrics.metrics.microexperiment_pair_gate_blocker,
+            )
+        };
+        let canary_decision = if pair_gate_ready
+            && markov_prewarm.is_none()
+            && prewarm_eligible
+            && predicted_pid.is_some()
+        {
+            let stratum_hash = apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
+                foreground_app.unwrap_or("idle"),
+                pred.app_name.as_str(),
+            ]);
+            state.micro_canary.lock_recover().offer_with_stratum(
+                ActuatorFamily::MarkovPrewarm,
+                ActionClass::MarkovPredictedApp,
+                ExplorationArm::MarkovCacheOnly,
+                "markov_prewarm:predicted_app@cache_only",
+                stratum_hash,
+                MICRO_CANARY_POLICY_VERSION,
+                cycle_count,
+            )
+        } else {
+            apollo_engine::engine::micro_canary::ArmDecision::Proceed
+        };
         let canary_withholds = matches!(
             canary_decision,
             apollo_engine::engine::micro_canary::ArmDecision::WithholdAsControl { .. }
@@ -1033,6 +1223,7 @@ pub fn run_markov_tick(
                     cache_warmer,
                     frozen_state_path,
                     allow_kernel_acceleration,
+                    continuity_guardian,
                     cycle_count,
                 );
                 decision_events.extend_buffer(&member_events);
@@ -1044,6 +1235,22 @@ pub fn run_markov_tick(
                     })
                     .count();
                 let applied = !members.is_empty();
+                if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
+                    &canary_decision,
+                    applied,
+                ) {
+                    if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
+                        experiment_id,
+                        ..
+                    } = canary_decision
+                    {
+                        state
+                            .micro_canary
+                            .lock_recover()
+                            .abandon_not_comparable(experiment_id);
+                        canary_utility_windows = None;
+                    }
+                }
                 let lease_secs = if reflex_broker.phase()
                     == apollo_engine::engine::reflex::ReflexRolloutPhase::Active
                 {
@@ -1197,6 +1404,14 @@ pub fn run_markov_tick(
                 .saturating_add(1);
             metrics.metrics.markov_shadow_active = true;
         }
+        survival_evidence = MarkovSurvivalEvidence::from_prediction_window(
+            true,
+            pred.probability,
+            horizon_30s,
+            prediction_eligible,
+            prewarm_eligible,
+            markov_acceleration_allowed,
+        );
     } else {
         let mut metrics = state.metrics.lock_recover();
         metrics.metrics.markov_prediction_app.clear();
@@ -1213,6 +1428,7 @@ pub fn run_markov_tick(
         metrics.metrics.markov_prewarm_quarantined = false;
         metrics.metrics.markov_prewarm_admission.clear();
         metrics.metrics.markov_prewarm_blocker = "no-prediction".to_string();
+        metrics.metrics.markov_resource_gate_detail = resource_gate.blocker().as_str().to_string();
         metrics.metrics.markov_prewarm_reliability = 0.5;
         metrics.metrics.markov_prewarm_context_trials = 0;
         metrics.metrics.markov_prewarm_probe_transitions_remaining = 0;
@@ -1455,6 +1671,7 @@ pub fn run_markov_tick(
         temporal_hour,
         temporal_weekday,
         decision_events,
+        survival_evidence,
         canary_utility_windows,
     }
 }
@@ -1535,6 +1752,7 @@ fn acquire_coalition_prewarm(
     cache_warmer: &mut CacheWarmer,
     frozen_state_path: &Path,
     allow_kernel_acceleration: bool,
+    continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
 ) -> (
     Vec<PrewarmedMember>,
@@ -1613,7 +1831,28 @@ fn acquire_coalition_prewarm(
             ));
             continue;
         }
-        let kernel_boost_allowed = kernel_boost_allowed && allow_kernel_acceleration;
+        let mut kernel_boost_allowed = kernel_boost_allowed && allow_kernel_acceleration;
+        if kernel_boost_allowed {
+            if let Err(blocker) = continuity_guardian.authorize_direct_effect(
+                ActionRisk::SoftReversible,
+                DirectActionTarget {
+                    pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Normal,
+            ) {
+                kernel_boost_allowed = false;
+                decision_events.push(markov_member_effect_event(
+                    pid,
+                    &name,
+                    MarkovMemberEffect::MachTier,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    blocker.as_str(),
+                ));
+            }
+        }
         let jetsam_effect =
             apollo_engine::engine::effect_ledger::AppliedEffect::JetsamPriority { pid, prior: -1 };
         let tier_effect = apollo_engine::engine::effect_ledger::AppliedEffect::MachTier { pid };
@@ -1814,6 +2053,16 @@ fn prewarm_window_open(
         && probability >= probability_floor.clamp(0.50, 0.54)
         && time_to_switch.is_finite()
         && (-2.0..=12.0).contains(&time_to_switch)
+}
+
+fn current_markov_resource_gate(state: &SharedState) -> MarkovResourceGateStatus {
+    let metrics = state.metrics.lock_recover();
+    MarkovResourceGateStatus::evaluate(
+        metrics.metrics.memory_pressure_sample_fresh
+            && cache_warm_allowed_at(metrics.metrics.memory_pressure),
+        metrics.metrics.continuity_speculation_allowed,
+        metrics.metrics.apollo_overhead_policy_speculation_allowed,
+    )
 }
 
 fn prewarm_blocker(
@@ -2345,6 +2594,28 @@ mod tests {
         assert_eq!(normalize_markov_timing(-333.0), (0.0, 333.0));
         assert_eq!(normalize_markov_timing(f64::NAN), (0.0, 0.0));
     }
+
+    #[test]
+    fn survival_evidence_is_bounded_numeric_output_without_repredicting() {
+        let evidence =
+            MarkovSurvivalEvidence::from_prediction_window(true, 0.84, 0.73, true, true, false);
+        assert!(evidence.available);
+        assert_eq!(evidence.probability_q, 8_400);
+        assert_eq!(evidence.confidence_within_30s_q, 7_300);
+        assert!(evidence.timing_window_open);
+        assert!(evidence.admission_allowed);
+        assert!(!evidence.acceleration_allowed);
+
+        let absent = MarkovSurvivalEvidence::from_prediction_window(
+            false,
+            f64::NAN,
+            f64::INFINITY,
+            true,
+            true,
+            true,
+        );
+        assert_eq!(absent, MarkovSurvivalEvidence::default());
+    }
     use apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome;
 
     fn lease(expires_at: Instant, activated: bool) -> MarkovPrewarmLease {
@@ -2518,6 +2789,38 @@ mod tests {
         assert!(!prewarm_window_open(0.49, 2.0, true, 0.50));
         assert!(!prewarm_window_open(0.90, 13.0, true, 0.50));
         assert!(!prewarm_window_open(0.90, 2.0, false, 0.50));
+    }
+
+    #[test]
+    fn resource_gate_reports_pressure_continuity_and_overhead_independently() {
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(false, true, true).blocker(),
+            MarkovResourceGateBlocker::Pressure
+        );
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(true, false, true).blocker(),
+            MarkovResourceGateBlocker::Continuity
+        );
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(true, true, false).blocker(),
+            MarkovResourceGateBlocker::Overhead
+        );
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(true, true, true).blocker(),
+            MarkovResourceGateBlocker::Ready
+        );
+    }
+
+    #[test]
+    fn resource_gate_uses_safety_first_precedence() {
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(false, false, false).blocker(),
+            MarkovResourceGateBlocker::Pressure
+        );
+        assert_eq!(
+            MarkovResourceGateStatus::evaluate(true, false, false).blocker(),
+            MarkovResourceGateBlocker::Continuity
+        );
     }
 
     #[test]

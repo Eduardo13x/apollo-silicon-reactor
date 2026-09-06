@@ -64,6 +64,7 @@ mod microexperiment_tick;
 mod networkflow_tick;
 mod process_enrichment;
 mod socket_handler;
+mod survival_evolution_tick;
 mod value_scheduler_tick;
 mod webflow_tick;
 
@@ -181,7 +182,9 @@ fn capture_exploration_environment(
 
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::engine::action_accumulator::{ActionAccumulator, ActionPhase, EmitContext};
-use apollo_engine::engine::actuation_broker::{ActuationBroker, ActuationRequest};
+use apollo_engine::engine::actuation_broker::{
+    ActuationBroker, ActuationRequest, BrokerContinuity,
+};
 use apollo_engine::engine::adaptive_governor::AdaptiveGovernor;
 use apollo_engine::engine::amx_detector;
 use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
@@ -201,9 +204,10 @@ use apollo_engine::engine::daemon_helpers::{
     load_governor_state, load_wake_state, markov_path, merge_seed_into, metrics_path,
     overflow_history_path, parse_profile, pid_start_time, predictive_agent_path, reflex_state_path,
     remove_crash_sentinel, rl_threshold_path, signal_intelligence_path, skills_path, socket_path,
-    telemetry_output_dir, temporal_histograms_path, timeline_path, unfreeze_outcome_events,
-    unfreeze_pids_outcome, unfreeze_pids_verified_outcome, wake_state_path, write_frozen_state,
-    write_governor_state, AsyncCommandMetric, AsyncCommandQueue, AsyncCommandSubmitError,
+    survival_evolution_path, telemetry_output_dir, temporal_histograms_path, timeline_path,
+    unfreeze_outcome_events, unfreeze_pids_outcome, unfreeze_pids_verified_outcome,
+    wake_state_path, write_frozen_state, write_governor_state, AsyncCommandMetric,
+    AsyncCommandQueue, AsyncCommandSubmitError,
 };
 use apollo_engine::engine::focus_markov::FocusMarkov;
 use apollo_engine::engine::foreground::{ForegroundDetector, ForegroundState};
@@ -440,6 +444,54 @@ fn contention_mach_tier_event(
         "contention-separation",
         detail,
     )
+}
+
+fn contention_mach_tier_blocked_event(
+    cycle: u64,
+    pid: u32,
+    tier: SchedulingTier,
+    detail: &'static str,
+) -> apollo_engine::engine::decision_ledger::ActuatorDecisionEvent {
+    use apollo_engine::engine::decision_ledger::{ActuatorDecisionEvent, ActuatorDecisionOutcome};
+
+    let tier_name = match tier {
+        SchedulingTier::Foreground => "foreground",
+        SchedulingTier::Normal => "normal",
+        SchedulingTier::Background => "background",
+    };
+    ActuatorDecisionEvent::local(
+        format!("contention:mach_tier:{tier_name}"),
+        format!("pid:{pid}"),
+        cycle,
+        ActuatorDecisionOutcome::Blocked,
+        "contention-separation",
+        detail,
+    )
+}
+
+fn authorize_contention_mach_tier(
+    guardian: &mut apollo_engine::engine::continuity::ContinuityGuardian,
+    pid: u32,
+) -> Result<apollo_engine::engine::process_identity::ProcessIdentity, &'static str> {
+    use apollo_engine::engine::continuity::{ActionRisk, AuthorityPurpose, DirectActionTarget};
+
+    let identity = apollo_engine::engine::process_identity::ProcessIdentity::from_pid(pid)
+        .ok_or("process identity unavailable")?;
+    guardian
+        .authorize_direct_effect(
+            ActionRisk::SoftReversible,
+            DirectActionTarget {
+                pid,
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
+            },
+            AuthorityPurpose::Normal,
+        )
+        .map_err(|blocker| blocker.as_str())?;
+    if !identity.is_still_valid() {
+        return Err("process identity changed before Mach tier");
+    }
+    Ok(identity)
 }
 
 /// Sprint 12 perf-fix (2026-05-30). Single-slot cache for the
@@ -1730,6 +1782,16 @@ fn main() -> anyhow::Result<()> {
                 .map(|duration| duration.as_nanos() as u64)
                 .unwrap_or(1)
                 ^ u64::from(std::process::id());
+            let continuity_daemon_epoch = gpu_context_epoch.max(1);
+            let mut continuity_guardian =
+                apollo_engine::engine::continuity::ContinuityGuardian::new(
+                    apollo_engine::engine::continuity::ContinuityIdentity {
+                        cycle: 0,
+                        daemon_epoch: continuity_daemon_epoch,
+                        capability_revision: runtime_capability_graph.revision,
+                        monotonic_ms: 0,
+                    },
+                );
             let mut overhead_governor = adaptive_overhead::AdaptiveOverheadGovernor::default();
             let adaptive_stutter_path = PathBuf::from(adaptive_stutter_path());
             let mut adaptive_stutter_envelope =
@@ -1739,7 +1801,18 @@ fn main() -> anyhow::Result<()> {
                 value_scheduler_tick::ValueSchedulerRuntime::new(runtime_capability_graph.revision);
             value_scheduler_runtime.connect_handoff_jobs(&[
                 apollo_engine::engine::value_scheduler::JobId::HardwarePrediction,
+                apollo_engine::engine::value_scheduler::JobId::SurvivalSimulation,
             ]);
+            let mut survival_evolution_runtime =
+                survival_evolution_tick::SurvivalEvolutionRuntime::load_or_new(
+                    PathBuf::from(survival_evolution_path()),
+                    installation_id,
+                    runtime_capability_graph.revision,
+                );
+            // Survival emits advice only after the current world has been
+            // observed. This single-slot handoff is consumed on the next
+            // cycle, then cleared whether accepted or rejected.
+            let mut survival_prearm_advice = None;
             // Phase 0B observatory. Observes only: it never emits an action,
             // grants credit or promotes to Gold.
             let mut perceptual_observatory =
@@ -1760,7 +1833,6 @@ fn main() -> anyhow::Result<()> {
                         apollo_engine::engine::perceptual::PerceptualId::new([0xA1; 16])
                             .expect("static observer id"),
                     );
-            let mut perceptual_last_interactions: u64 = 0;
             // An association moves only over many samples; recomputing it more
             // often buys nothing and costs the loop.
             const PERCEPTUAL_ASSOC_CADENCE_EVENTS: u32 = 32;
@@ -2041,6 +2113,51 @@ fn main() -> anyhow::Result<()> {
                 lf_metrics.inc_cycles();
                 let mut cycle_decision_events =
                     apollo_engine::engine::decision_ledger::CycleDecisionEvents::default();
+                let preliminary_context = state.latest_context_summary();
+                let _preflight_continuity_budget = {
+                    let metrics = state.metrics.lock_recover();
+                    let context_media = preliminary_context.is_some_and(|summary| {
+                        use apollo_engine::engine::context_agent::TriState;
+                        summary.audio_output == TriState::Yes
+                    });
+                    let visual_contention = preliminary_context
+                        .is_some_and(|summary| summary.visual_change_q >= 0.35)
+                        && metrics.metrics.windowserver_cpu_pct >= 35.0;
+                    continuity_guardian.observe_preflight(
+                        &runtime_capability_graph,
+                        apollo_engine::engine::continuity::ContinuityInput {
+                            identity: apollo_engine::engine::continuity::ContinuityIdentity {
+                                cycle: cycle_count,
+                                daemon_epoch: continuity_daemon_epoch,
+                                capability_revision: runtime_capability_graph.revision,
+                                monotonic_ms: daemon_start.elapsed().as_millis() as u64,
+                            },
+                            pressure_fresh: pressure_collector
+                                .latest()
+                                .is_fresh(RESPONSIVE_PRESSURE_MAX_AGE),
+                            thermal_fresh: !smc_reader.is_stale(Duration::from_secs(30)),
+                            context_fresh: preliminary_context.is_some(),
+                            media_active: metrics.metrics.user_call_in_progress
+                                || metrics.metrics.user_audio_active
+                                || context_media,
+                            game_active: metrics.metrics.ioreport_gpu_pct >= 35.0
+                                && preliminary_context
+                                    .is_some_and(|summary| summary.interaction_q >= 0.10)
+                                && !context_media,
+                            visual_contention,
+                            interactive_build: prev_workload_mode == WorkloadMode::Build,
+                            stutter_risk: metrics.metrics.adaptive_stutter_risk != "nominal"
+                                && !metrics.metrics.adaptive_stutter_risk.is_empty(),
+                            fluidity_degraded: metrics.metrics.fluidity_degraded,
+                            useful_proposals: visual_contention,
+                            p95_cycle_ms: metrics.metrics.p95_cycle_ms,
+                            idle_cpu_percent: metrics.metrics.fabric_cpu_percent,
+                            failures_total: metrics.metrics.failures,
+                            rollback_failures_total: metrics.metrics.reverts_failed,
+                            ..apollo_engine::engine::continuity::ContinuityInput::default()
+                        },
+                    )
+                };
                 {
                     let pressure = pressure_collector.latest().memory_pressure;
                     let mut executor = daemon_resource_interrupt_tick::ResourceInterruptExecutor {
@@ -2051,6 +2168,7 @@ fn main() -> anyhow::Result<()> {
                         dry_run,
                         cycle: cycle_count,
                         memory_pressure: pressure,
+                        continuity_guardian: &mut continuity_guardian,
                     };
                     let events = executor.execute_batch(
                         &resource_interrupt_window,
@@ -2060,13 +2178,59 @@ fn main() -> anyhow::Result<()> {
                 }
                 let async_completion_stats =
                     async_commands.drain_decision_events(cycle_count, &mut cycle_decision_events);
+                if async_completion_stats.continuity_purges_failed > 0 {
+                    continuity_guardian.cancel_purge_outcome();
+                }
+                let purge_outcome_sample = {
+                    let pressure = pressure_collector.latest();
+                    let metrics = state.metrics.lock_recover();
+                    apollo_engine::engine::continuity::ContinuityOutcomeSample {
+                        pressure: pressure.memory_pressure,
+                        swap_bytes: pressure.swap_used_bytes,
+                        p95_ms: metrics.metrics.p95_cycle_ms,
+                        jitter_ms: metrics.metrics.scheduler_jitter_p95_ms,
+                        refaults_per_sec: pressure.vm_rate.refaults_per_sec(),
+                        media_underruns: 0,
+                    }
+                };
+                if let Some(outcome) = continuity_guardian.observe_purge_outcome(
+                    daemon_start.elapsed().as_millis() as u64,
+                    purge_outcome_sample,
+                ) {
+                    if outcome.horizon_ms >= 30_000 {
+                        cycle_decision_events.push(
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                "continuity:purge-outcome",
+                                "host",
+                                cycle_count,
+                                if outcome.harmful {
+                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Reverted
+                                } else {
+                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Applied
+                                },
+                                "continuity-guardian",
+                                format!(
+                                    "30s outcome: pressure {:.3}->{:.3}, p95 {:.1}->{:.1}ms, refaults {:.0}->{:.0}/s",
+                                    outcome.before.pressure,
+                                    outcome.after.pressure,
+                                    outcome.before.p95_ms,
+                                    outcome.after.p95_ms,
+                                    outcome.before.refaults_per_sec,
+                                    outcome.after.refaults_per_sec,
+                                ),
+                            ),
+                        );
+                    }
+                }
                 if async_completion_stats.maintenance_purges_applied > 0
                     || async_completion_stats.cli_purges_applied > 0
+                    || async_completion_stats.continuity_purges_applied > 0
                 {
                     lf_metrics.maintenance_purge_total.fetch_add(
                         async_completion_stats
                             .maintenance_purges_applied
-                            .saturating_add(async_completion_stats.cli_purges_applied),
+                            .saturating_add(async_completion_stats.cli_purges_applied)
+                            .saturating_add(async_completion_stats.continuity_purges_applied),
                         Ordering::Relaxed,
                     );
                 }
@@ -2281,6 +2445,7 @@ fn main() -> anyhow::Result<()> {
                                 dry_run,
                                 cycle: cycle_count,
                                 memory_pressure: pressure,
+                                continuity_guardian: &mut continuity_guardian,
                             };
                         let events = executor.execute_batch(
                             &resource_interrupt_window,
@@ -2536,6 +2701,7 @@ fn main() -> anyhow::Result<()> {
                     &pressure_collector,
                     &frozen_state_path,
                     &mut stability_oracle,
+                    &mut continuity_guardian,
                     power_mgr.is_on_battery(),
                     cycle_count,
                 );
@@ -2604,8 +2770,64 @@ fn main() -> anyhow::Result<()> {
                     adaptive_stutter_decision.risk,
                     adaptive_stutter::EnvelopeRisk::Constrained
                 );
+                let continuity_budget = {
+                    let metrics = state.metrics.lock_recover();
+                    continuity_guardian.observe_preflight(
+                        &runtime_capability_graph,
+                        apollo_engine::engine::continuity::ContinuityInput {
+                            identity: apollo_engine::engine::continuity::ContinuityIdentity {
+                                cycle: cycle_count,
+                                daemon_epoch: continuity_daemon_epoch,
+                                capability_revision: runtime_capability_graph.revision,
+                                monotonic_ms: daemon_start.elapsed().as_millis() as u64,
+                            },
+                            pressure_fresh: !overhead_pressure_stale,
+                            thermal_fresh: !overhead_hardware_stale,
+                            context_fresh: context_summary.is_some(),
+                            media_active: overhead_input.realtime_media_active
+                                || overhead_input.media_output_active,
+                            game_active: overhead_input.gpu_render_load >= 0.35
+                                && context_interaction_q >= 0.10
+                                && !overhead_input.realtime_media_active
+                                && !overhead_input.media_output_active,
+                            visual_contention: context_interaction_q >= 0.05
+                                && overhead_input.compositor_cpu_pct >= 35.0,
+                            interactive_build: prev_workload_mode == WorkloadMode::Build,
+                            stutter_risk: adaptive_stutter_decision.risk
+                                != adaptive_stutter::EnvelopeRisk::Nominal,
+                            fluidity_degraded: overhead_input.fluidity_degraded,
+                            useful_proposals: context_interaction_q >= 0.05,
+                            system_wake: wake_just_detected,
+                            wake_event: context_interaction_q >= 0.05,
+                            p95_cycle_ms: overhead_input.p95_cycle_ms,
+                            idle_cpu_percent: metrics.metrics.fabric_cpu_percent,
+                            failures_total: metrics.metrics.failures,
+                            rollback_failures_total: metrics.metrics.reverts_failed,
+                            ..apollo_engine::engine::continuity::ContinuityInput::default()
+                        },
+                    )
+                };
                 let overhead_budget = overhead_governor.observe(overhead_input);
-                let adaptive_stutter_persist_dropped = cycle_count > 0
+                let continuity_counters = continuity_guardian.counters().clone();
+                let continuity_circuit = match continuity_guardian
+                    .purge_circuit_state(daemon_start.elapsed().as_millis() as u64)
+                {
+                    apollo_engine::engine::continuity::PurgeCircuitState::Closed => "closed",
+                    apollo_engine::engine::continuity::PurgeCircuitState::Open { .. } => "open",
+                    apollo_engine::engine::continuity::PurgeCircuitState::HalfOpen => "half-open",
+                };
+                let continuity_last_outcome = continuity_guardian
+                    .last_outcome()
+                    .map(|outcome| {
+                        if outcome.harmful {
+                            format!("regression@{}s", outcome.horizon_ms / 1_000)
+                        } else {
+                            format!("improvement@{}s", outcome.horizon_ms / 1_000)
+                        }
+                    })
+                    .unwrap_or_else(|| "none".to_string());
+                let adaptive_stutter_persist_dropped = continuity_budget.persistence_allowed
+                    && cycle_count > 0
                     && cycle_count.is_multiple_of(300)
                     && !adaptive_stutter_writer.submit(
                         adaptive_stutter_path.clone(),
@@ -2619,14 +2841,56 @@ fn main() -> anyhow::Result<()> {
                         overhead_budget.full_refresh_cadence;
                     metrics.metrics.apollo_overhead_reason_budget_ms =
                         overhead_budget.optional_reason_budget_ms;
-                    metrics.metrics.apollo_overhead_speculation_allowed =
+                    metrics.metrics.apollo_overhead_policy_speculation_allowed =
                         overhead_budget.allow_speculation;
+                    metrics.metrics.apollo_overhead_speculation_allowed =
+                        overhead_budget.allow_speculation && continuity_budget.speculation_allowed;
+                    metrics.metrics.memory_pressure_sample_fresh = !overhead_pressure_stale;
                     metrics.metrics.apollo_overhead_sensor_interval_secs =
                         overhead_budget.sensor_interval_secs;
                     metrics.metrics.apollo_overhead_holt_cadence =
                         overhead_budget.holt_winters.cadence;
                     metrics.metrics.apollo_overhead_page_reclaim_cadence =
                         overhead_budget.page_reclaim.cadence;
+                    metrics.metrics.continuity_state = continuity_budget.state.as_str().to_string();
+                    metrics.metrics.continuity_reason = continuity_budget.reason.clone();
+                    metrics.metrics.continuity_rollout_phase =
+                        continuity_budget.rollout_phase.as_str().to_string();
+                    metrics.metrics.continuity_budget_enforced =
+                        continuity_budget.adaptive_budget_enforced;
+                    metrics.metrics.continuity_reason_budget_ms =
+                        continuity_budget.reason_budget_ms;
+                    metrics.metrics.continuity_max_workers = continuity_budget.max_workers as u64;
+                    metrics.metrics.continuity_optional_rss_bytes =
+                        continuity_budget.optional_rss_bytes;
+                    metrics.metrics.continuity_persistence_allowed =
+                        continuity_budget.persistence_allowed;
+                    metrics.metrics.continuity_speculation_allowed =
+                        continuity_budget.speculation_allowed;
+                    metrics.metrics.continuity_deep_models_parked =
+                        continuity_budget.deep_models_parked;
+                    metrics.metrics.continuity_wake_reason = if wake_just_detected {
+                        "system-wake".to_string()
+                    } else if context_interaction_q >= 0.05 {
+                        "interaction".to_string()
+                    } else {
+                        String::new()
+                    };
+                    metrics.metrics.continuity_actions_blocked_total =
+                        continuity_counters.blocked_actions;
+                    metrics.metrics.continuity_stacked_actions_prevented_total =
+                        continuity_counters.stacked_actions_prevented;
+                    metrics.metrics.continuity_purges_blocked_total =
+                        continuity_counters.purge_blocked;
+                    metrics.metrics.continuity_purge_authority = "required".to_string();
+                    metrics.metrics.continuity_purge_circuit = continuity_circuit.to_string();
+                    metrics.metrics.continuity_purge_improvements_total =
+                        continuity_counters.purge_improvements;
+                    metrics.metrics.continuity_purge_regressions_total =
+                        continuity_counters.purge_regressions;
+                    metrics.metrics.continuity_last_purge_outcome = continuity_last_outcome;
+                    metrics.metrics.maintenance_purge_policy =
+                        "disabled-by-continuity-policy".to_string();
                     metrics.metrics.apollo_overhead_constrained_cycles = metrics
                         .metrics
                         .apollo_overhead_constrained_cycles
@@ -2811,6 +3075,7 @@ fn main() -> anyhow::Result<()> {
                     sleeping,
                     kill_switch,
                     session_revision: context_summary.map_or(1, |summary| summary.daemon_epoch),
+                    capability_revision: runtime_capability_graph.revision,
                     control_p95_ms: webflow_control_p95_ms,
                     profile_matches: parallel_runtime.build.expected_profile
                         == parallel_runtime.build.effective_profile,
@@ -2825,8 +3090,8 @@ fn main() -> anyhow::Result<()> {
 
                     // The browser adapter translates the vitals events the
                     // WebFlow contract already validated.
-                    for received in &webflow_events {
-                        if let Some(envelope) = chromium_adapter.to_envelope(&received.event) {
+                    for event in &webflow_output.mesh_events {
+                        if let Some(envelope) = chromium_adapter.to_envelope(event) {
                             for observation in chromium_adapter
                                 .normalize(envelope, MonotonicMillis(webflow_now_ms))
                             {
@@ -2858,12 +3123,27 @@ fn main() -> anyhow::Result<()> {
                         perceptual_associations = perc::associate_by_contender(&joined);
                     }
                 }
-                // One window sample per vitals report that carried new
-                // interactions. The extension reports per-page aggregates, so a
-                // sample summarises a window rather than a single interaction.
-                if webflow_output.interaction_count > perceptual_last_interactions {
+                // The runtime has already converted each page snapshot to one
+                // navigation-local delta. Every consumer below sees that same
+                // normalized increment; session totals never become a sample.
+                let perceptual_delta_events = webflow_output
+                    .mesh_events
+                    .iter()
+                    .filter(|event| {
+                        event.source
+                            == apollo_engine::engine::webflow_types::WebFlowSource::ExtensionVitals
+                            && [
+                                event.metrics.input_delay_total_ms,
+                                event.metrics.processing_total_ms,
+                                event.metrics.presentation_total_ms,
+                            ]
+                            .into_iter()
+                            .flatten()
+                            .any(|value| value > 0)
+                    })
+                    .collect::<Vec<_>>();
+                if !perceptual_delta_events.is_empty() {
                     use apollo_engine::engine::perceptual_regime as perc;
-                    perceptual_last_interactions = webflow_output.interaction_count;
                     let processes: Vec<(u32, String, f64, u32)> = snapshot
                         .top_processes
                         .iter()
@@ -2889,19 +3169,27 @@ fn main() -> anyhow::Result<()> {
                         snapshot.pressure.memory_pressure,
                         &snapshot.pressure.thermal_level,
                     );
-                    perceptual_observatory.record(perc::PerceptualInteractionEpisode::from_window(
-                        webflow_now_ms,
-                        u64::from(webflow_output.interaction_count as u32),
-                        webflow_output.input_delay_total_ms.min(u64::from(u32::MAX)) as u32,
-                        webflow_output.processing_total_ms.min(u64::from(u32::MAX)) as u32,
-                        webflow_output
-                            .presentation_total_ms
-                            .min(u64::from(u32::MAX)) as u32,
-                        webflow_output
-                            .transport_client_segment_p95_ms
-                            .map(|v| v as u32),
-                        contention,
-                    ));
+                    for event in perceptual_delta_events {
+                        let identity = event
+                            .site_bucket
+                            .map_or_else(|| event.navigation_id.bytes(), |bucket| bucket.bytes());
+                        let context_hash =
+                            u64::from_le_bytes(identity[..8].try_into().unwrap_or([0; 8]));
+                        perceptual_observatory.record(
+                            perc::PerceptualInteractionEpisode::from_window(
+                                webflow_now_ms,
+                                context_hash,
+                                event.metrics.input_delay_total_ms.unwrap_or(0),
+                                event.metrics.processing_total_ms.unwrap_or(0),
+                                event.metrics.presentation_total_ms.unwrap_or(0),
+                                event
+                                    .transport
+                                    .client_segment_ms()
+                                    .map(|value| value.min(u64::from(u32::MAX)) as u32),
+                                contention.clone(),
+                            ),
+                        );
+                    }
                     perceptual_observatory.expire(webflow_now_ms);
                     perceptual_observatory.segment();
                 }
@@ -2976,6 +3264,16 @@ fn main() -> anyhow::Result<()> {
                         webflow_output.schema_rejected_total;
                     metrics.metrics.webflow_last_event_at_ms = webflow_output.last_event_at_ms;
                     metrics.metrics.webflow_capabilities_bits = webflow_output.capabilities_bits;
+                    metrics.metrics.webflow_vitals_deltas_total =
+                        webflow_output.vitals_deltas_total;
+                    metrics.metrics.webflow_vitals_duplicates_total =
+                        webflow_output.vitals_duplicates_total;
+                    metrics.metrics.webflow_vitals_out_of_order_total =
+                        webflow_output.vitals_out_of_order_total;
+                    metrics.metrics.webflow_vitals_resets_total =
+                        webflow_output.vitals_resets_total;
+                    metrics.metrics.webflow_vitals_evictions_total =
+                        webflow_output.vitals_evictions_total;
                     {
                         // Agnostic core counters, published beside the 0B ones.
                         let store_metrics = perceptual_store.metrics;
@@ -3108,11 +3406,14 @@ fn main() -> anyhow::Result<()> {
 
                 // Option C starts observationally: one immutable cycle identity
                 // and one global value plan, with no change to legacy execution.
+                let prior_survival_prearm_advice = survival_prearm_advice.take();
                 let value_metrics =
                     value_scheduler_runtime.tick(value_scheduler_tick::ValueSchedulerTickInput {
                         cycle: cycle_count,
                         overhead_level: overhead_budget.level,
-                        allow_speculation: overhead_budget.allow_speculation,
+                        allow_speculation: overhead_budget.allow_speculation
+                            && continuity_budget.speculation_allowed,
+                        continuity_budget: continuity_budget.clone(),
                         holt_cadence: overhead_budget.holt_winters.cadence,
                         page_reclaim_cadence: overhead_budget.page_reclaim.cadence,
                         pressure: snapshot.pressure.memory_pressure,
@@ -3133,10 +3434,20 @@ fn main() -> anyhow::Result<()> {
                         p95_cycle_ms: overhead_input.p95_cycle_ms,
                         holt_cost_ms: overhead_input.holt_winters_avg_ms,
                         page_reclaim_cost_ms: overhead_input.page_reclaim_avg_ms,
+                        survival_simulation_pending: survival_evolution_runtime
+                            .pending_simulation(),
+                        survival_simulation_cost_ms: 6.0,
+                        survival_prearm_advice: prior_survival_prearm_advice.as_ref(),
+                        survival_prearm_generation: survival_evolution_runtime.generation(),
                         webflow_events: &webflow_output.mesh_events,
                         webflow_observation: Some(webflow_output.observation),
                         network_observation: Some(networkflow_output.observation),
                     });
+                survival_evolution_runtime.record_prearm_scheduler_outcome(
+                    value_metrics.survival_prearm_would_apply,
+                    value_metrics.survival_prearm_applied,
+                    value_metrics.survival_prearm_rejected,
+                );
                 let value_scheduler_active = value_metrics.phase == "active";
                 let value_handoff = value_scheduler_runtime.take_handoff();
                 let hardware_prediction_permit = value_handoff.as_ref().and_then(|handoff| {
@@ -3146,6 +3457,16 @@ fn main() -> anyhow::Result<()> {
                         .find(|permit| {
                             permit.job_id()
                                 == apollo_engine::engine::value_scheduler::JobId::HardwarePrediction
+                        })
+                        .cloned()
+                });
+                let survival_simulation_permit = value_handoff.as_ref().and_then(|handoff| {
+                    handoff
+                        .permits()
+                        .iter()
+                        .find(|permit| {
+                            permit.job_id()
+                                == apollo_engine::engine::value_scheduler::JobId::SurvivalSimulation
                         })
                         .cloned()
                 });
@@ -3188,12 +3509,22 @@ fn main() -> anyhow::Result<()> {
                                 .map_or(0.0, |flow| {
                                     flow.traffic_bps as f64 / (8.0 * 1024.0 * 1024.0)
                                 }),
-                            optional_allowed: value_scheduler_tick::optional_job_allowed(
-                                value_scheduler_active,
-                                overhead_budget.allow_speculation,
-                                hardware_prediction_permit.is_some(),
-                            ),
-                            budget_allows_speculation: overhead_budget.allow_speculation,
+                            optional_allowed: continuity_budget.max_workers > 0
+                                && continuity_budget.optional_rss_bytes > 0
+                                && value_scheduler_tick::optional_job_allowed(
+                                    value_scheduler_active,
+                                    overhead_budget.allow_speculation
+                                        && continuity_budget.speculation_allowed,
+                                    hardware_prediction_permit.is_some(),
+                                ),
+                            continuity_blocked: matches!(
+                                continuity_budget.state,
+                                apollo_engine::engine::continuity::ContinuityState::Protected
+                                    | apollo_engine::engine::continuity::ContinuityState::Emergency
+                                    | apollo_engine::engine::continuity::ContinuityState::Recovery
+                            ) || continuity_budget.deep_models_parked,
+                            budget_allows_speculation: overhead_budget.allow_speculation
+                                && continuity_budget.speculation_allowed,
                             optional_recovery_healthy: !value_scheduler_active
                                 && overhead_input.p95_cycle_ms < 60.0
                                 && overhead_input.reason_avg_ms < 50.0
@@ -3326,7 +3657,12 @@ fn main() -> anyhow::Result<()> {
                 let experiments_opted_in =
                     Path::new(apollo_engine::engine::daemon_helpers::experiments_opt_in_path())
                         .exists();
+                let continuity_allows_experiments = continuity_budget.optional_rss_bytes > 0
+                    && !continuity_budget.deep_models_parked
+                    && continuity_budget.speculation_allowed;
                 let capture_active = screen_capture_cache.check();
+                let secure_input_state =
+                    apollo_engine::engine::realtime_signals::secure_event_input_state();
                 let micro_output =
                     microexperiment_runtime.tick(microexperiment_tick::MicroexperimentTickInput {
                         cycle: cycle_count,
@@ -3346,19 +3682,23 @@ fn main() -> anyhow::Result<()> {
                                     .as_str(),
                                 "nominal" | "normal"
                             )
-                            && !user_call
-                            && !user_audio
-                            && !degraded
-                            && parallel_runtime.build.expected_profile
-                                == parallel_runtime.build.effective_profile,
+                            && !degraded,
+                        continuity_safe: matches!(
+                            continuity_budget.state,
+                            apollo_engine::engine::continuity::ContinuityState::Nominal
+                        ),
+                        budget_available: continuity_allows_experiments,
+                        profile_matches: parallel_runtime.build.expected_profile
+                            == parallel_runtime.build.effective_profile,
                         experiments_enabled: experiments_opted_in,
-                        // Privacy posture counts as known only once the daemon
-                        // can actually read the sensitive-context signals it
-                        // gates on.
-                        privacy_known: experiments_opted_in,
-                        secure_input: false,
+                        // `latest_context_summary` already enforces a five
+                        // second freshness bound. Consent and sensor freshness
+                        // are independent facts.
+                        privacy_known: context_summary.is_some(),
+                        secure_input_known: secure_input_state.is_some(),
+                        secure_input: secure_input_state.unwrap_or(false),
                         screen_capture: capture_active,
-                        camera_active: user_audio,
+                        camera_active: user_audio || user_call,
                         sensitive_context: user_call,
                     });
                 let micro_metrics = micro_output.metrics;
@@ -3469,6 +3809,7 @@ fn main() -> anyhow::Result<()> {
                     temporal_hour: markov_temporal_hour,
                     temporal_weekday: markov_temporal_weekday,
                     decision_events: markov_decision_events,
+                    survival_evidence: markov_survival_evidence,
                     canary_utility_windows,
                 } = daemon_markov_tick::run_markov_tick(
                     foreground_app.as_deref(),
@@ -3489,6 +3830,7 @@ fn main() -> anyhow::Result<()> {
                     &frozen_state_path,
                     &world_model,
                     &mut acceleration_lease,
+                    &mut continuity_guardian,
                     &mut exploration_scheduler,
                     &mut markov_exploration_environment,
                 );
@@ -3776,6 +4118,7 @@ fn main() -> anyhow::Result<()> {
                     snapshot.pressure.memory_pressure,
                     std::path::Path::new(&frozen_state_path),
                     lctx.outcome_tracker,
+                    &mut continuity_guardian,
                     cycle_count,
                 );
                 cycle_decision_events.extend_buffer(&thermal_freeze_output.decision_events);
@@ -3991,6 +4334,7 @@ fn main() -> anyhow::Result<()> {
                     is_root,
                     foreground_pid,
                     &thermal_action,
+                    &mut continuity_guardian,
                     cycle_count,
                 );
                 cycle_decision_events.extend_buffer(&llm_decision_events);
@@ -4003,6 +4347,7 @@ fn main() -> anyhow::Result<()> {
                     &thermal_action,
                     foreground_pid,
                     &mut rt_boosted_pid,
+                    &mut continuity_guardian,
                 );
 
                 // ── Effective pressure aggregation (Strangler Fig) ───────────
@@ -4341,7 +4686,6 @@ fn main() -> anyhow::Result<()> {
                                 .learned_policy
                                 .protected_patterns
                                 .clone();
-                            let mut qos = state.mach_qos.lock_recover();
                             for pair in &contention.pairs {
                                 if pair.confidence() < 0.25 {
                                     continue;
@@ -4377,26 +4721,34 @@ fn main() -> anyhow::Result<()> {
                                     }
                                     continue;
                                 }
-                                // heavy → P-cores (Foreground tier)
-                                let (heavy_outcome, heavy_disposition) = qos
-                                    .set_tier_audited(pair.heavy_pid, SchedulingTier::Foreground);
-                                cycle_decision_events.push(contention_mach_tier_event(
-                                    cycle_count,
-                                    pair.heavy_pid,
-                                    SchedulingTier::Foreground,
-                                    &heavy_outcome,
-                                    heavy_disposition,
-                                ));
-                                // light → E-cores (Background tier)
-                                let (light_outcome, light_disposition) = qos
-                                    .set_tier_audited(pair.light_pid, SchedulingTier::Background);
-                                cycle_decision_events.push(contention_mach_tier_event(
-                                    cycle_count,
-                                    pair.light_pid,
-                                    SchedulingTier::Background,
-                                    &light_outcome,
-                                    light_disposition,
-                                ));
+                                for (pid, tier) in [
+                                    (pair.heavy_pid, SchedulingTier::Foreground),
+                                    (pair.light_pid, SchedulingTier::Background),
+                                ] {
+                                    if let Err(detail) = authorize_contention_mach_tier(
+                                        &mut continuity_guardian,
+                                        pid,
+                                    ) {
+                                        cycle_decision_events.push(
+                                            contention_mach_tier_blocked_event(
+                                                cycle_count,
+                                                pid,
+                                                tier,
+                                                detail,
+                                            ),
+                                        );
+                                        continue;
+                                    }
+                                    let (outcome, disposition) =
+                                        state.mach_qos.lock_recover().set_tier_audited(pid, tier);
+                                    cycle_decision_events.push(contention_mach_tier_event(
+                                        cycle_count,
+                                        pid,
+                                        tier,
+                                        &outcome,
+                                        disposition,
+                                    ));
+                                }
                             }
                         }
 
@@ -4887,6 +5239,67 @@ fn main() -> anyhow::Result<()> {
                     (reclaim, normalized, regime, swap_forecast)
                 };
                 last_memory_regime = memory_regime.clone();
+                let continuity_identity = apollo_engine::engine::continuity::ContinuityIdentity {
+                    cycle: cycle_count,
+                    daemon_epoch: continuity_daemon_epoch,
+                    capability_revision: runtime_capability_graph.revision,
+                    monotonic_ms: daemon_start.elapsed().as_millis() as u64,
+                };
+                if let Some(authority) = continuity_guardian.corroborate_emergency(
+                    continuity_identity,
+                    apollo_engine::engine::continuity::EmergencyEvidence {
+                        pressure_sample_fresh: normalized_memory_state.valid,
+                        raw_pressure: snapshot
+                            .pressure
+                            .memory_pressure_raw
+                            .max(normalized_memory_state.pressure),
+                        kernel_critical: snapshot.pressure.memory_pressure_raw >= 0.95,
+                        memory_regime: memory_regime.clone(),
+                        p_oom_30s: signal_digest.p_oom_30s,
+                    },
+                ) {
+                    match async_commands.submit_purge(
+                        authority,
+                        continuity_identity,
+                        continuity_identity.monotonic_ms,
+                        "continuity:corroborated-emergency-purge",
+                        "host",
+                        "continuity-guardian",
+                        AsyncCommandMetric::ContinuityPurge,
+                    ) {
+                        Ok(submission) => {
+                            let metrics = state.metrics.lock_recover();
+                            continuity_guardian.begin_purge_outcome(
+                                authority,
+                                apollo_engine::engine::continuity::ContinuityOutcomeSample {
+                                    pressure: normalized_memory_state.pressure,
+                                    swap_bytes: snapshot.pressure.swap_used_bytes,
+                                    p95_ms: metrics.metrics.p95_cycle_ms,
+                                    jitter_ms: metrics.metrics.scheduler_jitter_p95_ms,
+                                    refaults_per_sec: snapshot.pressure.refault_delta_per_sec,
+                                    media_underruns: 0,
+                                },
+                            );
+                            cycle_decision_events.push(submission.pending_event(cycle_count));
+                            maintenance_state.mark_purged();
+                        }
+                        Err(error) => {
+                            cycle_decision_events.push(
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                "continuity:corroborated-emergency-purge",
+                                "host",
+                                cycle_count,
+                                match error {
+                                    AsyncCommandSubmitError::WorkerUnavailable => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Failed,
+                                    AsyncCommandSubmitError::Full | AsyncCommandSubmitError::InvalidAuthority => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                },
+                                "continuity-guardian",
+                                format!("emergency purge queue rejected: {error}"),
+                                ),
+                            );
+                        }
+                    }
+                }
                 {
                     // Publish the shared evidence. It has been computed every
                     // generation since 2026-08-21 and discarded here; without
@@ -5439,15 +5852,18 @@ fn main() -> anyhow::Result<()> {
                 // corrects the CausalGraph's meta-observe (87c342f) scales the
                 // world model's predicted deltas — calibration and imagination
                 // share one belief about causal over-promising.
-                world_model.refresh_from_parts_for_workload(
-                    lctx.causal_graph,
-                    lctx.outcome_tracker,
-                    cognitive_state.meta_cognition.subsystem_debias_multiplier(
-                        apollo_engine::engine::meta_cognition::SubsystemId::CausalGraph,
-                    ),
-                    workload_mode.as_str(),
-                );
-                world_model.attach_context(telemetry_medallion.trusted_view());
+                if continuity_budget.optional_rss_bytes > 0 && !continuity_budget.deep_models_parked
+                {
+                    world_model.refresh_from_parts_for_workload(
+                        lctx.causal_graph,
+                        lctx.outcome_tracker,
+                        cognitive_state.meta_cognition.subsystem_debias_multiplier(
+                            apollo_engine::engine::meta_cognition::SubsystemId::CausalGraph,
+                        ),
+                        workload_mode.as_str(),
+                    );
+                    world_model.attach_context(telemetry_medallion.trusted_view());
+                }
                 CausalGraph::apply_nars_discount(
                     &mut causal_impact,
                     &lctx.outcome_tracker.drift_detector,
@@ -6210,8 +6626,84 @@ fn main() -> anyhow::Result<()> {
                     &mut chromium_mgr,
                     &mut maintenance_state,
                     &async_commands,
+                    &mut continuity_guardian,
                 );
                 cycle_decision_events.extend_buffer(&survival_output.decision_events);
+
+                // Shadow-only Survival Evolution observes only already-computed
+                // detector outputs. Its worker receives data, never sensors or
+                // actions; permits are acknowledged only from this real path.
+                let survival_sources =
+                    apollo_engine::engine::survival_evolution::SurvivalSourceAvailability {
+                        memory: true,
+                        stutter: true,
+                        thermal: cycle_hw_snap.is_some(),
+                        gpu: cycle_hw_snap.is_some(),
+                        media: context_audio_active.is_some(),
+                        zombie: true,
+                        hang: false,
+                        network: false,
+                        energy: false,
+                    };
+                let survival_monotonic_ms = daemon_start.elapsed().as_millis() as u64;
+                let survival_signals = survival_evolution_tick::normalize_incident_signals(
+                    survival_evolution_tick::SurvivalSignalInputs {
+                        memory_active: survival_output.active,
+                        real_overflow: survival_output.real_overflow,
+                        memory_severity: survival_output.severity,
+                        stutter_active: adaptive_stutter_decision.risk
+                            != adaptive_stutter::EnvelopeRisk::Nominal,
+                        stutter_score: adaptive_stutter_decision.score,
+                        thermal_active: thermal_predicted_throttle > 0,
+                        gpu_throttled: gpu_thermal_throttled,
+                        media_active: context_audio_active.unwrap_or(false),
+                        confirmed_zombies: confirmed_dead_weight_this_cycle,
+                        sources: survival_sources,
+                    },
+                    survival_monotonic_ms,
+                );
+                let mut survival_runtime_completions = Vec::new();
+                let survival_health = {
+                    let metrics = state.metrics.lock_recover();
+                    apollo_engine::engine::survival_evolution::SurvivalHealthSnapshot {
+                        failures_total: metrics.metrics.failures,
+                        rollback_failures_total: metrics.metrics.reverts_failed,
+                        decision_event_drops_total: metrics.metrics.decision_event_drops_total,
+                        protected_admissions_total: acceleration_lease.protected_admissions_total(),
+                    }
+                };
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    let survival_runtime_output = survival_evolution_runtime.tick(
+                        survival_evolution_tick::SurvivalRuntimeTickInput {
+                            world,
+                            cycle: cycle_count,
+                            monotonic_ms: survival_monotonic_ms,
+                            p95_ms: overhead_input.p95_cycle_ms,
+                            health: survival_health,
+                            signals: &survival_signals,
+                            sources: survival_sources,
+                            permit: survival_simulation_permit,
+                        },
+                    );
+                    survival_prearm_advice = survival_runtime_output.prearm_advice;
+                    survival_runtime_completions = survival_runtime_output.completions;
+                } else if let Some(permit) = survival_simulation_permit {
+                    survival_prearm_advice = None;
+                    survival_runtime_completions
+                        .push(survival_evolution_tick::SurvivalPermitCompletion {
+                        permit,
+                        elapsed_us: 0,
+                        status:
+                            apollo_engine::engine::value_scheduler::JobCompletionStatus::Cancelled,
+                    });
+                }
+                for completion in survival_runtime_completions {
+                    let _ = value_scheduler_runtime.acknowledge(
+                        &completion.permit,
+                        completion.elapsed_us,
+                        completion.status,
+                    );
+                }
 
                 // Maintenance Purge Gate (2026-05-10) — opportunistic non-crisis purge
                 // between survival_tick and dispatch_tick. Asymmetric cooldown: survival
@@ -6402,6 +6894,7 @@ fn main() -> anyhow::Result<()> {
                     &mut wake_storm,
                     &heuristic_critical_pids,
                     foreground_pid,
+                    &mut continuity_guardian,
                 );
 
                 // ── Feature 2 + 4: App Nap for LLM mode and post-wake window ──
@@ -6416,6 +6909,7 @@ fn main() -> anyhow::Result<()> {
                     llm_active,
                     in_wake_suppression,
                     &storms,
+                    &mut continuity_guardian,
                 );
 
                 // Targeted warn-limit paging + expiry.
@@ -6431,6 +6925,7 @@ fn main() -> anyhow::Result<()> {
                     &state,
                     &heuristic_critical_pids,
                     &mut warn_limit_pids,
+                    &mut continuity_guardian,
                 );
 
                 // Snapshot workload + ml_class from policy BEFORE acquiring metrics lock
@@ -6617,6 +7112,10 @@ fn main() -> anyhow::Result<()> {
                                 coalition_guard: None,
                                 cpu_pegged_fraction: 0.0,
                                 async_commands: Some(&async_commands),
+                                continuity: BrokerContinuity::Guarded {
+                                    guardian: &mut continuity_guardian,
+                                    purpose: apollo_engine::engine::continuity::AuthorityPurpose::Restore,
+                                },
                             })
                             .outcomes;
                         cycle_decision_events
@@ -6734,6 +7233,7 @@ fn main() -> anyhow::Result<()> {
                         external_4k_attached,
                         &world_model,
                         workload_mode.as_str(),
+                        &mut continuity_guardian,
                     );
                     cycle_decision_events.extend_buffer(&chromium_output.decision_events);
                     lf_metrics.record_stage(
@@ -6952,41 +7452,11 @@ fn main() -> anyhow::Result<()> {
                                         ) {
                                             None::<RootAction>
                                         } else {
-                                        // Cable: purge_purgeable_regions() → reclaim RAM without freeze.
-                                        // Switch-5b (2026-06-03): route through PurgeableEffector
-                                        // via mediator chokepoint. Receipt no_op flag accumulates
-                                        // into mediator_noop_writes_total when zero regions purged.
-                                        if profile.purgeable_bytes > 10 * 1024 * 1024 {
-                                            let purge_effector =
-                                                apollo_engine::engine::mediator::PurgeableEffector;
-                                            let purge_eff =
-                                                apollo_engine::engine::mediator::Effect::PurgeHint {
-                                                    pid,
-                                                    start_sec: 0,
-                                                    target_bytes: profile.purgeable_bytes,
-                                                };
-                                            let purge_receipt =
-                                                apollo_engine::engine::mediator::mediate(
-                                                    &purge_eff,
-                                                    &apollo_engine::engine::mediator::PreCondition::default(),
-                                                    &purge_effector,
-                                                );
-                                            // Receipt doesn't carry region count; use no_op as proxy.
-                                            let purged: u32 = match &purge_receipt {
-                                                Ok(r) if !r.no_op => 1,
-                                                _ => 0,
-                                            };
-                                            if purged > 0 {
-                                                audit_log(&serde_json::json!({
-                                                    "t": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-                                                    "event": "purge_purgeable",
-                                                    "pid": pid,
-                                                    "name": freeze_name,
-                                                    "regions_purged": purged,
-                                                    "purgeable_mb": profile.purgeable_bytes / 1024 / 1024,
-                                                }));
-                                            }
-                                        }
+                                        // One target, one mutation: dispatch owns the
+                                        // identity-verified purgeable-region hint. The old
+                                        // inline purge plus SetMemorystatus stacked two
+                                        // reclaim attempts on the same process.
+                                        let process_identity = apollo_engine::engine::process_identity::ProcessIdentity::from_pid(pid);
                                         Some(RootAction::SetMemorystatus {
                                             pid,
                                             priority: -1,
@@ -6999,6 +7469,8 @@ fn main() -> anyhow::Result<()> {
                                                     .unwrap_or_else(|| "n/a".to_string()),
                                             ),
                                             decision_reason: DecisionReason::MemoryBudget,
+                                            start_sec: process_identity.as_ref().map_or(0, |identity| identity.start_sec),
+                                            start_usec: process_identity.as_ref().map_or(0, |identity| identity.start_usec),
                                         })
                                         }
                                     }
@@ -7252,6 +7724,58 @@ fn main() -> anyhow::Result<()> {
                 if let Some(result) = plan_report.gpu_imagination_result.as_ref() {
                     world_model.attach_gpu_imagination(result);
                     telemetry_medallion.observe_gpu_imagination(result, cycle_count);
+                }
+                // Survival Model Advice is an incident-bound, numeric snapshot
+                // of model results already available this cycle. It cannot
+                // admit or execute an action; the core treats it as Bronze
+                // advisory input for a later bounded simulation only.
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    if let Some(template) = survival_evolution_runtime.model_advice_template(
+                        world,
+                        cycle_count,
+                        survival_monotonic_ms,
+                    ) {
+                        let workload = workload_mode.as_str();
+                        let inputs = survival_evolution_tick::SurvivalModelInputs {
+                            interaction_qos_world: survival_evolution_tick::exact_world_evidence(
+                                world_model.assess_utility("interaction_qos:foreground", workload),
+                            ),
+                            interactive_io_world: survival_evolution_tick::exact_world_evidence(
+                                world_model
+                                    .assess_utility("io_shaping:interactive_release", workload),
+                            ),
+                            temporal_boost_world:
+                                survival_evolution_tick::boost_family_prior_evidence(
+                                    world_model.assess_family_prior("boost:survival"),
+                                ),
+                            interaction_qos_gpu: survival_evolution_tick::gpu_survival_evidence(
+                                world_model
+                                    .gpu_forecast_for("interaction_qos:foreground", workload),
+                                world_model
+                                    .gpu_rank_support_for("interaction_qos:foreground", workload),
+                            ),
+                            interactive_io_gpu: survival_evolution_tick::gpu_survival_evidence(
+                                world_model
+                                    .gpu_forecast_for("io_shaping:interactive_release", workload),
+                                world_model.gpu_rank_support_for(
+                                    "io_shaping:interactive_release",
+                                    workload,
+                                ),
+                            ),
+                            temporal_boost_gpu: survival_evolution_tick::gpu_survival_evidence(
+                                world_model.gpu_forecast_for("boost:survival", workload),
+                                world_model.gpu_rank_support_for("boost:survival", workload),
+                            ),
+                            markov: markov_survival_evidence,
+                            mpc_recommendation: signal_digest.mpc_recommendation.min(4) as u8,
+                            mpc_urgency: signal_digest.urgency,
+                            nars_available: lctx.outcome_tracker.drift_detector.len() > 0,
+                            nars_drift: lctx.outcome_tracker.nars_drift_score(),
+                        };
+                        let advice =
+                            survival_evolution_tick::build_survival_model_advice(template, inputs);
+                        let _ = survival_evolution_runtime.attach_model_advice(advice);
+                    }
                 }
                 // A root rank commonly consumes advice cached from an earlier
                 // async batch, so consumption cannot be nested under "a job
@@ -7537,6 +8061,14 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         0.0
                     },
+                    survival_interaction_qos_support: value_metrics
+                        .survival_prearm_advice
+                        .as_ref()
+                        .is_some_and(|advice| advice.interaction_qos_support),
+                    survival_interactive_io_support: value_metrics
+                        .survival_prearm_advice
+                        .as_ref()
+                        .is_some_and(|advice| advice.interactive_io_support),
                 };
                 let flow_acceleration_hint = webflow_output
                     .intent
@@ -7560,6 +8092,7 @@ fn main() -> anyhow::Result<()> {
                 let acceleration_output = daemon_cycle_tail::update_acceleration_lease(
                     &state,
                     &mut acceleration_lease,
+                    &mut continuity_guardian,
                     &fluidity_state,
                     &thermal_action,
                     foreground_pid,
@@ -7666,6 +8199,11 @@ fn main() -> anyhow::Result<()> {
                         exploration_scheduler: &mut exploration_scheduler,
                         telemetry_medallion: &mut telemetry_medallion,
                         reflex_broker: Some(&mut acceleration_lease),
+                        continuity_guardian: &mut continuity_guardian,
+                        survival_temporal_boost_support: value_metrics
+                            .survival_prearm_advice
+                            .as_ref()
+                            .is_some_and(|advice| advice.temporal_boost_support),
                         exploration_environment: &mut dispatch_exploration_environment,
                     });
                     (
@@ -8071,9 +8609,9 @@ fn main() -> anyhow::Result<()> {
                 // learning_tick.rs for readability; behaviour is unchanged.
                 // Skipped when UCHS recovery mode active (cognitive_pause).
                 if !cognitive_pause {
-                    let microexperiment_checkpoint = cycle_count
-                        .is_multiple_of(100)
-                        .then(|| microexperiment_runtime.persisted());
+                    let microexperiment_checkpoint = (continuity_budget.persistence_allowed
+                        && cycle_count.is_multiple_of(100))
+                    .then(|| microexperiment_runtime.persisted());
                     learning_tick::run_learning_tick(
                         &snapshot,
                         &cycle_hw_snap,
@@ -8103,6 +8641,7 @@ fn main() -> anyhow::Result<()> {
                         skills_path(),
                         &mut nested_learner,
                         sleep_notifier.is_sleeping(),
+                        continuity_budget.persistence_allowed,
                         ode_t_sat_urgency,
                         &maintenance_state,
                         &cognitive_state.meta_cognition,
@@ -8143,7 +8682,7 @@ fn main() -> anyhow::Result<()> {
                 prev_cog_decision = Some(cog_decision);
                 // Autonomous rule induction every 100 cycles.
                 // Extracted to daemon_skill_tick::run_rule_induction (Wave 22).
-                if cycle_count.is_multiple_of(100) {
+                if continuity_budget.persistence_allowed && cycle_count.is_multiple_of(100) {
                     daemon_skill_tick::run_rule_induction(
                         lctx.skill_registry,
                         lctx.outcome_tracker,
@@ -8154,7 +8693,7 @@ fn main() -> anyhow::Result<()> {
                 }
                 // State compression (% 500) is handled by run_periodic() below.
                 // Hourly housekeeping (7200 cycles × 500ms ≈ 1 hour).
-                if cycle_count.is_multiple_of(7200) {
+                if continuity_budget.persistence_allowed && cycle_count.is_multiple_of(7200) {
                     // GC stale entries from cache warmer + I/O shaper.
                     cache_warmer.gc();
                     io_shaper.gc();
@@ -8229,6 +8768,9 @@ fn main() -> anyhow::Result<()> {
                     Path::new(&metrics_path),
                     cycle_count,
                     sleep_notifier.is_sleeping(),
+                    continuity_budget.optional_rss_bytes > 0
+                        && !continuity_budget.deep_models_parked,
+                    continuity_budget.persistence_allowed,
                 );
 
                 // Phase 0b stage timing: learn complete, persist starts.
@@ -8246,7 +8788,11 @@ fn main() -> anyhow::Result<()> {
                 // metrics god-lock. The sysinfo walk can spike to 30ms under load
                 // (Phase-1 stall_candidate_F2 trace) — keeping it outside the lock
                 // shrinks `metrics_lock_held_max_us` back to steady-state.
-                let frozen_ram_mb = daemon_cycle_tail::compute_frozen_ram_mb(&state, &collector);
+                let frozen_ram_mb = if continuity_budget.optional_rss_bytes > 0 {
+                    daemon_cycle_tail::compute_frozen_ram_mb(&state, &collector)
+                } else {
+                    state.metrics.lock_recover().metrics.frozen_ram_mb
+                };
                 daemon_cycle_tail::wire_enriched_telemetry(
                     &state,
                     frozen_ram_mb,
@@ -8272,18 +8818,22 @@ fn main() -> anyhow::Result<()> {
                         // precomputed here (caller scope has cognitive_state
                         // + MetaCognition in scope; pass through the f32 to
                         // keep the lib-side writer free of MetaCognition dep).
-                        metrics_history: Some(daemon_cycle_tail::MetricsHistoryInputs {
-                            writer: &mut metrics_history_writer,
-                            cycle: cycle_count,
-                            world_model: &world_model,
-                            drift_detector: &lctx.outcome_tracker.drift_detector,
-                            learnable_params: &learnable_params,
-                            causal_subsystem_debias: cognitive_state
-                                .meta_cognition
-                                .subsystem_debias_multiplier(
+                        metrics_history: if continuity_budget.persistence_allowed {
+                            Some(daemon_cycle_tail::MetricsHistoryInputs {
+                                writer: &mut metrics_history_writer,
+                                cycle: cycle_count,
+                                world_model: &world_model,
+                                drift_detector: &lctx.outcome_tracker.drift_detector,
+                                learnable_params: &learnable_params,
+                                causal_subsystem_debias: cognitive_state
+                                    .meta_cognition
+                                    .subsystem_debias_multiplier(
                                     apollo_engine::engine::meta_cognition::SubsystemId::CausalGraph,
                                 ),
-                        }),
+                            })
+                        } else {
+                            None
+                        },
                     },
                 );
 
@@ -8303,21 +8853,23 @@ fn main() -> anyhow::Result<()> {
                 // % 500 GC (experience compress, weight prune, skill GC) runs inside.
                 // % 100 persist and rule-induction remain inline above (need SharedState).
                 // % 7200 hourly GC remains inline above (binary-local types).
-                let _periodic_result = daemon_cycle_tail::run_periodic_stage(
-                    daemon_cycle_tail::PeriodicStageInputs {
-                        cycle_count,
-                        current_pressure: snapshot.pressure.memory_pressure,
-                        workload_mode: workload_mode.as_str(),
-                        skills_path: std::path::Path::new(skills_path()),
-                        hop_groups_path: std::path::Path::new(hop_groups_path()),
-                        signal_intel_path: std::path::Path::new(signal_intelligence_path()),
-                        learned_state_path: ls_path,
-                        persist_generations,
-                        last_restore_quality,
-                        pending_trial_skill: pending_trial_skill.clone(),
-                    },
-                    &mut lctx,
-                );
+                let _periodic_result = continuity_budget.persistence_allowed.then(|| {
+                    daemon_cycle_tail::run_periodic_stage(
+                        daemon_cycle_tail::PeriodicStageInputs {
+                            cycle_count,
+                            current_pressure: snapshot.pressure.memory_pressure,
+                            workload_mode: workload_mode.as_str(),
+                            skills_path: std::path::Path::new(skills_path()),
+                            hop_groups_path: std::path::Path::new(hop_groups_path()),
+                            signal_intel_path: std::path::Path::new(signal_intelligence_path()),
+                            learned_state_path: ls_path,
+                            persist_generations,
+                            last_restore_quality,
+                            pending_trial_skill: pending_trial_skill.clone(),
+                        },
+                        &mut lctx,
+                    )
+                });
 
                 // Drain CLI purge requests from socket threads.
                 // The mpsc receiver is in scope as `main_loop_rx`. Each iteration of the
@@ -8377,35 +8929,69 @@ fn main() -> anyhow::Result<()> {
                                     ),
                                 )
                             } else {
-                                match async_commands.submit_purge(
-                                    "predictive_purge:cli",
-                                    "host",
-                                    "cli-maintenance-purge",
-                                    AsyncCommandMetric::CliPurge,
-                                ) {
-                                    Ok(submission) => {
-                                        maintenance_state.mark_cli_purged();
-                                        (
-                                            apollo_engine::engine::protocol::DaemonResponse::PurgeResult {
-                                                fired: true,
-                                                reason: "queued".into(),
-                                            },
-                                            submission.pending_event(cycle_count),
-                                        )
-                                    }
-                                    Err(error) => (
+                                let identity =
+                                    apollo_engine::engine::continuity::ContinuityIdentity {
+                                        cycle: cycle_count,
+                                        daemon_epoch: continuity_daemon_epoch,
+                                        capability_revision: runtime_capability_graph.revision,
+                                        monotonic_ms: daemon_start.elapsed().as_millis() as u64,
+                                    };
+                                match continuity_guardian.manual_purge_authority(identity) {
+                                    None => (
                                         apollo_engine::engine::protocol::DaemonResponse::PurgeResult {
                                             fired: false,
-                                            reason: error.to_string(),
+                                            reason: "purge authority already consumed this cycle".into(),
                                         },
                                         cli_event(
-                                            match error {
-                                                AsyncCommandSubmitError::Full => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
-                                                AsyncCommandSubmitError::WorkerUnavailable => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Failed,
-                                            },
-                                            format!("purge queue rejected: {error}"),
+                                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                            "purge-authority-already-consumed".to_string(),
                                         ),
                                     ),
+                                    Some(authority) => match async_commands.submit_purge(
+                                        authority,
+                                        identity,
+                                        identity.monotonic_ms,
+                                        "predictive_purge:cli",
+                                        "host",
+                                        "cli-maintenance-purge",
+                                        AsyncCommandMetric::CliPurge,
+                                    ) {
+                                        Ok(submission) => {
+                                            maintenance_state.mark_cli_purged();
+                                            let metrics = state.metrics.lock_recover();
+                                            continuity_guardian.begin_purge_outcome(
+                                                authority,
+                                                apollo_engine::engine::continuity::ContinuityOutcomeSample {
+                                                    pressure: snapshot.pressure.memory_pressure,
+                                                    swap_bytes: snapshot.pressure.swap_used_bytes,
+                                                    p95_ms: metrics.metrics.p95_cycle_ms,
+                                                    jitter_ms: metrics.metrics.scheduler_jitter_p95_ms,
+                                                    refaults_per_sec: snapshot.pressure.refault_delta_per_sec,
+                                                    media_underruns: 0,
+                                                },
+                                            );
+                                            (
+                                                apollo_engine::engine::protocol::DaemonResponse::PurgeResult {
+                                                    fired: true,
+                                                    reason: "queued".into(),
+                                                },
+                                                submission.pending_event(cycle_count),
+                                            )
+                                        }
+                                        Err(error) => (
+                                            apollo_engine::engine::protocol::DaemonResponse::PurgeResult {
+                                                fired: false,
+                                                reason: error.to_string(),
+                                            },
+                                            cli_event(
+                                                match error {
+                                                    AsyncCommandSubmitError::Full | AsyncCommandSubmitError::InvalidAuthority => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                                    AsyncCommandSubmitError::WorkerUnavailable => apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Failed,
+                                                },
+                                                format!("purge queue rejected: {error}"),
+                                            ),
+                                        ),
+                                    },
                                 }
                             };
                             cycle_decision_events.push(decision_event);
@@ -8427,6 +9013,7 @@ fn main() -> anyhow::Result<()> {
                         dry_run,
                         cycle: cycle_count,
                         memory_pressure: pressure,
+                        continuity_guardian: &mut continuity_guardian,
                     };
                     let events = executor.execute_batch(
                         &resource_interrupt_window,
@@ -8461,9 +9048,40 @@ fn main() -> anyhow::Result<()> {
                         .decision_event_overflow_summaries_total
                         .saturating_add(u64::from(overflow_summary_emitted));
                 }
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    let _ = survival_evolution_tick::annotate_survival_interaction_qos_treatments(
+                        &mut cycle_decision_events,
+                        value_metrics.survival_prearm_advice.as_ref(),
+                        installation_id,
+                        world.identity,
+                        cycle_count,
+                    );
+                }
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
                 telemetry_medallion.stage_decision_episodes(&resolved_decisions);
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    survival_evolution_runtime.attach_resolved_decisions(
+                        world,
+                        cycle_count,
+                        &resolved_decisions,
+                    );
+                    survival_evolution_runtime.enqueue_pair_gold_records(
+                        world,
+                        cycle_count,
+                        &micro_output.pair_gold,
+                    );
+                    survival_evolution_runtime.process_pending_pair_gold(world, cycle_count);
+                }
+                // Status is fully precomputed before taking the shared metrics
+                // lock, and contains no frame, process, or decision identity.
+                let survival_evolution_status = survival_evolution_runtime.status();
+                let survival_model_advice_status = survival_evolution_runtime.model_advice_status();
+                survival_evolution_tick::publish_survival_status(
+                    &state.metrics,
+                    survival_evolution_status,
+                    survival_model_advice_status,
+                );
 
                 // Endpoint wire, cycle tail. Decisions resolved now reach the
                 // lab on the next cycle; their measured utility arrives later
@@ -8721,6 +9339,8 @@ fn main() -> anyhow::Result<()> {
                 // [Nygard 2018 §5] fast-path: remove production rate limiters from test hot-path.
                 let wait_duration = if dry_run {
                     Duration::ZERO
+                } else if continuity_budget.deep_models_parked {
+                    continuity_budget.fallback_poll
                 } else if fast {
                     Duration::from_millis(500)
                 } else {
@@ -8799,6 +9419,11 @@ fn main() -> anyhow::Result<()> {
                             coalition_guard: None,
                             cpu_pegged_fraction: 0.0,
                             async_commands: Some(&async_commands),
+                            continuity: BrokerContinuity::Guarded {
+                                guardian: &mut continuity_guardian,
+                                purpose:
+                                    apollo_engine::engine::continuity::AuthorityPurpose::Restore,
+                            },
                         })
                         .outcomes;
                     shutdown_decision_events
@@ -8922,6 +9547,25 @@ fn main() -> anyhow::Result<()> {
             let shutdown_resolved =
                 decision_ledger.ingest_cycle_events(&mut shutdown_decision_events);
             telemetry_medallion.stage_decision_episodes(&shutdown_resolved);
+            survival_evolution_runtime
+                .attach_resolved_decisions_current(cycle_count, &shutdown_resolved);
+            let survival_shutdown = survival_evolution_runtime.shutdown_flush(
+                daemon_start.elapsed().as_millis() as u64,
+                Duration::from_secs(2),
+            );
+            for completion in survival_shutdown.completions {
+                let _ = value_scheduler_runtime.acknowledge(
+                    &completion.permit,
+                    completion.elapsed_us,
+                    completion.status,
+                );
+            }
+            if !survival_shutdown.persisted {
+                tracing::warn!("survival-evolution: final checkpoint timed out or failed");
+            }
+            if !survival_shutdown.worker_stopped {
+                tracing::warn!("survival-evolution: simulation worker exceeded shutdown deadline");
+            }
 
             // Persist Markov chain + Holt-Winters + SignalIntelligence state on shutdown.
             focus_markov.persist();

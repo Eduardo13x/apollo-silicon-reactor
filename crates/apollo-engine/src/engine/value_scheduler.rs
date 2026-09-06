@@ -25,7 +25,7 @@ pub const CONSTRAINED_BUDGET_US: u64 = 60_000;
 
 const SCORE_SCALE: u64 = 1_000_000;
 const Q_MAX: u64 = 10_000;
-const JOB_COUNT: usize = 10;
+const JOB_COUNT: usize = 11;
 const MAX_NON_TERMINAL_COMPLETIONS_PER_CYCLE: usize =
     MAX_COMPLETIONS_PER_CYCLE - MAX_IN_FLIGHT_OPTIONAL;
 
@@ -42,6 +42,9 @@ pub enum JobId {
     PlannerAdviceRefresh,
     PeriodicLearningMaintenance,
     TelemetryFlush,
+    /// Bounded, off-cycle survival strategy simulation. The scheduler only
+    /// admits a permit; the worker remains data-only and has no action path.
+    SurvivalSimulation,
 }
 
 impl JobId {
@@ -56,6 +59,7 @@ impl JobId {
         Self::PlannerAdviceRefresh,
         Self::PeriodicLearningMaintenance,
         Self::TelemetryFlush,
+        Self::SurvivalSimulation,
     ];
 
     pub const fn index(self) -> usize {
@@ -70,6 +74,7 @@ impl JobId {
             Self::PlannerAdviceRefresh => 7,
             Self::PeriodicLearningMaintenance => 8,
             Self::TelemetryFlush => 9,
+            Self::SurvivalSimulation => 10,
         }
     }
 
@@ -85,6 +90,7 @@ impl JobId {
             Self::PlannerAdviceRefresh => "planner-advice-refresh",
             Self::PeriodicLearningMaintenance => "periodic-learning-maintenance",
             Self::TelemetryFlush => "telemetry-flush",
+            Self::SurvivalSimulation => "survival-simulation",
         }
     }
 
@@ -172,6 +178,15 @@ impl JobDescriptor {
             base_value_q: 6_500,
             target_max_interval_us: 10_000_000,
             static_floor_us: 750,
+            dependencies: &[],
+        },
+        Self {
+            id: JobId::SurvivalSimulation,
+            // Keep Reflex above this optional worker even when a closed
+            // incident gives Survival a strong urgency signal.
+            base_value_q: 8_500,
+            target_max_interval_us: 5_000_000,
+            static_floor_us: 6_000,
             dependencies: &[],
         },
     ];

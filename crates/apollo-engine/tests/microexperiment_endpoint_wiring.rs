@@ -21,9 +21,8 @@ use apollo_engine::engine::microexperiment_endpoints::{
     EndpointUtilitySample, MicroexperimentEndpointAdapter, OBSERVATION_LIVENESS_CYCLES,
 };
 use apollo_engine::engine::microexperiment_lab::{
-    ArmKind, CandidateDisposition, HorizonClosure, LabPhase, MicroexperimentLab, PairCandidate,
-    PairDirective, PairGates, PairGoldRecord, RollbackClosure, TimedEndpointDisposition,
-    TimedPairEndpoint,
+    ArmKind, HorizonClosure, LabPhase, MicroexperimentLab, PairCandidate, PairDirective, PairGates,
+    PairGoldRecord, RollbackClosure, TimedEndpointDisposition, TimedPairEndpoint,
 };
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
 
@@ -163,10 +162,8 @@ fn live_probe_episode(cycle: u64) -> ResolvedDecisionEpisode {
 
 fn open_pair(lab: &mut MicroexperimentLab, candidate: PairCandidate) {
     lab.force_phase_for_test(LabPhase::Active);
-    let disposition = lab
-        .consider_candidate(candidate, PairGates::healthy_enabled(), 1_000)
-        .expect("candidate admitted");
-    assert!(matches!(disposition, CandidateDisposition::Opened(_)));
+    lab.propose(candidate, PairGates::healthy_enabled())
+        .expect("endpoint fixture admitted directly");
 }
 
 fn issue_one(lab: &mut MicroexperimentLab, cycle: u64) -> PairDirective {
