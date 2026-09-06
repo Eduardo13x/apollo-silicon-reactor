@@ -52,10 +52,12 @@ fn boost_blocks_on_mismatched_start_sec_and_bumps_counter() {
         .pid_recycle_blocks_total
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    // PID 1 = launchd; very real and reachable. Mismatched start_sec → block.
+    // PID 1 is live; name is a boostable display-pipeline process so F3's
+    // acceleration guard does not swallow the identity check. Mismatched
+    // start_sec → PidRecycled.
     let action = RootAction::BoostProcess {
         pid: 1,
-        name: "launchd".to_string(),
+        name: "WindowServer".to_string(),
         reason: "test:inv11".to_string(),
         decision_reason: DecisionReason::PressureContext,
         start_sec: impossible_future_start_sec(),
