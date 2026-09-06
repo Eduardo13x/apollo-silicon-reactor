@@ -805,6 +805,11 @@ fn summarize_qos_route_outcomes(
 /// atomic-write overhead), hitting macOS's daily 2GB write budget in ~8h.
 /// Writing every 25 cycles (~7.5s) reduces disk I/O by 25x.
 const METRICS_DISK_WRITE_EVERY_N_CYCLES: u64 = 25;
+/// Cadence while the continuity budget withholds optional persistence.
+/// `runtime_metrics.json` is not optional work — it is the only surface that
+/// shows the budget is engaged at all — so pressure widens the interval
+/// instead of silencing it. 100 cycles is ~30 s.
+const METRICS_DISK_WRITE_EVERY_N_CYCLES_CONSTRAINED: u64 = 100;
 
 /// How often to recompute the Apollo Intelligence Score. The computation reads
 /// and parses several persisted learning files, so it runs on a dedicated
@@ -1095,10 +1100,30 @@ pub fn merge_cycle_metrics<'a>(
     }
 }
 
+/// `runtime_metrics.json` has exactly one writer, and until now the continuity
+/// budget could stop it outright: `persistence_allowed` is false in
+/// `Protected`, `Emergency` and `Recovery`, and in `Quiescent` under an
+/// enforced budget — three of five states, and the three where an operator
+/// most needs the trace.
+///
+/// The file does not vanish when that happens; it goes stale in silence, and
+/// every reader — the dashboard, `apollo-optimizerctl`, the deploy gate's
+/// post-90s sanity check — gets old numbers with no staleness signal.
+/// Observed 2026-09-05: a daemon alive and cycling for 28 minutes, 224 write
+/// opportunities skipped, and a `build_commit` from a previous deploy still
+/// being read as current.
+///
+/// So the budget degrades the cadence rather than revoking the write. The
+/// other eight `persistence_allowed` sites in `main.rs` — learned state,
+/// checkpoints, microexperiment envelopes — are genuinely optional and keep
+/// their gate.
 fn should_snapshot_metrics(cycle_count: u64, in_sleep: bool, persistence_allowed: bool) -> bool {
-    persistence_allowed
-        && !in_sleep
-        && cycle_count.is_multiple_of(METRICS_DISK_WRITE_EVERY_N_CYCLES)
+    let every = if persistence_allowed {
+        METRICS_DISK_WRITE_EVERY_N_CYCLES
+    } else {
+        METRICS_DISK_WRITE_EVERY_N_CYCLES_CONSTRAINED
+    };
+    !in_sleep && cycle_count.is_multiple_of(every)
 }
 
 #[cfg(test)]
@@ -1113,7 +1138,28 @@ mod tests {
         assert!(!should_snapshot_metrics(24, false, true));
         assert!(should_snapshot_metrics(25, false, true));
         assert!(!should_snapshot_metrics(25, true, true));
-        assert!(!should_snapshot_metrics(25, false, false));
+    }
+
+    /// A withheld persistence budget must slow the write down, never stop it.
+    /// The daemon going observability-dark in `Protected`/`Emergency`/
+    /// `Recovery` is how a 28-minute-stale `runtime_metrics.json` was read as
+    /// live state on 2026-09-05.
+    #[test]
+    fn a_constrained_budget_slows_the_metrics_write_but_never_silences_it() {
+        assert!(
+            !should_snapshot_metrics(25, false, false),
+            "the constrained cadence is wider than the nominal one"
+        );
+        assert!(
+            should_snapshot_metrics(100, false, false),
+            "a constrained budget must still publish metrics"
+        );
+        // Sleep is the one condition that legitimately stops the write: macOS
+        // bills pre-sleep disk writes against the daemon's daily budget.
+        assert!(!should_snapshot_metrics(100, true, false));
+        // And no reachable cycle count leaves the file unwritten forever.
+        let written = (0..=1_000u64).any(|c| should_snapshot_metrics(c, false, false));
+        assert!(written, "some cycle in a 1000-cycle window must write");
     }
 
     #[test]

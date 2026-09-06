@@ -76,7 +76,7 @@
 //!
 //! **Pre-condition for extraction**: group related inputs into sub-structs:
 //! - `PressureContext { pressure_ram, overflow_thresholds, signal_digest, workload_mode }`
-//! - `PolicyContext { decide_interactive, decide_noise, decide_weights, outcome_baseline }`
+//! - `PolicyContext { decide_interactive, decide_noise, decide_protected, decide_weights, outcome_baseline }`
 //! - `LearningContext { skill_registry, outcome_tracker, predictive_agent, causal_graph }`
 //!
 //! Once those groupings exist, DecisionContext becomes 3–4 references and

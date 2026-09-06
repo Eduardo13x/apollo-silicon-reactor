@@ -722,12 +722,18 @@ fn acceleration_target_gates(
         identity.is_some_and(|identity| identity.start_sec > 0 || identity.start_usec > 0);
     gates.identity_recheck_ok = identity.is_some_and(reverify_member_identity);
     gates.identity_recycled = !gates.identity_recheck_ok;
-    gates.target_protected = snapshots
+    let name = snapshots
         .iter()
         .find(|snapshot| snapshot.pid == selection.root_pid)
-        .is_none_or(|snapshot| hard_protected_contains(&snapshot.name));
-    gates.target_apple_owned =
-        apollo_engine::engine::apple_owned::is_apple_owned(selection.root_pid);
+        .map(|snapshot| snapshot.name.as_str())
+        .unwrap_or("");
+    let (target_protected, target_apple_owned) =
+        apollo_engine::engine::safety::boost_identity_blocks(
+            name,
+            apollo_engine::engine::apple_owned::is_apple_owned(selection.root_pid),
+        );
+    gates.target_protected = target_protected || name.is_empty();
+    gates.target_apple_owned = target_apple_owned;
     gates
 }
 

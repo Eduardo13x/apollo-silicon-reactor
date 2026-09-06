@@ -4962,11 +4962,18 @@ fn main() -> anyhow::Result<()> {
                     lf_metrics.record_metrics_lock(wait_ns, held_ns);
                 }
 
-                let (decide_interactive, decide_noise, decide_weights, outcome_baseline) = {
+                let (
+                    decide_interactive,
+                    decide_noise,
+                    decide_protected,
+                    decide_weights,
+                    outcome_baseline,
+                ) = {
                     let pg = state.policy.lock_recover();
                     (
                         pg.learned_policy.interactive_patterns.clone(),
                         pg.learned_policy.noise_patterns.clone(),
+                        pg.learned_policy.protected_patterns.clone(),
                         pg.learned_policy.pattern_weights.clone(),
                         lctx.outcome_tracker.calibrated_threshold(),
                     )
@@ -6028,6 +6035,7 @@ fn main() -> anyhow::Result<()> {
                     let policy = PolicyContext {
                         decide_interactive: &decide_interactive,
                         decide_noise: &decide_noise,
+                        decide_protected: &decide_protected,
                         decide_weights: &decide_weights,
                         outcome_baseline,
                         behavior_interactive_pids: &behavior_interactive_pids,
@@ -6089,9 +6097,6 @@ fn main() -> anyhow::Result<()> {
                     }
                     if decision.freeze_gate != "none" {
                         metrics.metrics.freeze_gate_last = decision.freeze_gate.clone();
-                    }
-                    if decision.ml_throttle_source != "none" {
-                        metrics.metrics.ml_throttle_source = decision.ml_throttle_source.clone();
                     }
                     // User context telemetry: wire idle/call/audio/assertion signals.
                     metrics.metrics.user_idle_secs = user_context.idle_secs;

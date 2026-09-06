@@ -50,3 +50,28 @@ fn acceleration_eligibility_can_permit_but_not_emit() {
     assert!(!denied.boost_allowed());
     assert!(denied.permit_boost().boost_allowed());
 }
+
+#[test]
+fn boost_exploration_does_not_inherit_the_freeze_oracle() {
+    use apollo_engine::engine::safety::boost_identity_blocks;
+    for name in ["WindowServer", "coreaudiod"] {
+        let (protected, apple) = boost_identity_blocks(name, true);
+        assert!(
+            !protected,
+            "{name} freeze-forbidden must not block boost exploration"
+        );
+        assert!(
+            !apple,
+            "{name} is Apple-owned and still boostable; apple-owned must not veto"
+        );
+    }
+    let (protected, apple) = boost_identity_blocks("kernel_task", true);
+    assert!(protected);
+    assert!(apple);
+}
+
+#[test]
+fn freeze_is_permitted_withdraws_freeze_for_learned_policy() {
+    assert!(freeze_is_permitted("Claude", &[], None).is_ok());
+    assert!(freeze_is_permitted("Claude", &["Claude".into()], None).is_err());
+}

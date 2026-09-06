@@ -149,3 +149,31 @@ fn foreground_family_follows_bundle_prefix() {
     assert!(!is_foreground_family(helper, Some(BASE + 99), &table));
     assert!(!is_foreground_family(helper, None, &table));
 }
+
+#[test]
+fn learned_policy_patterns_seed_lineage() {
+    let table = vec![
+        sample(
+            BASE,
+            1,
+            "claude",
+            Some("/Applications/Claude.app/Contents/MacOS/claude"),
+        ),
+        sample(
+            BASE + 1,
+            BASE,
+            "claude-worker",
+            Some("/Applications/Claude.app/Contents/MacOS/claude-worker"),
+        ),
+    ];
+    let without = freeze_forbidden_pids(&table, &[]);
+    assert!(
+        !without.contains(&BASE) && !without.contains(&(BASE + 1)),
+        "claude is not hard-protected; empty policy must not ban the family"
+    );
+    let with = freeze_forbidden_pids(&table, &["claude".to_string()]);
+    assert!(
+        with.contains(&BASE) && with.contains(&(BASE + 1)),
+        "policy seed must mark the app root and its bundle child freeze-forbidden"
+    );
+}

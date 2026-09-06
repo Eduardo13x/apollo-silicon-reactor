@@ -102,18 +102,6 @@ const NOISE_APPS: [&str; 4] = ["Dropbox", "Google Drive", "OneDrive", "logioptio
 /// Apple on-device intelligence / ML background daemons.
 /// These run opportunistically (idle + AC power) and are safe to throttle
 /// aggressively when memory pressure is high — they resume when pressure drops.
-const DEFERRABLE_DAEMONS: [&str; 9] = [
-    "duetexpertd",          // Siri predictions / Proactive engine
-    "suggestd",             // Spotlight/Siri suggestions ML
-    "photoanalysisd",       // Photos ML tagging / face recognition
-    "mediaanalysisd",       // Media content analysis
-    "intelligencecontextd", // Apple Intelligence context engine
-    "mlhostd",              // Metal/Core ML on-device inference host
-    "modelmanagerd",        // On-device model cache manager
-    "corespeechd",          // Siri speech recognition (background)
-    "searchpartyd",         // Find My / Handoff BLE — 17 incorrect boosts in prod
-];
-
 const BLOCKER_APPS: [&str; 7] = [
     "WindowServer",
     "accountsd",
@@ -137,8 +125,6 @@ pub struct DecisionOutput {
     pub display_boosts_emitted: usize,
     /// Which freeze gate fired this cycle: "delta" | "committed" | "none".
     pub freeze_gate: String,
-    /// What triggered ML daemon throttle: "swap-early" | "pressure" | "none".
-    pub ml_throttle_source: String,
 }
 
 /// Returns true if the process name contains a known interactive app pattern.
@@ -194,11 +180,6 @@ fn blocker_ac() -> &'static aho_corasick::AhoCorasick {
     static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| aho_corasick::AhoCorasick::new(BLOCKER_APPS).expect("blocker AC"))
 }
-fn deferrable_daemons_ac() -> &'static aho_corasick::AhoCorasick {
-    static AC: OnceLock<aho_corasick::AhoCorasick> = OnceLock::new();
-    AC.get_or_init(|| aho_corasick::AhoCorasick::new(DEFERRABLE_DAEMONS).expect("deferrable AC"))
-}
-
 fn is_background_noise_base(name: &str) -> bool {
     noise_ac().is_match(name)
 }
@@ -395,6 +376,9 @@ pub fn decide_actions(
     reactor_event_weight: f64,
     learned_interactive: &[String],
     learned_noise: &[String],
+    // Learned never-damage names (seed + live `protected_patterns`).
+    // Empty skips the policy tier and Claude/Antigravity never seed lineage.
+    policy_protected: &[String],
     thresholds: OverflowThresholds,
     // S4 cutover (2026-06-06): shared Arc<Mutex<_>> so the manager flows
     // through both decide + execute without re-borrowing across stages.
@@ -533,7 +517,6 @@ pub fn decide_actions(
     // Observability counters for enriched telemetry.
     let mut display_boosts_emitted: usize = 0;
     let mut freeze_gate = "none".to_string();
-    let mut ml_throttle_source = "none".to_string();
 
     // Dev-first: protect critical background workloads and their children.
     // Uses Aho-Corasick OnceLock fast-paths: single-pass substring scan vs
@@ -603,7 +586,9 @@ pub fn decide_actions(
             }
         })
         .collect();
-    for pid in crate::engine::protection_lineage::freeze_forbidden_pids(&lineage_samples, &[]) {
+    for pid in
+        crate::engine::protection_lineage::freeze_forbidden_pids(&lineage_samples, policy_protected)
+    {
         critical_pids.insert(pid);
     }
 
@@ -1211,55 +1196,25 @@ pub fn decide_actions(
         }
     }
 
-    // 4b) Deferrable Apple intelligence/ML daemons: throttle immediately under
-    // BackgroundPressure without waiting for HRPO learning cycles.  These processes
-    // self-throttle on AC/idle normally; under RAM pressure we accelerate that.
+    // 4b) REMOVED 2026-09-05 — deferrable ML-daemon throttle.
     //
-    // Also trigger when swap_delta > 0.5 MB/s (early pressure) even if context is
-    // still InteractiveFocus — synchronized with the display boost in step 3b so
-    // RAM is freed before pressure reaches the BackgroundPressure threshold.
-    // [WWDC 2017 "Modernizing GCD Usage"; iOS background task throttling]
-    let deferrable_swap_trigger =
-        snapshot.pressure.swap_delta_bytes_per_sec / (1024.0 * 1024.0) >= 0.5;
-    // Use effective_context: call_in_progress elevates to BackgroundPressure
-    // so deferrable ML daemons get throttled even at low measured pressure.
-    let deferrable_pressure_trigger = matches!(
-        effective_context,
-        InteractiveContext::BackgroundPressure | InteractiveContext::ThermalConstrained
-    );
-    if deferrable_pressure_trigger || deferrable_swap_trigger {
-        ml_throttle_source = if deferrable_swap_trigger && !deferrable_pressure_trigger {
-            "swap-early".to_string()
-        } else if user_ctx.call_in_progress
-            && matches!(context, InteractiveContext::InteractiveFocus)
-        {
-            // Triggered by call elevation, not real measured pressure.
-            "call-mode".to_string()
-        } else {
-            "pressure".to_string()
-        };
-        for (pid, process) in sys.processes() {
-            let name = process.name().to_string();
-            if deferrable_daemons_ac().is_match(&name)
-                && !critical_pids.contains(&pid.as_u32())
-                && !behavior_interactive_pids.contains(&pid.as_u32())
-            {
-                actions.push(RootAction::ThrottleProcess {
-                    pid: pid.as_u32(),
-                    name,
-                    aggressive: false,
-                    reason: "deferrable-ml-daemon: throttled under memory pressure".to_string(),
-                    // Pass start_sec so verify_pid_identity can guard against PID
-                    // recycling between snapshot and execution. The old start_sec=0
-                    // caused this path to fall back to name-only matching, which is
-                    // weaker (6-char prefix/suffix comparison only).
-                    start_sec: process.start_time(),
-                    start_usec: 0,
-                    decision_reason: DecisionReason::MLWorkload,
-                });
-            }
-        }
-    }
+    // The block emitted a soft throttle for nine Apple intelligence daemons
+    // under memory pressure. It could not actuate, at three independent
+    // layers, and the journal agrees: 0 emissions across 1535 throttles and
+    // three weeks (2026-08-16 → 09-06), while the same swap trigger produced
+    // 444 DisplayPipeline boosts and `ml_throttle_source` read "pressure".
+    //
+    //   decide   `critical_pids` holds 7 of 11 live instances — the parent
+    //            walk seeds from launchd (pid 1, hard-protected) and marks
+    //            every child of it critical.
+    //   execute  `classify_protection_canonical` blocks four of the names,
+    //            which the seed policy also lists as protected_patterns.
+    //   execute  `is_apple_platform_process` blocks all eleven, always.
+    //
+    // The third is absolute, so no amount of tuning at the first two would
+    // have made it fire. Reinstating it means deciding, with evidence, that
+    // Apollo should throttle Apple platform binaries — a different question
+    // than the one this block silently claimed to have answered.
 
     // 5) Pressure actions with hysteresis-ish behavior by context.
     //
@@ -1845,7 +1800,6 @@ pub fn decide_actions(
             low_value_skipped,
             display_boosts_emitted,
             freeze_gate,
-            ml_throttle_source,
         }
     }
 }
@@ -2053,6 +2007,7 @@ mod tests {
             reactor,
             &interactive,
             &noise,
+            &[],
             OverflowThresholds::default(),
             None,
             &weights,
@@ -2358,18 +2313,6 @@ mod tests {
         assert!(!is_interactive_base("corespeechd"));
     }
 
-    #[test]
-    fn no_process_in_both_noise_and_deferrable() {
-        // [Saltzer & Schroeder 1975] Economy of Mechanism — one policy per resource.
-        // A process in both lists gets conflicting treatment in the same cycle.
-        for noise in &NOISE_APPS {
-            assert!(
-                !DEFERRABLE_DAEMONS.iter().any(|d| d == noise),
-                "{noise} is in both NOISE_APPS and DEFERRABLE_DAEMONS"
-            );
-        }
-    }
-
     /// Behavioural-detection regression: every binary inside a `.app`
     /// bundle is recognised as user-facing, regardless of whether its
     /// name appears in INTERACTIVE_APPS. This is the test that locks
@@ -2439,10 +2382,6 @@ mod tests {
             assert!(
                 !NOISE_APPS.iter().any(|n| n == interactive),
                 "{interactive} is in both INTERACTIVE_APPS and NOISE_APPS"
-            );
-            assert!(
-                !DEFERRABLE_DAEMONS.iter().any(|d| d == interactive),
-                "{interactive} is in both INTERACTIVE_APPS and DEFERRABLE_DAEMONS"
             );
         }
     }
@@ -2671,7 +2610,6 @@ mod tests {
             low_value_skipped: vec![],
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
-            ml_throttle_source: "none".to_string(),
         };
         // Debug should not panic.
         let dbg = format!("{:?}", output);
@@ -2885,7 +2823,6 @@ mod tests {
             low_value_skipped: vec!["skipped".to_string()],
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
-            ml_throttle_source: "none".to_string(),
         };
         let cloned = output.clone();
         assert_eq!(cloned.actions.len(), 1);

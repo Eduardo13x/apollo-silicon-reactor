@@ -522,9 +522,16 @@ pub fn freeze_is_permitted(
     if !can_freeze(name) {
         return Err(FreezeBlock::CapabilityForbidden);
     }
-    match classify_protection_canonical(name, policy_protected, policy_protected_ac, false) {
-        ProtectionLevel::Unconditional => Err(FreezeBlock::ProtectedProcess),
-        ProtectionLevel::ConditionalForeground | ProtectionLevel::Unprotected => Ok(()),
+    let mut cap = DamageCapability::from_name(name);
+    if classify_protection_canonical(name, policy_protected, policy_protected_ac, false)
+        == ProtectionLevel::Unconditional
+    {
+        cap = cap.withdraw_freeze();
+    }
+    if cap.freeze_allowed() {
+        Ok(())
+    } else {
+        Err(FreezeBlock::ProtectedProcess)
     }
 }
 
@@ -576,9 +583,6 @@ impl AccelerationEligibility {
         if name == "kernel_task" || name == "launchd" || name.contains("apollo-optimizer") {
             return Self { boost: false };
         }
-        if name == "WindowServer" || is_display_pipeline_boost_target(name) {
-            return Self { boost: true };
-        }
         // `is_boost_forbidden` is the documented single source of truth for
         // this veto, and it matches hard-protected names by *substring*.
         // `InterventionPolicy::for_name` reaches them through
@@ -586,10 +590,14 @@ impl AccelerationEligibility {
         // runtime name is a superstring of its pattern fell out:
         // `com.apple.DriverKit-AppleBCMWLAN`, `BTLEServerAgent`,
         // `logd_helper`, `securityd_system` — 27 live names on this host.
-        // Ask both; the carve-out above is the only sanctioned disagreement.
-        Self {
+        // Ask both; the carve-out below is the only sanctioned disagreement.
+        let mut eligibility = Self {
             boost: !is_boost_forbidden(name) && InterventionPolicy::for_name(name).allow_boost,
+        };
+        if name == "WindowServer" || is_display_pipeline_boost_target(name) {
+            eligibility = eligibility.permit_boost();
         }
+        eligibility
     }
 
     pub fn permit_boost(self) -> Self {
@@ -611,6 +619,16 @@ pub fn damage_forbidden(name: &str) -> bool {
 /// True when a boost / QoS elevation is allowed. Independent of freeze.
 pub fn acceleration_permitted(name: &str) -> bool {
     AccelerationEligibility::from_name(name).boost_allowed()
+}
+
+/// Identity flags for *boost* exploration / reflex.
+///
+/// Freeze-forbidden must not close this path. Apple-owned only blocks when
+/// we also refuse to accelerate the name (kernel/launchd), so WindowServer
+/// and `coreaudiod` stay eligible.
+pub fn boost_identity_blocks(name: &str, apple_owned: bool) -> (bool, bool) {
+    let allowed = acceleration_permitted(name);
+    (!allowed, apple_owned && !allowed)
 }
 
 /// Returns true if Apollo MAY boost this process.

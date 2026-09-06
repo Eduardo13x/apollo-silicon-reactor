@@ -943,34 +943,6 @@ fn temporal_boost_intent(
     })
 }
 
-/// Exact cooperative display exceptions. These are boosts of protected macOS
-/// services, not permission to freeze, throttle, or mutate arbitrary Apple
-/// processes. Keep the reason/name pairs closed and case-sensitive.
-///
-/// The DisplayPipeline arm reads the same list `decide_actions` emits from,
-/// so authorisation cannot drift from emission. It used to be a second
-/// hand-written list and had: it authorised `WindowServer` under a reason
-/// nothing emits it under, and refused `coreaudiod`, `mediaserverd` and
-/// `ControlCenter`, which are emitted every time swap grows. Nothing broke
-/// only because the broker has not left Shadow yet.
-fn cooperative_system_boost(action: &RootAction) -> bool {
-    matches!(
-        action,
-        RootAction::BoostProcess {
-            name,
-            decision_reason: DecisionReason::DisplayPipeline,
-            ..
-        } if apollo_engine::engine::safety::is_display_pipeline_boost_target(name)
-    ) || matches!(
-        action,
-        RootAction::BoostProcess {
-            name,
-            decision_reason: DecisionReason::CompositorPriority,
-            ..
-        } if name == "WindowServer"
-    )
-}
-
 fn reflex_boost_safety(action: &RootAction, gates: ExplorationGates) -> ReflexSafetyContext {
     let RootAction::BoostProcess {
         pid,
@@ -982,7 +954,9 @@ fn reflex_boost_safety(action: &RootAction, gates: ExplorationGates) -> ReflexSa
     else {
         return ReflexSafetyContext::default();
     };
-    let cooperative_display = cooperative_system_boost(action);
+    let apple_owned = apollo_engine::engine::apple_owned::is_apple_owned(*pid);
+    let (target_protected, target_apple_owned) =
+        apollo_engine::engine::safety::boost_identity_blocks(name, apple_owned);
     ReflexSafetyContext {
         identity_present: *start_sec > 0 || *start_usec > 0,
         identity_start_nonzero: *start_sec > 0 || *start_usec > 0,
@@ -992,9 +966,8 @@ fn reflex_boost_safety(action: &RootAction, gates: ExplorationGates) -> ReflexSa
             *start_sec,
             *start_usec,
         ),
-        target_protected: !apollo_engine::engine::safety::acceleration_permitted(name),
-        target_apple_owned: apollo_engine::engine::apple_owned::is_apple_owned(*pid)
-            && !cooperative_display,
+        target_protected,
+        target_apple_owned,
         capability_available: true,
         kill_switch: gates.kill_switch || gates.daemon_shutdown,
         thermal_force_ecores: !gates.thermal_available || !gates.thermal_nominal,
@@ -1424,8 +1397,13 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
                 *start_usec,
             );
         gates.identity_recycled = !gates.identity_recheck_ok;
-        gates.target_protected = apollo_engine::engine::safety::damage_forbidden(name);
-        gates.target_apple_owned = apollo_engine::engine::apple_owned::is_apple_owned(*pid);
+        let (target_protected, target_apple_owned) =
+            apollo_engine::engine::safety::boost_identity_blocks(
+                name,
+                apollo_engine::engine::apple_owned::is_apple_owned(*pid),
+            );
+        gates.target_protected = target_protected;
+        gates.target_apple_owned = target_apple_owned;
         let Ok(candidate) = ExplorationCandidate::new(
             ActuatorFamily::Boost,
             ExplorationMode::Control,
@@ -1464,8 +1442,13 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
                 *start_usec,
             );
         fresh_gates.identity_recycled = !fresh_gates.identity_recheck_ok;
-        fresh_gates.target_protected = apollo_engine::engine::safety::damage_forbidden(name);
-        fresh_gates.target_apple_owned = apollo_engine::engine::apple_owned::is_apple_owned(*pid);
+        let (target_protected, target_apple_owned) =
+            apollo_engine::engine::safety::boost_identity_blocks(
+                name,
+                apollo_engine::engine::apple_owned::is_apple_owned(*pid),
+            );
+        fresh_gates.target_protected = target_protected;
+        fresh_gates.target_apple_owned = target_apple_owned;
         if exploration_scheduler
             .recheck(&approval, &fresh_gates)
             .is_err()
@@ -2384,65 +2367,44 @@ mod tests {
         .is_none());
     }
 
+    /// `cooperative_system_boost` used to authorise a closed set of
+    /// reason/name pairs because the old oracle vetoed WindowServer outright
+    /// and needed an exception carved around it. `acceleration_permitted` now
+    /// says "boostable" for those names directly, so the exception has no
+    /// subject left and the function had no callers.
+    ///
+    /// What must not be lost with it is the agreement between the two ends:
+    /// every name `decide_actions` emits a DisplayPipeline boost for has to be
+    /// a name the reflex broker will authorise. Otherwise the boost turns into
+    /// a ProtectedTarget block the moment the broker leaves Shadow.
     #[test]
-    fn display_cooperative_authorization_is_closed_to_exact_reason_name_pairs() {
-        let cases = [
-            // WindowServer is boosted under CompositorPriority, never under
-            // DisplayPipeline — decide_actions has no emit site for that pair.
-            (DecisionReason::DisplayPipeline, "WindowServer", false),
-            (DecisionReason::DisplayPipeline, "Dock", true),
-            (DecisionReason::DisplayPipeline, "SystemUIServer", true),
-            (DecisionReason::DisplayPipeline, "coreaudiod", true),
-            (DecisionReason::DisplayPipeline, "mediaserverd", true),
-            (DecisionReason::DisplayPipeline, "ControlCenter", true),
-            (DecisionReason::CompositorPriority, "WindowServer", true),
-            (DecisionReason::CompositorPriority, "Dock", false),
-            (DecisionReason::InteractiveFocus, "WindowServer", false),
-            (
-                DecisionReason::DisplayPipeline,
-                "WindowServer-helper",
-                false,
-            ),
-            (DecisionReason::CompositorPriority, "kernel_task", false),
-        ];
-
-        for (decision_reason, name, expected) in cases {
-            let action = RootAction::BoostProcess {
-                pid: 42,
-                name: name.to_string(),
-                reason: "display test".to_string(),
-                decision_reason,
-                start_sec: 100,
-                start_usec: 7,
-            };
-            assert_eq!(
-                cooperative_system_boost(&action),
-                expected,
-                "unexpected cooperative authorization for {name}"
+    fn every_display_pipeline_target_the_decider_emits_is_authorized() {
+        use apollo_engine::engine::safety::{
+            boost_identity_blocks, display_pipeline_boost_targets,
+        };
+        for name in display_pipeline_boost_targets() {
+            let (protected, apple_owned) = boost_identity_blocks(name, true);
+            assert!(
+                !protected,
+                "{name} is emitted as a DisplayPipeline boost and the broker \
+                 would treat it as a protected target"
+            );
+            assert!(
+                !apple_owned,
+                "{name} is Apple-owned and boostable; ownership must not veto \
+                 an action that can only raise priority"
             );
         }
     }
 
-    /// The emitter and the authoriser must not drift. `decide_actions` boosts
-    /// every name in `display_pipeline_boost_targets` when swap grows; if the
-    /// broker refuses one of them, that boost turns into a ProtectedTarget
-    /// block the moment the reflex broker leaves Shadow.
+    /// The veto has to survive for the names it exists for. Boost eligibility
+    /// widened; it did not disappear.
     #[test]
-    fn every_display_pipeline_target_the_decider_emits_is_authorized() {
-        for name in apollo_engine::engine::safety::display_pipeline_boost_targets() {
-            let action = RootAction::BoostProcess {
-                pid: 70_002,
-                name: (*name).to_string(),
-                reason: "display pipeline — swap +1.0 MB/s".to_string(),
-                decision_reason: DecisionReason::DisplayPipeline,
-                start_sec: 100,
-                start_usec: 7,
-            };
-            assert!(
-                cooperative_system_boost(&action),
-                "{name} is emitted as a DisplayPipeline boost but the reflex \
-                 broker would treat it as a protected target"
-            );
+    fn the_boost_veto_still_holds_where_it_must() {
+        use apollo_engine::engine::safety::boost_identity_blocks;
+        for name in ["kernel_task", "launchd", "Brave", "apollo-optimizerd"] {
+            let (protected, _) = boost_identity_blocks(name, true);
+            assert!(protected, "{name} must never be an accelerable target");
         }
     }
 

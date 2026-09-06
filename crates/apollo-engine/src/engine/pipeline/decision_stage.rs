@@ -61,8 +61,11 @@ pub struct PolicyContext<'a> {
     /// Names learned to be interactive (from [`crate::engine::policy_store::LearnedPolicy`]).
     pub decide_interactive: &'a [String],
 
-    /// Names of processes learned to be low-value background noise.
+    /// Names learned to be low-value background noise.
     pub decide_noise: &'a [String],
+
+    /// Names that must not take freeze/throttle damage (seed + live policy).
+    pub decide_protected: &'a [String],
 
     /// Bayesian per-pattern throttle weights from [`crate::engine::outcome_tracker::OutcomeTracker`].
     pub decide_weights: &'a HashMap<String, PatternWeight>,
@@ -219,6 +222,7 @@ impl DecisionStage {
             reactor_weight,
             policy.decide_interactive,
             policy.decide_noise,
+            policy.decide_protected,
             overflow_thresholds,
             qos_mgr,
             policy.decide_weights,
@@ -308,6 +312,7 @@ mod tests {
         PolicyContext {
             decide_interactive: interactive,
             decide_noise: noise,
+            decide_protected: interactive,
             decide_weights: weights,
             outcome_baseline: 0.0,
             behavior_interactive_pids: pids,

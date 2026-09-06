@@ -2190,9 +2190,6 @@ pub struct RuntimeMetrics {
     /// Which gate triggered the last freeze decision: "delta" | "committed" | "none".
     #[serde(default)]
     pub freeze_gate_last: String,
-    /// What triggered the last ML daemon throttle: "swap-early" | "pressure" | "none".
-    #[serde(default)]
-    pub ml_throttle_source: String,
 
     // ── Fluidity Intelligence ────────────────────────────────────────────────
     /// Composite fluidity score 0–1 (1 = perfectly fluid, Kalman-smoothed).
