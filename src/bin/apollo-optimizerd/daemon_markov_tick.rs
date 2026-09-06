@@ -39,7 +39,6 @@ use apollo_engine::engine::reflex::{
     ReflexActionKind, ReflexAdvice, ReflexDecision, ReflexIntent, ReflexSafetyContext,
     ReflexSource, ReflexTarget, ReflexTrigger,
 };
-use apollo_engine::engine::safety::hard_protected_contains;
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
 use apollo_engine::engine::temporal_predictor::TemporalPredictor;
 use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
@@ -96,9 +95,8 @@ fn markov_target_gates(
         ProcessIdentity::verify(pid, Some(name), identity.start_sec, identity.start_usec)
     });
     gates.identity_recycled = !gates.identity_recheck_ok;
-    gates.target_protected = pid.is_none_or(|pid| {
-        hard_protected_contains(name) || apollo_engine::engine::apple_owned::is_apple_owned(pid)
-    });
+    gates.target_protected =
+        pid.is_none_or(|_| apollo_engine::engine::safety::damage_forbidden(name));
     gates.target_apple_owned = pid.is_none_or(apollo_engine::engine::apple_owned::is_apple_owned);
     gates
 }
@@ -113,7 +111,8 @@ fn temporal_reflex_safety(
         identity_present: gates.identity_present,
         identity_start_nonzero: gates.identity_start_nonzero,
         identity_recheck_ok: gates.identity_recheck_ok && identity_recheck_ok,
-        target_protected: gates.target_protected || hard_protected_contains(&identity.name),
+        target_protected: gates.target_protected
+            || apollo_engine::engine::safety::damage_forbidden(&identity.name),
         target_apple_owned: gates.target_apple_owned,
         capability_available,
         kill_switch: gates.kill_switch || gates.daemon_shutdown,

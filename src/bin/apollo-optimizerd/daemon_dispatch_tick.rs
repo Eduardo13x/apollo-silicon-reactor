@@ -975,8 +975,7 @@ fn reflex_boost_safety(action: &RootAction, gates: ExplorationGates) -> ReflexSa
             *start_sec,
             *start_usec,
         ),
-        target_protected: apollo_engine::engine::safety::is_boost_forbidden(name)
-            && !cooperative_display,
+        target_protected: !apollo_engine::engine::safety::acceleration_permitted(name),
         target_apple_owned: apollo_engine::engine::apple_owned::is_apple_owned(*pid)
             && !cooperative_display,
         capability_available: true,
@@ -1400,7 +1399,7 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
                 *start_usec,
             );
         gates.identity_recycled = !gates.identity_recheck_ok;
-        gates.target_protected = apollo_engine::engine::safety::is_protected_name(name);
+        gates.target_protected = apollo_engine::engine::safety::damage_forbidden(name);
         gates.target_apple_owned = apollo_engine::engine::apple_owned::is_apple_owned(*pid);
         let Ok(candidate) = ExplorationCandidate::new(
             ActuatorFamily::Boost,
@@ -1440,7 +1439,7 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
                 *start_usec,
             );
         fresh_gates.identity_recycled = !fresh_gates.identity_recheck_ok;
-        fresh_gates.target_protected = apollo_engine::engine::safety::is_protected_name(name);
+        fresh_gates.target_protected = apollo_engine::engine::safety::damage_forbidden(name);
         fresh_gates.target_apple_owned = apollo_engine::engine::apple_owned::is_apple_owned(*pid);
         if exploration_scheduler
             .recheck(&approval, &fresh_gates)

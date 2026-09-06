@@ -307,9 +307,19 @@ pub enum ProcessInterventionClass {
     BuildTool,
 }
 
+/// Audio/video servers: freeze/hard-throttle would drop frames or glitch
+/// audio, but they must remain boostable. Checked before `ProtectedSystem`
+/// because `coreaudiod` also sits on the hard-protected name list.
+fn is_media_critical_name(name: &str) -> bool {
+    name == "coreaudiod" || name == "mediaserverd"
+}
+
 impl ProcessInterventionClass {
     /// Classify a process by name into its intervention class.
     pub fn for_name(name: &str) -> Self {
+        if is_media_critical_name(name) {
+            return ProcessInterventionClass::MediaCritical;
+        }
         if is_hard_protected(name) {
             return ProcessInterventionClass::ProtectedSystem;
         }
@@ -516,6 +526,83 @@ pub fn freeze_is_permitted(
         ProtectionLevel::Unconditional => Err(FreezeBlock::ProtectedProcess),
         ProtectionLevel::ConditionalForeground | ProtectionLevel::Unprotected => Ok(()),
     }
+}
+
+/// Freeze / hard-throttle / purge: things that can hurt a process.
+/// There is no constructor that grants freeze once it has been withdrawn —
+/// same shape as `OverrideDecision` having no `OverrideAccept`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DamageCapability {
+    freeze: bool,
+    hard_throttle: bool,
+}
+
+impl DamageCapability {
+    pub fn from_name(name: &str) -> Self {
+        let policy = InterventionPolicy::for_name(name);
+        Self {
+            freeze: policy.allow_freeze
+                && classify_protection_canonical(name, &[], None, false)
+                    != ProtectionLevel::Unconditional,
+            hard_throttle: policy.allow_hard_throttle,
+        }
+    }
+
+    pub fn withdraw_freeze(self) -> Self {
+        Self {
+            freeze: false,
+            ..self
+        }
+    }
+
+    pub fn freeze_allowed(self) -> bool {
+        self.freeze
+    }
+
+    pub fn hard_throttle_allowed(self) -> bool {
+        self.hard_throttle
+    }
+}
+
+/// Boost / thread-QoS: things that can only help. Lineage and models may
+/// call `permit_boost`; nothing here can emit a boost on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccelerationEligibility {
+    boost: bool,
+}
+
+impl AccelerationEligibility {
+    pub fn from_name(name: &str) -> Self {
+        if name == "kernel_task" || name == "launchd" || name.contains("apollo-optimizer") {
+            return Self { boost: false };
+        }
+        if name == "WindowServer" || is_display_pipeline_boost_target(name) {
+            return Self { boost: true };
+        }
+        Self {
+            boost: InterventionPolicy::for_name(name).allow_boost,
+        }
+    }
+
+    pub fn permit_boost(self) -> Self {
+        Self { boost: true }
+    }
+
+    pub fn boost_allowed(self) -> bool {
+        self.boost
+    }
+}
+
+/// True when freeze or hard-throttle would be a damage action we must not
+/// experiment with. One oracle for exploration/reflex `target_protected`.
+pub fn damage_forbidden(name: &str) -> bool {
+    let cap = DamageCapability::from_name(name);
+    !cap.freeze_allowed() || !cap.hard_throttle_allowed()
+}
+
+/// True when a boost / QoS elevation is allowed. Independent of freeze.
+pub fn acceleration_permitted(name: &str) -> bool {
+    AccelerationEligibility::from_name(name).boost_allowed()
 }
 
 /// Returns true if Apollo MAY boost this process.

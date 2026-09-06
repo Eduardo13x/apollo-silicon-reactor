@@ -642,7 +642,7 @@ pub fn decide_actions(
         // (PRIO_DARWIN_BG + jetsam BACKGROUND demote). Emitting a wait-graph
         // Boost for them feeds the Brave RAM loop documented 2026-06-07.
         // [Saltzer & Kaashoek 2009 §3.3] complete mediation invariant.
-        if crate::engine::safety::is_boost_forbidden(&blocker.name) {
+        if !crate::engine::safety::acceleration_permitted(&blocker.name) {
             crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
             low_value_skipped.push(format!("hard-protected-boost-skip:{}", blocker.name));
             continue;
@@ -691,7 +691,7 @@ pub fn decide_actions(
             // Brave). Cooperative throttle paths in execute_actions
             // remain the right answer for these names; `continue` here
             // routes them to the next decision arm without a Boost.
-            if crate::engine::safety::is_boost_forbidden(name) {
+            if !crate::engine::safety::acceleration_permitted(name) {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
                 low_value_skipped.push(format!("hard-protected-boost-skip:{}", name));
                 continue;
@@ -949,7 +949,7 @@ pub fn decide_actions(
             // name-derived; a hard-protected ML adjacent process (e.g. a
             // language server doing ML inference) must still route via the
             // cooperative path, not gain P-core priority via Boost.
-            if crate::engine::safety::is_boost_forbidden(name) {
+            if !crate::engine::safety::acceleration_permitted(name) {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
                 low_value_skipped.push(format!("hard-protected-boost-skip:{}", name));
                 continue;

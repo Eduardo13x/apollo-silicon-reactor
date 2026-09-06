@@ -754,6 +754,11 @@ pub fn execute_actions(
                         block_reason = Some(BlockReason::NoMutation);
                         return Ok(());
                     }
+                    if !crate::engine::safety::acceleration_permitted(name) {
+                        out.push_skip(format!("boost-forbidden:{}", name));
+                        block_reason = Some(BlockReason::ProtectedProcess);
+                        return Ok(());
+                    }
                     // Inv#11 (2026-06-06): real start_sec verify closes the
                     // A-B-A window — previous `0,0` legacy fallback was a
                     // no-op tautology (verify always accepted, counter was
