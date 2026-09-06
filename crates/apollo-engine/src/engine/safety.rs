@@ -195,6 +195,14 @@ pub fn protected_processes() -> HashSet<&'static str> {
         // Apollo own binary (all variants) — prevent self-freeze of old/new binary names.
         "apollo_optimizer",
         "apollo-optimizer",
+        // The other two binaries of the atomic deploy circuit. Neither name is
+        // a superstring of the two above, so neither was covered. Production
+        // shows why it matters: 560 of the 1535 throttles in three weeks
+        // targeted `apollo-web-bridge`. They all failed — the actuator was
+        // broken — so nothing happened. Fixing the actuator without this makes
+        // Apollo start backgrounding its own WebFlow bridge on the next cycle.
+        "apollo-web-bridge",
+        "apollo-context-agent",
     ]
     .into_iter()
     .collect()

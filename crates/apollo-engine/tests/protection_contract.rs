@@ -234,3 +234,27 @@ fn the_throttle_path_records_which_outcome_it_hit() {
         );
     }
 }
+
+/// All four binaries of the atomic deploy circuit protect themselves.
+///
+/// `apollo-web-bridge` and `apollo-context-agent` are neither superstrings nor
+/// substrings of the names the hard list carried, so neither was covered. It
+/// stayed invisible because the throttle actuator was broken: 560 of the 1535
+/// throttles in three weeks of journal targeted `apollo-web-bridge` and every
+/// one of them failed. Repairing the actuator without this turns those 560
+/// into 560 successful self-inflicted demotions.
+#[test]
+fn every_binary_of_the_deploy_circuit_protects_itself() {
+    use apollo_engine::engine::safety::freeze_is_permitted;
+    for name in [
+        "apollo-optimizerd",
+        "apollo-optimizerctl",
+        "apollo-web-bridge",
+        "apollo-context-agent",
+    ] {
+        assert!(
+            freeze_is_permitted(name, &[], None).is_err(),
+            "{name} ships in the same atomic deploy and must not be actionable"
+        );
+    }
+}

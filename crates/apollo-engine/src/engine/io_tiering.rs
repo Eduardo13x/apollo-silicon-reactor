@@ -122,8 +122,16 @@ pub fn io_tier_for_throttle(aggressive: bool) -> IOTier {
 /// higher-priority thread blocks on an IPC from a background process.
 /// Unlike `setpriority(PRIO_PROCESS, pid, 20)` (nice=20), this does NOT
 /// create a hard scheduling floor that breaks the turnstile chain.
+/// Darwin's background-QoS *priority value*, from `<sys/resource.h>`. It goes
+/// in `setpriority`'s third argument, never the first: the first selects
+/// *which* entity is addressed, and 0x1000 is not one of those. Passing it
+/// there returned EINVAL for every process, including the caller's own, which
+/// is why no throttle Apollo ever issued mutated anything.
 #[cfg(target_os = "macos")]
 const PRIO_DARWIN_BG: libc::c_int = 0x1000;
+/// The `which` selector that addresses a whole process, from the same header.
+#[cfg(target_os = "macos")]
+const PRIO_DARWIN_PROCESS: libc::c_int = 4;
 
 /// Apply an I/O tier to a process via `PRIO_DARWIN_BG`.
 /// Best-effort: returns false on failure but does not panic.
@@ -139,11 +147,11 @@ pub fn apply_io_tier(pid: u32, tier: IOTier) -> bool {
     match tier {
         IOTier::Interactive | IOTier::Standard => {
             // Remove Darwin background status — restore normal scheduling.
-            unsafe { libc::setpriority(PRIO_DARWIN_BG, pid, 0) == 0 }
+            unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid, 0) == 0 }
         }
         IOTier::Utility | IOTier::Throttle | IOTier::Passive => {
             // Set Darwin background (turnstile-compatible background QoS).
-            unsafe { libc::setpriority(PRIO_DARWIN_BG, pid, 1) == 0 }
+            unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG) == 0 }
         }
     }
     #[cfg(not(target_os = "macos"))]
