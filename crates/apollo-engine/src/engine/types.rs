@@ -2208,6 +2208,14 @@ pub struct RuntimeMetrics {
     /// True when sustained fluidity degradation detected (EMA < 0.65).
     #[serde(default)]
     pub fluidity_degraded: bool,
+    /// What a fluidity degradation is attributable to, per
+    /// `stutter_attribution`: "nominal" | "memory-bound" | "compositor-bound"
+    /// | "unattributed". Observational — it labels the cycle, decides nothing.
+    /// Its purpose is that captures and the journal carry the attribution at
+    /// the moment it was true, instead of it having to be reconstructed later
+    /// from a series that no longer has the context.
+    #[serde(default)]
+    pub stutter_class: String,
     /// Kalman-predicted fluidity in 3 cycles (~6s ahead).
     /// [Welch & Bishop 2006] 1D Kalman for noise-rejected prediction.
     #[serde(default)]

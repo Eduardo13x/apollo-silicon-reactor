@@ -5323,6 +5323,20 @@ fn main() -> anyhow::Result<()> {
                         normalized_memory_state.refault_fraction_per_second;
                     m.metrics.vm_work_saturation_smoothed =
                         memory_regime.vm_work_saturation.unwrap_or(-1.0);
+                    // Label the cycle while all three inputs are in hand. The
+                    // raw saturation, not the smoothed one: the cut was derived
+                    // from the raw field in the captures, and reading a
+                    // different field than the derivation used is how a
+                    // threshold quietly stops meaning what it was measured to
+                    // mean. -1.0 (no throughput reference) is below the cut, so
+                    // an unknown saturation never attributes to memory.
+                    m.metrics.stutter_class = apollo_engine::engine::stutter_attribution::classify(
+                        m.metrics.fluidity_degraded,
+                        m.metrics.vm_work_saturation,
+                        f64::from(m.metrics.windowserver_cpu_pct),
+                    )
+                    .as_str()
+                    .to_string();
                 }
 
                 // Wire ODE σ into SignalDigest. [Øksendal 2003 §3] diffusion term.

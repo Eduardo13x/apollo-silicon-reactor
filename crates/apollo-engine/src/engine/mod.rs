@@ -158,6 +158,7 @@ pub mod sleep_notifier;
 pub mod smc_direct;
 pub mod smc_reader;
 pub mod stability_oracle;
+pub mod stutter_attribution;
 pub mod survival_evolution;
 pub mod survival_window;
 pub mod swap_predictor;
