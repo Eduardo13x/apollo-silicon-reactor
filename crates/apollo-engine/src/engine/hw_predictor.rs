@@ -905,12 +905,23 @@ mod tests {
             "CNTFRQ_EL0 fuera de rango razonable: {}Hz",
             freq
         );
-        // Allow wide range: OS scheduling jitter under load (especially during
-        // concurrent test execution) can inflate sleep durations significantly.
+        // Only the lower bound is a contract: a 10 ms sleep must not return
+        // early, which is what would expose a broken CNTFRQ_EL0 conversion.
+        // There is no upper bound the OS owes us — this test ran inside a
+        // 3071-test parallel suite right after a 29-minute release build and
+        // measured 197 493 us for that sleep. An upper bound was widened once
+        // to 100 ms already and still lost; asserting a latency the scheduler
+        // does not guarantee only ever produces false failures.
         assert!(
-            elapsed_us >= 5_000 && elapsed_us <= 100_000,
-            "10ms sleep debe medir ~10000us, got {}us",
+            elapsed_us >= 5_000,
+            "10ms sleep returned early ({}us) — CNTFRQ_EL0 conversion is wrong",
             elapsed_us
         );
+        if elapsed_us > 100_000 {
+            println!(
+                "  (sleep inflado a {}us — máquina cargada, no un fallo)",
+                elapsed_us
+            );
+        }
     }
 }

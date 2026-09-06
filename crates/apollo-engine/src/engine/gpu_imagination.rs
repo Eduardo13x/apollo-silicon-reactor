@@ -1298,7 +1298,14 @@ mod tests {
             worker.try_submit(request(), gate),
             GpuSubmitOutcome::Unavailable
         );
-        thread::sleep(Duration::from_millis(60));
+        // The cooldown is wall-clock, so under load 60 ms of sleep is not
+        // enough to guarantee the circuit has reopened — this asserted
+        // Submitted and got Unavailable inside a loaded parallel suite. Wait
+        // for the state the test is actually about.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.circuit_state() == GpuCircuitState::Open && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
         assert!(worker.latest().is_none());
         assert_eq!(
             worker.try_submit(request(), gate),

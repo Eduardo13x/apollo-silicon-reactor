@@ -301,13 +301,25 @@ mod tests {
         reactor.start_timer(50).expect("timer should register");
         assert!(reactor.timer_registered());
 
+        // The contract is that a registered timer fires, not that the kernel
+        // delivers it inside one 200 ms window. Under a loaded machine it does
+        // not: this returned an empty event set after 202 ms while a parallel
+        // 3071-test suite was running. Poll to a generous deadline so a timer
+        // that never fires — the real defect — still fails the test.
         let t0 = Instant::now();
-        let events = reactor.wait_events(200);
+        let deadline = t0 + std::time::Duration::from_secs(5);
+        let mut events = Vec::new();
+        while Instant::now() < deadline {
+            events = reactor.wait_events(200);
+            if events.contains(&PressureEvent::TimerTick) {
+                break;
+            }
+        }
         let elapsed = t0.elapsed().as_millis();
 
         assert!(
             events.contains(&PressureEvent::TimerTick),
-            "timer should fire within 200ms, got {:?} in {}ms",
+            "timer never fired, got {:?} after {}ms",
             events,
             elapsed,
         );
