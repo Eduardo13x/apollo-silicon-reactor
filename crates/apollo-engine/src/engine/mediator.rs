@@ -1030,6 +1030,59 @@ where
         compensation_failure: None,
     }
 }
+/// The protection veto behind `PreCondition::require_not_protected`, as a
+/// pure function so it can be tested without a live protected PID.
+///
+/// Each damaging effect asks the capability it actually needs, not a single
+/// freeze oracle. That distinction is the whole of B.6 Chromium containment:
+/// a renderer must never be paused, and demoting or hinting it is precisely
+/// the sanctioned alternative. Asking `freeze_is_permitted` for a demote
+/// would ban the containment strategy along with the freeze.
+///
+/// Effects that cannot damage a process — SigCont, sysctl writes, thread QoS
+/// routing, file writes — return `None`; the flag is meaningless for them.
+///
+/// Returns `Some` when the effect must not proceed.
+pub fn damaging_effect_veto(effect: &Effect) -> Option<BlockReason> {
+    let pid = match effect {
+        Effect::SigStop { pid, .. }
+        | Effect::SetMachPolicy { pid, .. }
+        | Effect::SetJetsamTier { pid, .. }
+        | Effect::PurgeHint { pid, .. } => *pid,
+        _ => return None,
+    };
+    // A target that vanished between decision and mediation cannot be
+    // cleared; block rather than guess.
+    let Some(name) = crate::engine::process_identity::proc_name_for_pid(pid) else {
+        return Some(BlockReason::ProcessProtected {
+            name: format!("pid:{pid}"),
+        });
+    };
+    if effect_is_denied_for(effect, &name) {
+        return Some(BlockReason::ProcessProtected { name });
+    }
+    None
+}
+
+/// Name-keyed half of `damaging_effect_veto`, split out so tests can ask
+/// about `WindowServer` without WindowServer's PID.
+pub fn effect_is_denied_for(effect: &Effect, name: &str) -> bool {
+    use crate::engine::safety::{freeze_is_permitted, InterventionPolicy};
+    match effect {
+        Effect::SigStop { .. } => freeze_is_permitted(name, &[], None).is_err(),
+        // Demotion. Promotion is acceleration and can only help, so it is not
+        // gated here.
+        Effect::SetMachPolicy { policy, .. } => {
+            matches!(policy, MachPolicyKind::Background | MachPolicyKind::Utility)
+                && !InterventionPolicy::for_name(name).allow_priority_demote
+        }
+        Effect::SetJetsamTier { .. } => {
+            !InterventionPolicy::for_name(name).allow_memory_budget_pressure
+        }
+        Effect::PurgeHint { .. } => !InterventionPolicy::for_name(name).allow_purge_hint,
+        _ => false,
+    }
+}
 
 /// Verify pre-conditions, apply the effect via the supplied effector, and
 /// surface the outcome via LSE counters.
@@ -1086,21 +1139,14 @@ pub fn mediate(
             }
         }
     }
-    // Step 1b: freeze protection. Callers set `require_not_protected` intending
-    // a veto; until now mediate() discarded that field. Only SigStop can
-    // damage; other effects ignore the flag.
+    // Step 1b: protection veto. Callers set `require_not_protected` intending
+    // one; mediate() used to discard the field entirely, and then read it only
+    // for SigStop — which no production call site pairs it with. See
+    // `damaging_effect_veto`.
     if precondition.require_not_protected {
-        if let Effect::SigStop { pid, .. } = effect {
-            let blocked = match crate::engine::process_identity::proc_name_for_pid(*pid) {
-                Some(name) => crate::engine::safety::freeze_is_permitted(&name, &[], None)
-                    .err()
-                    .map(|_| name),
-                None => Some(format!("pid:{pid}")),
-            };
-            if let Some(name) = blocked {
-                lse.inc_mediator_block();
-                return Err(BlockReason::ProcessProtected { name });
-            }
+        if let Some(blocked) = damaging_effect_veto(effect) {
+            lse.inc_mediator_block();
+            return Err(blocked);
         }
     }
     // Step 2: WAL — record intent BEFORE syscall (Gray & Reuter §11).
