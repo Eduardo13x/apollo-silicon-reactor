@@ -537,3 +537,48 @@ fn shadow_health_window_restarts_after_stutter() {
     }
     assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
 }
+
+/// `continuity_purges_blocked_total` reads as "purges Apollo wanted and was
+/// refused". Measured on the live daemon 2026-09-05, it is the cycle counter
+/// wearing another name:
+///
+/// ```text
+/// cycles= 12909  purge_blocked= 12908  delta= 1
+/// cycles= 12911  purge_blocked= 12910  delta= 1
+/// ```
+///
+/// `corroborate_emergency` runs every cycle, finds no OOM emergency — which is
+/// the healthy answer — and counts that as a blocked purge. A dashboard then
+/// shows `B12k` on an idle machine, and a reader has no way to tell an alarming
+/// number from an inevitable one.
+///
+/// A refusal is a refusal of something wanted. No emergency is not a refusal.
+#[test]
+fn no_emergency_is_not_a_blocked_purge() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+
+    let calm = EmergencyEvidence {
+        pressure_sample_fresh: true,
+        raw_pressure: 0.31,
+        kernel_critical: false,
+        memory_regime: crisis(),
+        p_oom_30s: 0.01,
+    };
+
+    for cycle in 1..=50u64 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 1_000));
+        assert!(
+            guardian
+                .corroborate_emergency(identity(cycle, cycle * 1_000), calm.clone())
+                .is_none(),
+            "a calm cycle must not mint purge authority"
+        );
+    }
+
+    assert_eq!(
+        guardian.counters().purge_blocked,
+        0,
+        "50 healthy cycles are 50 non-events, not 50 blocked purges"
+    );
+}

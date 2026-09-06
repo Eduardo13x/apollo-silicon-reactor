@@ -774,6 +774,23 @@ impl ContinuityGuardian {
         evidence: EmergencyEvidence,
     ) -> Option<PurgeAuthority> {
         self.identity = identity;
+        // Is there an emergency to act on at all? On a healthy machine the
+        // answer is no on every cycle, and that is not a refusal of anything.
+        // Counting it as one made `purge_blocked` a second cycle counter:
+        // measured on the live daemon 2026-09-05, cycles 12909 / blocked 12908,
+        // a constant delta of one. A dashboard reading `B12k` then says nothing
+        // an operator can act on.
+        let emergency_corroborated = evidence.pressure_sample_fresh
+            && (evidence.kernel_critical || evidence.raw_pressure >= CRITICAL_RAW_PRESSURE)
+            && evidence.memory_regime.physically_correlated_crisis()
+            && evidence.p_oom_30s.is_finite()
+            && evidence.p_oom_30s >= CRITICAL_P_OOM_30S;
+        if !emergency_corroborated {
+            return None;
+        }
+        // Past here an emergency is corroborated, so every "no" below is a
+        // purge Apollo wanted and did not get — which is what the counter name
+        // promises.
         if self
             .disruptive_in_flight_until_ms
             .is_some_and(|until| identity.monotonic_ms < until)
@@ -791,11 +808,6 @@ impl ContinuityGuardian {
                 self.purge_circuit_state(identity.monotonic_ms),
                 PurgeCircuitState::Closed | PurgeCircuitState::HalfOpen
             )
-            || !evidence.pressure_sample_fresh
-            || !(evidence.kernel_critical || evidence.raw_pressure >= CRITICAL_RAW_PRESSURE)
-            || !evidence.memory_regime.physically_correlated_crisis()
-            || !evidence.p_oom_30s.is_finite()
-            || evidence.p_oom_30s < CRITICAL_P_OOM_30S
         {
             self.counters.purge_blocked = self.counters.purge_blocked.saturating_add(1);
             return None;
