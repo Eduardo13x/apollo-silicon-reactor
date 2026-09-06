@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
@@ -804,12 +804,22 @@ fn summarize_qos_route_outcomes(
 /// At 300ms/cycle the file would otherwise be written ~3/s (73KB/s with
 /// atomic-write overhead), hitting macOS's daily 2GB write budget in ~8h.
 /// Writing every 25 cycles (~7.5s) reduces disk I/O by 25x.
-const METRICS_DISK_WRITE_EVERY_N_CYCLES: u64 = 25;
-/// Cadence while the continuity budget withholds optional persistence.
+/// Minimum gap between `runtime_metrics.json` writes. The 11 KB atomic write
+/// at every 300 ms cycle was 73 KB/s, well past macOS's ~24.86 KB/s daily
+/// budget for a background daemon, so it has always been rate-limited.
+///
+/// It used to be expressed as "every 25 cycles", which is a proxy for time
+/// that holds only while a cycle is 300 ms. Measured 2026-09-05 on this host:
+/// the daemon restarted at 19:06:54 and published at 19:11:45 — 291 s for
+/// what the constant called 100 cycles, so a cycle was ~2.9 s and the
+/// intended 30 s ceiling was really 5 minutes. The budget adapts the cycle
+/// period; a cadence in cycles silently follows it.
+const METRICS_DISK_WRITE_MIN_GAP: Duration = Duration::from_millis(7_500);
+/// Ceiling while the continuity budget withholds optional persistence.
 /// `runtime_metrics.json` is not optional work — it is the only surface that
-/// shows the budget is engaged at all — so pressure widens the interval
-/// instead of silencing it. 100 cycles is ~30 s.
-const METRICS_DISK_WRITE_EVERY_N_CYCLES_CONSTRAINED: u64 = 100;
+/// shows the budget is engaged at all — so pressure widens the gap instead of
+/// silencing the write.
+const METRICS_DISK_WRITE_MIN_GAP_CONSTRAINED: Duration = Duration::from_secs(30);
 
 /// How often to recompute the Apollo Intelligence Score. The computation reads
 /// and parses several persisted learning files, so it runs on a dedicated
@@ -1074,7 +1084,14 @@ pub fn merge_cycle_metrics<'a>(
         metrics.metrics.ais_pareto_balanced = s.pareto_balanced;
     }
 
-    let should_write = should_snapshot_metrics(cycle_count, in_sleep, persistence_allowed);
+    let should_write = should_snapshot_metrics(
+        in_sleep,
+        persistence_allowed,
+        elapsed_since_last_metrics_write(),
+    );
+    if should_write {
+        mark_metrics_write();
+    }
     // Clone only when a write is due. Previously RuntimeMetrics (including
     // vectors and deques) was cloned on 24 cycles out of 25 and discarded.
     let metrics_snapshot = if should_write {
@@ -1109,21 +1126,53 @@ pub fn merge_cycle_metrics<'a>(
 /// The file does not vanish when that happens; it goes stale in silence, and
 /// every reader — the dashboard, `apollo-optimizerctl`, the deploy gate's
 /// post-90s sanity check — gets old numbers with no staleness signal.
-/// Observed 2026-09-05: a daemon alive and cycling for 28 minutes, 224 write
-/// opportunities skipped, and a `build_commit` from a previous deploy still
-/// being read as current.
+/// Observed 2026-09-05: a daemon alive and cycling for 28 minutes, and a
+/// `build_commit` from a previous deploy still being read as current.
 ///
-/// So the budget degrades the cadence rather than revoking the write. The
-/// other eight `persistence_allowed` sites in `main.rs` — learned state,
-/// checkpoints, microexperiment envelopes — are genuinely optional and keep
-/// their gate.
-fn should_snapshot_metrics(cycle_count: u64, in_sleep: bool, persistence_allowed: bool) -> bool {
-    let every = if persistence_allowed {
-        METRICS_DISK_WRITE_EVERY_N_CYCLES
+/// So the budget widens the gap rather than revoking the write, and the gap
+/// is wall-clock rather than a cycle count, because the same budget that
+/// withholds persistence also stretches the cycle period. The other eight
+/// `persistence_allowed` sites in `main.rs` — learned state, checkpoints,
+/// microexperiment envelopes — are genuinely optional and keep their gate.
+fn should_snapshot_metrics(
+    in_sleep: bool,
+    persistence_allowed: bool,
+    since_last_write: Duration,
+) -> bool {
+    let min_gap = if persistence_allowed {
+        METRICS_DISK_WRITE_MIN_GAP
     } else {
-        METRICS_DISK_WRITE_EVERY_N_CYCLES_CONSTRAINED
+        METRICS_DISK_WRITE_MIN_GAP_CONSTRAINED
     };
-    !in_sleep && cycle_count.is_multiple_of(every)
+    // Sleep is the one condition that legitimately stops the write: macOS
+    // bills pre-sleep disk writes against the daemon's daily budget.
+    !in_sleep && since_last_write >= min_gap
+}
+
+/// Monotonic milliseconds since process start, `0` meaning "never written" so
+/// the first cycle always publishes.
+static LAST_METRICS_WRITE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn process_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+fn elapsed_since_last_metrics_write() -> Duration {
+    let last = LAST_METRICS_WRITE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let now = process_epoch().elapsed();
+    if last == 0 {
+        // Never published: force the first write so a fresh daemon is visible
+        // immediately rather than one gap later.
+        return Duration::MAX;
+    }
+    now.saturating_sub(Duration::from_millis(last))
+}
+
+fn mark_metrics_write() {
+    let ms = process_epoch().elapsed().as_millis().min(u64::MAX as u128) as u64;
+    // 0 is the "never written" sentinel; never store it.
+    LAST_METRICS_WRITE_MS.store(ms.max(1), std::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -1134,10 +1183,18 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn metrics_snapshot_is_cloned_only_on_write_cycles() {
-        assert!(!should_snapshot_metrics(24, false, true));
-        assert!(should_snapshot_metrics(25, false, true));
-        assert!(!should_snapshot_metrics(25, true, true));
+    fn metrics_are_published_once_the_gap_has_elapsed() {
+        assert!(!should_snapshot_metrics(
+            false,
+            true,
+            Duration::from_millis(7_499)
+        ));
+        assert!(should_snapshot_metrics(
+            false,
+            true,
+            Duration::from_millis(7_500)
+        ));
+        assert!(!should_snapshot_metrics(true, true, Duration::MAX));
     }
 
     /// A withheld persistence budget must slow the write down, never stop it.
@@ -1145,21 +1202,29 @@ mod tests {
     /// `Recovery` is how a 28-minute-stale `runtime_metrics.json` was read as
     /// live state on 2026-09-05.
     #[test]
-    fn a_constrained_budget_slows_the_metrics_write_but_never_silences_it() {
+    fn a_constrained_budget_widens_the_gap_but_never_silences_it() {
         assert!(
-            !should_snapshot_metrics(25, false, false),
-            "the constrained cadence is wider than the nominal one"
+            !should_snapshot_metrics(false, false, Duration::from_secs(29)),
+            "the constrained gap is wider than the nominal one"
         );
         assert!(
-            should_snapshot_metrics(100, false, false),
+            should_snapshot_metrics(false, false, Duration::from_secs(30)),
             "a constrained budget must still publish metrics"
         );
-        // Sleep is the one condition that legitimately stops the write: macOS
-        // bills pre-sleep disk writes against the daemon's daily budget.
-        assert!(!should_snapshot_metrics(100, true, false));
-        // And no reachable cycle count leaves the file unwritten forever.
-        let written = (0..=1_000u64).any(|c| should_snapshot_metrics(c, false, false));
-        assert!(written, "some cycle in a 1000-cycle window must write");
+    }
+
+    /// The cadence must not depend on how long a cycle happens to be. The
+    /// cycle-count form read 30 s as 5 minutes once the budget stretched the
+    /// period to ~2.9 s.
+    #[test]
+    fn the_gap_is_wall_clock_not_cycles() {
+        for gap_ms in [30_000u64, 60_000, 600_000] {
+            assert!(should_snapshot_metrics(
+                false,
+                false,
+                Duration::from_millis(gap_ms)
+            ));
+        }
     }
 
     #[test]
