@@ -268,6 +268,29 @@ pub struct CuratedResolvedOutcome {
 // ── Experience Memory ───────────���─────────────────────────────��───────────────
 
 /// A resolved decision+outcome record for queryable experience memory.
+/// A `cargo test` or `cargo bench` executable: `<crate>-<16 hex>`.
+///
+/// These live for seconds, are named for a content hash, and never recur. Two
+/// of them were sitting in production experience memory on 2026-09-06
+/// (`apollo_engine-ef2b7a8cb4946a25`, `apollo_engine-66bbfb58fb8447b1`) —
+/// a developer's own test run, recorded as if it were a workload to learn
+/// from. An outcome against a name that cannot appear again is a pattern the
+/// model can never apply.
+///
+/// Deliberately narrow: exactly one trailing `-` followed by exactly sixteen
+/// lowercase hex digits. Real process names carry dashes and hex too, and
+/// excluding one of those would blind the learner to a live workload.
+pub fn is_ephemeral_build_artifact(name: &str) -> bool {
+    let Some((stem, hash)) = name.rsplit_once('-') else {
+        return false;
+    };
+    !stem.is_empty()
+        && hash.len() == 16
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Ring buffer of the last N records enables "what worked before?" queries.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExperienceRecord {

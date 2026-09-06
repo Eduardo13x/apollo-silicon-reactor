@@ -104,6 +104,12 @@ pub enum ActionKind {
     Throttle,
     Freeze,
     Memorystatus,
+    /// The only actuator with a confirmed mutation rate. Three weeks of
+    /// journal: 460 boosts, all applied, against 1535 throttles that mutated
+    /// nothing. Absent from this enum, every one of them returned `None` from
+    /// `outcome_action_from_root_action` and the learner never saw the one
+    /// thing Apollo reliably does.
+    Boost,
 }
 
 impl ActionKind {
@@ -112,6 +118,7 @@ impl ActionKind {
             Self::Throttle => 0,
             Self::Freeze => 1,
             Self::Memorystatus => 2,
+            Self::Boost => 3,
         }
     }
 }
@@ -130,6 +137,9 @@ impl LearningObservation {
             ActionKind::Throttle => "throttle",
             ActionKind::Freeze => "freeze",
             ActionKind::Memorystatus => "memorystatus",
+            // Matches the key the world model already uses for boosts
+            // ("boost:<name>"), so the two stores name the same thing.
+            ActionKind::Boost => "boost",
         };
         format!("{}:{}", prefix, self.process_name)
     }

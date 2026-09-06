@@ -85,8 +85,20 @@ fn outcome_action_from_root_action(action: &RootAction) -> Option<OutcomeAction>
             pid: *pid,
             name: None,
         }),
+        RootAction::BoostProcess { pid, name, .. } => Some(OutcomeAction {
+            action_type: ActionKind::Boost,
+            pid: *pid,
+            name: Some(name.clone()),
+        }),
         _ => None,
     }
+    // A cargo test binary is not a workload. Two of them were sitting in
+    // production experience memory; see `is_ephemeral_build_artifact`.
+    .filter(|outcome| {
+        outcome.name.as_deref().is_none_or(|name| {
+            !apollo_engine::engine::outcome_tracker::is_ephemeral_build_artifact(name)
+        })
+    })
 }
 
 #[cfg(test)]
@@ -690,6 +702,7 @@ pub fn run_learning_tick<'a>(
                 ActionKind::Throttle => "throttle",
                 ActionKind::Freeze => "freeze",
                 ActionKind::Memorystatus => "memorystatus",
+                ActionKind::Boost => "boost",
             };
             let skill_name = format!("{}:{}", prefix, name);
 
@@ -1145,7 +1158,12 @@ mod tests {
 
         let outcome_actions = outcome_actions_from_root_actions(&actions);
 
-        assert_eq!(outcome_actions.len(), 3);
+        // Was 3 until 2026-09-06: the fixture already carried a BoostProcess
+        // and the assertion pinned it being dropped. Three weeks of journal
+        // said what that cost — 460 boosts, all confirmed mutations, none of
+        // them ever reaching the learner, while the 1535 throttles it did
+        // accept mutated nothing.
+        assert_eq!(outcome_actions.len(), 4);
         assert_eq!(outcome_actions[0].action_type, ActionKind::Throttle);
         assert_eq!(outcome_actions[0].name.as_deref(), Some("Safari"));
         assert_eq!(outcome_actions[1].action_type, ActionKind::Freeze);
@@ -1153,6 +1171,35 @@ mod tests {
         assert_eq!(outcome_actions[2].action_type, ActionKind::Memorystatus);
         assert_eq!(outcome_actions[2].pid, 30);
         assert_eq!(outcome_actions[2].name, None);
+        assert_eq!(outcome_actions[3].action_type, ActionKind::Boost);
+        assert_eq!(outcome_actions[3].pid, 40);
+        assert_eq!(outcome_actions[3].name.as_deref(), Some("Finder"));
+    }
+
+    /// A cargo test binary is not a workload, whatever the action was.
+    #[test]
+    fn build_artifacts_never_enter_the_learner() {
+        let actions = vec![
+            RootAction::BoostProcess {
+                pid: 50,
+                name: "apollo_engine-ef2b7a8cb4946a25".to_string(),
+                reason: "latency".to_string(),
+                decision_reason: DecisionReason::PressureContext,
+                start_sec: 0,
+                start_usec: 0,
+            },
+            RootAction::throttle(
+                51,
+                "protection_contract-d5843b05a9294572",
+                true,
+                "test",
+                DecisionReason::PressureContext,
+            ),
+        ];
+        assert!(
+            outcome_actions_from_root_actions(&actions).is_empty(),
+            "two of these were sitting in production experience memory"
+        );
     }
 
     #[test]
