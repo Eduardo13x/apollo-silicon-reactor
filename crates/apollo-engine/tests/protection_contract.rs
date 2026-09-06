@@ -192,3 +192,45 @@ fn whatever_declares_a_build_is_a_process_the_build_rule_protects() {
 
     shadow_signals::set_build_active(false);
 }
+
+/// A throttle that changes nothing must say which nothing it was.
+///
+/// `MachQoSManager::set_tier` converts a task-policy syscall failure into
+/// `success: true, mutated: false` to preserve a legacy contract, which makes
+/// it indistinguishable from "the process was already in this tier". The
+/// throttle arm of `execute_actions` used that wrapper, and three weeks of
+/// production shows the cost: 1535 of 2854 journal entries were
+/// `success:false, before:null, after:null` — 635 on one pid, 560 on another —
+/// with no way to tell a re-issued loop from a broken syscall.
+///
+/// The audited call keeps the four cases apart. This pins that the throttle
+/// path uses it, since a silent regression here is invisible by construction.
+#[test]
+fn the_throttle_path_records_which_outcome_it_hit() {
+    let src = include_str!("../src/engine/execute_actions.rs");
+    // Anchored on a line unique to the execution arm; the bare pattern
+    // `RootAction::ThrottleProcess {` also appears in earlier match arms that
+    // only classify actions.
+    let arm = src
+        .find("let mut throttle_disposition = None;")
+        .expect("the throttle arm must track its disposition");
+    let tail = &src[arm..];
+    let audited = tail
+        .find("set_tier_audited(")
+        .expect("the throttle arm must use the audited call, not the laundering wrapper");
+    let end = tail.find("RootAction::FreezeProcess").unwrap_or(tail.len());
+    assert!(
+        audited < end,
+        "set_tier_audited must sit inside the throttle arm"
+    );
+    for detail in [
+        "already-in-tier",
+        "task-policy-blocked",
+        "task-policy-failed",
+    ] {
+        assert!(
+            tail[..end].contains(detail),
+            "the throttle arm must be able to report {detail}"
+        );
+    }
+}

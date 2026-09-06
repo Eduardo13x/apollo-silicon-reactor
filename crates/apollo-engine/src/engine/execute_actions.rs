@@ -922,6 +922,7 @@ pub fn execute_actions(
                     start_usec,
                     ..
                 } => {
+                    let mut throttle_disposition = None;
                     if *pid == my_pid {
                         return Ok(());
                     }
@@ -1001,7 +1002,18 @@ pub fn execute_actions(
                                 crate::engine::mach_qos::SchedulingTier::Normal
                                 // scheduler decides, less invasive than E-cores-only
                             };
-                            let tier_outcome = mgr.set_tier(*pid, sched_tier);
+                            // Audited, not the legacy wrapper. `set_tier`
+                            // launders a task-policy syscall failure into
+                            // `success: true, mutated: false` — indistinguishable
+                            // from "the process was already in this tier". Over
+                            // three weeks that made 1535 of 2854 journal entries
+                            // carry no information: every ThrottleProcess landed
+                            // as `success:false, before:null, after:null`, with
+                            // 635 of them on one pid and 560 on another, and no
+                            // way to tell a loop from a broken syscall.
+                            let (tier_outcome, tier_disposition) =
+                                mgr.set_tier_audited(*pid, sched_tier);
+                            throttle_disposition = Some(tier_disposition);
                             let lat = if aggressive {
                                 LatencyTier::Background
                             } else {
@@ -1025,6 +1037,21 @@ pub fn execute_actions(
                         action_applied |= apply_io_tier(*pid, io_tier);
                     }
                     out.throttles_applied += (action_applied || dry_run) as u64;
+                    // Say which of the four it was, so the journal entry is
+                    // evidence rather than a shrug. Only when nothing moved —
+                    // an applied throttle already reports itself.
+                    if !action_applied && !dry_run {
+                        if let Some(disposition) = throttle_disposition {
+                            use crate::engine::mach_qos::QoSAuditDisposition as D;
+                            let detail = match disposition {
+                                D::Applied => "applied",
+                                D::NoOp => "already-in-tier",
+                                D::Blocked => "task-policy-blocked",
+                                D::Failed => "task-policy-failed",
+                            };
+                            out.push_skip(format!("throttle-{detail}:{name}"));
+                        }
+                    }
                 }
                 RootAction::FreezeProcess {
                     pid,
