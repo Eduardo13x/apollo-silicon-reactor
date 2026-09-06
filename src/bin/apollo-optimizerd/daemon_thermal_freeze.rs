@@ -91,6 +91,9 @@ pub fn run_thermal_freeze(
             .learned_policy
             .protected_patterns
             .clone();
+        // Compiled once for the whole table; see protection_lineage.
+        let policy_ac =
+            apollo_engine::engine::safety::cached_policy_protected_ac(&policy_protected);
         let lineage_forbidden = freeze_forbidden_pids(
             &collector
                 .system()
@@ -126,7 +129,8 @@ pub fn run_thermal_freeze(
             //
             // [Bengio 2013] Counterfactual reasoning needs the unobserved
             // branch. SHADOW-MODE-ONLY — never used to auto-unblock.
-            let freeze_denied = freeze_is_permitted(&name, &policy_protected, None).is_err()
+            let freeze_denied = freeze_is_permitted(&name, &policy_protected, policy_ac.as_deref())
+                .is_err()
                 || lineage_forbidden.contains(&pid_u32);
             if cpu <= cpu_threshold
                 && Some(pid_u32) != foreground_pid

@@ -101,6 +101,9 @@ pub fn run_turbo_tick(
                 .learned_policy
                 .protected_patterns
                 .clone();
+            // Compiled once for the whole table; see protection_lineage.
+            let policy_ac =
+                apollo_engine::engine::safety::cached_policy_protected_ac(&policy_protected);
             let lineage_forbidden = freeze_forbidden_pids(
                 &collector
                     .system()
@@ -128,7 +131,7 @@ pub fn run_turbo_tick(
                 // freeze_is_permitted is case-insensitive for learned patterns;
                 // the previous name.contains(pattern) was not.
                 if Some(pid_u32) == fg_pid
-                    || freeze_is_permitted(&name, &policy_protected, None).is_err()
+                    || freeze_is_permitted(&name, &policy_protected, policy_ac.as_deref()).is_err()
                     || lineage_forbidden.contains(&pid_u32)
                     || name == "apollo-optimizerd"
                     || frozen_guard.contains_key(&pid_u32)

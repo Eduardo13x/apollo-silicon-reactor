@@ -579,8 +579,16 @@ impl AccelerationEligibility {
         if name == "WindowServer" || is_display_pipeline_boost_target(name) {
             return Self { boost: true };
         }
+        // `is_boost_forbidden` is the documented single source of truth for
+        // this veto, and it matches hard-protected names by *substring*.
+        // `InterventionPolicy::for_name` reaches them through
+        // `is_hard_protected`, which is *exact*, so every process whose
+        // runtime name is a superstring of its pattern fell out:
+        // `com.apple.DriverKit-AppleBCMWLAN`, `BTLEServerAgent`,
+        // `logd_helper`, `securityd_system` — 27 live names on this host.
+        // Ask both; the carve-out above is the only sanctioned disagreement.
         Self {
-            boost: InterventionPolicy::for_name(name).allow_boost,
+            boost: !is_boost_forbidden(name) && InterventionPolicy::for_name(name).allow_boost,
         }
     }
 
