@@ -25,6 +25,7 @@ use apollo_engine::engine::display_turbo::{DisplayTurbo, TurboAction};
 use apollo_engine::engine::foreground::ForegroundDetector;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::process_identity::ProcessIdentity;
+use apollo_engine::engine::protection_lineage::{freeze_forbidden_pids, LineageSample};
 use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::stability_oracle::StabilityOracle;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
@@ -96,6 +97,20 @@ pub fn run_turbo_tick(
                 .learned_policy
                 .protected_patterns
                 .clone();
+            let lineage_forbidden = freeze_forbidden_pids(
+                &collector
+                    .system()
+                    .processes()
+                    .iter()
+                    .map(|(pid, process)| LineageSample {
+                        pid: pid.as_u32(),
+                        ppid: process.parent().map(|p| p.as_u32()).unwrap_or(0),
+                        name: process.name().to_string(),
+                        path: apollo_engine::engine::proc_taskinfo::get_proc_path(pid.as_u32()),
+                    })
+                    .collect::<Vec<_>>(),
+                &policy_protected,
+            );
             let fg_pid = fg_detector.detect().pid();
             let mut frozen_guard = state.frozen_state.lock_recover();
             let mut turbo_frozen = 0u32;
@@ -110,6 +125,7 @@ pub fn run_turbo_tick(
                 // the previous name.contains(pattern) was not.
                 if Some(pid_u32) == fg_pid
                     || freeze_is_permitted(&name, &policy_protected, None).is_err()
+                    || lineage_forbidden.contains(&pid_u32)
                     || name == "apollo-optimizerd"
                     || frozen_guard.contains_key(&pid_u32)
                 {

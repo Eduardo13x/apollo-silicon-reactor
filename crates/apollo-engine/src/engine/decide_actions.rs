@@ -583,6 +583,30 @@ pub fn decide_actions(
         }
     }
 
+    // F2: brand allowlists miss Helium/Arc/Edge. Bundle prefix + parent walk
+    // add freeze protection; they never remove it. Path syscalls only for
+    // PIDs already known to live in a .app (enrichment cache).
+    let lineage_samples: Vec<crate::engine::protection_lineage::LineageSample> = sys
+        .processes()
+        .iter()
+        .map(|(pid, process)| {
+            let pid_u32 = pid.as_u32();
+            crate::engine::protection_lineage::LineageSample {
+                pid: pid_u32,
+                ppid: process.parent().map(|p| p.as_u32()).unwrap_or(0),
+                name: process.name().to_string(),
+                path: if app_bundle_pids.contains(&pid_u32) {
+                    crate::engine::proc_taskinfo::get_proc_path(pid_u32)
+                } else {
+                    None
+                },
+            }
+        })
+        .collect();
+    for pid in crate::engine::protection_lineage::freeze_forbidden_pids(&lineage_samples, &[]) {
+        critical_pids.insert(pid);
+    }
+
     let context = context_from_pressure(snapshot, &thresholds);
     let blockers = top_blockers(sys, snapshot, reactor_event_weight, learned_interactive);
 
@@ -1404,7 +1428,8 @@ pub fn decide_actions(
                     idle_secs: user_ctx.idle_secs,
                     // Foreground PID published by main loop via ForegroundDetector.
                     foreground_pid: crate::engine::shadow_signals::get_foreground_pid(),
-                    // Class-level shadow — no specific PID to check family.
+                    // Class-level probe has no candidate PID; family is set on
+                    // the per-candidate clone below.
                     is_foreground_family: false,
                     is_recently_active: user_ctx.is_recently_active(),
                     thermal_emergency: crate::engine::shadow_signals::get_thermal_emergency(),
@@ -1718,6 +1743,12 @@ pub fn decide_actions(
                     // candidates per cycle.
                     {
                         let mut cctx = ctx_probe.clone();
+                        cctx.is_foreground_family =
+                            crate::engine::protection_lineage::is_foreground_family(
+                                pid,
+                                cctx.foreground_pid,
+                                &lineage_samples,
+                            );
                         cctx.learned_yield =
                             learned_yield_for_candidate(&name, effectiveness, hop_groups);
                         cctx.imagined_margin =

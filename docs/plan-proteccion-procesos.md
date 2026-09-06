@@ -5,7 +5,7 @@ haber vivido la investigación: cada fase trae la evidencia que la justifica, el
 archivo y la línea donde vive, el test que la cierra y la trampa concreta con la
 que ya me tropecé ahí.
 
-Estado a 2026-09-05: **F0, F1 y el desajuste D3 están hechos.** Falta F2, F3, F4.
+Estado a 2026-09-05: **F0, F1, F2 y el desajuste D3 están hechos.** Falta F3, F4.
 F0 cierra `freeze_is_permitted` como chokepoint de SIGSTOP (thermal, turbo,
 chromium renderer, QuarantineDaemon, `require_not_protected` en `mediate`).
 
@@ -152,6 +152,16 @@ chromium y `QuarantineDaemon` preguntan antes de `libc::kill`.
 siguen locales: no alimentan el cooldown Structural de 3600 ciclos.
 
 Test: `crates/apollo-engine/tests/freeze_mediation_contract.rs`.
+
+### F2 — linaje por bundle (este ciclo)
+
+`protection_lineage::freeze_forbidden_pids` hereda freeze-forbidden hacia
+arriba siempre y hacia abajo sólo dentro de un `.app` de usuario (primer
+`.app` de la ruta). Helium/Arc/Edge/Code ya no dependen de
+`FAMILY_ROOT_PATTERNS`. `is_foreground_family` se rellena en el clon por
+candidato de freeze.
+
+Test: `crates/apollo-engine/tests/protection_lineage_contract.rs`.
 
 ---
 

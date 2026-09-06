@@ -28,6 +28,7 @@ use apollo_engine::engine::decision_ledger::{
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::outcome_tracker::OutcomeTracker;
 use apollo_engine::engine::process_identity::ProcessIdentity;
+use apollo_engine::engine::protection_lineage::{freeze_forbidden_pids, LineageSample};
 use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::thermal_bailout::ThermalAction;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
@@ -86,6 +87,20 @@ pub fn run_thermal_freeze(
             .learned_policy
             .protected_patterns
             .clone();
+        let lineage_forbidden = freeze_forbidden_pids(
+            &collector
+                .system()
+                .processes()
+                .iter()
+                .map(|(pid, process)| LineageSample {
+                    pid: pid.as_u32(),
+                    ppid: process.parent().map(|p| p.as_u32()).unwrap_or(0),
+                    name: process.name().to_string(),
+                    path: apollo_engine::engine::proc_taskinfo::get_proc_path(pid.as_u32()),
+                })
+                .collect::<Vec<_>>(),
+            &policy_protected,
+        );
         let mut frozen_guard = state.frozen_state.lock_recover();
         let mut thermal_frozen = 0u32;
         let cpu_threshold: f32 = if thermal_action.freeze_all_non_critical {
@@ -107,7 +122,8 @@ pub fn run_thermal_freeze(
             //
             // [Bengio 2013] Counterfactual reasoning needs the unobserved
             // branch. SHADOW-MODE-ONLY — never used to auto-unblock.
-            let freeze_denied = freeze_is_permitted(&name, &policy_protected, None).is_err();
+            let freeze_denied = freeze_is_permitted(&name, &policy_protected, None).is_err()
+                || lineage_forbidden.contains(&pid_u32);
             if cpu <= cpu_threshold
                 && Some(pid_u32) != foreground_pid
                 && !frozen_guard.contains_key(&pid_u32)

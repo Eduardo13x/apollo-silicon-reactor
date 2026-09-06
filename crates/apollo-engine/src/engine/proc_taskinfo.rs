@@ -393,6 +393,16 @@ pub fn is_app_bundle_path(path: &str) -> bool {
     path.contains(".app/Contents/MacOS/") || path.contains(".app/Contents/Frameworks/")
 }
 
+/// Containing `.app` bundle for a MacOS executable path.
+///
+/// Helpers live under `Foo.app/Contents/Frameworks/Foo Helper.app/...`.
+/// The *first* `.app` is the family key, so root and helper share a prefix
+/// without depending on ppid or a brand allowlist.
+pub fn enclosing_app_bundle_prefix(path: &str) -> Option<&str> {
+    let idx = path.find(".app")?;
+    Some(&path[..=idx + 3])
+}
+
 /// Convenience: read the path for `pid` and return whether it's an
 /// app-bundle binary. `None` if proc_pidpath fails (process gone, denied,
 /// or kernel-only).
@@ -643,6 +653,16 @@ mod tests {
         assert!(is_app_bundle_path(
             "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"
         ));
+        assert_eq!(
+            enclosing_app_bundle_prefix(
+                "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper"
+            ),
+            Some("/Applications/Cursor.app")
+        );
+        assert_eq!(
+            enclosing_app_bundle_prefix("/Applications/Helium.app/Contents/MacOS/Helium"),
+            Some("/Applications/Helium.app")
+        );
         // Setapp / third-party install location
         assert!(is_app_bundle_path(
             "/Applications/Setapp/Bartender 4.app/Contents/MacOS/Bartender 4"

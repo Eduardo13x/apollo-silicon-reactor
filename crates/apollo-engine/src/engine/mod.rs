@@ -136,6 +136,7 @@ pub mod process_identity;
 pub mod process_recovery;
 pub mod process_tree;
 pub mod profile_governor;
+pub mod protection_lineage;
 pub mod protocol;
 pub mod realtime_signals;
 pub mod recently_applied;
