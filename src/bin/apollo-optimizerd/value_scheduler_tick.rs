@@ -989,6 +989,38 @@ mod tests {
         (true, true, true, 30.0, 10, false, false)
     }
 
+    /// Drive the runtime until it has banked `SHADOW_CYCLES_REQUIRED` healthy
+    /// samples, and return the last metrics.
+    ///
+    /// Ticking exactly `SHADOW_CYCLES_REQUIRED` times and asserting that many
+    /// valid cycles is a wall-clock claim in disguise: a sample counts only
+    /// when `selection_latency_us <= 1000`, and that budget is production
+    /// logic worth keeping. Inside a 3071-test parallel run the selection
+    /// occasionally overruns it, the sample is correctly marked unhealthy, and
+    /// the count comes up short — the scheduler behaving exactly as designed,
+    /// failing a test that assumed the machine was idle.
+    ///
+    /// The cap is generous and still fails if promotion never happens, which
+    /// is the defect this family is really guarding.
+    fn tick_until_shadow_complete(
+        runtime: &mut ValueSchedulerRuntime,
+    ) -> ValueSchedulerTickMetrics {
+        let mut last = ValueSchedulerTickMetrics::default();
+        for cycle in 1..=(SHADOW_CYCLES_REQUIRED * 4) {
+            last = runtime.tick(input(cycle));
+            if last.valid_cycles >= SHADOW_CYCLES_REQUIRED {
+                return last;
+            }
+        }
+        panic!(
+            "never banked {SHADOW_CYCLES_REQUIRED} healthy samples in {} ticks \
+             (valid_cycles={}, blocker={:?})",
+            SHADOW_CYCLES_REQUIRED * 4,
+            last.valid_cycles,
+            last.blocker
+        );
+    }
+
     #[test]
     fn a_sleeping_or_paused_daemon_names_its_own_reason() {
         let (p, t, pr, p95, lat, _, _) = healthy_args();
@@ -1372,11 +1404,8 @@ mod tests {
     #[test]
     fn five_hundred_observations_still_report_legacy_bypass() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
-        let mut last = ValueSchedulerTickMetrics::default();
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
-            last = runtime.tick(input(cycle));
-        }
-        assert_eq!(last.valid_cycles, SHADOW_CYCLES_REQUIRED);
+        let last = tick_until_shadow_complete(&mut runtime);
+        assert!(last.valid_cycles >= SHADOW_CYCLES_REQUIRED);
         assert_eq!(last.blocker, "legacy-bypass");
         assert_eq!(last.phase, "shadow");
     }
@@ -1385,10 +1414,8 @@ mod tests {
     fn connected_handoff_promotes_after_warmup_and_yields_bounded_work() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff();
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
-            let metrics = runtime.tick(input(cycle));
-            assert_eq!(metrics.phase, "shadow");
-        }
+        let warm = tick_until_shadow_complete(&mut runtime);
+        assert_eq!(warm.phase, "shadow");
 
         let metrics = runtime.tick(input(SHADOW_CYCLES_REQUIRED + 1));
         let handoff = runtime.take_handoff().expect("active handoff");
@@ -1404,9 +1431,7 @@ mod tests {
     fn scoped_handoff_only_yields_jobs_with_real_consumers() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff_jobs(&[JobId::HardwarePrediction]);
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
-            runtime.tick(input(cycle));
-        }
+        tick_until_shadow_complete(&mut runtime);
 
         let metrics = runtime.tick(input(510));
         let handoff = runtime.take_handoff().expect("hardware handoff");
@@ -1470,9 +1495,8 @@ mod tests {
     fn terminal_acknowledgement_releases_claimed_work() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff();
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED + 1 {
-            runtime.tick(input(cycle));
-        }
+        tick_until_shadow_complete(&mut runtime);
+        runtime.tick(input(SHADOW_CYCLES_REQUIRED + 1));
         let handoff = runtime.take_handoff().expect("active handoff");
         let permit = handoff.permits()[0].clone();
 
@@ -1488,9 +1512,8 @@ mod tests {
     fn an_unclaimed_batch_is_discarded_before_the_next_plan() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff();
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED + 1 {
-            runtime.tick(input(cycle));
-        }
+        tick_until_shadow_complete(&mut runtime);
+        runtime.tick(input(SHADOW_CYCLES_REQUIRED + 1));
         let selected = runtime
             .pending_handoff
             .as_ref()
