@@ -7,8 +7,18 @@
 //!
 //! Rules (user decision, 2026-09-05):
 //! - Upward always: a protected member marks every ancestor, including launchd.
-//! - Downward only inside a user GUI `.app` bundle (first `.app` in the path).
+//! - Downward only inside a GUI `.app` bundle (first `.app` in the path).
 //! - Lineage only *adds* freeze-forbidden PIDs. It never removes one.
+//!
+//! The downward bound is "is a `.app` bundle", which is **not** the same as
+//! "is a user application": `is_app_bundle_path` accepts
+//! `/System/Library/CoreServices/Dock.app` exactly as it accepts
+//! `/Applications/Helium.app`. Measured on this host, that is how
+//! `com.apple.dock.extra` and `com.apple.dock.external.extra.arm64` inherit
+//! Dock's protection — desirable, but wider than the phrase "user GUI"
+//! suggests. Apple `.app` trees are small and already mostly protected by
+//! name, so the fan-out stays bounded: 738 processes, 289 protected by name,
+//! 295 after lineage.
 
 use std::collections::{HashMap, HashSet};
 

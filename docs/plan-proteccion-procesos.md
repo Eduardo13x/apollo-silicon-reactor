@@ -483,6 +483,65 @@ que una protección aprendida que resulte mala se revierta sola.
 
 ---
 
+## 5-bis. Revisión adversarial de F0–F4a (2026-09-05)
+
+Cursor implementó F0, F2, F3 y F4a en `0aefc45`, `7c57ea2`, `e5d71a5`,
+`b5b128e`. Los seis commits compilan solos, la suite queda en 4502/0 y clippy
+sin errores. Lo que el pase adversarial encontró, con la medición al lado:
+
+**Corregido en `9e79505` y `db5cd9a`:**
+
+- *El veto de boost se bifurcó.* `is_boost_forbidden` se documenta como única
+  fuente de verdad y matchea la lista dura por **subcadena**;
+  `acceleration_permitted` llegaba por `InterventionPolicy::for_name`, que
+  matchea **exacto**. De 554 nombres distintos en esta máquina, **27** que el
+  reflex broker trataba como protegidos pasaron a acelerables:
+  `com.apple.DriverKit-AppleBCMWLAN`, `BTLEServerAgent`, `logd_helper`,
+  `securityd_system`, `DockHelper`, `mDNSResponderHelper`…
+- *El linaje minusculizaba la política entera por proceso.* Pasar `None` como
+  autómata hace que `classify_protection_canonical` haga
+  `p.to_ascii_lowercase()` por patrón y por nombre. Medido sobre 732 procesos y
+  104 patrones: **6.077 ms contra 0.239 ms**, mismos 285 vetos. El bloque
+  completo de linaje: **5.26 ms → 0.39 ms** en caliente. Térmico y turbo lo
+  pagaban dos veces, justo cuando la máquina ya está apretada.
+- *`require_not_protected` seguía sin significar nada.* F0 hizo que `mediate()`
+  leyera la bandera, pero sólo dentro de `if let Effect::SigStop`, y **ningún
+  llamador de producción combina las dos cosas**: los tres que ponen la bandera
+  mandan `SetMachPolicy{Background}` o `PurgeHint`, y el único que construye un
+  `SigStop` usa `..Default::default()`. `damaging_effect_veto` ahora pregunta,
+  por efecto, la capacidad que de verdad hace falta — y de paso les da primer
+  llamador a tres de los booleanos que D6 listaba como muertos.
+
+**Abierto, con evidencia:**
+
+- **El linaje no hereda de la política aprendida en su sitio de producción.**
+  `decide_actions.rs:606` llama `freeze_forbidden_pids(&lineage_samples, &[])`
+  porque `decide_actions` no recibe `protected_patterns` en su firma. Con la
+  lista vacía, el tier de política se salta entero: los 104 patrones de la
+  semilla —`Claude` y `Antigravity` incluidos— no pueden **sembrar** el linaje.
+  La familia de una app protegida sólo por semilla no hereda nada en tiempo de
+  decisión; el bloqueo llega en `execute_actions`, por nombre, y de paso
+  dispara la veda estructural de 3600 ciclos.
+- **La puerta de exploración de boost sigue anclada a un oráculo de daño.**
+  `daemon_dispatch_tick.rs:1399/:1439` pasó de `is_protected_name` a
+  `damage_forbidden`. Medido: **37 nombres más bloqueados, 0 desbloqueados** —
+  helpers de Brave/Cursor/Helium, agentes de Safari, helpers de audio. Es más
+  conservador, pero va en dirección contraria a la tesis de F3: no poder
+  congelar algo no debería impedir *experimentar acelerándolo*. Y
+  `target_apple_owned` sigue sin carve-out, así que WindowServer y `coreaudiod`
+  siguen fuera de la exploración de boost pese a ser el resultado observable que
+  F3 prometía.
+- **`withdraw_freeze` y `permit_boost` no tienen ningún llamador de
+  producción** — sólo el test de contrato. El tipo asimétrico está bien
+  construido; nadie lo usa todavía. Es el patrón de D6 reproducido por el
+  arreglo que venía a quitarlo.
+- **`d7bb337` mezcla 54 archivos y 16.030 inserciones bajo un solo mensaje**,
+  incluidos `continuity.rs` y `survival_evolution.rs` completos. Compila y pasa,
+  pero no es revisable como unidad.
+- **`freeze_forbidden_pids` mete el PID 0** en el conjunto (el ascendente lo
+  inserta antes de comprobar el corte). Inocuo —nada congela el PID 0— pero
+  devuelve PIDs que no están en la tabla que recibió.
+
 ## 6. Trampas de este repo, en concreto
 
 Cada una me costó una retractación o una hora.
