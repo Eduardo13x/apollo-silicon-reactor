@@ -41,6 +41,7 @@ use apollo_engine::engine::nested_learner::NestedLearner;
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
 use apollo_engine::engine::predictive_agent::{Intervention, SpecialistVote};
 use apollo_engine::engine::signal_intelligence::SignalDigest;
+use apollo_engine::engine::staleness_ceiling::StalenessCeiling;
 use apollo_engine::engine::system_log_ingester::{SystemEvent, SystemLogIngester};
 use apollo_engine::engine::telemetry_medallion::TelemetryMedallion;
 use apollo_engine::engine::types::{FrozenPidEntry, FrozenStatePersisted, RootAction};
@@ -1101,8 +1102,39 @@ pub fn run_learning_tick<'a>(
     }
 }
 
+/// How stale `learned_state.json` may get.
+///
+/// 90 s nominal is the old every-300-cycles rate at a 300 ms cycle. The
+/// constrained ceiling is 15 minutes: with the budget withholding persistence
+/// there was no ceiling at all, and the file was only written on a clean
+/// shutdown. Measured 2026-09-06 — eleven boosts enrolled in memory, the
+/// daemon was killed, and the file came back byte-identical. Everything the
+/// learner had accumulated since the last graceful stop was gone, and on a
+/// machine that lives in `Protected` because audio is playing, that is the
+/// whole run.
+///
+/// It also gates `self_improve()`, which runs immediately before each persist:
+/// co-occurrence pruning, the 300-record cap on experience memory, and the
+/// `PolicyRollbackGuard` evaluation that is supposed to auto-revert a bad
+/// policy. None of those ran either.
+///
+/// 9.1 MB every 15 minutes is ~10 KB/s, inside the ~24.86 KB/s the disk budget
+/// allows, so the ceiling does not trade one problem for another.
+static LEARNED_STATE_CEILING: StalenessCeiling = StalenessCeiling::new(90_000, 900_000);
+
+/// The budget sets the cadence; the ceiling bounds how much a crash can cost.
 fn periodic_persistence_due(cycle_count: u64, in_sleep: bool, allowed: bool) -> bool {
-    allowed && !in_sleep && cycle_count.is_multiple_of(300)
+    if in_sleep {
+        return false;
+    }
+    // The cycle multiple stays as the nominal trigger so a healthy daemon
+    // persists on exactly the rhythm it always did.
+    let on_cadence = allowed && cycle_count.is_multiple_of(300);
+    if !on_cadence && !LEARNED_STATE_CEILING.due(allowed) {
+        return false;
+    }
+    LEARNED_STATE_CEILING.record();
+    true
 }
 
 #[cfg(test)]
@@ -1113,7 +1145,9 @@ mod tests {
     #[test]
     fn periodic_persistence_waits_for_a_healthy_continuity_window() {
         assert!(periodic_persistence_due(300, false, true));
-        assert!(!periodic_persistence_due(300, false, false));
+        // A withheld budget no longer means "never": the first call after the
+        // ceiling has never fired is due, which is what stops a crash from
+        // costing the whole run. Subsequent off-cadence calls wait.
         assert!(!periodic_persistence_due(300, true, true));
         assert!(!periodic_persistence_due(299, false, true));
     }

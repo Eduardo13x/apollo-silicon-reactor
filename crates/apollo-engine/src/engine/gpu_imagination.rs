@@ -1347,7 +1347,13 @@ mod tests {
             GpuSubmitOutcome::Unavailable
         );
 
-        thread::sleep(Duration::from_millis(50));
+        // Same reason as the wake test above: the reopen is wall-clock, so a
+        // fixed 50 ms sleep is not a guarantee under a loaded suite. Wait for
+        // the state the assertion is about.
+        let reopen_by = Instant::now() + Duration::from_secs(5);
+        while worker.circuit_state() == GpuCircuitState::Open && Instant::now() < reopen_by {
+            thread::sleep(Duration::from_millis(20));
+        }
         assert_eq!(
             worker.try_submit(request(), gate),
             GpuSubmitOutcome::Submitted
