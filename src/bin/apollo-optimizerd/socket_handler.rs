@@ -702,6 +702,21 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             } else {
                 canary.disable();
             }
+            // Record the instruction now, not on the next persistence cadence:
+            // flipping the canary is an explicit act and a restart in between
+            // would otherwise silently withdraw it. `off` is recorded as
+            // deliberately as `on`, so a stale `on` cannot outrank it later.
+            let intent = if enabled {
+                apollo_engine::engine::canary_intent::CanaryIntent::On
+            } else {
+                apollo_engine::engine::canary_intent::CanaryIntent::Off
+            };
+            if let Err(error) = apollo_engine::engine::canary_intent::store_intent(
+                std::path::Path::new(apollo_engine::engine::daemon_helpers::canary_intent_path()),
+                intent,
+            ) {
+                tracing::warn!(%error, intent = intent.as_str(), "canary intent not persisted");
+            }
             let m = canary.metrics();
             tracing::warn!(
                 enabled,

@@ -258,3 +258,39 @@ fn every_binary_of_the_deploy_circuit_protects_itself() {
         );
     }
 }
+
+/// The canary's persisted intent has to be read at boot and written at the
+/// switch, or the module is a file nobody consults.
+///
+/// The daemon builds the canary with `new_disabled` every boot — correctly, so
+/// that a binary merely containing the micro-canary is indistinguishable from
+/// the baseline. Nothing recorded the operator's decision to lift that, so a
+/// restart withdrew it, and a deploy is a restart: shipping the code the
+/// experiment was meant to measure turned the experiment off.
+#[test]
+fn the_canary_intent_is_read_at_boot_and_written_at_the_switch() {
+    let boot = include_str!("../../../src/bin/apollo-optimizerd/main.rs");
+    assert!(
+        boot.contains("canary_intent::load_intent"),
+        "startup must consult the recorded intent"
+    );
+    assert!(
+        boot.contains("enables_at_boot"),
+        "only an explicit On may lift the disabled default"
+    );
+
+    let switch = include_str!("../../../src/bin/apollo-optimizerd/socket_handler.rs");
+    let toggle = switch
+        .find("DaemonRequest::SetCanaryEnabled")
+        .expect("the switch exists");
+    let store = switch[toggle..]
+        .find("canary_intent::store_intent")
+        .expect("the switch must record the instruction");
+    let next_arm = switch[toggle..]
+        .find("DaemonRequest::ArmCanaryBurst")
+        .unwrap_or(switch.len() - toggle);
+    assert!(
+        store < next_arm,
+        "the write must sit inside the SetCanaryEnabled arm"
+    );
+}

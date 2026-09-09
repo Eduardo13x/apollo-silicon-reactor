@@ -805,18 +805,31 @@ fn main() -> anyhow::Result<()> {
                 // Disabled. A binary that merely contains the micro-canary must
                 // be indistinguishable from the baseline; enabling it is the
                 // separate, explicit act that starts B.
-                micro_canary: Arc::new(Mutex::new(
+                micro_canary: Arc::new(Mutex::new({
                     // Boot epoch from the wall clock: distinct across restarts,
                     // which is what keeps an experiment id from a previous boot
                     // out of this one.
-                    apollo_engine::engine::micro_canary::MicroCanary::new_disabled(
+                    let mut canary = apollo_engine::engine::micro_canary::MicroCanary::new_disabled(
                         std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_secs())
                             .unwrap_or(1)
                             .max(1),
-                    ),
-                )),
+                    );
+                    // Disabled is still the default, and only an explicit
+                    // recorded `On` lifts it. Without this an operator who
+                    // enabled the canary lost it to the next restart — and a
+                    // deploy is a restart, so the switch was withdrawn by the
+                    // very act of shipping the code it was meant to measure.
+                    if apollo_engine::engine::canary_intent::load_intent(std::path::Path::new(
+                        apollo_engine::engine::daemon_helpers::canary_intent_path(),
+                    ))
+                    .enables_at_boot()
+                    {
+                        canary.enable();
+                    }
+                    canary
+                })),
                 effect_decay: Arc::new(Mutex::new(
                     apollo_engine::engine::effect_decay::DecayWatchdog::new(),
                 )),

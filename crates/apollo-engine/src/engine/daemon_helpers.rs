@@ -464,6 +464,20 @@ pub fn timeline_path() -> &'static str {
     }
 }
 
+/// Where the operator's micro-canary intent is kept.
+///
+/// Deliberately its own small file rather than a field in `learned_state.json`:
+/// that one is written on a cadence and can lag by minutes, while flipping the
+/// canary is an explicit operator act whose record must not be lost to a
+/// restart in between.
+pub fn canary_intent_path() -> &'static str {
+    if is_root() {
+        "/var/lib/apollo/canary_intent.json"
+    } else {
+        "/tmp/apollo-canary_intent.json"
+    }
+}
+
 pub fn wake_state_path() -> &'static str {
     if is_root() {
         "/var/lib/apollo/wake_state.json"

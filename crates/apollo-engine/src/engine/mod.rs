@@ -17,6 +17,7 @@ pub mod blocked_action_journal;
 pub mod build_resource_policy;
 pub mod build_tracker;
 pub mod cache_warmer;
+pub mod canary_intent;
 pub mod capabilities;
 pub mod capability_graph;
 pub mod causal_dynamics;
