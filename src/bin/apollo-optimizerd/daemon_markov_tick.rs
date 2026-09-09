@@ -1136,10 +1136,19 @@ pub fn run_markov_tick(
                 &metrics.metrics.microexperiment_pair_gate_blocker,
             )
         };
+        // And the treatment has to be the thing the experiment claims to
+        // measure. `markov_prewarm:predicted_app@cache_only` is the label; a
+        // pre-warm that also raises kernel QoS is a different intervention
+        // wearing it, and comparing arms across two interventions measures
+        // neither. A `Probe` admission with no kernel acceleration is the only
+        // shape that matches the name.
+        let treatment_is_cache_only =
+            cache_only_micro_canary_eligible(admission, allow_kernel_acceleration);
         let canary_decision = if pair_gate_ready
             && markov_prewarm.is_none()
             && prewarm_eligible
             && predicted_pid.is_some()
+            && treatment_is_cache_only
         {
             let stratum_hash = apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
                 foreground_app.unwrap_or("idle"),
@@ -3244,6 +3253,25 @@ mod tests {
         assert_eq!(
             tombstones.first().expect("oldest retained").source_app,
             "Source-1"
+        );
+    }
+
+    /// The predicate has to gate the real offer, not just its own test.
+    ///
+    /// It was written in d76d822 with four passing tests and no production
+    /// caller — the exact shape this branch exists to correct. The offer site
+    /// is the only place it can mean anything: past it the arm is already
+    /// assigned and the label is already chosen.
+    #[test]
+    fn the_cache_only_predicate_gates_the_real_offer() {
+        let src = include_str!("daemon_markov_tick.rs");
+        let guard = src
+            .find("cache_only_micro_canary_eligible(admission, allow_kernel_acceleration)")
+            .expect("the offer must consult the predicate with the live values");
+        let offer = src.find("offer_with_stratum(").expect("the offer exists");
+        assert!(
+            guard < offer,
+            "the predicate must be evaluated before the arm is assigned"
         );
     }
 
