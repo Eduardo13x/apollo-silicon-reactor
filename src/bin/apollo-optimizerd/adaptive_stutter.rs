@@ -91,6 +91,42 @@ pub enum EnvelopeRisk {
     Constrained,
 }
 
+/// Map the envelope's raw ratio onto a severity in `[0, 1]`.
+///
+/// `classify` returns `max_ratio` — how far past its learned threshold the
+/// worst signal is — and the survival recorder was clamping it straight into
+/// `[0, 1]`. Every ratio at or above 1.0 therefore landed on maximum severity:
+///
+/// ```text
+///   1.0  below Guarded, not even a warning  -> 1.00
+///   1.5  Guarded, a preventive notice       -> 1.00
+///   3.0  Constrained, a real crisis         -> 1.00
+///   5.0                                     -> 1.00
+/// ```
+///
+/// So every episode looked equally bad, and the whole dynamic range the
+/// detector works in was thrown away at the recorder's door.
+///
+/// The anchors are the detector's own triggers, deliberately: severity 0.5 is
+/// exactly where `Guarded` begins and 1.0 exactly where `Constrained` does, so
+/// the scale cannot drift from the thresholds that decide the risk level.
+pub(crate) fn normalized_stutter_severity(max_ratio: f64) -> f64 {
+    if !max_ratio.is_finite() || max_ratio <= 0.0 {
+        return 0.0;
+    }
+    let guarded = f64::from(GUARDED_RATIO);
+    let constrained = f64::from(CONSTRAINED_RATIO);
+    if max_ratio >= constrained {
+        return 1.0;
+    }
+    if max_ratio >= guarded {
+        // [guarded, constrained) -> [0.5, 1.0)
+        return 0.5 + 0.5 * (max_ratio - guarded) / (constrained - guarded);
+    }
+    // [0, guarded) -> [0, 0.5)
+    0.5 * (max_ratio / guarded)
+}
+
 impl EnvelopeRisk {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -507,6 +543,36 @@ impl AdaptiveStutterWriter {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn stutter_severity_uses_the_detector_thresholds_as_its_anchors() {
+        // The two triggers pin the scale, so a change to either moves both
+        // together instead of silently decoupling severity from risk.
+        assert!((normalized_stutter_severity(f64::from(GUARDED_RATIO)) - 0.5).abs() < 1e-9);
+        assert!((normalized_stutter_severity(f64::from(CONSTRAINED_RATIO)) - 1.0).abs() < 1e-9);
+    }
+
+    /// The defect: every ratio at or above 1.0 recorded as maximum severity,
+    /// so a preventive notice was indistinguishable from a real crisis.
+    #[test]
+    fn a_preventive_notice_is_not_a_maximum_severity_crisis() {
+        let notice = normalized_stutter_severity(1.0);
+        let guarded = normalized_stutter_severity(1.6);
+        let crisis = normalized_stutter_severity(3.0);
+        assert!(notice < guarded, "{notice} should rank below {guarded}");
+        assert!(guarded < crisis, "{guarded} should rank below {crisis}");
+        assert!(notice < 1.0, "a sub-Guarded ratio is not a maximum crisis");
+    }
+
+    #[test]
+    fn severity_stays_in_range_and_saturates_past_the_crisis_threshold() {
+        for ratio in [0.0, 0.5, 1.0, 1.5, 2.9, 3.0, 12.0, f64::INFINITY, f64::NAN] {
+            let s = normalized_stutter_severity(ratio);
+            assert!((0.0..=1.0).contains(&s), "ratio {ratio} produced {s}");
+        }
+        assert_eq!(normalized_stutter_severity(12.0), 1.0);
+        assert_eq!(normalized_stutter_severity(f64::NAN), 0.0);
+    }
     use super::*;
 
     fn stable(regime: WorkloadRegime) -> StutterObservation {

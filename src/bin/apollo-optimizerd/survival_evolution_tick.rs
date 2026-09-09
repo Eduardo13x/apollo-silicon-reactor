@@ -547,9 +547,14 @@ pub fn normalize_incident_signals(
         );
     }
     if input.sources.stutter && input.stutter_active {
+        // `stutter_score` is the envelope's raw `max_ratio`, not a severity.
+        // Clamped straight into [0,1] every ratio at or above 1.0 became a
+        // maximum-severity crisis, including ratios below the Guarded trigger.
+        // `normalized_stutter_severity` anchors the scale on the detector's own
+        // thresholds so severity and risk level cannot drift apart.
         push(
             IncidentKind::Stutter,
-            input.stutter_score.max(0.25),
+            crate::adaptive_stutter::normalized_stutter_severity(input.stutter_score).max(0.25),
             0x51_02,
         );
     }

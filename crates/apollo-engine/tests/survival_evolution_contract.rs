@@ -2592,3 +2592,65 @@ fn persisted_reverted_treatment_evidence_roundtrips_but_failed_or_blocked_is_rej
         assert!(!invalid.strategies[0].whole_strategy_gold);
     }
 }
+
+/// A scar closed on one cycle must still reach simulation when the scheduler
+/// grants the permit on the next.
+///
+/// `take_simulation_request_for_identity` compared `pending.identity` — the
+/// identity captured when the episode closed — against the identity of the
+/// cycle asking for the work, with `!=`. The world revision advances every
+/// cycle by construction, so the permit the scheduler granted at N+1 could
+/// never match the episode closed at N, and the work was counted as
+/// `dropped_optional_work` and thrown away. Every scar the daemon ever closed
+/// took that path.
+///
+/// `WorldIdentity::accepts_recent_result_for` already draws the right line and
+/// its own contract test exercises it at an age of two: every authoritative
+/// boundary must match exactly, and only `revision` may advance.
+#[test]
+fn a_permit_one_revision_after_closure_still_reaches_simulation() {
+    let closing = world(40);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &closing);
+    assert!(engine.pending_simulation_episode_id().is_some());
+
+    // The next cycle: the world advances one revision and the scheduler hands
+    // over the permit.
+    let granting = world(41);
+    engine.observe(&granting, RECOVERY_MS + 2, &[], 30.0);
+
+    let request = engine.take_simulation_request(
+        &granting,
+        RECOVERY_MS + 3,
+        RECOVERY_MS + 10_000,
+        &[safe_step(SafeActionClass::ReduceSpeculation)],
+    );
+    assert!(
+        request.is_some(),
+        "a scar closed at revision 40 must survive the permit arriving at 41"
+    );
+}
+
+/// The freshness window is two revisions, not unlimited. A permit that arrives
+/// long after the world moved on is describing a machine that no longer exists.
+#[test]
+fn a_stale_permit_beyond_the_freshness_window_is_still_refused() {
+    let closing = world(40);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &closing);
+
+    let much_later = world(60);
+    engine.observe(&much_later, RECOVERY_MS + 2, &[], 30.0);
+
+    assert!(
+        engine
+            .take_simulation_request(
+                &much_later,
+                RECOVERY_MS + 3,
+                RECOVERY_MS + 10_000,
+                &[safe_step(SafeActionClass::ReduceSpeculation)],
+            )
+            .is_none(),
+        "twenty revisions of drift is not the same machine"
+    );
+}

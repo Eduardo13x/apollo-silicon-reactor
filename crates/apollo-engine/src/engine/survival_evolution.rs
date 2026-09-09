@@ -55,6 +55,15 @@ const MODEL_NARS_HIGH_DRIFT_Q: u16 = 7_000;
 const SURVIVAL_MIN_RECOVERY_GAIN_BPS: u16 = 500;
 const SURVIVAL_MAX_PEAK_REGRESSION_BPS: i16 = 500;
 
+/// How many world revisions a closed scar may lag behind the cycle that grants
+/// its simulation permit.
+///
+/// Two: the scheduler decides on the cycle after closure, and a permit that is
+/// delayed one further cycle is still describing the same machine. Beyond that
+/// the snapshot is stale enough that a simulation built on it would answer a
+/// question about a world that has moved on.
+const SURVIVAL_PERMIT_FRESHNESS_REVISIONS: u64 = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IncidentKind {
@@ -2571,7 +2580,24 @@ impl SurvivalEvolutionEngine {
         let Some(pending) = self.pending_simulation.take() else {
             return None;
         };
-        if pending.identity != identity || pending.episode.closure != Some(EpisodeClosure::Closed) {
+        // The episode's identity is historical — it records the machine as it
+        // was when the scar closed. The permit necessarily arrives on a later
+        // cycle, and the world revision advances every cycle by construction,
+        // so requiring equality here meant no closed scar could ever be
+        // simulated: the work was charged to `dropped_optional_work` and
+        // dropped, every time.
+        //
+        // `accepts_recent_result_for` is the line that was wanted, and the
+        // result path already used it — Apollo would accept a simulation from
+        // the next revision while refusing to ever ask for one. Every
+        // authoritative boundary (daemon epoch, workload, capability, thermal,
+        // process, session, kill switch, sleep) must still match exactly; only
+        // `revision` may advance, and only within the freshness window.
+        if !pending
+            .identity
+            .accepts_recent_result_for(identity, SURVIVAL_PERMIT_FRESHNESS_REVISIONS)
+            || pending.episode.closure != Some(EpisodeClosure::Closed)
+        {
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
             return None;
         }
