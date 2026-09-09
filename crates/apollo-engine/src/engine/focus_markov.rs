@@ -854,8 +854,19 @@ fn update_calibration(
                 .saturating_add(1)
                 .min(PREWARM_MAX_BACKOFF_SHIFT);
         }
-        let backoff = PREWARM_PROBE_BASE_TRANSITIONS.saturating_mul(1_u64 << *backoff_level);
-        *quarantine_until_transition = total_transitions.saturating_add(backoff);
+        // The expiry moves on two occasions only: entering the quarantine, and
+        // an admitted probe that failed. It used to move on every miss — and
+        // once a transition is quarantined Apollo is not pre-warming it, so the
+        // misses that kept arriving were the user's own switching, passive
+        // observations of an action that never ran. Each one pushed the expiry
+        // forward, so the quarantine could not time out and the spaced probe
+        // that would have cleared it never came due.
+        let entering =
+            *quarantine_until_transition == 0 || total_transitions >= *quarantine_until_transition;
+        if entering || admission_before == PrewarmAdmission::Probe {
+            let backoff = PREWARM_PROBE_BASE_TRANSITIONS.saturating_mul(1_u64 << *backoff_level);
+            *quarantine_until_transition = total_transitions.saturating_add(backoff);
+        }
     }
 }
 
@@ -1277,6 +1288,90 @@ mod tests {
         assert_eq!(
             tracker.prewarm_admission_with_context("Finder", "Terminal", context),
             PrewarmAdmission::Probe
+        );
+    }
+
+    /// A quarantine expires. Passive misses must not keep pushing it away.
+    ///
+    /// `update_calibration` re-set `quarantine_until_transition` on every miss
+    /// while reliability was low, whatever the admission had been. Once
+    /// quarantined Apollo is not pre-warming, so the misses it keeps seeing are
+    /// the user's own switching — passive observations of an action that never
+    /// ran. Each one moved the expiry forward, so the quarantine could not time
+    /// out and the spaced probe that would have cleared it never came due.
+    #[test]
+    fn a_quarantine_expires_instead_of_being_pushed_by_passive_misses() {
+        let mut trials = PREWARM_MIN_TRIALS;
+        let mut hits = 0_u32;
+        let mut reliability = 0.05_f64;
+        let mut quarantine = 0_u64;
+        let mut backoff = 0_u8;
+
+        update_calibration(
+            &mut trials,
+            &mut hits,
+            &mut reliability,
+            &mut quarantine,
+            &mut backoff,
+            false,
+            PrewarmAdmission::Probe,
+            100,
+            PREWARM_MIN_TRIALS,
+        );
+        let entered_at = quarantine;
+        assert!(entered_at > 100, "entering quarantine sets an expiry");
+
+        // Blocked, and still inside the window. The loop stops before the
+        // expiry on purpose: past it `prewarm_admission` returns `Probe`, so
+        // production cannot pass `Quarantined` there.
+        for transition in 101..entered_at {
+            update_calibration(
+                &mut trials,
+                &mut hits,
+                &mut reliability,
+                &mut quarantine,
+                &mut backoff,
+                false,
+                PrewarmAdmission::Quarantined,
+                transition,
+                PREWARM_MIN_TRIALS,
+            );
+        }
+        assert_eq!(
+            quarantine, entered_at,
+            "a blocked cycle is not a failed probe and must not extend the quarantine"
+        );
+    }
+
+    /// The quarantine must still lengthen when a real admitted probe fails —
+    /// that is the evidence it exists to accumulate.
+    #[test]
+    fn a_failed_admitted_probe_still_lengthens_the_quarantine() {
+        let mut trials = PREWARM_MIN_TRIALS;
+        let mut hits = 0_u32;
+        let mut reliability = 0.05_f64;
+        let mut quarantine = 0_u64;
+        let mut backoff = 0_u8;
+
+        for (transitions, admission) in [
+            (100_u64, PrewarmAdmission::Probe),
+            (200_u64, PrewarmAdmission::Probe),
+        ] {
+            update_calibration(
+                &mut trials,
+                &mut hits,
+                &mut reliability,
+                &mut quarantine,
+                &mut backoff,
+                false,
+                admission,
+                transitions,
+                PREWARM_MIN_TRIALS,
+            );
+        }
+        assert!(
+            quarantine > 200,
+            "a probe that was admitted and failed is real evidence"
         );
     }
 
