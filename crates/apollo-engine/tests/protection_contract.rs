@@ -294,3 +294,42 @@ fn the_canary_intent_is_read_at_boot_and_written_at_the_switch() {
         "the write must sit inside the SetCanaryEnabled arm"
     );
 }
+
+/// The Survival counters must reach an operator, and the canary must publish
+/// what was asked of it next to what it is doing.
+///
+/// `submitted_total`, `dropped_total`, `stale_total` and `pending_simulation`
+/// were computed on every tick and read by nobody — they carried a dead-code
+/// warning rather than answering the one question this branch is about, which
+/// is whether a closed scar ever produces a result. And `canary_enabled` said
+/// what the canary is doing without ever saying what was asked of it, so an
+/// instruction withdrawn by a restart looked identical to one never given.
+#[test]
+fn survival_and_canary_state_reach_the_metrics() {
+    let published = include_str!("../src/engine/types.rs");
+    for field in [
+        "survival_simulations_submitted_total",
+        "survival_simulations_dropped_total",
+        "survival_simulations_stale_total",
+        "survival_simulation_pending",
+        "canary_intent",
+    ] {
+        assert!(
+            published.contains(field),
+            "{field} must exist on RuntimeMetrics"
+        );
+    }
+
+    let daemon = include_str!("../../../src/bin/apollo-optimizerd/main.rs");
+    for wiring in [
+        "m.metrics.survival_simulations_submitted_total",
+        "m.metrics.survival_simulations_stale_total",
+        "m.metrics.survival_simulation_pending",
+        "m.metrics.canary_intent",
+    ] {
+        assert!(
+            daemon.contains(wiring),
+            "{wiring} must be populated, or the field is a declaration"
+        );
+    }
+}

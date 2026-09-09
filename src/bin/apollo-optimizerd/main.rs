@@ -6717,6 +6717,30 @@ fn main() -> anyhow::Result<()> {
                             permit: survival_simulation_permit,
                         },
                     );
+                    {
+                        // The runtime has counted these since it was written and
+                        // nothing read them — they carried a dead-code warning
+                        // instead of reaching an operator. Publishing them is
+                        // how "a closed scar produced a result" becomes a
+                        // question the dashboard can answer.
+                        let mut m = state.metrics.lock_recover();
+                        m.metrics.survival_simulations_submitted_total =
+                            survival_runtime_output.submitted_total;
+                        m.metrics.survival_simulations_dropped_total =
+                            survival_runtime_output.dropped_total;
+                        m.metrics.survival_simulations_stale_total =
+                            survival_runtime_output.stale_total;
+                        m.metrics.survival_simulation_pending =
+                            survival_runtime_output.pending_simulation;
+                        m.metrics.canary_intent =
+                            apollo_engine::engine::canary_intent::load_intent(
+                                std::path::Path::new(
+                                    apollo_engine::engine::daemon_helpers::canary_intent_path(),
+                                ),
+                            )
+                            .as_str()
+                            .to_string();
+                    }
                     survival_prearm_advice = survival_runtime_output.prearm_advice;
                     survival_runtime_completions = survival_runtime_output.completions;
                 } else if let Some(permit) = survival_simulation_permit {

@@ -3604,6 +3604,28 @@ pub struct RuntimeMetrics {
     pub survival_model_advice_consumed_source_mask: u16,
     #[serde(default)]
     pub survival_model_advice_decisive_source_mask: u16,
+    /// Simulations offered to the worker, and the three ways one ends without
+    /// an accepted answer. Computed by the Survival runtime since it was
+    /// written and read by nobody — the fields carried a dead-code warning
+    /// rather than reaching an operator.
+    #[serde(default)]
+    pub survival_simulations_submitted_total: u64,
+    /// Refused at submission: no worker, queue full, or no viable request.
+    #[serde(default)]
+    pub survival_simulations_dropped_total: u64,
+    /// A result arrived that did not belong to the job holding the permit, or
+    /// the engine refused it as no longer matching the world.
+    #[serde(default)]
+    pub survival_simulations_stale_total: u64,
+    /// A closed scar is waiting for a permit right now.
+    #[serde(default)]
+    pub survival_simulation_pending: bool,
+    /// What the operator last asked of the micro-canary — "unset", "on" or
+    /// "off" — as distinct from `canary_enabled`, which is whether it is
+    /// sampling. The two differing is the interesting case: it means a restart
+    /// or a gate is standing between the instruction and the behaviour.
+    #[serde(default)]
+    pub canary_intent: String,
     #[serde(default)]
     pub survival_model_advice_attached_total: u64,
     #[serde(default)]
