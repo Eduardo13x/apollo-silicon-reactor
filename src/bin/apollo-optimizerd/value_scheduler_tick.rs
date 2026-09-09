@@ -1042,6 +1042,35 @@ mod tests {
         );
     }
 
+    /// The production latency gate and the contract test's bound are different
+    /// claims that happened to share the number 1000.
+    ///
+    /// The test bound asked "is the selection algorithm fast", and a saturated
+    /// machine broke it, so it was widened. This gate asks "was *this sample*
+    /// taken while the machine was busy", and rejecting the sample is the
+    /// correct answer to that — it is what keeps a contended cycle out of the
+    /// shadow-window count. Widening it to chase a flaky test would silently
+    /// admit exactly the samples it exists to refuse.
+    ///
+    /// So the threshold is pinned here, in behaviour rather than by reading a
+    /// constant, and it moves only when somebody means to move it.
+    #[test]
+    fn the_selection_latency_gate_still_refuses_a_contended_sample() {
+        let healthy =
+            |latency| classify_sample(true, true, true, 10.0, latency, false, false).is_healthy();
+        assert!(healthy(999), "a fast selection is a usable sample");
+        assert!(healthy(1_000), "the boundary itself is still usable");
+        assert!(
+            !healthy(1_001),
+            "past the budget the sample describes a busy machine, not the scheduler"
+        );
+        assert!(
+            !healthy(1_314),
+            "1314us is the figure that failed the contract test; production must \
+             still reject it as a sample rather than treat it as evidence"
+        );
+    }
+
     #[test]
     fn a_sleeping_or_paused_daemon_names_its_own_reason() {
         let (p, t, pr, p95, lat, _, _) = healthy_args();
