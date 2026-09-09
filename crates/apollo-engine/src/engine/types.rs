@@ -3410,8 +3410,23 @@ pub struct RuntimeMetrics {
     pub markov_prewarm_settle_observations: u64,
     #[serde(default)]
     pub markov_prediction_app: String,
+    /// Destination probability: how often this source app leads to this
+    /// target, with no statement about when. Kept under its historical name
+    /// for compatibility even though "confidence" overstates it — see
+    /// `markov_prediction_confidence_within_ttl`, which is the one that
+    /// accounts for timing.
     #[serde(default)]
     pub markov_prediction_confidence: f64,
+    /// Probability the predicted app takes focus inside the lease Apollo would
+    /// actually open, from `FocusPrediction::confidence_within`.
+    ///
+    /// The four published horizons are 5 s, 30 s, 2 min and 10 min; none of
+    /// them is the TTL a pre-warm lease really runs for, so the number an
+    /// operator most wants — will this land while the lease is alive — was the
+    /// one not being computed. Observational: it is published and nothing
+    /// gates on it, because choosing a threshold needs this series first.
+    #[serde(default)]
+    pub markov_prediction_confidence_within_ttl: f64,
     #[serde(default)]
     pub markov_prediction_eta_secs: f64,
     /// Age of a prediction whose expected switch point has already passed.

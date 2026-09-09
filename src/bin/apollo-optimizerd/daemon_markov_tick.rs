@@ -982,6 +982,11 @@ pub fn run_markov_tick(
             let mut metrics = state.metrics.lock_recover();
             metrics.metrics.markov_prediction_app = pred.app_name.clone();
             metrics.metrics.markov_prediction_confidence = pred.probability;
+            // The destination probability above says nothing about when. This
+            // one asks the question the lease actually poses: will the app
+            // arrive while the pre-warm is still alive.
+            metrics.metrics.markov_prediction_confidence_within_ttl =
+                pred.confidence_within(elapsed, base_lease_secs);
             metrics.metrics.markov_prediction_eta_secs = prediction_eta_secs;
             metrics.metrics.markov_prediction_overdue_secs = prediction_overdue_secs;
             metrics.metrics.markov_prediction_5s = horizon_5s;
