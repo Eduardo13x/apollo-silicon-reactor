@@ -2300,6 +2300,7 @@ mod tests {
                     last_observed_cycle: started_cycle + MAX_FRAMES as u64,
                     closed_cycle: Some(started_cycle + MAX_FRAMES as u64),
                     authority_eligible: false,
+                    simulation_outcome: Default::default(),
                     health_at_start: None,
                     health_at_close: None,
                     recovery_started_mono_ms: None,

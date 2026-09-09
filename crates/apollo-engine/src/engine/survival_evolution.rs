@@ -361,6 +361,26 @@ pub struct SurvivalFrame {
     pub feature_digest_q: u16,
 }
 
+/// What became of an episode's one simulation attempt.
+///
+/// Persisted so a restart does not re-offer work already answered. Without it
+/// the reconstruction below would hand the same closed scar to the simulator on
+/// every boot for as long as the episode is retained, and an episode with no
+/// viable candidate would be retried forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum EpisodeSimulationOutcome {
+    /// Never offered, or offered and cancelled before it produced an answer.
+    #[default]
+    Pending,
+    /// A deterministic search produced a Bronze advisory strategy.
+    StrategyGenerated,
+    /// The search ran and found nothing worth advising. A real answer, and the
+    /// reason this is not `Pending`: repeating it would burn the permit budget
+    /// on a question already settled.
+    NoViableCandidate,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurvivalEpisode {
@@ -377,6 +397,10 @@ pub struct SurvivalEpisode {
     /// Older checkpoint formats remain descriptive only after restore.
     #[serde(default)]
     pub authority_eligible: bool,
+    /// See `EpisodeSimulationOutcome`. Defaults to `Pending`, so episodes
+    /// written before this field existed are offered once and then settle.
+    #[serde(default)]
+    pub simulation_outcome: EpisodeSimulationOutcome,
     #[serde(default)]
     pub health_at_start: Option<SurvivalHealthSnapshot>,
     #[serde(default)]
@@ -2541,6 +2565,51 @@ impl SurvivalEvolutionEngine {
         }
     }
 
+    /// Record what a simulation concluded about one episode, so a restart does
+    /// not ask the same question again.
+    fn mark_episode_simulated(&mut self, episode_id: u64, outcome: EpisodeSimulationOutcome) {
+        if let Some(episode) = self
+            .episodes
+            .iter_mut()
+            .find(|episode| episode.id == episode_id)
+        {
+            episode.simulation_outcome = outcome;
+            self.persistence_revision = self.persistence_revision.saturating_add(1);
+        }
+    }
+
+    /// Re-select the work a restart lost.
+    ///
+    /// Episodes persist; the selection of which one to simulate did not. It
+    /// lives in `pending_simulation`, a runtime field that comes back `None`,
+    /// so after a restart the engine held every closed scar and offered none.
+    ///
+    /// The choice is the most recent closed episode still marked `Pending` —
+    /// most recent because a newer incident describes the machine as it is now,
+    /// and one at a time because the permit budget is one at a time. The
+    /// historical identity is gone with the previous process, so the episode is
+    /// re-offered under today's identity; the origin and censoring rules that
+    /// keep an incompatible episode descriptive are unchanged and still apply.
+    fn reselect_pending_simulation(&mut self, identity: WorldIdentity) -> bool {
+        if self.pending_simulation.is_some() {
+            return true;
+        }
+        let Some(episode) = self
+            .episodes
+            .iter()
+            .rev()
+            .find(|episode| {
+                episode.closure == Some(EpisodeClosure::Closed)
+                    && episode.simulation_outcome == EpisodeSimulationOutcome::Pending
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        self.pending_simulation = Some(PendingSimulation { identity, episode });
+        true
+    }
+
     fn take_simulation_request_for_identity(
         &mut self,
         identity: WorldIdentity,
@@ -2577,6 +2646,9 @@ impl SurvivalEvolutionEngine {
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
             return None;
         }
+        // A restart clears the selection but keeps the scars; re-select before
+        // concluding there is nothing to do.
+        self.reselect_pending_simulation(identity);
         let Some(pending) = self.pending_simulation.take() else {
             return None;
         };
@@ -2663,7 +2735,18 @@ impl SurvivalEvolutionEngine {
             return false;
         }
         let expected = simulate_request(&request);
-        if result != expected || result.steps.is_empty() {
+        if result != expected {
+            self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
+            return false;
+        }
+        if result.steps.is_empty() {
+            // The search ran and found nothing worth advising. That is an
+            // answer, not a failure, and recording it is what stops the episode
+            // being re-offered on every boot for as long as it is retained.
+            self.mark_episode_simulated(
+                request.episode.id,
+                EpisodeSimulationOutcome::NoViableCandidate,
+            );
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
             return false;
         }
@@ -2682,6 +2765,10 @@ impl SurvivalEvolutionEngine {
         };
         self.next_strategy_id = self.next_strategy_id.saturating_add(1).max(1);
         push_bounded(&mut self.strategies, strategy, MAX_STRATEGIES);
+        self.mark_episode_simulated(
+            request.episode.id,
+            EpisodeSimulationOutcome::StrategyGenerated,
+        );
         self.simulations_completed = self.simulations_completed.saturating_add(1);
         self.persistence_revision = self.persistence_revision.saturating_add(1);
         true
@@ -2764,6 +2851,7 @@ impl SurvivalEvolutionEngine {
             model_advice: None,
             recovery_summary: None,
             closure: None,
+            simulation_outcome: EpisodeSimulationOutcome::Pending,
         };
         self.next_episode_id = self.next_episode_id.saturating_add(1).max(1);
         self.active = Some(ActiveEpisode { episode });

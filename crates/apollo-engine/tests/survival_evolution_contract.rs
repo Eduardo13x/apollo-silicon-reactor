@@ -124,6 +124,7 @@ fn gold_episode(
         incident_started_cycle: started_cycle,
         last_observed_cycle: closed_cycle,
         closed_cycle: Some(closed_cycle),
+        simulation_outcome: Default::default(),
         authority_eligible: true,
         health_at_start: Some(SurvivalHealthSnapshot::default()),
         health_at_close: Some(SurvivalHealthSnapshot::default()),
@@ -274,6 +275,7 @@ fn compactable_oversized_state() -> SurvivalEvolutionPersisted {
                 incident_started_cycle: started_cycle,
                 last_observed_cycle: started_cycle + (MAX_FRAMES - 1) as u64,
                 closed_cycle: Some(started_cycle + (MAX_FRAMES - 1) as u64),
+                simulation_outcome: Default::default(),
                 authority_eligible: false,
                 health_at_start: None,
                 health_at_close: None,
@@ -736,6 +738,7 @@ fn recovery_summary_excludes_prebuffer_frames_from_severity_auc() {
         incident_started_cycle: 10,
         last_observed_cycle: 11,
         closed_cycle: Some(12),
+        simulation_outcome: Default::default(),
         authority_eligible: true,
         health_at_start: Some(baseline),
         health_at_close: Some(baseline),
@@ -2652,5 +2655,72 @@ fn a_stale_permit_beyond_the_freshness_window_is_still_refused() {
             )
             .is_none(),
         "twenty revisions of drift is not the same machine"
+    );
+}
+
+/// A scar that survives a restart must still be able to reach simulation.
+///
+/// Episodes are persisted; the selection of which one to simulate was not.
+/// `pending_simulation` is a runtime field that comes back `None` from
+/// `Self::new()`, so after a restart the daemon held every closed scar and
+/// offered none of them. The scars survived and the work they existed for did
+/// not.
+#[test]
+fn a_scar_that_survives_a_restart_is_offered_for_simulation_again() {
+    let snapshot = world(5);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &snapshot);
+    assert!(engine.pending_simulation_episode_id().is_some());
+
+    let persisted = engine.persisted_state();
+    let mut restored = SurvivalEvolutionEngine::from_persisted(persisted).expect("state restores");
+    restored.observe(&snapshot, RECOVERY_MS + 2, &[], 30.0);
+
+    assert!(
+        restored
+            .take_simulation_request(
+                &snapshot,
+                RECOVERY_MS + 3,
+                RECOVERY_MS + 10_000,
+                &[safe_step(SafeActionClass::ReduceSpeculation)],
+            )
+            .is_some(),
+        "a closed, unprocessed scar must be selectable after a restart"
+    );
+}
+
+/// And only once. An episode whose simulation already answered — with a
+/// strategy or with nothing worth advising — must not be re-offered on every
+/// boot for as long as it is retained.
+#[test]
+fn an_already_answered_scar_is_not_offered_again() {
+    let snapshot = world(5);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &snapshot);
+    let request = engine
+        .take_simulation_request(
+            &snapshot,
+            RECOVERY_MS + 2,
+            RECOVERY_MS + 10_000,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .expect("first offer");
+    let result = simulate_request(&request);
+    assert!(engine.accept_simulation_result(&snapshot, RECOVERY_MS + 3, result));
+
+    let persisted = engine.persisted_state();
+    let mut restored = SurvivalEvolutionEngine::from_persisted(persisted).expect("state restores");
+    restored.observe(&snapshot, RECOVERY_MS + 4, &[], 30.0);
+
+    assert!(
+        restored
+            .take_simulation_request(
+                &snapshot,
+                RECOVERY_MS + 5,
+                RECOVERY_MS + 10_000,
+                &[safe_step(SafeActionClass::ReduceSpeculation)],
+            )
+            .is_none(),
+        "a scar whose simulation already answered is settled"
     );
 }
