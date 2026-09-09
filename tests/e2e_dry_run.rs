@@ -24,7 +24,12 @@ use apollo_engine::engine::protocol::PROTOCOL_VERSION;
 // ── Test harness ─────────────────────────────────────────────────────────────
 
 const DAEMON_BIN: &str = env!("CARGO_BIN_EXE_apollo-optimizerd");
-const BOOT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Widened 2026-09-08: this spawns the real daemon and waits for its socket.
+/// Inside a full parallel suite the machine is saturated and boot takes longer
+/// than any budget tuned on an idle one — the same failure the timing family
+/// produced elsewhere. What the test is for is that a malformed policy does
+/// not crash the daemon; a boot that is merely slow is not that.
+const BOOT_TIMEOUT: Duration = Duration::from_secs(30);
 const CYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 const CYCLE_WAIT: Duration = Duration::from_millis(500);
 
