@@ -7,13 +7,14 @@ use apollo_engine::engine::survival_evolution::{
     ProjectedDecision, SafeActionClass, StrategyStep, StrategyTiming, SurvivalBlocker,
     SurvivalComponentEvidence, SurvivalEpisode, SurvivalEvolutionEngine,
     SurvivalEvolutionPersisted, SurvivalFrame, SurvivalGoldJoinOutcome, SurvivalHealthSnapshot,
-    SurvivalLifecycle, SurvivalModelActionAdvice, SurvivalModelAdvice, SurvivalPairGoldObservation,
-    SurvivalReadiness, SurvivalRecoverySummary, SurvivalStrategy, SurvivalStrategyIntent,
-    MAX_CANDIDATES, MAX_DECISIONS_PER_EPISODE, MAX_EPISODES, MAX_FRAMES, MAX_PERSISTED_STATE_BYTES,
-    MAX_STRATEGIES, MAX_SURVIVAL_COMPONENT_EVIDENCE, MAX_SURVIVAL_MODEL_ADVICE_BYTES, RECOVERY_MS,
-    SIMULATION_BEAM_WIDTH, SIMULATION_HORIZON, SURVIVAL_MODEL_SOURCE_CAUSAL,
-    SURVIVAL_MODEL_SOURCE_GPU, SURVIVAL_MODEL_SOURCE_MARKOV, SURVIVAL_MODEL_SOURCE_MPC,
-    SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD, SURVIVAL_SCHEMA_VERSION,
+    SurvivalJobKey, SurvivalLifecycle, SurvivalModelActionAdvice, SurvivalModelAdvice,
+    SurvivalPairGoldObservation, SurvivalReadiness, SurvivalRecoverySummary, SurvivalStrategy,
+    SurvivalStrategyIntent, MAX_CANDIDATES, MAX_DECISIONS_PER_EPISODE, MAX_EPISODES, MAX_FRAMES,
+    MAX_PERSISTED_STATE_BYTES, MAX_STRATEGIES, MAX_SURVIVAL_COMPONENT_EVIDENCE,
+    MAX_SURVIVAL_MODEL_ADVICE_BYTES, RECOVERY_MS, SIMULATION_BEAM_WIDTH, SIMULATION_HORIZON,
+    SURVIVAL_MODEL_SOURCE_CAUSAL, SURVIVAL_MODEL_SOURCE_GPU, SURVIVAL_MODEL_SOURCE_MARKOV,
+    SURVIVAL_MODEL_SOURCE_MPC, SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD,
+    SURVIVAL_SCHEMA_VERSION,
 };
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
 use apollo_engine::engine::world_state::{FeatureStore, WorldIdentity, WorldStateSnapshot};
@@ -2722,5 +2723,52 @@ fn an_already_answered_scar_is_not_offered_again() {
             )
             .is_none(),
         "a scar whose simulation already answered is settled"
+    );
+}
+
+/// A key identifies the run, not just the episode.
+///
+/// The receive path compares it before spending the in-flight permit. Without
+/// that, a late result from a cancelled run consumed the permit belonging to a
+/// newer job: the old result was rejected as stale, but the fresh permit had
+/// already been taken and closed as cancelled, and the work it was granted for
+/// could never complete.
+#[test]
+fn a_job_key_distinguishes_a_resubmission_from_the_run_it_replaced() {
+    let snapshot = world(9);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &snapshot);
+    let first = engine
+        .take_simulation_request(
+            &snapshot,
+            RECOVERY_MS + 2,
+            RECOVERY_MS + 10_000,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .expect("first run");
+    let first_key = SurvivalJobKey::for_request(&first);
+    assert_eq!(
+        SurvivalJobKey::for_result(&simulate_request(&first)),
+        first_key,
+        "a result carries the key of the run that produced it"
+    );
+
+    // Cancel and re-offer the same episode under a later deadline: the same
+    // scar, a different run.
+    engine.cancel_in_flight_simulation();
+    let second = engine
+        .take_simulation_request(
+            &snapshot,
+            RECOVERY_MS + 3,
+            RECOVERY_MS + 20_000,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .expect("second run");
+    let second_key = SurvivalJobKey::for_request(&second);
+
+    assert_eq!(second_key.episode_id, first_key.episode_id);
+    assert_ne!(
+        second_key, first_key,
+        "the re-submission must not answer to the cancelled run's key"
     );
 }

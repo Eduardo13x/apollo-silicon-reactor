@@ -778,6 +778,46 @@ pub struct SurvivalStrategyIntent {
     pub bronze_advisory: bool,
 }
 
+/// Identifies one unit of simulation work, so a result can be matched to the
+/// job it belongs to before anything is spent on it.
+///
+/// The receive path used to take the in-flight permit first and ask questions
+/// afterwards. A late result from a cancelled job would therefore consume the
+/// permit belonging to a *newer* job — the old result was rejected as stale,
+/// but the fresh permit had already been taken and closed as cancelled, and
+/// the work it was granted for could never complete.
+///
+/// Episode and execution generation say *which* job; deadline and advice
+/// digest say *which run of it*, so a re-submission after cancellation is a
+/// different key from the run it replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SurvivalJobKey {
+    pub episode_id: u64,
+    pub generation: u64,
+    pub deadline_mono_ms: u64,
+    pub advice_digest: u64,
+}
+
+impl SurvivalJobKey {
+    pub fn for_request(request: &SurvivalSimulationRequest) -> Self {
+        Self {
+            episode_id: request.episode.id,
+            generation: request.generation,
+            deadline_mono_ms: request.deadline_mono_ms,
+            advice_digest: request.advice_digest,
+        }
+    }
+
+    pub fn for_result(result: &SurvivalSimulationResult) -> Self {
+        Self {
+            episode_id: result.episode_id,
+            generation: result.generation,
+            deadline_mono_ms: result.deadline_mono_ms,
+            advice_digest: result.advice_digest,
+        }
+    }
+}
+
 /// Data-only work handed to an optional off-cycle worker. The worker receives
 /// no actuator, process, or sensor handle; it can only evaluate this bounded
 /// snapshot with the deterministic CPU oracle below.

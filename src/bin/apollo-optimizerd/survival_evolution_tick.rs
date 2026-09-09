@@ -20,8 +20,8 @@ use apollo_engine::engine::microexperiment_lab::PairGoldRecord;
 use apollo_engine::engine::survival_evolution::{
     simulate_request, CensorReason, DecisionDisposition, IncidentKind, IncidentSignal,
     SafeActionClass, StrategyStep, StrategyTiming, SurvivalBlocker, SurvivalEvolutionEngine,
-    SurvivalEvolutionStatus, SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalLifecycle,
-    SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
+    SurvivalEvolutionStatus, SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalJobKey,
+    SurvivalLifecycle, SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
     SurvivalSimulationResult, SurvivalSourceAvailability, SURVIVAL_CONTEXT_SCHEMA_VERSION,
     SURVIVAL_MODEL_SOURCE_CAUSAL, SURVIVAL_MODEL_SOURCE_GPU, SURVIVAL_MODEL_SOURCE_MARKOV,
     SURVIVAL_MODEL_SOURCE_MPC, SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD,
@@ -610,6 +610,11 @@ pub struct SurvivalRuntimeTickOutput {
 
 #[derive(Debug, Clone)]
 struct WorkerResult {
+    /// When the worker finished, on the daemon's monotonic clock. Kept apart
+    /// from the moment the daemon drained the channel: the deadline is about
+    /// how long the search took, and charging it the queue delay would reject
+    /// work that was well inside its budget.
+    completed_mono_ms: u64,
     result: SurvivalSimulationResult,
 }
 
@@ -622,6 +627,9 @@ enum WorkerCommand {
 struct InFlightPermit {
     permit: JobPermit,
     submitted_mono_ms: u64,
+    /// Which job this permit was granted for. Checked before the permit is
+    /// spent, so a late result from a cancelled run cannot consume it.
+    key: SurvivalJobKey,
 }
 
 /// Runtime-only evidence awaiting a terminal Ledger projection or Survival
@@ -709,8 +717,18 @@ impl SurvivalEvolutionRuntime {
                 while let Ok(command) = worker_rx.recv() {
                     match command {
                         WorkerCommand::Simulate(request) => {
+                            let started = Instant::now();
                             let result = simulate_request(&request);
-                            match result_tx.try_send(WorkerResult { result }) {
+                            // Stamped by the worker, so the deadline is checked
+                            // against how long the search took rather than how
+                            // long the daemon took to notice it was done.
+                            let completed_mono_ms = request.captured_mono_ms.saturating_add(
+                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                            );
+                            match result_tx.try_send(WorkerResult {
+                                completed_mono_ms,
+                                result,
+                            }) {
                                 Ok(()) | Err(TrySendError::Full(_)) => {}
                                 Err(TrySendError::Disconnected(_)) => break,
                             }
@@ -1048,6 +1066,7 @@ impl SurvivalEvolutionRuntime {
                     .saturating_add(SURVIVAL_REQUEST_DEADLINE_MS),
                 &simulation_candidates(),
             ) {
+                let submitted_key = SurvivalJobKey::for_request(&request);
                 match self
                     .worker_tx
                     .as_ref()
@@ -1057,6 +1076,7 @@ impl SurvivalEvolutionRuntime {
                         self.in_flight_permit = Some(InFlightPermit {
                             permit,
                             submitted_mono_ms: input.monotonic_ms,
+                            key: submitted_key,
                         });
                         self.submitted_total = self.submitted_total.saturating_add(1);
                     }
@@ -1117,6 +1137,21 @@ impl SurvivalEvolutionRuntime {
     ) {
         match self.result_rx.try_recv() {
             Ok(worker) => {
+                // Compare the key before spending anything. This used to take
+                // the permit first: a late result from a cancelled run would
+                // then consume the permit belonging to a *newer* job — the old
+                // result was rejected as stale, but the fresh permit had
+                // already been taken and closed as cancelled, and the work it
+                // was granted for could never complete.
+                let arriving = SurvivalJobKey::for_result(&worker.result);
+                if self
+                    .in_flight_permit
+                    .as_ref()
+                    .is_none_or(|in_flight| in_flight.key != arriving)
+                {
+                    self.stale_total = self.stale_total.saturating_add(1);
+                    return;
+                }
                 let Some(in_flight) = self.in_flight_permit.take() else {
                     self.dropped_total = self.dropped_total.saturating_add(1);
                     return;
@@ -1136,9 +1171,13 @@ impl SurvivalEvolutionRuntime {
                 }
                 completions.push(SurvivalPermitCompletion {
                     permit: in_flight.permit,
+                    // Execution, not execution plus however long the daemon
+                    // took to drain the channel. The one-second budget is
+                    // about the search; charging it the receipt delay would
+                    // reject work that finished well inside it.
                     elapsed_us: elapsed_since_submission_us(
                         in_flight.submitted_mono_ms,
-                        monotonic_ms,
+                        worker.completed_mono_ms.max(in_flight.submitted_mono_ms),
                     ),
                     status: if accepted {
                         JobCompletionStatus::Succeeded
