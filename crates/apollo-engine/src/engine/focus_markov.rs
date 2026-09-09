@@ -155,6 +155,26 @@ pub struct TransitionStats {
     /// never process names or free-form telemetry.
     #[serde(default)]
     pub prewarm_contexts: HashMap<u16, PrewarmCalibrationStats>,
+    /// Calibration recorded before the schema separated passive prediction
+    /// from prewarm application.
+    ///
+    /// A schema bump used to delete it. That threw away the only record of
+    /// what the machine had seen, and it threw it away precisely when the
+    /// question "did this ever work?" became answerable. But the old numbers
+    /// cannot be carried forward either: they mixed a hit that happened
+    /// because the user switched apps with one that happened because Apollo
+    /// prewarmed, and no amount of arithmetic separates them afterwards.
+    ///
+    /// So they are kept and demoted. They are readable history and they grant
+    /// no actuation authority: admission ignores them, and the new
+    /// calibration starts empty, earning its way back through cache-only
+    /// probes under every existing gate.
+    #[serde(default)]
+    pub legacy_mixed_prewarm_trials: u32,
+    #[serde(default)]
+    pub legacy_mixed_prewarm_hits: u32,
+    #[serde(default)]
+    pub legacy_mixed_prewarm_contexts: HashMap<u16, PrewarmCalibrationStats>,
 }
 
 impl TransitionStats {
@@ -172,6 +192,9 @@ impl TransitionStats {
             prewarm_quarantine_until_transition: 0,
             prewarm_backoff_level: 0,
             prewarm_contexts: HashMap::new(),
+            legacy_mixed_prewarm_trials: 0,
+            legacy_mixed_prewarm_hits: 0,
+            legacy_mixed_prewarm_contexts: HashMap::new(),
         }
     }
 
@@ -864,12 +887,36 @@ fn sanitize_state(state: &mut MarkovState) -> bool {
             stats.recent_dwell_deviation_secs =
                 stats.recent_dwell_deviation_secs.min(MAX_DWELL_SAMPLE_SECS);
             if reset_calibration {
+                // Demote, do not delete. See `legacy_mixed_prewarm_trials`:
+                // the old counters cannot separate a passive focus change
+                // from a prewarm that actually helped, so they lose their
+                // authority — but a machine that has been observed for weeks
+                // should not come back looking like a fresh install.
+                stats.legacy_mixed_prewarm_trials = stats
+                    .legacy_mixed_prewarm_trials
+                    .saturating_add(stats.prewarm_trials);
+                stats.legacy_mixed_prewarm_hits = stats
+                    .legacy_mixed_prewarm_hits
+                    .saturating_add(stats.prewarm_hits);
+                for (key, ctx) in stats.prewarm_contexts.drain() {
+                    let slot = stats
+                        .legacy_mixed_prewarm_contexts
+                        .entry(key)
+                        .or_insert_with(|| PrewarmCalibrationStats::new(ctx.reliability));
+                    slot.trials = slot.trials.saturating_add(ctx.trials);
+                    slot.hits = slot.hits.saturating_add(ctx.hits);
+                    // Quarantine and backoff are actuation authority, and the
+                    // demoted record carries none. Reliability is kept as the
+                    // descriptive number it always was.
+                    slot.reliability = ctx.reliability;
+                    slot.quarantine_until_transition = 0;
+                    slot.backoff_level = 0;
+                }
                 stats.prewarm_trials = 0;
                 stats.prewarm_hits = 0;
                 stats.prewarm_reliability = default_prewarm_reliability();
                 stats.prewarm_quarantine_until_transition = 0;
                 stats.prewarm_backoff_level = 0;
-                stats.prewarm_contexts.clear();
                 continue;
             }
             stats.prewarm_hits = stats.prewarm_hits.min(stats.prewarm_trials);
@@ -1155,6 +1202,82 @@ mod tests {
         assert!(horizons[3] > 0.79);
         assert_eq!(prediction.confidence_within(f64::NAN, 30.0), 0.0);
         assert_eq!(prediction.confidence_within(0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn recent_transition_weights_replace_a_stale_destination_habit() {
+        let mut m = test_markov();
+
+        for _ in 0..32 {
+            m.record_transition("Editor".to_string(), "Terminal".to_string(), 5.0);
+        }
+        assert_eq!(m.predict("Editor").expect("old habit").app_name, "Terminal");
+
+        // A half-life of 32 focus transitions must let a changed routine win
+        // without erasing the historical transition record.
+        for _ in 0..48 {
+            m.record_transition("Editor".to_string(), "Browser".to_string(), 5.0);
+        }
+
+        let prediction = m.predict("Editor").expect("recent habit");
+        assert_eq!(prediction.app_name, "Browser");
+        assert_eq!(m.state.transitions["Editor"]["Terminal"].count, 32);
+        assert_eq!(m.state.transitions["Editor"]["Browser"].count, 48);
+    }
+
+    #[test]
+    fn mixed_calibration_migration_preserves_history_but_starts_actual_probes_fresh() {
+        let context = PrewarmContext::new("coding", 12, 0.20, true);
+        let mut stats = TransitionStats::new(5.0);
+        stats.prewarm_trials = 9;
+        stats.prewarm_hits = 2;
+        stats.prewarm_reliability = 0.12;
+        stats.prewarm_quarantine_until_transition = 999;
+        stats.prewarm_backoff_level = 3;
+        stats.prewarm_contexts.insert(
+            context.key,
+            PrewarmCalibrationStats {
+                trials: 5,
+                hits: 1,
+                reliability: 0.20,
+                quarantine_until_transition: 777,
+                backoff_level: 2,
+            },
+        );
+        let mut state = MarkovState {
+            transitions: HashMap::from([(
+                "Finder".to_string(),
+                HashMap::from([("Terminal".to_string(), stats)]),
+            )]),
+            source_dwell: HashMap::new(),
+            total_transitions: 500,
+            prewarm_calibration_schema: PREWARM_CALIBRATION_SCHEMA - 1,
+        };
+
+        assert!(sanitize_state(&mut state));
+        let migrated = &state.transitions["Finder"]["Terminal"];
+        assert_eq!(migrated.legacy_mixed_prewarm_trials, 9);
+        assert_eq!(migrated.legacy_mixed_prewarm_hits, 2);
+        assert_eq!(
+            migrated.legacy_mixed_prewarm_contexts[&context.key].trials,
+            5
+        );
+        assert_eq!(migrated.prewarm_trials, 0);
+        assert_eq!(migrated.prewarm_hits, 0);
+        assert!(migrated.prewarm_contexts.is_empty());
+
+        let tracker = FocusMarkov {
+            state,
+            persist_path: PathBuf::from("/tmp/markov-migration-test.json"),
+            last_app: None,
+            last_switch_at: None,
+            dirty: false,
+            transitions_since_persist: 0,
+        };
+        assert_eq!(
+            tracker.prewarm_admission_with_context("Finder", "Terminal", context),
+            PrewarmAdmission::Probe
+        );
     }
 
     #[test]

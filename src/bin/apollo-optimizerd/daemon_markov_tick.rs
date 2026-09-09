@@ -576,62 +576,50 @@ pub fn run_markov_tick(
         .as_ref()
         .map(|lease| shadow_lease_resolution(lease, foreground_app, now))
         .unwrap_or(LeaseResolution::Pending);
+    // Late arrivals, every cycle. A timeout only proved no transition happened
+    // inside the horizon; if the predicted target shows up during the grace
+    // window the prediction was correct and merely late, which is a different
+    // finding from the model being wrong. Nothing else may produce a
+    // `late_hit`.
+    //
+    // This used to sit inside the `Hit | Miss` arm below, which needs an active
+    // lease resolving on the same cycle — so a late arrival was only counted
+    // when a second, unrelated prediction happened to close alongside it.
+    if !markov_shadow.tombstones.is_empty() {
+        let resolution =
+            resolve_shadow_tombstones(&mut markov_shadow.tombstones, foreground_app, now);
+        if resolution.late_hits > 0 || resolution.grace_expired > 0 {
+            let mut m = state.metrics.lock_recover();
+            m.metrics.markov_shadow_late_hits = m
+                .metrics
+                .markov_shadow_late_hits
+                .saturating_add(resolution.late_hits);
+            m.metrics.markov_shadow_timeout_unresolved = m
+                .metrics
+                .markov_shadow_timeout_unresolved
+                .saturating_add(resolution.grace_expired);
+        }
+    }
     if matches!(
         shadow_resolution,
         LeaseResolution::Hit | LeaseResolution::Miss
     ) {
-        // Late arrivals. A timeout only proved no transition happened inside the
-        // horizon; if the predicted target shows up during the grace window the
-        // prediction was correct and merely late, which is a different finding
-        // from the model being wrong. Nothing else may produce a `late_hit`.
-        if !markov_shadow.tombstones.is_empty() {
-            let mut late = 0_u64;
-            let mut unresolved = 0_u64;
-            markov_shadow.tombstones.retain(|t| {
-                if foreground_app
-                    .map(|app| app_names_match(app, &t.predicted_app))
-                    .unwrap_or(false)
-                {
-                    late += 1;
-                    tracing::info!(
-                        predicted_target = %t.predicted_app,
-                        source_app = %t.source_app,
-                        lead_ms = now.duration_since(t.opened_at).as_millis() as u64,
-                        overdue_ms = now
-                            .checked_duration_since(t.expires_at)
-                            .map(|d| d.as_millis() as u64)
-                            .unwrap_or(0),
-                        blocker_at_open = t.blocker_at_open,
-                        outcome = "late-hit",
-                        "markov shadow resolution"
-                    );
-                    return false;
-                }
-                if now >= t.grace_until {
-                    unresolved += 1;
-                    return false;
-                }
-                true
-            });
-            if late > 0 || unresolved > 0 {
-                let mut m = state.metrics.lock_recover();
-                m.metrics.markov_shadow_late_hits =
-                    m.metrics.markov_shadow_late_hits.saturating_add(late);
-                m.metrics.markov_shadow_timeout_unresolved = m
-                    .metrics
-                    .markov_shadow_timeout_unresolved
-                    .saturating_add(unresolved);
-            }
-        }
-
         if let Some(lease) = markov_shadow.active.take() {
             let hit = shadow_resolution == LeaseResolution::Hit;
-            focus_markov.record_prewarm_outcome_with_context(
-                &lease.source_app,
-                &lease.predicted_app,
-                hit,
-                lease.calibration_context,
-            );
+            // Only an observed transition is destination evidence. A horizon
+            // that simply expired says nothing about where the user was going,
+            // and feeding it as a miss is what let a quiet hour extend a
+            // quarantine over an action that never ran.
+            if let Some(observed_hit) =
+                passive_forecast_outcome(&lease, foreground_app, now).and_then(destination_evidence)
+            {
+                focus_markov.record_prewarm_outcome_with_context(
+                    &lease.source_app,
+                    &lease.predicted_app,
+                    observed_hit,
+                    lease.calibration_context,
+                );
+            }
             let mut metrics = state.metrics.lock_recover();
             metrics.metrics.markov_shadow_active = false;
             metrics.metrics.markov_shadow_resolved_total = metrics
@@ -726,14 +714,17 @@ pub fn run_markov_tick(
             }
             drop(metrics);
             if timed_out {
-                markov_shadow.tombstones.push(ShadowTombstone {
-                    source_app: lease.source_app.clone(),
-                    predicted_app: lease.predicted_app.clone(),
-                    opened_at: lease.opened_at,
-                    expires_at: lease.expires_at,
-                    grace_until: now + SHADOW_LATE_HIT_GRACE,
-                    blocker_at_open: lease.blocker_at_open,
-                });
+                push_shadow_tombstone(
+                    &mut markov_shadow.tombstones,
+                    ShadowTombstone {
+                        source_app: lease.source_app.clone(),
+                        predicted_app: lease.predicted_app.clone(),
+                        opened_at: lease.opened_at,
+                        expires_at: lease.expires_at,
+                        grace_until: now + SHADOW_LATE_HIT_GRACE,
+                        blocker_at_open: lease.blocker_at_open,
+                    },
+                );
             }
         }
     }
@@ -2164,6 +2155,156 @@ fn shadow_miss_reason(
     }
 }
 
+/// The most late arrivals kept at once.
+///
+/// Each is a closed prediction waiting to see whether its target shows up
+/// during the grace window. Unbounded, a machine that predicts often and
+/// switches rarely grows the list without limit; 32 is the same order as the
+/// prediction rate over one grace window, so a real late arrival is never
+/// evicted before it can be recognised.
+const MAX_SHADOW_TOMBSTONES: usize = 32;
+
+/// What a closed passive forecast actually showed.
+///
+/// `shadow_lease_resolution` collapses two different findings into `Miss`: a
+/// different app taking focus, which is an observation that the predicted
+/// target was wrong, and the horizon expiring with the user still in the
+/// source app, which observed nothing at all. Charging both to the same
+/// counter lets a quiet machine look like a bad model, and — because the
+/// prewarm quarantine reads that counter — lets it extend a quarantine over
+/// an action that never happened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassiveForecastOutcome {
+    /// The predicted app took focus inside the horizon.
+    Hit,
+    /// A different app took focus. The destination prediction was wrong, and
+    /// this is the only outcome allowed to say so.
+    WrongTarget,
+    /// The horizon expired with no transition observed. Timing evidence, not
+    /// destination evidence: it may lower the timing calibration and must
+    /// never mark the target wrong.
+    Censored,
+}
+
+/// Classify a closed passive forecast. `None` means still open.
+fn passive_forecast_outcome(
+    lease: &MarkovShadowLease,
+    foreground_app: Option<&str>,
+    now: Instant,
+) -> Option<PassiveForecastOutcome> {
+    if foreground_app
+        .map(|app| app_names_match(app, &lease.predicted_app))
+        .unwrap_or(false)
+    {
+        return Some(PassiveForecastOutcome::Hit);
+    }
+    // Order matters. A different app in the foreground is an observation and
+    // outranks the clock, so a transition that happens on the same cycle the
+    // horizon expires is still read as a wrong target rather than silence.
+    if foreground_app
+        .map(|app| !app_names_match(app, &lease.source_app))
+        .unwrap_or(false)
+    {
+        return Some(PassiveForecastOutcome::WrongTarget);
+    }
+    if now >= lease.expires_at {
+        return Some(PassiveForecastOutcome::Censored);
+    }
+    None
+}
+
+/// What a closed forecast says about the *destination*, if anything.
+///
+/// `record_prewarm_outcome_with_context` takes a bare `hit: bool`, so there was
+/// no way to say "observed nothing". A timeout went in as `hit = false`,
+/// indistinguishable from the user having switched somewhere else, and the
+/// prewarm quarantine reads that calibration — so an hour of the user not
+/// switching apps could extend a quarantine over an action that never ran.
+///
+/// `None` means the calibration is left alone. The timing evidence a timeout
+/// does carry is recorded elsewhere: the tombstone that may still resolve as a
+/// late hit, and `markov_shadow_timeout_unresolved` when it does not.
+fn destination_evidence(outcome: PassiveForecastOutcome) -> Option<bool> {
+    match outcome {
+        PassiveForecastOutcome::Hit => Some(true),
+        PassiveForecastOutcome::WrongTarget => Some(false),
+        PassiveForecastOutcome::Censored => None,
+    }
+}
+
+/// Counts from one pass over the late-arrival list.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ShadowTombstoneResolution {
+    late_hits: u64,
+    grace_expired: u64,
+}
+
+/// Resolve late arrivals. Safe to call on every cycle, and it must be.
+///
+/// This used to run only inside `if matches!(shadow_resolution, Hit | Miss)`,
+/// which needs an active lease that resolved on the same cycle. A late arrival
+/// was therefore only ever recognised when a second, unrelated prediction
+/// happened to close alongside it — so the counter measured how busy the
+/// predictor was, not how often it was merely early.
+fn resolve_shadow_tombstones(
+    tombstones: &mut Vec<ShadowTombstone>,
+    foreground_app: Option<&str>,
+    now: Instant,
+) -> ShadowTombstoneResolution {
+    let mut resolution = ShadowTombstoneResolution::default();
+    tombstones.retain(|tombstone| {
+        if foreground_app
+            .map(|app| app_names_match(app, &tombstone.predicted_app))
+            .unwrap_or(false)
+        {
+            resolution.late_hits += 1;
+            tracing::info!(
+                predicted_target = %tombstone.predicted_app,
+                source_app = %tombstone.source_app,
+                lead_ms = now.duration_since(tombstone.opened_at).as_millis() as u64,
+                overdue_ms = now
+                    .checked_duration_since(tombstone.expires_at)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                blocker_at_open = tombstone.blocker_at_open,
+                outcome = "late-hit",
+                "markov shadow resolution"
+            );
+            return false;
+        }
+        if now >= tombstone.grace_until {
+            resolution.grace_expired += 1;
+            return false;
+        }
+        true
+    });
+    resolution
+}
+
+/// Record a closed prediction, evicting the oldest once at capacity.
+fn push_shadow_tombstone(tombstones: &mut Vec<ShadowTombstone>, tombstone: ShadowTombstone) {
+    if tombstones.len() >= MAX_SHADOW_TOMBSTONES {
+        tombstones.remove(0);
+    }
+    tombstones.push(tombstone);
+}
+
+/// Whether this opportunity may be offered to the micro-canary as a
+/// cache-only treatment.
+///
+/// The experiment compares arms, so the treatment has to be the thing it
+/// claims to be. `Probe` is the cache-only admission — `Ready` permits kernel
+/// acceleration and `Quarantined` permits nothing — and an actuation that also
+/// moves QoS is a different intervention wearing the same label. Either one
+/// alone disqualifies the sample; measuring a mislabelled arm is worse than
+/// measuring nothing, because the result reads as evidence.
+fn cache_only_micro_canary_eligible(
+    admission: PrewarmAdmission,
+    actuation_changes_qos: bool,
+) -> bool {
+    matches!(admission, PrewarmAdmission::Probe) && !actuation_changes_qos
+}
+
 fn shadow_lease_resolution(
     lease: &MarkovShadowLease,
     foreground_app: Option<&str>,
@@ -2975,6 +3116,151 @@ mod tests {
             shadow_miss_reason(&lease, Some("Brave Browser"), now),
             "a timeout and a wrong app are opposite findings"
         );
+    }
+
+    /// A timeout must not touch the destination calibration.
+    ///
+    /// `record_prewarm_outcome_with_context` takes a bare `hit: bool`, so the
+    /// call site fed a timeout as `hit = false` — identical to the user having
+    /// switched to a different app. The prewarm quarantine reads that
+    /// calibration, which is how a quiet hour could extend a quarantine over an
+    /// action that never ran.
+    #[test]
+    fn only_an_observed_transition_is_destination_evidence() {
+        assert_eq!(
+            destination_evidence(PassiveForecastOutcome::Hit),
+            Some(true)
+        );
+        assert_eq!(
+            destination_evidence(PassiveForecastOutcome::WrongTarget),
+            Some(false)
+        );
+        assert_eq!(
+            destination_evidence(PassiveForecastOutcome::Censored),
+            None,
+            "a horizon that expired observed nothing about the destination"
+        );
+    }
+
+    /// The late-arrival pass must run on every cycle, not only when another
+    /// prediction resolves alongside it.
+    ///
+    /// A correct `resolve_shadow_tombstones` called from inside the
+    /// `Hit | Miss` arm is worth nothing: that arm needs an active lease
+    /// closing on the same cycle, so a late arrival would only ever be
+    /// recognised when a second, unrelated prediction happened to finish at the
+    /// same moment. The function passing its own tests says nothing about
+    /// where it is called from, which is why this checks the call site.
+    #[test]
+    fn late_arrivals_are_resolved_outside_the_lease_arm() {
+        let src = include_str!("daemon_markov_tick.rs");
+        let call = src
+            .find("resolve_shadow_tombstones(&mut markov_shadow.tombstones")
+            .expect("production must resolve tombstones");
+        let lease_arm = src
+            .find(
+                "shadow_resolution,
+        LeaseResolution::Hit | LeaseResolution::Miss",
+            )
+            .expect("the lease arm still exists");
+        assert!(
+            call < lease_arm,
+            "tombstone resolution must precede the lease arm, or it inherits \
+             its precondition"
+        );
+        // Assembled at runtime: a literal here would be found inside this very
+        // test, since `include_str!` reads the whole file.
+        let raw_push = format!("{}{}", "markov_shadow.tombstones", ".push(");
+        assert!(
+            !src.contains(&raw_push),
+            "tombstones must go through push_shadow_tombstone so the list stays \
+             bounded to MAX_SHADOW_TOMBSTONES"
+        );
+    }
+
+    #[test]
+    fn passive_timeout_is_censored_without_becoming_a_wrong_target() {
+        let now = Instant::now();
+        let lease = MarkovShadowLease {
+            source_app: "Finder".to_string(),
+            predicted_app: "Terminal".to_string(),
+            expires_at: now + Duration::from_secs(10),
+            calibration_context: PrewarmContext::new("coding", 12, 0.30, false),
+            opened_at: now,
+            blocker_at_open: "ready",
+        };
+
+        assert_eq!(
+            passive_forecast_outcome(&lease, Some("Finder"), now + Duration::from_secs(11)),
+            Some(PassiveForecastOutcome::Censored)
+        );
+        assert_eq!(
+            passive_forecast_outcome(&lease, Some("Brave Browser"), now + Duration::from_secs(1)),
+            Some(PassiveForecastOutcome::WrongTarget)
+        );
+    }
+
+    #[test]
+    fn tombstones_resolve_each_cycle_without_an_active_shadow_lease() {
+        let now = Instant::now();
+        let mut tombstones = vec![ShadowTombstone {
+            source_app: "Finder".to_string(),
+            predicted_app: "Terminal".to_string(),
+            opened_at: now,
+            expires_at: now + Duration::from_secs(10),
+            grace_until: now + Duration::from_secs(70),
+            blocker_at_open: "ready",
+        }];
+
+        let resolution = resolve_shadow_tombstones(
+            &mut tombstones,
+            Some("Terminal"),
+            now + Duration::from_secs(15),
+        );
+        assert_eq!(resolution.late_hits, 1);
+        assert_eq!(resolution.grace_expired, 0);
+        assert!(tombstones.is_empty());
+    }
+
+    #[test]
+    fn shadow_tombstones_are_bounded_to_the_late_arrival_capacity() {
+        let now = Instant::now();
+        let mut tombstones = Vec::new();
+        for index in 0..=MAX_SHADOW_TOMBSTONES {
+            push_shadow_tombstone(
+                &mut tombstones,
+                ShadowTombstone {
+                    source_app: format!("Source-{index}"),
+                    predicted_app: format!("Target-{index}"),
+                    opened_at: now,
+                    expires_at: now + Duration::from_secs(10),
+                    grace_until: now + SHADOW_LATE_HIT_GRACE,
+                    blocker_at_open: "ready",
+                },
+            );
+        }
+
+        assert_eq!(tombstones.len(), MAX_SHADOW_TOMBSTONES);
+        assert_eq!(
+            tombstones.first().expect("oldest retained").source_app,
+            "Source-1"
+        );
+    }
+
+    #[test]
+    fn micro_canary_requires_a_real_cache_only_probe() {
+        assert!(cache_only_micro_canary_eligible(
+            PrewarmAdmission::Probe,
+            false
+        ));
+        assert!(!cache_only_micro_canary_eligible(
+            PrewarmAdmission::Ready,
+            true
+        ));
+        assert!(!cache_only_micro_canary_eligible(
+            PrewarmAdmission::Quarantined,
+            false
+        ));
     }
 
     #[test]
