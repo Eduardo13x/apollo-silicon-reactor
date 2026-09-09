@@ -1002,6 +1002,27 @@ mod tests {
     ///
     /// The cap is generous and still fails if promotion never happens, which
     /// is the defect this family is really guarding.
+    /// As `tick_until_shadow_complete`, for the callers that set a field on
+    /// each tick.
+    fn tick_until_shadow_complete_with(
+        runtime: &mut ValueSchedulerRuntime,
+        adjust: impl Fn(&mut ValueSchedulerTickInput),
+    ) -> ValueSchedulerTickMetrics {
+        let mut last = ValueSchedulerTickMetrics::default();
+        for cycle in 1..=(SHADOW_CYCLES_REQUIRED * 4) {
+            let mut tick = input(cycle);
+            adjust(&mut tick);
+            last = runtime.tick(tick);
+            if last.valid_cycles >= SHADOW_CYCLES_REQUIRED {
+                return last;
+            }
+        }
+        panic!(
+            "never banked {SHADOW_CYCLES_REQUIRED} healthy samples (valid_cycles={}, blocker={:?})",
+            last.valid_cycles, last.blocker
+        );
+    }
+
     fn tick_until_shadow_complete(
         runtime: &mut ValueSchedulerRuntime,
     ) -> ValueSchedulerTickMetrics {
@@ -1315,11 +1336,9 @@ mod tests {
     fn disconnected_survival_job_never_receives_a_permit() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff_jobs(&[JobId::HardwarePrediction]);
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
-            let mut tick = input(cycle);
+        tick_until_shadow_complete_with(&mut runtime, |tick| {
             tick.survival_simulation_pending = true;
-            runtime.tick(tick);
-        }
+        });
 
         let mut tick = input(510);
         tick.survival_simulation_pending = true;
@@ -1335,11 +1354,9 @@ mod tests {
     fn connected_pending_survival_work_requires_active_and_healthy_conditions() {
         let mut runtime = ValueSchedulerRuntime::with_epoch(7);
         runtime.connect_handoff_jobs(&[JobId::SurvivalSimulation]);
-        for cycle in 1..=SHADOW_CYCLES_REQUIRED {
-            let mut tick = input(cycle);
+        tick_until_shadow_complete_with(&mut runtime, |tick| {
             tick.survival_simulation_pending = true;
-            runtime.tick(tick);
-        }
+        });
 
         let mut active = input(SHADOW_CYCLES_REQUIRED + 1);
         active.survival_simulation_pending = true;
