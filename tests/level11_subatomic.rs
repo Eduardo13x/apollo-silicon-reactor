@@ -108,29 +108,48 @@ fn kqueue_timer_accuracy() {
     );
 }
 
+/// Takes the fastest of several attempts.
+///
+/// A single wall-clock sample inside a 3000-test parallel suite measures when
+/// the thread got a core, not what the call did — this test failed a deploy
+/// gate at 111 ms for a `kevent` whose timeout is `timespec { 0, 0 }` and
+/// which therefore cannot wait at all. The minimum is immune to that: being
+/// descheduled can only ever make a sample slower, so noise inflates every
+/// sample but the floor still belongs to the syscall.
+fn fastest_of<T>(attempts: usize, mut op: impl FnMut() -> T) -> Duration {
+    (0..attempts)
+        .map(|_| {
+            let t0 = Instant::now();
+            let _ = op();
+            t0.elapsed()
+        })
+        .min()
+        .expect("at least one attempt")
+}
+
 #[test]
 fn kqueue_poll_is_nonblocking() {
     let mut reactor = KqueuePressure::new().unwrap();
-    let t0 = Instant::now();
-    let _ = reactor.poll_events();
-    let elapsed = t0.elapsed();
+    // Nothing is ever posted to this reactor during the test, so a poll that
+    // did wait would have no event to cut the wait short — it would be slow
+    // on every attempt, and the floor would move with it.
+    let fastest = fastest_of(16, || reactor.poll_events());
     assert!(
-        elapsed < Duration::from_millis(10),
-        "poll should be non-blocking, took {:?}",
-        elapsed,
+        fastest < Duration::from_millis(10),
+        "poll should return without waiting; fastest of 16 was {fastest:?}",
     );
 }
 
 #[test]
 fn kqueue_wait_respects_timeout() {
     let mut reactor = KqueuePressure::new().unwrap();
-    let t0 = Instant::now();
-    let _ = reactor.wait_events(50); // 50ms timeout
-    let elapsed = t0.elapsed().as_millis();
+    // Both halves of this bound are the contract, and the floor carries both:
+    // a wait that returned early would drag the minimum below 30 ms, and one
+    // that ignored its timeout would hold every sample above 200 ms.
+    let fastest = fastest_of(4, || reactor.wait_events(50)).as_millis();
     assert!(
-        (30..200).contains(&elapsed),
-        "wait(50ms) should take ~50ms, took {}ms",
-        elapsed,
+        (30..200).contains(&fastest),
+        "wait(50ms) should take ~50ms; fastest of 4 was {fastest}ms",
     );
 }
 
