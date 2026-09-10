@@ -1,0 +1,59 @@
+Audit base: 77a7faf73d3d
+Existing focused Cargo tests: protection_contract 9 passed, survival_evolution_contract 60 passed.
+Audit probes below are intentionally failing contract counterexamples, not production fixes.
+Compiled using rustc --test, linked to the current prebuilt apollo_engine library.
+
+
+running 7 tests
+test adversarial_canary_complement_cannot_cross_policy_versions ... 
+thread 'adversarial_canary_complement_cannot_cross_policy_versions' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:125:5:
+assertion `left == right` failed: a complementary arm must match the original policy version
+  left: WithholdAsControl { experiment_id: ExperimentId(350488137400481480705), correlation: ProbeCorrelation(81604378626) }
+ right: Proceed
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+test adversarial_fresh_permission_can_process_an_old_local_scar ... 
+thread 'adversarial_fresh_permission_can_process_an_old_local_scar' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:26:5:
+archived evidence age is not the freshness of its execution permission
+FAILED
+test adversarial_historical_advice_is_not_discarded_at_n_plus_one ... 
+thread 'adversarial_historical_advice_is_not_discarded_at_n_plus_one' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:53:5:
+assertion `left != right` failed: Bronze historical advice must be validated against its episode, not the live revision
+  left: 0
+ right: 0
+FAILED
+test adversarial_recent_habit_beats_a_large_historical_prior ... 
+thread 'adversarial_recent_habit_beats_a_large_historical_prior' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:108:5:
+assertion `left == right` failed: 48 recent transitions should beat a historical prior capped at four observations
+  left: "Terminal"
+ right: "Browser"
+FAILED
+test adversarial_restored_backlog_is_visible_before_a_permit ... 
+thread 'adversarial_restored_backlog_is_visible_before_a_permit' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:15:5:
+the scheduler must see pending work BEFORE it grants a permit
+FAILED
+test adversarial_schema_two_mixed_evidence_does_not_keep_authority ... 
+thread 'adversarial_schema_two_mixed_evidence_does_not_keep_authority' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:91:5:
+assertion `left == right` failed: schema 2 mixed passive/action counters must not authorize acceleration
+  left: Ready
+ right: Probe
+FAILED
+test adversarial_worker_finishes_in_budget_but_receipt_is_delayed ... 
+thread 'adversarial_worker_finishes_in_budget_but_receipt_is_delayed' panicked at docs/reviews/2026-09-09-learning-recovery-probes.rs:69:5:
+receive delay must not masquerade as worker execution duration
+FAILED
+
+failures:
+
+failures:
+    adversarial_canary_complement_cannot_cross_policy_versions
+    adversarial_fresh_permission_can_process_an_old_local_scar
+    adversarial_historical_advice_is_not_discarded_at_n_plus_one
+    adversarial_recent_habit_beats_a_large_historical_prior
+    adversarial_restored_backlog_is_visible_before_a_permit
+    adversarial_schema_two_mixed_evidence_does_not_keep_authority
+    adversarial_worker_finishes_in_budget_but_receipt_is_delayed
+
+test result: FAILED. 0 passed; 7 failed; 0 ignored; 0 measured; 60 filtered out; finished in 0.01s
+
+

@@ -386,6 +386,17 @@ pub enum EpisodeSimulationOutcome {
 pub struct SurvivalEpisode {
     pub id: u64,
     pub fingerprint: IncidentFingerprint,
+    /// The world this scar closed under.
+    ///
+    /// Without it there is nothing to compare a permit against: re-selecting
+    /// the episode stamped it with whatever the current cycle happened to be,
+    /// so the authority check at permit time compared the current world to
+    /// itself and passed by construction. `None` is a scar restored from
+    /// before this field existed; it cannot prove its provenance, so it
+    /// borrows the current one and the check stays as weak as it was, for
+    /// those episodes only.
+    #[serde(default)]
+    pub closed_identity: Option<WorldIdentity>,
     #[serde(default)]
     pub capture_started_cycle: u64,
     #[serde(default)]
@@ -1942,6 +1953,19 @@ impl SurvivalEvolutionEngine {
             }
         }
 
+        // Make the backlog visible every cycle, not only when a permit is
+        // being taken.
+        //
+        // `reselect_pending_simulation` used to be reachable from exactly one
+        // place: inside `take_simulation_request`. So after a restart a
+        // restored scar existed in `episodes` and nowhere else - the scheduler
+        // could not see there was work until it had already decided to ask for
+        // a permit, and the daemon only asks when it believes something is
+        // waiting. The same blind spot closed the gap after an episode was
+        // closed or a simulation resolved: the next scar stayed invisible
+        // until something else happened to request work.
+        self.reselect_pending_simulation(world.identity);
+
         let prearm_intent = self.active_prearm_intent.clone();
         if prearm_intent.is_some() {
             self.prearm_intents_total = self.prearm_intents_total.saturating_add(1);
@@ -2646,6 +2670,10 @@ impl SurvivalEvolutionEngine {
         else {
             return false;
         };
+        // Provenance comes from the scar, not from the cycle that noticed it.
+        // Stamping the current identity here would make the authority check at
+        // permit time compare the current world to itself.
+        let identity = episode.closed_identity.unwrap_or(identity);
         self.pending_simulation = Some(PendingSimulation { identity, episode });
         true
     }
@@ -2705,9 +2733,15 @@ impl SurvivalEvolutionEngine {
         // authoritative boundary (daemon epoch, workload, capability, thermal,
         // process, session, kill switch, sleep) must still match exactly; only
         // `revision` may advance, and only within the freshness window.
-        if !pending
-            .identity
-            .accepts_recent_result_for(identity, SURVIVAL_PERMIT_FRESHNESS_REVISIONS)
+        // The scar's age is not the permit's freshness. The simulation runs
+        // against `identity` - the request below is stamped with the current
+        // world, not the archived one - so what has to hold is that no
+        // authority boundary was crossed since the scar closed. Running it
+        // through the result-freshness window instead meant a closed scar had
+        // to be simulated within two revisions of closing or never: on a
+        // machine that has been up for an hour, every local scar was charged
+        // to `dropped_optional_work` and thrown away.
+        if !pending.identity.shares_authority_with(identity)
             || pending.episode.closure != Some(EpisodeClosure::Closed)
         {
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
@@ -2864,6 +2898,7 @@ impl SurvivalEvolutionEngine {
         let mut frames: Vec<_> = self.prehistory.iter().cloned().collect();
         push_bounded_vec(&mut frames, frame, MAX_FRAMES);
         let episode = SurvivalEpisode {
+            closed_identity: None,
             id: self.next_episode_id,
             fingerprint,
             capture_started_cycle: frames
@@ -3001,6 +3036,7 @@ impl SurvivalEvolutionEngine {
             .last_observed_cycle
             .max(active.episode.closed_cycle.unwrap_or(cycle));
         active.episode.closure = Some(closure);
+        active.episode.closed_identity = self.current_identity;
         active.episode.health_at_close = self.last_health;
         active.episode.recovery_summary = SurvivalRecoverySummary::from_episode(&active.episode);
         if let Some(summary) = active.episode.recovery_summary {

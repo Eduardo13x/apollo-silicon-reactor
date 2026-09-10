@@ -55,7 +55,14 @@ impl WorldIdentity {
         self == current
     }
 
-    pub fn accepts_recent_result_for(self, current: Self, maximum_age: u64) -> bool {
+    /// Whether `current` is the same machine, configuration and session as
+    /// `self`, however many revisions have passed since.
+    ///
+    /// Every field here is an authority boundary: cross one and anything
+    /// recorded under `self` describes a machine that no longer exists.
+    /// `revision` is not such a boundary - it advances every cycle by
+    /// construction - so it is only required to move forward.
+    pub fn shares_authority_with(self, current: Self) -> bool {
         self.daemon_epoch == current.daemon_epoch
             && self.workload_id == current.workload_id
             && self.capability_revision == current.capability_revision
@@ -65,6 +72,19 @@ impl WorldIdentity {
             && self.kill_switch == current.kill_switch
             && self.sleeping == current.sleeping
             && current.revision >= self.revision
+    }
+
+    /// Whether a *result* computed against `self` may still be applied to
+    /// `current`. Age matters here: a simulation describes a world, and a
+    /// world that has moved on by more than `maximum_age` revisions is not
+    /// the one the result was about.
+    ///
+    /// This is a narrower question than [`shares_authority_with`], and the two
+    /// were conflated: asking whether an archived scar could be *simulated at
+    /// all* went through this window, so a scar had to be picked up within a
+    /// couple of revisions of its own closure or never be picked up again.
+    pub fn accepts_recent_result_for(self, current: Self, maximum_age: u64) -> bool {
+        self.shares_authority_with(current)
             && current.revision.saturating_sub(self.revision) <= maximum_age
     }
 }

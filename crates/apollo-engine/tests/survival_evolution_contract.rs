@@ -115,6 +115,7 @@ fn gold_episode(
     decisions: Vec<ProjectedDecision>,
 ) -> SurvivalEpisode {
     SurvivalEpisode {
+        closed_identity: None,
         id,
         fingerprint: IncidentFingerprint {
             kind: IncidentKind::Memory,
@@ -270,6 +271,7 @@ fn compactable_oversized_state() -> SurvivalEvolutionPersisted {
             let id = index as u64;
             let started_cycle = id * 10_000;
             SurvivalEpisode {
+                closed_identity: None,
                 id,
                 fingerprint,
                 capture_started_cycle: started_cycle,
@@ -729,6 +731,7 @@ fn recovery_summary_tracks_relapse_and_keeps_missing_health_descriptive() {
 fn recovery_summary_excludes_prebuffer_frames_from_severity_auc() {
     let baseline = health(0);
     let episode = SurvivalEpisode {
+        closed_identity: None,
         id: 1,
         fingerprint: IncidentFingerprint {
             kind: IncidentKind::Memory,
@@ -788,6 +791,7 @@ fn recovery_summary_excludes_prebuffer_frames_from_severity_auc() {
     assert!(summary.closed_cleanly);
 
     let single_frame = SurvivalEpisode {
+        closed_identity: None,
         capture_started_cycle: 10,
         incident_started_cycle: 10,
         last_observed_cycle: 10,
@@ -2635,27 +2639,42 @@ fn a_permit_one_revision_after_closure_still_reaches_simulation() {
     );
 }
 
-/// The freshness window is two revisions, not unlimited. A permit that arrives
-/// long after the world moved on is describing a machine that no longer exists.
+/// What refuses a permit is a crossed authority boundary, not elapsed time.
+///
+/// This test used to assert that twenty revisions of drift refused the permit,
+/// on the reasoning that it "is not the same machine". That reasoning was
+/// wrong: `revision` advances every cycle by construction, so twenty of them
+/// is about two seconds, and whether the machine changed is carried by six
+/// other fields that are checked exactly. The 2026-09-09 audit produced the
+/// counterexample — with a permit necessarily arriving at least one cycle
+/// after closure, a two-revision window gave every local scar roughly two
+/// cycles to be picked up before being charged to `dropped_optional_work` and
+/// discarded for good.
+///
+/// So the assertion moves to the boundary that means something.
 #[test]
-fn a_stale_permit_beyond_the_freshness_window_is_still_refused() {
+fn a_permit_across_an_authority_boundary_is_refused() {
     let closing = world(40);
     let mut engine = SurvivalEvolutionEngine::new();
     close_memory_episode(&mut engine, &closing);
 
-    let much_later = world(60);
-    engine.observe(&much_later, RECOVERY_MS + 2, &[], 30.0);
+    // Same clock drift the old test used, but the capability graph was
+    // rebuilt: what the scar recorded describes hardware that is no longer
+    // the hardware this simulation would run against.
+    let mut reconfigured = world(60);
+    reconfigured.identity.capability_revision = 4;
+    engine.observe(&reconfigured, RECOVERY_MS + 2, &[], 30.0);
 
     assert!(
         engine
             .take_simulation_request(
-                &much_later,
+                &reconfigured,
                 RECOVERY_MS + 3,
                 RECOVERY_MS + 10_000,
                 &[safe_step(SafeActionClass::ReduceSpeculation)],
             )
             .is_none(),
-        "twenty revisions of drift is not the same machine"
+        "a rebuilt capability graph is a different machine, whatever the clock says"
     );
 }
 
@@ -2770,5 +2789,116 @@ fn a_job_key_distinguishes_a_resubmission_from_the_run_it_replaced() {
     assert_ne!(
         second_key, first_key,
         "the re-submission must not answer to the cancelled run's key"
+    );
+}
+
+// ── Contraejemplos de la auditoría de integridad del aprendizaje (2026-09-09) ──
+// Reproducciones del audit, trasladadas aquí desde docs/reviews/ para que dejen
+// de ser un artefacto suelto compilado a mano y pasen a ser contrato del crate.
+// Rojos a propósito hasta que C1/C2 los cierren.
+
+#[test]
+fn adversarial_restored_backlog_is_visible_before_a_permit() {
+    let snapshot = world(5);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &snapshot);
+    let origin = InstallationId(77);
+    let archived = engine.persisted_state_for(origin, snapshot.identity.capability_revision);
+    let mut restored = SurvivalEvolutionEngine::from_persisted_for_context(
+        archived,
+        origin,
+        snapshot.identity.capability_revision,
+        1,
+    )
+    .unwrap();
+    restored.observe(&snapshot, RECOVERY_MS + 2, &[], 30.0);
+    assert!(
+        restored.pending_simulation_episode_id().is_some(),
+        "the scheduler must see pending work BEFORE it grants a permit"
+    );
+}
+
+#[test]
+fn adversarial_fresh_permission_can_process_an_old_local_scar() {
+    let closing = world(40);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &closing);
+    let granting = world(60);
+    engine.observe(&granting, RECOVERY_MS + 2, &[], 30.0);
+    assert!(
+        engine
+            .take_simulation_request(
+                &granting,
+                RECOVERY_MS + 3,
+                RECOVERY_MS + 1_003,
+                &[safe_step(SafeActionClass::ReduceSpeculation)]
+            )
+            .is_some(),
+        "archived evidence age is not the freshness of its execution permission"
+    );
+}
+
+#[test]
+fn adversarial_historical_advice_is_not_discarded_at_n_plus_one() {
+    let (mut engine, snapshot) = active_engine_with_advice_window();
+    let mut advice = active_model_advice(&engine, &snapshot, 10, 10);
+    advice.available_source_mask = SURVIVAL_MODEL_SOURCE_WORLD | SURVIVAL_MODEL_SOURCE_CAUSAL;
+    let mask = advice.available_source_mask;
+    let slot = advice.action_mut(SafeActionClass::InteractionQos);
+    slot.source_mask = mask;
+    slot.world_exact = true;
+    slot.world_quality_q = 9_000;
+    slot.world_utility_q = 10_000;
+    slot.causal_confidence_q = 10_000;
+    assert!(engine.attach_model_advice(advice));
+    observe_at_cycle(&mut engine, &snapshot, 11, 11, &[]);
+    observe_at_cycle(&mut engine, &snapshot, 12, 30_011, &[]);
+    let next = world(snapshot.identity.revision + 1);
+    observe_at_cycle(&mut engine, &next, 13, 30_012, &[]);
+    let request = engine
+        .take_simulation_request(
+            &next,
+            30_012,
+            31_012,
+            &[
+                StrategyStep::new(
+                    SafeActionClass::InteractionQos,
+                    StrategyTiming::Onset,
+                    6_000,
+                    2_000,
+                ),
+                safe_step(SafeActionClass::ReduceSpeculation),
+            ],
+        )
+        .unwrap();
+    assert_ne!(request.available_source_mask, 0);
+    let result = simulate_request(&request);
+    assert_ne!(
+        result.consumed_source_mask, 0,
+        "Bronze historical advice must be validated against its episode, not the live revision"
+    );
+}
+
+#[test]
+fn adversarial_worker_finishes_in_budget_but_receipt_is_delayed() {
+    let snapshot = world(9);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &snapshot);
+    let now = RECOVERY_MS + 2;
+    let request = engine
+        .take_simulation_request(
+            &snapshot,
+            now,
+            now + 1_000,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .unwrap();
+    let started = std::time::Instant::now();
+    let result = simulate_request(&request);
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let next = world(10);
+    assert!(
+        engine.accept_simulation_result(&next, now + 1_500, result),
+        "receive delay must not masquerade as worker execution duration"
     );
 }
