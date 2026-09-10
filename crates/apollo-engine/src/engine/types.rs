@@ -2239,6 +2239,13 @@ pub struct RuntimeMetrics {
     /// True when audio is actively being output (coreaudiod assertion).
     #[serde(default)]
     pub user_audio_active: bool,
+    /// True when `coreaudiod` is measurably moving samples this cycle — the
+    /// one audio signal a root LaunchDaemon can read, and the one that tells
+    /// playback apart from a merely open output device. Published so the
+    /// continuity preflight, which runs before the process table is built,
+    /// can consult last cycle's reading.
+    #[serde(default)]
+    pub user_media_playback_active: bool,
     /// Direct CoreAudio source health. Root LaunchDaemons normally report
     /// `session-fallback` and rely on pmset/process/capture context instead.
     #[serde(default)]

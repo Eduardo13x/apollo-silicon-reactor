@@ -127,6 +127,46 @@ pub struct ContinuityIdentity {
     pub monotonic_ms: u64,
 }
 
+/// What [`ContinuityInput::media_active`] is allowed to be built from.
+///
+/// The four arguments are not interchangeable, and treating them as one OR is
+/// what put this host into `Protected` for 98 consecutive cycles on
+/// 2026-09-09 while `coreaudiod` sat at 0.0% CPU:
+///
+/// * `call_in_progress` — a conferencing app owns a sleep assertion.
+/// * `audio_session_active` — a direct audio-session reading says output is
+///   live. A root LaunchDaemon rarely gets one (the HAL selectors are
+///   per-login-session), so this is usually false here.
+/// * `output_device_running` — `kAudioDevicePropertyDeviceIsRunningSomewhere`
+///   as seen by the user-session context agent. This one is an **open
+///   handle**, not playback: a tab holding an idle `AudioContext`, a paused
+///   video whose pipeline is still up, and a chat app at rest all set it.
+/// * `playback_moving` — `coreaudio_active::coreaudiod_is_moving_audio`.
+///   coreaudiod is event-driven and only burns CPU while samples move
+///   (measured on this host: 2.5-3.3% playing, exactly 0.00% idle).
+///
+/// So the first, second and fourth are positive evidence and each stands
+/// alone. The third does not: on its own it means a process could play audio,
+/// which is not a reason to stop thinking. `Protected` clears
+/// `speculation_allowed`, and that closes the Markov prewarm gate — the one
+/// path that could ever have tested the prediction Apollo was making about
+/// the same browser that was holding the device open.
+///
+/// The narrowing is safe in the direction that matters: leaving `Protected`
+/// still costs 30 s of continuous quiet ([`RECOVERY_HOLD_MS`]), while entering
+/// it is immediate, so a dropped sample cannot unprotect a live session. The
+/// broad device signal also stays in force in `adaptive_overhead`, which is
+/// what guards realtime media flow; this predicate only governs whether
+/// continuity parks disruptive actions and speculation.
+pub const fn media_active_from_signals(
+    call_in_progress: bool,
+    audio_session_active: bool,
+    _output_device_running: bool,
+    playback_moving: bool,
+) -> bool {
+    call_in_progress || audio_session_active || playback_moving
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ContinuityInput {
     pub identity: ContinuityIdentity,

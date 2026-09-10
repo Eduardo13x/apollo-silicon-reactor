@@ -2150,9 +2150,13 @@ fn main() -> anyhow::Result<()> {
                                 .is_fresh(RESPONSIVE_PRESSURE_MAX_AGE),
                             thermal_fresh: !smc_reader.is_stale(Duration::from_secs(30)),
                             context_fresh: preliminary_context.is_some(),
-                            media_active: metrics.metrics.user_call_in_progress
-                                || metrics.metrics.user_audio_active
-                                || context_media,
+                            media_active:
+                                apollo_engine::engine::continuity::media_active_from_signals(
+                                    metrics.metrics.user_call_in_progress,
+                                    metrics.metrics.user_audio_active,
+                                    context_media,
+                                    metrics.metrics.user_media_playback_active,
+                                ),
                             game_active: metrics.metrics.ioreport_gpu_pct >= 35.0
                                 && preliminary_context
                                     .is_some_and(|summary| summary.interaction_q >= 0.10)
@@ -6130,6 +6134,7 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.user_has_sleep_assertion = user_context.has_sleep_assertion;
                     metrics.metrics.user_call_in_progress = user_context.call_in_progress;
                     metrics.metrics.user_audio_active = user_context.audio_active;
+                    metrics.metrics.user_media_playback_active = user_context.media_playback_active;
                     let audio_probe =
                         apollo_engine::engine::coreaudio_active::audio_activity_snapshot();
                     metrics.metrics.coreaudio_probe_state = audio_probe.probe_state().to_string();

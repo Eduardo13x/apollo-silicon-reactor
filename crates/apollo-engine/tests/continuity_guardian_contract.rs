@@ -6,11 +6,12 @@ use apollo_engine::engine::capability_graph::{
     CapabilityGraph, CapabilityId, CapabilityNode, CapabilityState, CapacityUnit,
 };
 use apollo_engine::engine::continuity::{
-    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, ContinuityIdentity,
-    ContinuityInput, ContinuityOutcomeSample, ContinuityRolloutPhase, ContinuityState,
-    DirectActionTarget, EmergencyEvidence, PurgeCircuitState,
+    media_active_from_signals, ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian,
+    ContinuityIdentity, ContinuityInput, ContinuityOutcomeSample, ContinuityRolloutPhase,
+    ContinuityState, DirectActionTarget, EmergencyEvidence, PurgeCircuitState,
 };
 use apollo_engine::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
+use apollo_engine::engine::types::RuntimeMetrics;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -97,6 +98,114 @@ fn freeze(pid: u32) -> RootAction {
         2,
         DecisionReason::PressureContext,
     )
+}
+
+/// Read off this host on 2026-09-09: continuity sat in `Protected` with reason
+/// `media-active` for 98 consecutive cycles while `coreaudiod` was at 0.0%
+/// CPU. What held it there was a Brave helper keeping the output device open —
+/// `kAudioDevicePropertyDeviceIsRunningSomewhere` is equally true for a tab
+/// with an idle AudioContext, a paused video whose pipeline is still up, or a
+/// chat app at rest. An open handle is not playback.
+///
+/// The signal that separates the two already existed:
+/// `coreaudio_active::coreaudiod_is_moving_audio` — coreaudiod is
+/// event-driven and only burns CPU while samples move (measured on this host:
+/// 2.5-3.3% playing, exactly 0.00% idle). It was computed every cycle and read
+/// by nothing but the purge gate.
+///
+/// So a device handle no longer speaks on its own. A call, a direct audio
+/// session reading, and coreaudiod actually working each still do — those are
+/// positive evidence rather than an open file descriptor.
+/// Half of the wiring the predicate above depends on, pinned where it can
+/// break silently. The daemon's continuity preflight runs before the process
+/// table exists, so it reads last cycle's `coreaudiod` verdict out of
+/// `RuntimeMetrics`. Drop or rename that field and `playback_moving` is
+/// permanently `false` — which puts an open output device back in charge of
+/// the decision, the exact bug this replaced, while every assertion above
+/// still passes.
+///
+/// This pins the published name only. That main.rs assigns it each cycle is
+/// checked in production, against `apollo-optimizerctl status`.
+#[test]
+fn the_playback_signal_is_published_where_the_preflight_reads_it() {
+    let mut metrics = RuntimeMetrics::default();
+    assert!(
+        !metrics.user_media_playback_active,
+        "an unwritten field must read as silence, never as playback"
+    );
+    metrics.user_media_playback_active = true;
+    let json = serde_json::to_value(&metrics).expect("RuntimeMetrics serializes");
+    assert_eq!(
+        json.get("user_media_playback_active")
+            .and_then(|v| v.as_bool()),
+        Some(true),
+        "the next cycle and the operator both read this out of runtime_metrics.json"
+    );
+}
+
+#[test]
+fn an_open_output_device_without_audio_flowing_is_not_media_active() {
+    // (call_in_progress, audio_session_active, output_device_running, playback_moving)
+    assert!(
+        !media_active_from_signals(false, false, false, false),
+        "silence is silence"
+    );
+    assert!(
+        !media_active_from_signals(false, false, true, false),
+        "an open device with coreaudiod idle is the case that parked this host"
+    );
+    assert!(
+        media_active_from_signals(false, false, true, true),
+        "samples moving through an open device is playback"
+    );
+    assert!(
+        media_active_from_signals(false, false, false, true),
+        "coreaudiod working stands alone when the session agent has no reading"
+    );
+    assert!(
+        media_active_from_signals(true, false, false, false),
+        "a call is media even before the device reading catches up"
+    );
+    assert!(
+        media_active_from_signals(false, true, false, false),
+        "a direct audio-session reading stands on its own"
+    );
+}
+
+/// Why the predicate above is worth a contract test: `Protected` clears
+/// `speculation_allowed`, which closes the Markov prewarm resource gate, which
+/// is the only path that could have tested the 76% prediction Apollo was
+/// making about the very browser holding the device open. The blocked
+/// predictor and the blocker were the same application.
+#[test]
+fn an_idle_audio_device_leaves_speculation_running() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 0));
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(2, 30_000)).state,
+        ContinuityState::Nominal,
+        "precondition: the guardian has left startup recovery"
+    );
+
+    let mut open_device = healthy(3, 31_000);
+    open_device.media_active = media_active_from_signals(false, false, true, false);
+    let idle = guardian.observe_preflight(&graph, open_device);
+    assert_eq!(idle.state, ContinuityState::Nominal);
+    assert!(
+        idle.speculation_allowed,
+        "prewarm needs speculation to test its own predictions"
+    );
+
+    let mut playing = healthy(4, 32_000);
+    playing.media_active = media_active_from_signals(false, false, true, true);
+    let protected = guardian.observe_preflight(&graph, playing);
+    assert_eq!(protected.state, ContinuityState::Protected);
+    assert_eq!(protected.reason, "media-active");
+    assert!(
+        !protected.speculation_allowed,
+        "real playback still parks speculation, immediately"
+    );
 }
 
 #[test]
