@@ -867,6 +867,21 @@ pub struct SurvivalSimulationResult {
     pub explored_candidates: usize,
     pub beam_width: usize,
     pub horizon: usize,
+    /// When the worker finished, as opposed to when the daemon loop got round
+    /// to reading the channel.
+    ///
+    /// The budget check used the receive timestamp, so a search that finished
+    /// in 20 ms against a 1000 ms deadline was thrown away because the loop
+    /// was busy for another 500 ms. That is not the worker overrunning; it is
+    /// the daemon being late, and charging one to the other is what made a
+    /// loaded machine unable to learn precisely when it had most to learn from.
+    ///
+    /// Reported by the worker and therefore not trusted on its own: the engine
+    /// clamps it between the request's capture time and the moment the result
+    /// actually arrived, so it can neither predate its own start nor postdate
+    /// its own delivery.
+    #[serde(default)]
+    pub completed_mono_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2790,7 +2805,12 @@ impl SurvivalEvolutionEngine {
             self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
             return false;
         };
-        if monotonic_ms > request.deadline_mono_ms
+        // Clamped, so a worker can neither claim to have finished before it
+        // started nor after its result was delivered.
+        let completed_mono_ms = result
+            .completed_mono_ms
+            .clamp(request.captured_mono_ms, monotonic_ms);
+        if completed_mono_ms > request.deadline_mono_ms
             || !request
                 .identity
                 .accepts_recent_result_for(identity, MAX_SIMULATION_RESULT_AGE_REVISIONS)
@@ -2808,7 +2828,12 @@ impl SurvivalEvolutionEngine {
             self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
             return false;
         }
-        let expected = simulate_request(&request);
+        let mut expected = simulate_request(&request);
+        // `simulate_request` is deterministic in the request, so it cannot
+        // reproduce a wall-clock reading. The completion time is metadata
+        // about when the answer arrived, not part of the answer; it is
+        // validated by the clamped budget check above, not by this comparison.
+        expected.completed_mono_ms = result.completed_mono_ms;
         if result != expected {
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
             return false;
@@ -3439,6 +3464,7 @@ pub fn simulate_request(request: &SurvivalSimulationRequest) -> SurvivalSimulati
         0
     };
     SurvivalSimulationResult {
+        completed_mono_ms: 0,
         identity: request.identity,
         generation: request.generation,
         episode_id: request.episode.id,
@@ -3579,7 +3605,14 @@ struct ModelEvaluation {
 
 fn request_model_advice(request: &SurvivalSimulationRequest) -> Option<&SurvivalModelAdvice> {
     let advice = request.model_advice.as_ref()?;
-    let valid = advice.identity == request.identity
+    // Advice belongs to its episode, and the episode is history. Requiring the
+    // advice's identity to *equal* the request's meant it was checked against
+    // the live world, which has advanced at least one revision by the time a
+    // permit is granted - so every piece of attached advice was discarded on
+    // arrival, `available_source_mask` collapsed to zero, and the simulation
+    // ran as though no model had ever spoken. What has to hold is that no
+    // authority boundary was crossed between the advice and the request.
+    let valid = advice.identity.shares_authority_with(request.identity)
         && advice.generation == request.generation
         && advice.episode_id == request.episode.id
         && advice.digest() == request.advice_digest

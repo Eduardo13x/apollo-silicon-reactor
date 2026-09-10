@@ -718,13 +718,19 @@ impl SurvivalEvolutionRuntime {
                     match command {
                         WorkerCommand::Simulate(request) => {
                             let started = Instant::now();
-                            let result = simulate_request(&request);
+                            let mut result = simulate_request(&request);
                             // Stamped by the worker, so the deadline is checked
                             // against how long the search took rather than how
                             // long the daemon took to notice it was done.
                             let completed_mono_ms = request.captured_mono_ms.saturating_add(
                                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                             );
+                            // The engine checks the budget too, and until now
+                            // it had only the receive timestamp to check it
+                            // with. Carrying the figure on the result is what
+                            // makes the two agree; the engine still clamps it
+                            // to the interval it can verify.
+                            result.completed_mono_ms = completed_mono_ms;
                             match result_tx.try_send(WorkerResult {
                                 completed_mono_ms,
                                 result,

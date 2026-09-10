@@ -2293,6 +2293,7 @@ mod tests {
                 let id = index as u64;
                 let started_cycle = id * 10_000;
                 SurvivalEpisode {
+                    closed_identity: None,
                     id,
                     fingerprint,
                     capture_started_cycle: started_cycle,

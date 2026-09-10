@@ -1966,7 +1966,14 @@ fn stale_deadline_or_incompatible_current_identity_result_is_rejected_without_le
             &[safe_step(SafeActionClass::TemporalBoost)],
         )
         .unwrap();
-    let result = simulate_request(&request);
+    let mut result = simulate_request(&request);
+    // The worker itself overran: it reports finishing at 40_002 against a
+    // 40_001 deadline. This assertion used to be made with the *receive*
+    // timestamp instead, which is a different claim - the 2026-09-09 audit
+    // showed a search finishing in 20 ms being discarded because the daemon
+    // loop took another half second to read the channel. An overrunning
+    // worker is still refused; a late reader no longer counts as one.
+    result.completed_mono_ms = 40_002;
     assert!(!engine.accept_simulation_result(&snapshot, 40_002, result));
     assert_eq!(engine.strategies().len(), 0);
 
