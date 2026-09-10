@@ -711,10 +711,11 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             } else {
                 apollo_engine::engine::canary_intent::CanaryIntent::Off
             };
-            if let Err(error) = apollo_engine::engine::canary_intent::store_intent(
+            let durable = apollo_engine::engine::canary_intent::store_intent(
                 std::path::Path::new(apollo_engine::engine::daemon_helpers::canary_intent_path()),
                 intent,
-            ) {
+            );
+            if let Err(error) = &durable {
                 tracing::warn!(%error, intent = intent.as_str(), "canary intent not persisted");
             }
             let m = canary.metrics();
@@ -725,7 +726,21 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
                 control_honoured = m.control_honoured,
                 "micro-canary switch"
             );
-            DaemonResponse::Ok
+            // The switch took effect in memory either way. Reporting plain
+            // `Ok` when the file could not be written told the operator the
+            // machine would come back this way, and it would not: an operator
+            // who turns the canary off and is told it is off should not find
+            // it on after a restart.
+            match durable {
+                Ok(()) => DaemonResponse::Ok,
+                Err(error) => DaemonResponse::Error {
+                    message: format!(
+                        "canary is {} now but the instruction was not saved ({error}); \
+                         it will revert on restart",
+                        intent.as_str()
+                    ),
+                },
+            }
         }
         DaemonRequest::ArmCanaryBurst { draws } => {
             // Arming does not enable: a burst on a disabled canary sits at zero

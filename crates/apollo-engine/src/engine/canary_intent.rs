@@ -72,12 +72,38 @@ pub fn store_intent(path: &Path, intent: CanaryIntent) -> std::io::Result<()> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)?;
+    // The file records an operator instruction about whether Apollo may run
+    // experiments on this machine. Nothing here is secret, but nothing here is
+    // anyone else's to rewrite either, and the daemon runs as root: a
+    // world-writable intent is a way to turn the canary on without asking.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
     std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn a_stored_intent_is_not_writable_by_anyone_else() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("apollo-intent-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("canary_intent.json");
+        store_intent(&path, CanaryIntent::Off).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "an instruction about whether Apollo may experiment here is not \
+             anyone else's to rewrite"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn nobody_having_spoken_is_not_the_same_as_off() {
