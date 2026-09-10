@@ -1156,3 +1156,41 @@ fn saturated_selection_reports_at_most_twelve_plus_two_hundred_fifty_six_work() 
     assert!(!source.contains("execute_actions"));
     assert!(!source.contains("std::process::Command"));
 }
+
+// -- Contraejemplo de la auditoria de integridad del aprendizaje (2026-09-09) --
+// El brazo complementario de un par causal identifica la oportunidad por su
+// clave, pero la clave no lleva la version de politica, asi que dos versiones
+// distintas pueden emparejarse como si fueran el mismo experimento.
+// Rojo a proposito hasta que C6 lo cierre.
+
+#[test]
+fn a_complementary_arm_cannot_cross_policy_versions() {
+    use apollo_engine::engine::exploration_scheduler::ExplorationArm;
+    use apollo_engine::engine::micro_canary::{ArmDecision, MicroCanary};
+    let mut canary = MicroCanary::new(19);
+    assert_eq!(canary.arm_burst(1, 1), 1);
+    let first = canary.offer_with_stratum(
+        ActuatorFamily::MarkovPrewarm,
+        ActionClass::MarkovPredictedApp,
+        ExplorationArm::MarkovCacheOnly,
+        "markov_prewarm:predicted_app@cache_only",
+        7,
+        1,
+        1,
+    );
+    assert_ne!(first, ArmDecision::Proceed);
+    let other_policy = canary.offer_with_stratum(
+        ActuatorFamily::MarkovPrewarm,
+        ActionClass::MarkovPredictedApp,
+        ExplorationArm::MarkovCacheOnly,
+        "markov_prewarm:predicted_app@cache_only",
+        7,
+        2,
+        2,
+    );
+    assert_eq!(
+        other_policy,
+        ArmDecision::Proceed,
+        "a complementary arm must match the original policy version"
+    );
+}

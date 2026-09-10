@@ -425,7 +425,9 @@ impl MicroCanary {
         // different one. Opening both windows at a single opportunity would
         // subtract one system-wide utility delta from itself, which is zero by
         // construction and describes an action that was never taken.
-        if let Some(pending) = self.serve_pending_complement(family, canonical_key, stratum_hash) {
+        if let Some(pending) =
+            self.serve_pending_complement(family, canonical_key, stratum_hash, policy_version)
+        {
             return pending;
         }
         // Draw first, budget second: a budget-refused draw must still consume
@@ -517,11 +519,21 @@ impl MicroCanary {
     /// Hand the waiting second arm to a caller that has a real opportunity for
     /// it. Consumes no draw and no burst: the experiment was already paid for
     /// when its first arm was issued.
+    /// `policy_version` is part of the identity, not decoration.
+    ///
+    /// The two arms of an experiment are subtracted from each other, so
+    /// everything that is not the action under test has to be equal on both
+    /// sides. If the control ran under policy 1 and the treatment under policy
+    /// 2, the difference between them measures the policy change and reports
+    /// it as the effect of the action. The 2026-09-09 audit produced this by
+    /// offering the same canonical key twice across a version bump and getting
+    /// the pending complement handed back.
     fn serve_pending_complement(
         &mut self,
         family: ActuatorFamily,
         canonical_key: &str,
         stratum_hash: u64,
+        policy_version: u32,
     ) -> Option<ArmDecision> {
         let id = self
             .open
@@ -530,6 +542,7 @@ impl MicroCanary {
                 e.family == family
                     && e.canonical_key == canonical_key
                     && e.stratum_hash == stratum_hash
+                    && e.policy_version == policy_version
                     && !e.complement_served
             })
             .map(|e| e.experiment_id)?;
