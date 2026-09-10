@@ -42,7 +42,32 @@ const MAX_TARGETS_PER_SOURCE: usize = 30;
 /// Calibration semantics version. Version 2 separates cold calibration from
 /// trusted kernel acceleration and replaces lifetime dwell timing with a
 /// recency-adaptive estimate. Old outcome scores are not comparable.
-const PREWARM_CALIBRATION_SCHEMA: u32 = 2;
+/// Bumped to 3 on 2026-09-09. Schema 2 was written by a daemon whose shadow
+/// path fed passive forecast outcomes into `prewarm_trials`, so schema-2 data
+/// is mixed in exactly the way schema 2 was introduced to stop. The migration
+/// below demotes it the same way, and `record_forecast_outcome` keeps the two
+/// kinds of evidence apart from here on.
+const PREWARM_CALIBRATION_SCHEMA: u32 = 3;
+
+/// Per-transition decay applied to every destination of an origin each time
+/// that origin is left: `2^(-1/32)`, a half-life of 32 transitions.
+///
+/// `count` is a lifetime tally, so a habit the user held for a month outvotes
+/// one they have held all week no matter how consistent the new one is — the
+/// audit's counterexample was 1000 historical `Editor -> Terminal` against 48
+/// consecutive recent `Editor -> Browser`, and Terminal still won.
+///
+/// Written as a literal because `powf` is not const. Derivation:
+/// `exp(-ln(2) / 32) = 0.9785720620877001`.
+const RECENCY_DECAY_PER_TRANSITION: f64 = 0.978_572_062_087_700_1;
+
+/// How much weight restored history may carry into the recency contest.
+///
+/// A machine observed for weeks should not come back as a fresh install, but
+/// neither should its archive be able to outvote what the user is doing now.
+/// Four observations is enough to survive a single stray switch and not enough
+/// to survive a changed habit.
+const RECENCY_PRIOR_CAP: u32 = 4;
 const PREWARM_MIN_TRIALS: u32 = 5;
 const PREWARM_QUARANTINE_THRESHOLD: f64 = 0.35;
 const PREWARM_RECOVERY_THRESHOLD: f64 = 0.40;
@@ -175,9 +200,37 @@ pub struct TransitionStats {
     pub legacy_mixed_prewarm_hits: u32,
     #[serde(default)]
     pub legacy_mixed_prewarm_contexts: HashMap<u16, PrewarmCalibrationStats>,
+    /// Passive forecast evidence: a prediction that was scored against the
+    /// transition the user actually made, with nothing warmed on its behalf.
+    ///
+    /// It answers "can the model predict", which is not the question
+    /// `prewarm_admission` asks. Admission is permission to spend resources,
+    /// and only an outcome produced by spending them can grant it. Kept
+    /// separate, readable, and powerless.
+    #[serde(default)]
+    pub forecast_trials: u32,
+    #[serde(default)]
+    pub forecast_hits: u32,
+    /// Decayed transition weight — what prediction actually votes on.
+    ///
+    /// `None` means this record predates the weight and its share is seeded
+    /// from `count`, capped at [`RECENCY_PRIOR_CAP`]. It is an `Option` rather
+    /// than a zero-default so a transition that has genuinely decayed to near
+    /// zero is not re-seeded back to the cap on the next restart.
+    #[serde(default)]
+    pub recency_weight: Option<f64>,
 }
 
 impl TransitionStats {
+    /// The weight prediction votes on: the decayed one when it exists, and
+    /// otherwise a capped share of the lifetime count.
+    pub fn recency_weight(&self) -> f64 {
+        match self.recency_weight {
+            Some(weight) if weight.is_finite() && weight >= 0.0 => weight,
+            _ => f64::from(self.count.min(RECENCY_PRIOR_CAP)),
+        }
+    }
+
     fn new(dwell_secs: f64) -> Self {
         let dwell_secs = sanitize_dwell_sample(dwell_secs);
         Self {
@@ -195,6 +248,9 @@ impl TransitionStats {
             legacy_mixed_prewarm_trials: 0,
             legacy_mixed_prewarm_hits: 0,
             legacy_mixed_prewarm_contexts: HashMap::new(),
+            forecast_trials: 0,
+            forecast_hits: 0,
+            recency_weight: Some(1.0),
         }
     }
 
@@ -411,6 +467,13 @@ impl FocusMarkov {
             .observe(dwell_secs);
         let targets = self.state.transitions.entry(from).or_default();
 
+        // Leaving this origin ages every destination it has, including the one
+        // about to be credited. Seeding here rather than at load is what lets
+        // `recency_weight: None` keep meaning "never decayed" across restarts.
+        for stats in targets.values_mut() {
+            stats.recency_weight = Some(stats.recency_weight() * RECENCY_DECAY_PER_TRANSITION);
+        }
+
         if let Some(stats) = targets.get_mut(&to) {
             let dwell_secs = sanitize_dwell_sample(dwell_secs);
             stats.count = stats.count.saturating_add(1);
@@ -426,6 +489,7 @@ impl FocusMarkov {
                     + DWELL_EWMA_ALPHA * (absolute_error - stats.recent_dwell_deviation_secs);
             }
             stats.recent_dwell_observations = stats.recent_dwell_observations.saturating_add(1);
+            stats.recency_weight = Some(stats.recency_weight() + 1.0);
         } else {
             // Evict least-used target if at capacity.
             if targets.len() >= MAX_TARGETS_PER_SOURCE {
@@ -468,15 +532,26 @@ impl FocusMarkov {
     pub fn predict(&self, current_app: &str) -> Option<FocusPrediction> {
         let targets = self.state.transitions.get(current_app)?;
 
-        let total: u32 = targets.values().map(|t| t.count).sum();
-        if total < MIN_TRANSITIONS_FOR_PREDICTION {
+        // Maturity is still counted in lifetime observations: the question
+        // "have we seen this origin enough to say anything" is not the same as
+        // "what is the user doing lately", and only the second one decays.
+        let observations: u32 = targets.values().map(|t| t.count).sum();
+        if observations < MIN_TRANSITIONS_FOR_PREDICTION {
             return None; // Not enough data.
         }
 
-        // Find the most likely target.
-        let (best_name, best_stats) = targets.iter().max_by_key(|(_, v)| v.count)?;
+        let total: f64 = targets.values().map(|t| t.recency_weight()).sum();
+        if total <= 0.0 {
+            return None;
+        }
+        let (best_name, best_stats) = targets.iter().max_by(|a, b| {
+            a.1.recency_weight()
+                .partial_cmp(&b.1.recency_weight())
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(b.0))
+        })?;
 
-        let probability = best_stats.count as f64 / total as f64;
+        let probability = best_stats.recency_weight() / total;
         if probability < MIN_CONFIDENCE {
             return None; // Not confident enough.
         }
@@ -512,8 +587,14 @@ impl FocusMarkov {
             None => return vec![],
         };
 
-        let total: u32 = targets.values().map(|t| t.count).sum();
-        if total < MIN_TRANSITIONS_FOR_PREDICTION {
+        let observations: u32 = targets.values().map(|t| t.count).sum();
+        if observations < MIN_TRANSITIONS_FOR_PREDICTION {
+            return vec![];
+        }
+        // Same weight `predict` votes on, so the top-N view and the decision
+        // cannot disagree about which destination is winning.
+        let total: f64 = targets.values().map(|t| t.recency_weight()).sum();
+        if total <= 0.0 {
             return vec![];
         }
 
@@ -526,7 +607,7 @@ impl FocusMarkov {
             .iter()
             .map(|(name, stats)| FocusPrediction {
                 app_name: name.clone(),
-                probability: stats.count as f64 / total as f64,
+                probability: stats.recency_weight() / total,
                 avg_dwell_secs: source_timing
                     .map(|timing| timing.recent_dwell_secs)
                     .unwrap_or_else(|| stats.predicted_dwell_secs()),
@@ -695,6 +776,41 @@ impl FocusMarkov {
 
     /// Feed a resolved acceleration lease back into its transition-local
     /// calibration. This does not alter transition probabilities.
+    /// Record a passive forecast outcome — a shadow lease that named a
+    /// destination and was scored against the transition the user actually
+    /// made, with nothing warmed on its behalf.
+    ///
+    /// Deliberately does not touch `prewarm_*`. Those are what
+    /// `prewarm_admission` reads, and admission is permission to actuate.
+    /// Until 2026-09-09 the shadow path called `record_prewarm_outcome_*`
+    /// directly, so a forecast that was right earned the same authority as a
+    /// prewarm that had actually helped, and 500 passive trials could carry a
+    /// transition to `Ready` without a single acceleration ever running.
+    pub fn record_forecast_outcome(&mut self, source: &str, target: &str, hit: bool) {
+        let Some(stats) = self
+            .state
+            .transitions
+            .get_mut(source)
+            .and_then(|targets| targets.get_mut(target))
+        else {
+            return;
+        };
+        stats.forecast_trials = stats.forecast_trials.saturating_add(1);
+        if hit {
+            stats.forecast_hits = stats.forecast_hits.saturating_add(1);
+        }
+        self.dirty = true;
+    }
+
+    /// `(trials, hits)` of passive forecasts for one transition, for telemetry.
+    pub fn forecast_accuracy(&self, source: &str, target: &str) -> Option<(u32, u32)> {
+        self.state
+            .transitions
+            .get(source)
+            .and_then(|targets| targets.get(target))
+            .map(|stats| (stats.forecast_trials, stats.forecast_hits))
+    }
+
     pub fn record_prewarm_outcome(&mut self, source: &str, target: &str, hit: bool) {
         self.record_prewarm_outcome_inner(source, target, hit, None);
     }
@@ -1457,6 +1573,13 @@ mod tests {
         legacy.total_dwell_secs = 4_200.0;
         legacy.recent_dwell_secs = 0.0;
         legacy.recent_dwell_observations = 0;
+        // A record restored from disk carries no decayed weight; `None` is
+        // what absence looks like, and it is why the prior is seeded from
+        // `count`. Building one through `new()` and then raising `count`
+        // makes a shape production never has - twenty observations carrying
+        // the weight of one - and this test is precisely about a legacy
+        // destination outliving a single new switch.
+        legacy.recency_weight = None;
         m.state.transitions.insert(
             "Finder".to_string(),
             HashMap::from([("Terminal".to_string(), legacy)]),

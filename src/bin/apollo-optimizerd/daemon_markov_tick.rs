@@ -613,11 +613,16 @@ pub fn run_markov_tick(
             if let Some(observed_hit) =
                 passive_forecast_outcome(&lease, foreground_app, now).and_then(destination_evidence)
             {
-                focus_markov.record_prewarm_outcome_with_context(
+                // A shadow lease warms nothing. Scoring it against the
+                // transition the user made says the model can predict; it
+                // says nothing about whether accelerating would have helped.
+                // This used to call `record_prewarm_outcome_with_context`,
+                // which is the counter `prewarm_admission` reads, so passive
+                // evidence was buying permission to actuate.
+                focus_markov.record_forecast_outcome(
                     &lease.source_app,
                     &lease.predicted_app,
                     observed_hit,
-                    lease.calibration_context,
                 );
             }
             let mut metrics = state.metrics.lock_recover();
