@@ -1238,10 +1238,17 @@ impl SurvivalEvolutionRuntime {
         if revision == self.checkpointed_revision {
             return;
         }
+        // Ask for the slot before building the thing that would fill it.
+        // `persisted_state_for` clones the engine's whole persisted state and
+        // the writer then compacts it; doing that first meant every dirty
+        // cycle with a busy writer paid for both and discarded both.
+        let Some(reservation) = self.checkpoint_writer.try_reserve_checkpoint() else {
+            return;
+        };
         let state = self
             .engine
             .persisted_state_for(self.installation_id, self.capability_revision);
-        if self.checkpoint_writer.try_submit(state) {
+        if reservation.submit(state) {
             self.checkpointed_revision = revision;
         }
     }

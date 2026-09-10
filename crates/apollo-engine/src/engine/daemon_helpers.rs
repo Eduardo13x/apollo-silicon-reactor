@@ -219,6 +219,53 @@ enum SurvivalCheckpointCommand {
 /// Dedicated bounded writer for Survival Evolution history. Checkpoints are
 /// best-effort and never block the daemon's observation path; shutdown uses
 /// `flush` to wait for one final transactional write.
+/// The writer's single slot, held.
+///
+/// Exists so backpressure can be discovered before the expensive part rather
+/// than after it. Releasing on drop is the point: a caller that reserves and
+/// then returns early - because the state turned out clean, or a guard
+/// refused - must not leave the writer permanently marked busy.
+pub struct CheckpointReservation<'a> {
+    writer: &'a SurvivalEvolutionWriter,
+    consumed: bool,
+}
+
+impl CheckpointReservation<'_> {
+    /// Compact and hand the state to the writer thread. Consumes the
+    /// reservation either way: the slot now belongs to the worker, which
+    /// clears it when the write finishes.
+    pub fn submit(mut self, state: SurvivalEvolutionPersisted) -> bool {
+        let Ok(state) = compact_survival_checkpoint(state) else {
+            self.writer.failures.fetch_add(1, Ordering::Relaxed);
+            return false;
+        };
+        match self
+            .writer
+            .sender
+            .try_send(SurvivalCheckpointCommand::Checkpoint(state))
+        {
+            Ok(()) => {
+                self.consumed = true;
+                true
+            }
+            Err(_) => {
+                self.writer.dropped.fetch_add(1, Ordering::Relaxed);
+                false
+            }
+        }
+    }
+}
+
+impl Drop for CheckpointReservation<'_> {
+    fn drop(&mut self) {
+        if !self.consumed {
+            self.writer
+                .pending
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 pub struct SurvivalEvolutionWriter {
     sender: SyncSender<SurvivalCheckpointCommand>,
     pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -264,26 +311,33 @@ impl SurvivalEvolutionWriter {
         }
     }
 
-    pub fn try_submit(&self, state: SurvivalEvolutionPersisted) -> bool {
-        let Ok(state) = compact_survival_checkpoint(state) else {
-            self.failures.fetch_add(1, Ordering::Relaxed);
-            return false;
-        };
+    /// Claim the writer's one slot *before* building what would fill it.
+    ///
+    /// `try_submit` compacted first and asked afterwards, so on every dirty
+    /// cycle where the writer was still working the daemon paid for a full
+    /// clone of the persisted state plus a compaction and then threw both
+    /// away. That is the most expensive thing the cycle does with a result it
+    /// has already decided to discard.
+    ///
+    /// The reservation releases the slot if it is dropped without being used,
+    /// so an early return between reserving and submitting cannot wedge the
+    /// writer shut.
+    pub fn try_reserve_checkpoint(&self) -> Option<CheckpointReservation<'_>> {
         if self.pending.swap(true, std::sync::atomic::Ordering::AcqRel) {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(CheckpointReservation {
+            writer: self,
+            consumed: false,
+        })
+    }
+
+    pub fn try_submit(&self, state: SurvivalEvolutionPersisted) -> bool {
+        let Some(reservation) = self.try_reserve_checkpoint() else {
             return false;
-        }
-        match self
-            .sender
-            .try_send(SurvivalCheckpointCommand::Checkpoint(state))
-        {
-            Ok(()) => true,
-            Err(_) => {
-                self.pending.store(false, Ordering::Release);
-                self.dropped.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-        }
+        };
+        reservation.submit(state)
     }
 
     pub fn flush(&self, state: SurvivalEvolutionPersisted, timeout: Duration) -> bool {
@@ -2260,6 +2314,38 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(directory);
+    }
+
+    /// Backpressure has to be visible before the expensive part, or it is
+    /// only a way of finding out that work was wasted.
+    ///
+    /// The producer clones the engine's whole persisted state and the writer
+    /// compacts it. `try_submit` did both and then discovered the slot was
+    /// taken, so on a busy writer the daemon paid for a clone and a compaction
+    /// every dirty cycle and threw them away. A reservation answers first.
+    #[test]
+    fn a_taken_slot_is_refused_before_any_state_is_built() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survival_evolution.json");
+        let (writer, _held_receiver) = SurvivalEvolutionWriter::paused_for_test(path);
+
+        let first = writer
+            .try_reserve_checkpoint()
+            .expect("an idle writer grants its slot");
+        assert!(
+            writer.try_reserve_checkpoint().is_none(),
+            "the second caller learns the writer is busy without building anything"
+        );
+
+        // Dropped without submitting: a caller that reserved and then found
+        // nothing worth writing must not leave the writer wedged shut.
+        drop(first);
+        assert!(
+            writer.try_reserve_checkpoint().is_some(),
+            "an unused reservation releases the slot it was holding"
+        );
+
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
