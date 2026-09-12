@@ -2977,25 +2977,23 @@ fn worker_verified_result_preserves_freshness_and_matches_the_oracle() {
     }
 }
 
-/// "A worker returned something too old to use" and "nothing was computed
-/// because the engine was mid-episode" are opposite situations, and counting
-/// them together is why production showed 1,136 stale results against one
-/// completed simulation. A busy engine declining work is normal operation; a
-/// stale result is a fault.
+/// Three different refusals that used to share one counter, and the
+/// investigation each one should start.
+///
+/// Production read 1,136 "stale results" against a single completed
+/// simulation. Taken literally that says workers keep returning answers too
+/// old to use, more than a thousand times - a serious fault. What was actually
+/// happening was the scheduler asking and there being nothing closed to work
+/// on, which is a different problem with a different fix.
 #[test]
-fn asking_a_busy_engine_for_work_is_not_a_stale_result() {
+fn a_refused_work_request_says_which_refusal_it_was() {
     let snapshot = world(1);
     let mut engine = SurvivalEvolutionEngine::new();
 
-    // Drive it into an episode so it is not Idle.
-    let signals = [signal(IncidentKind::Memory, 10)];
-    engine.observe(&snapshot, 10, &signals, 30.0);
-    assert_ne!(
-        engine.status().lifecycle,
-        SurvivalLifecycle::Idle,
-        "precondition: the engine is mid-episode"
-    );
+    // Adopt the world first, or the identity branch answers instead.
+    engine.observe(&snapshot, 10, &[], 30.0);
 
+    // Nothing has closed: not stale, not busy, just no work.
     let before = engine.status();
     assert!(engine
         .take_simulation_request(
@@ -3006,14 +3004,79 @@ fn asking_a_busy_engine_for_work_is_not_a_stale_result() {
         )
         .is_none());
     let after = engine.status();
-
     assert_eq!(
-        after.work_requests_while_busy,
-        before.work_requests_while_busy + 1,
-        "declining work while busy is what happened"
+        after.work_requests_no_pending,
+        before.work_requests_no_pending + 1,
+        "there was no closed scar, which is its own answer"
     );
     assert_eq!(
         after.rejected_stale_results, before.rejected_stale_results,
         "no worker returned anything, so nothing can have been stale"
+    );
+
+    // A world the engine has not adopted yet is a different refusal again.
+    let unobserved = world(500);
+    let before = engine.status();
+    assert!(engine
+        .take_simulation_request(
+            &unobserved,
+            30,
+            1_030,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .is_none());
+    let after = engine.status();
+    assert_eq!(
+        after.work_requests_unobserved_world,
+        before.work_requests_unobserved_world + 1,
+        "asked about a world it has not looked at yet"
+    );
+    assert_eq!(
+        after.rejected_stale_results, before.rejected_stale_results,
+        "still nothing stale about it"
+    );
+}
+
+/// A scar that already closed is work that already exists. Whether the machine
+/// is *currently* inside a different incident says nothing about whether that
+/// older scar can be replayed - and on 2026-09-12 production sat in
+/// `recovering` for four hours, declined 1,136 requests, and completed one
+/// simulation, because those two facts were checked as if they were one.
+///
+/// The guards that decide whether simulating is *safe* live in the daemon and
+/// are far better than a lifecycle flag: speculation allowed, profile matched,
+/// no kill switch, not sleeping, fresh pressure under 0.70, p95 under 75ms and
+/// thermal headroom. None of them is weakened here.
+#[test]
+fn a_closed_scar_can_be_simulated_while_a_new_episode_is_active() {
+    let snapshot = world(1);
+    let mut engine = SurvivalEvolutionEngine::new();
+
+    // A scar closes and becomes pending work.
+    close_memory_episode(&mut engine, &snapshot);
+    engine.observe(&snapshot, RECOVERY_MS + 2, &[], 30.0);
+    assert!(
+        engine.pending_simulation_episode_id().is_some(),
+        "precondition: a closed scar is waiting"
+    );
+
+    // A new, unrelated incident starts. The engine is no longer Idle.
+    let signals = [signal(IncidentKind::Memory, RECOVERY_MS + 10)];
+    engine.observe(&snapshot, RECOVERY_MS + 10, &signals, 30.0);
+    assert_ne!(
+        engine.status().lifecycle,
+        SurvivalLifecycle::Idle,
+        "precondition: a different episode is in progress"
+    );
+
+    let request = engine.take_simulation_request(
+        &snapshot,
+        RECOVERY_MS + 20,
+        RECOVERY_MS + 1_020,
+        &[safe_step(SafeActionClass::ReduceSpeculation)],
+    );
+    assert!(
+        request.is_some(),
+        "the older scar had already closed; a newer incident does not unclose it"
     );
 }
