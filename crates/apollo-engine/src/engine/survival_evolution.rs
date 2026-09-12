@@ -936,6 +936,16 @@ pub struct SurvivalEvolutionStatus {
     pub retained_strategies: usize,
     pub simulations_completed: u64,
     pub rejected_stale_results: u64,
+    /// Times the scheduler asked for work while Survival was not Idle, or
+    /// while the world had moved on since it last observed.
+    ///
+    /// This used to be counted as `rejected_stale_results`, which reads as
+    /// "a worker returned something too old to use". It is the opposite
+    /// situation - nothing was computed at all - and on 2026-09-12 that
+    /// conflation showed 1,136 "stale results" against a single completed
+    /// simulation, which is not a diagnosis anyone can act on. A busy engine
+    /// refusing work is normal; a worker returning stale answers is a fault.
+    pub work_requests_while_busy: u64,
     pub dropped_optional_work: u64,
     pub dropped_signals: u64,
     pub last_closure: Option<EpisodeClosure>,
@@ -972,6 +982,7 @@ impl Default for SurvivalEvolutionStatus {
             retained_strategies: 0,
             simulations_completed: 0,
             rejected_stale_results: 0,
+            work_requests_while_busy: 0,
             dropped_optional_work: 0,
             dropped_signals: 0,
             last_closure: None,
@@ -1782,6 +1793,7 @@ pub struct SurvivalEvolutionEngine {
     last_recovery_summary: Option<SurvivalRecoverySummary>,
     simulations_completed: u64,
     rejected_stale_results: u64,
+    work_requests_while_busy: u64,
     dropped_optional_work: u64,
     dropped_signals: u64,
     last_closure: Option<EpisodeClosure>,
@@ -1829,6 +1841,7 @@ impl SurvivalEvolutionEngine {
             last_recovery_summary: None,
             simulations_completed: 0,
             rejected_stale_results: 0,
+            work_requests_while_busy: 0,
             dropped_optional_work: 0,
             dropped_signals: 0,
             last_closure: None,
@@ -2636,6 +2649,7 @@ impl SurvivalEvolutionEngine {
             retained_strategies: self.strategies.len(),
             simulations_completed: self.simulations_completed,
             rejected_stale_results: self.rejected_stale_results,
+            work_requests_while_busy: self.work_requests_while_busy,
             dropped_optional_work: self.dropped_optional_work,
             dropped_signals: self.dropped_signals,
             last_closure: self.last_closure,
@@ -2797,7 +2811,10 @@ impl SurvivalEvolutionEngine {
             return None;
         }
         if self.lifecycle != SurvivalLifecycle::Idle || self.current_identity != Some(identity) {
-            self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
+            // Not stale: nothing was computed. The engine is mid-episode or
+            // the world moved since it last observed, and declining is the
+            // correct answer to both.
+            self.work_requests_while_busy = self.work_requests_while_busy.saturating_add(1);
             return None;
         }
         if self

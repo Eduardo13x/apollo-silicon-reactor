@@ -2976,3 +2976,44 @@ fn worker_verified_result_preserves_freshness_and_matches_the_oracle() {
         assert_eq!(engine.strategies().len(), usize::from(!stale));
     }
 }
+
+/// "A worker returned something too old to use" and "nothing was computed
+/// because the engine was mid-episode" are opposite situations, and counting
+/// them together is why production showed 1,136 stale results against one
+/// completed simulation. A busy engine declining work is normal operation; a
+/// stale result is a fault.
+#[test]
+fn asking_a_busy_engine_for_work_is_not_a_stale_result() {
+    let snapshot = world(1);
+    let mut engine = SurvivalEvolutionEngine::new();
+
+    // Drive it into an episode so it is not Idle.
+    let signals = [signal(IncidentKind::Memory, 10)];
+    engine.observe(&snapshot, 10, &signals, 30.0);
+    assert_ne!(
+        engine.status().lifecycle,
+        SurvivalLifecycle::Idle,
+        "precondition: the engine is mid-episode"
+    );
+
+    let before = engine.status();
+    assert!(engine
+        .take_simulation_request(
+            &snapshot,
+            20,
+            1_020,
+            &[safe_step(SafeActionClass::ReduceSpeculation)],
+        )
+        .is_none());
+    let after = engine.status();
+
+    assert_eq!(
+        after.work_requests_while_busy,
+        before.work_requests_while_busy + 1,
+        "declining work while busy is what happened"
+    );
+    assert_eq!(
+        after.rejected_stale_results, before.rejected_stale_results,
+        "no worker returned anything, so nothing can have been stale"
+    );
+}
