@@ -10,7 +10,7 @@ use crate::engine::audit_types::{BlockReason, PolicyDecisionTrace};
 use crate::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
 };
-use crate::engine::io_tiering::{apply_io_tier, io_tier_for_throttle};
+use crate::engine::io_tiering::apply_io_tier;
 // Switch-3: jetsam_control imports retired — production path now routes
 // through mediator::JetsamEffector. Direct apply_apollo_policy/JetsamClass
 // usage remains allowed only inside the typed effector + jetsam_control
@@ -990,18 +990,20 @@ pub fn execute_actions(
                         out.push_skip(format!("critical-bg:{}", name));
                         block_reason = Some(BlockReason::CriticalBackground);
                     }
-                    if !dry_run && caps.can_taskpolicy {
+                    let plan = crate::engine::io_tiering::throttle_plan(aggressive);
+                    if !dry_run && caps.can_taskpolicy && plan.cpu_tier.is_some() {
                         // Phase 2: direct Mach syscalls for CPU tier routing.
                         // S4 cutover: short-guard Mutex lock.
+                        //
+                        // Only when the plan actually asks for a tier. A gentle
+                        // throttle used to ask for `Normal`, which is what
+                        // nearly every process already is, so the manager
+                        // answered `NoOp`, nothing moved, and the journal wrote
+                        // it down as a failed throttle - three syscalls spent
+                        // requesting the status quo. See `throttle_plan`.
                         if let Some(arc) = qos_mgr.as_ref() {
                             let mut mgr = arc.lock().unwrap_or_else(|e| e.into_inner());
-                            let sched_tier = if aggressive {
-                                crate::engine::mach_qos::SchedulingTier::Background
-                            // E-cores only
-                            } else {
-                                crate::engine::mach_qos::SchedulingTier::Normal
-                                // scheduler decides, less invasive than E-cores-only
-                            };
+                            let sched_tier = crate::engine::mach_qos::SchedulingTier::Background;
                             // Audited, not the legacy wrapper. `set_tier`
                             // launders a task-policy syscall failure into
                             // `success: true, mutated: false` — indistinguishable
@@ -1028,29 +1030,34 @@ pub fn execute_actions(
                             action_applied |= tier_outcome.mutated || latency_outcome.mutated;
                             drop(mgr);
                         }
-                        // Granular I/O tiering based on aggressiveness.
-                        // apply_io_tier uses PRIO_DARWIN_BG which is
-                        // turnstile-compatible — do NOT also set nice=20
-                        // via PRIO_PROCESS, as that breaks the Mach
-                        // priority-inheritance chain (Finder/Settings hangs).
-                        let io_tier = io_tier_for_throttle(aggressive);
-                        action_applied |= apply_io_tier(*pid, io_tier);
+                    }
+                    // Granular I/O tiering. This is the whole of a gentle
+                    // throttle and half of an aggressive one, so it runs for
+                    // both. apply_io_tier uses PRIO_DARWIN_BG which is
+                    // turnstile-compatible — do NOT also set nice=20 via
+                    // PRIO_PROCESS, as that breaks the Mach
+                    // priority-inheritance chain (Finder/Settings hangs).
+                    if !dry_run && caps.can_taskpolicy {
+                        action_applied |= apply_io_tier(*pid, plan.io_tier);
                     }
                     out.throttles_applied += (action_applied || dry_run) as u64;
                     // Say which of the four it was, so the journal entry is
                     // evidence rather than a shrug. Only when nothing moved —
                     // an applied throttle already reports itself.
                     if !action_applied && !dry_run {
-                        if let Some(disposition) = throttle_disposition {
-                            use crate::engine::mach_qos::QoSAuditDisposition as D;
-                            let detail = match disposition {
-                                D::Applied => "applied",
-                                D::NoOp => "already-in-tier",
-                                D::Blocked => "task-policy-blocked",
-                                D::Failed => "task-policy-failed",
-                            };
-                            out.push_skip(format!("throttle-{detail}:{name}"));
-                        }
+                        use crate::engine::mach_qos::QoSAuditDisposition as D;
+                        let detail = match throttle_disposition {
+                            Some(D::Applied) => "applied",
+                            Some(D::NoOp) => "already-in-tier",
+                            Some(D::Blocked) => "task-policy-blocked",
+                            Some(D::Failed) => "task-policy-failed",
+                            // No tier was requested, so the I/O call is the
+                            // only thing that could have moved and it did not.
+                            // Previously this branch produced no detail at all,
+                            // which is how a gentle throttle failed in silence.
+                            None => "io-priority-refused",
+                        };
+                        out.push_skip(format!("throttle-{detail}:{name}"));
                     }
                 }
                 RootAction::FreezeProcess {

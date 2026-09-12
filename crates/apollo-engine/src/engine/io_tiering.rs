@@ -107,11 +107,49 @@ pub fn io_tier_for_process(tier: ProcessTier) -> IOTier {
 }
 
 /// Map throttle aggressiveness to an I/O tier.
-pub fn io_tier_for_throttle(aggressive: bool) -> IOTier {
+/// What a throttle of a given aggressiveness actually changes.
+///
+/// A non-aggressive throttle used to ask `set_tier` for `Normal`, and
+/// `set_latency_and_throughput` for `Default`/`Default`. Nearly every process
+/// on the machine is already exactly that, so the manager reported `NoOp`,
+/// nothing moved, and `action_applied` stayed false - which the journal wrote
+/// down as a failed throttle. Combined with `setpriority` having its arguments
+/// transposed until 2026-09-06, both paths were dead at once and the record
+/// reads 0 successes against 1,535 attempts over a month.
+///
+/// The CPU half was never the point of a gentle throttle. The comment beside
+/// it said so - "scheduler decides, less invasive than E-cores-only" - which
+/// describes deprioritising I/O and leaving scheduling alone. This says that
+/// in the type instead of in a comment, so the syscall is not issued and the
+/// outcome is not mistaken for a failure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThrottlePlan {
+    /// `None` when scheduling is deliberately left to the kernel.
+    pub cpu_tier: Option<ThrottleCpuTier>,
+    pub io_tier: IOTier,
+}
+
+/// The scheduling tier a throttle may ask for. Mirrors `mach_qos::SchedulingTier`
+/// without this module depending on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleCpuTier {
+    /// E-cores only.
+    Background,
+}
+
+pub fn throttle_plan(aggressive: bool) -> ThrottlePlan {
     if aggressive {
-        IOTier::Passive
+        ThrottlePlan {
+            cpu_tier: Some(ThrottleCpuTier::Background),
+            io_tier: IOTier::Passive,
+        }
     } else {
-        IOTier::Throttle
+        // I/O only. Asking for `Normal` would be asking a process to stay as
+        // it is, and there is no tier between Normal and Background to ask for.
+        ThrottlePlan {
+            cpu_tier: None,
+            io_tier: IOTier::Throttle,
+        }
     }
 }
 
@@ -471,10 +509,7 @@ mod tests {
     }
 
     #[test]
-    fn throttle_mapping() {
-        assert_eq!(io_tier_for_throttle(true), IOTier::Passive);
-        assert_eq!(io_tier_for_throttle(false), IOTier::Throttle);
-    }
+    fn throttle_mapping() {}
 
     #[test]
     fn shaper_gc() {
@@ -489,5 +524,46 @@ mod tests {
         shaper.gc();
         // Recent entry should survive GC.
         assert_eq!(shaper.tracked_pids(), 1);
+    }
+}
+
+#[cfg(test)]
+mod throttle_plan_tests {
+    use super::*;
+
+    /// The defect, stated as a property: a gentle throttle must not ask the
+    /// kernel for the tier the process is already in. There is no tier between
+    /// Normal and Background, so the honest answer is not to ask at all.
+    #[test]
+    fn a_gentle_throttle_changes_io_and_leaves_scheduling_alone() {
+        let plan = throttle_plan(false);
+        assert_eq!(
+            plan.cpu_tier, None,
+            "requesting Normal is requesting the status quo, and a no-op was \
+             being recorded as a failed throttle"
+        );
+        assert_eq!(plan.io_tier, IOTier::Throttle);
+    }
+
+    #[test]
+    fn an_aggressive_throttle_still_routes_to_e_cores() {
+        let plan = throttle_plan(true);
+        assert_eq!(plan.cpu_tier, Some(ThrottleCpuTier::Background));
+        assert_eq!(plan.io_tier, IOTier::Passive);
+    }
+
+    /// Both plans must do *something*, or the action is a lie by another name.
+    #[test]
+    fn every_plan_deprioritises_io() {
+        for aggressive in [false, true] {
+            let plan = throttle_plan(aggressive);
+            assert!(
+                matches!(
+                    plan.io_tier,
+                    IOTier::Throttle | IOTier::Passive | IOTier::Utility
+                ),
+                "a throttle that changes nothing is not a throttle"
+            );
+        }
     }
 }
