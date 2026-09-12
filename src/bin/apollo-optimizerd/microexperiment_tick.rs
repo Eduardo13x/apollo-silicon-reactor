@@ -12,8 +12,9 @@ use apollo_engine::engine::microexperiment_endpoints::{
 };
 use apollo_engine::engine::microexperiment_lab::{
     CandidateDisposition, LabError, LabPhase, MicroexperimentLab, MicroexperimentLabPersisted,
-    PairCandidate, PairClosure, PairDirective, PairGates, PairGoldRecord, PairInvalidation,
-    PairProgress, RestoreDisposition, TimedEndpointDisposition, TimedPairEndpoint,
+    OpportunityAudit, PairCandidate, PairClosure, PairDirective, PairGates, PairGoldRecord,
+    PairInvalidation, PairProgress, RestoreDisposition, TimedEndpointDisposition,
+    TimedPairEndpoint,
 };
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
 
@@ -54,6 +55,16 @@ pub struct MicroexperimentTickMetrics {
     pub blocker: String,
     /// Exact pair-gate cause, or `ready` when all mutable-pair gates pass.
     pub pair_gate_blocker: String,
+    /// What may still be done with the current opportunity: allow, defer,
+    /// veto or shadow-only. A blocker name alone cannot distinguish "nobody
+    /// opted in" from "the machine is busy" from "this is unsafe".
+    pub disposition: String,
+    /// Boot-scoped tally. `observed` equals the sum of the other four.
+    pub opportunities_observed: u64,
+    pub opportunities_allowed: u64,
+    pub opportunities_deferred: u64,
+    pub opportunities_vetoed: u64,
+    pub opportunities_shadow_only: u64,
     pub operator_opted_in: bool,
     pub privacy_signal_fresh: bool,
     pub secure_input_known: bool,
@@ -141,6 +152,10 @@ pub struct MicroexperimentRuntime {
     counters: Option<CounterBaseline>,
     restore: &'static str,
     started_at: Instant,
+    /// What happened to every opportunity this boot, by disposition and cause.
+    /// Boot-scoped on purpose: it answers "why is nothing opening right now",
+    /// and a total carried across restarts would blur the answer.
+    opportunity_audit: OpportunityAudit,
 }
 
 impl MicroexperimentRuntime {
@@ -170,6 +185,7 @@ impl MicroexperimentRuntime {
             },
         );
         Self {
+            opportunity_audit: OpportunityAudit::default(),
             origin,
             lab,
             adapter: MicroexperimentEndpointAdapter::new(origin, epoch),
@@ -311,6 +327,23 @@ impl MicroexperimentRuntime {
             candidates: &candidates,
             observations: &observations,
         });
+        // One evaluated opportunity per tick that actually had candidates.
+        // Without this the dashboard can only say `open0`, which does not
+        // distinguish a person who never opted in from a busy machine from an
+        // unsafe idea - three problems with three different owners.
+        if !candidates.is_empty() {
+            let disposition = self.opportunity_audit.record(gates.status());
+            output.metrics.disposition = disposition.as_str().to_string();
+            output.metrics.opportunities_observed = self.opportunity_audit.observed;
+            output.metrics.opportunities_allowed = self.opportunity_audit.allowed;
+            output.metrics.opportunities_deferred = self.opportunity_audit.deferred;
+            output.metrics.opportunities_vetoed = self.opportunity_audit.vetoed;
+            output.metrics.opportunities_shadow_only = self.opportunity_audit.shadow_only;
+        }
+        debug_assert!(
+            self.opportunity_audit.reconciles(),
+            "opportunity audit must reconcile wherever it is published"
+        );
         if !input.inherited_safe && !candidates.is_empty() {
             output.metrics.blocker = gates
                 .status()
@@ -456,6 +489,17 @@ impl MicroexperimentRuntime {
         let metrics = self.lab.metrics();
         let gate_status = gates.status();
         MicroexperimentTickMetrics {
+            // Filled here so every path that builds metrics publishes the
+            // same tally, rather than only the one that happened to record.
+            disposition: gate_status
+                .primary_blocker
+                .map_or("allow", |blocker| blocker.disposition().as_str())
+                .to_string(),
+            opportunities_observed: self.opportunity_audit.observed,
+            opportunities_allowed: self.opportunity_audit.allowed,
+            opportunities_deferred: self.opportunity_audit.deferred,
+            opportunities_vetoed: self.opportunity_audit.vetoed,
+            opportunities_shadow_only: self.opportunity_audit.shadow_only,
             phase: self.lab.phase().as_str().to_string(),
             blocker: blocker.to_string(),
             pair_gate_blocker: gate_status.blocker_label().unwrap_or("ready").to_string(),
@@ -611,6 +655,12 @@ pub fn publish_microexperiment_metrics(
     out.microexperiment_rollout_required = micro_metrics.rollout_required;
     out.microexperiment_blocker = micro_metrics.blocker;
     out.microexperiment_pair_gate_blocker = micro_metrics.pair_gate_blocker;
+    out.microexperiment_disposition = micro_metrics.disposition;
+    out.microexperiment_opportunities_observed = micro_metrics.opportunities_observed;
+    out.microexperiment_opportunities_allowed = micro_metrics.opportunities_allowed;
+    out.microexperiment_opportunities_deferred = micro_metrics.opportunities_deferred;
+    out.microexperiment_opportunities_vetoed = micro_metrics.opportunities_vetoed;
+    out.microexperiment_opportunities_shadow_only = micro_metrics.opportunities_shadow_only;
     out.microexperiment_operator_opted_in = micro_metrics.operator_opted_in;
     out.microexperiment_privacy_signal_fresh = micro_metrics.privacy_signal_fresh;
     out.microexperiment_secure_input_known = micro_metrics.secure_input_known;

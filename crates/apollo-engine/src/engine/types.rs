@@ -1047,6 +1047,23 @@ pub struct RuntimeMetrics {
     pub microexperiment_blocker: String,
     #[serde(default)]
     pub microexperiment_pair_gate_blocker: String,
+    /// What may still be done with the current opportunity: `allow`, `defer`,
+    /// `veto` or `shadow-only`. The blocker name says which gate refused; this
+    /// says whether waiting, a person, or a different idea is what it needs.
+    #[serde(default)]
+    pub microexperiment_disposition: String,
+    /// Boot-scoped opportunity tally. `observed` equals the sum of the rest,
+    /// which is what makes it an account rather than a decoration.
+    #[serde(default)]
+    pub microexperiment_opportunities_observed: u64,
+    #[serde(default)]
+    pub microexperiment_opportunities_allowed: u64,
+    #[serde(default)]
+    pub microexperiment_opportunities_deferred: u64,
+    #[serde(default)]
+    pub microexperiment_opportunities_vetoed: u64,
+    #[serde(default)]
+    pub microexperiment_opportunities_shadow_only: u64,
     #[serde(default)]
     pub microexperiment_operator_opted_in: bool,
     #[serde(default)]

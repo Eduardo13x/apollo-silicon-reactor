@@ -226,7 +226,108 @@ pub enum PairGateBlocker {
     OperatorOptInRequired,
 }
 
+/// What may still be done with an opportunity, as opposed to which gate said
+/// no.
+///
+/// The Lab used to answer one question - may a mutable pair open - so every
+/// refusal looked identical on the dashboard and, worse, identical to the
+/// learner. "Continuity is protecting a media session right now" and "this
+/// intervention is unsafe" are not the same fact and must not decay a
+/// candidate the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairDisposition {
+    /// Every gate agrees. A mutable pair may open.
+    Allow,
+    /// Unsafe here, or the running binary cannot be trusted to apply it.
+    /// Waiting changes nothing.
+    Veto,
+    /// Safe in principle, wrong moment. The hypothesis and its evidence
+    /// survive untouched and nothing is charged against the candidate.
+    Defer,
+    /// Nothing to retry until a person acts. Evidence keeps accumulating in
+    /// the meantime, which is the entire value of the shadow phase.
+    ShadowOnly,
+}
+
+impl PairDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Veto => "veto",
+            Self::Defer => "defer",
+            Self::ShadowOnly => "shadow-only",
+        }
+    }
+
+    /// Whether this outcome is evidence about the candidate itself.
+    ///
+    /// Only a veto is. A deferred experiment never ran, so there is nothing to
+    /// learn from it about the intervention, and counting it as a failure is
+    /// how a quiet hour would have taught Apollo that its own safest ideas do
+    /// not work.
+    pub const fn penalizes_candidate(self) -> bool {
+        matches!(self, Self::Veto)
+    }
+}
+
 impl PairGateBlocker {
+    /// Every blocker, in the order `OpportunityAudit` indexes them.
+    pub const ALL: [Self; 11] = [
+        Self::InheritedSafety,
+        Self::ContinuityProtected,
+        Self::BudgetUnavailable,
+        Self::ProfileMismatch,
+        Self::PrivacySignalStale,
+        Self::SecureInputUnavailable,
+        Self::SecureInputActive,
+        Self::ScreenCaptureActive,
+        Self::MediaActive,
+        Self::SensitiveContext,
+        Self::OperatorOptInRequired,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::InheritedSafety => 0,
+            Self::ContinuityProtected => 1,
+            Self::BudgetUnavailable => 2,
+            Self::ProfileMismatch => 3,
+            Self::PrivacySignalStale => 4,
+            Self::SecureInputUnavailable => 5,
+            Self::SecureInputActive => 6,
+            Self::ScreenCaptureActive => 7,
+            Self::MediaActive => 8,
+            Self::SensitiveContext => 9,
+            Self::OperatorOptInRequired => 10,
+        }
+    }
+
+    /// How this refusal should be treated, which is not the same as how loudly
+    /// it should be reported.
+    pub const fn disposition(self) -> PairDisposition {
+        match self {
+            // The intervention itself is judged unsafe, or the binary cannot
+            // be trusted to apply it as written. Neither improves by waiting.
+            Self::InheritedSafety | Self::ProfileMismatch => PairDisposition::Veto,
+            // Transient states of the machine or the person using it. A media
+            // session ends, a password field closes, a budget refills. The
+            // candidate is untouched.
+            Self::ContinuityProtected
+            | Self::BudgetUnavailable
+            | Self::SecureInputActive
+            | Self::ScreenCaptureActive
+            | Self::MediaActive
+            | Self::SensitiveContext => PairDisposition::Defer,
+            // Apollo cannot currently tell whether it is safe. It refuses, and
+            // keeps watching until the signal comes back.
+            Self::PrivacySignalStale | Self::SecureInputUnavailable => PairDisposition::Defer,
+            // Waiting is pointless: only a person turning the canary on
+            // changes this. Shadow evidence keeps accruing meanwhile, which is
+            // why `would` can be in the thousands while `open` is zero.
+            Self::OperatorOptInRequired => PairDisposition::ShadowOnly,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             // Keep the established safety label stable for existing status
@@ -243,6 +344,83 @@ impl PairGateBlocker {
             Self::SensitiveContext => "sensitive-context-active",
             Self::OperatorOptInRequired => "operator-opt-in-required",
         }
+    }
+}
+
+/// A bounded tally of what happened to each opportunity the Lab saw.
+///
+/// `open0` is not an answer. It says an experiment did not start and gives no
+/// way to tell "nobody enabled this" from "the machine was busy" from "the
+/// idea was unsafe", which are three different problems with three different
+/// owners. Every opportunity lands in exactly one disposition and, when
+/// refused, in exactly one cause, so the totals reconcile by construction
+/// rather than by hope.
+///
+/// Fixed-width and derived from real evaluations: no new allocation, no
+/// unbounded cardinality, and nothing here is a number Apollo can raise by
+/// deciding to feel better about itself.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OpportunityAudit {
+    pub observed: u64,
+    pub allowed: u64,
+    pub vetoed: u64,
+    pub deferred: u64,
+    pub shadow_only: u64,
+    /// Indexed by [`PairGateBlocker::index`].
+    #[serde(default)]
+    pub by_cause: [u64; 11],
+}
+
+impl Default for OpportunityAudit {
+    fn default() -> Self {
+        Self {
+            observed: 0,
+            allowed: 0,
+            vetoed: 0,
+            deferred: 0,
+            shadow_only: 0,
+            by_cause: [0; 11],
+        }
+    }
+}
+
+impl OpportunityAudit {
+    /// Record one evaluated opportunity and return what may be done with it.
+    pub fn record(&mut self, status: PairGateStatus) -> PairDisposition {
+        self.observed = self.observed.saturating_add(1);
+        let Some(blocker) = status.primary_blocker else {
+            self.allowed = self.allowed.saturating_add(1);
+            return PairDisposition::Allow;
+        };
+        let disposition = blocker.disposition();
+        self.by_cause[blocker.index()] = self.by_cause[blocker.index()].saturating_add(1);
+        match disposition {
+            PairDisposition::Allow => self.allowed = self.allowed.saturating_add(1),
+            PairDisposition::Veto => self.vetoed = self.vetoed.saturating_add(1),
+            PairDisposition::Defer => self.deferred = self.deferred.saturating_add(1),
+            PairDisposition::ShadowOnly => self.shadow_only = self.shadow_only.saturating_add(1),
+        }
+        disposition
+    }
+
+    /// Whether the tally is internally consistent. Exposed so the invariant
+    /// can be asserted wherever the audit is published, not only in tests.
+    pub fn reconciles(&self) -> bool {
+        let dispositions = self
+            .allowed
+            .saturating_add(self.vetoed)
+            .saturating_add(self.deferred)
+            .saturating_add(self.shadow_only);
+        let causes: u64 = self.by_cause.iter().copied().sum();
+        let refused = self
+            .vetoed
+            .saturating_add(self.deferred)
+            .saturating_add(self.shadow_only);
+        dispositions == self.observed && causes == refused
+    }
+
+    pub fn cause(&self, blocker: PairGateBlocker) -> u64 {
+        self.by_cause[blocker.index()]
     }
 }
 
