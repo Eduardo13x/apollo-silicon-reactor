@@ -1,0 +1,401 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Apollo \u2014 target architecture",
+    "subtitle": "Evidence earns its way to the model, and the model earns its way back into the decision",
+    "visual_preset": "signal-flow",
+    "viewBox": [
+      980,
+      1000
+    ]
+  },
+  "components": [
+    {
+      "id": "kernel",
+      "type": "external",
+      "label": "macOS kernel",
+      "sublabel": "telemetry, not inference",
+      "pos": [
+        30,
+        50
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "world",
+      "type": "backend",
+      "label": "WorldModel",
+      "sublabel": "identity \u00b7 causal priors",
+      "pos": [
+        330,
+        50
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "continuity",
+      "type": "security",
+      "label": "Continuity",
+      "sublabel": "final authority",
+      "pos": [
+        30,
+        180
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "decide",
+      "type": "backend",
+      "label": "decide_actions",
+      "sublabel": "scoring \u00b7 candidates",
+      "pos": [
+        330,
+        180
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "intent",
+      "type": "messagebus",
+      "label": "ExperimentIntent",
+      "sublabel": "hypothesis \u00b7 bounds",
+      "pos": [
+        630,
+        180
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "safety",
+      "type": "security",
+      "label": "safety_me",
+      "sublabel": "final authority",
+      "pos": [
+        30,
+        310
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "accum",
+      "type": "backend",
+      "label": "ActionAccumulator",
+      "sublabel": "proposals",
+      "pos": [
+        330,
+        310
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "canary",
+      "type": "messagebus",
+      "label": "MicroCanary",
+      "sublabel": "control + treatment",
+      "pos": [
+        630,
+        310
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "filters",
+      "type": "security",
+      "label": "pre-exec filters",
+      "sublabel": "final authority",
+      "pos": [
+        30,
+        440
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "execute",
+      "type": "backend",
+      "label": "execute_actions",
+      "sublabel": "the only actuator",
+      "pos": [
+        330,
+        440
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "lab",
+      "type": "messagebus",
+      "label": "Lab",
+      "sublabel": "LabObservation",
+      "pos": [
+        630,
+        440
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "ledger",
+      "type": "database",
+      "label": "DecisionLedger",
+      "sublabel": "genealogy by id",
+      "pos": [
+        330,
+        570
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "survival",
+      "type": "backend",
+      "label": "Survival",
+      "sublabel": "SurvivalVerdict",
+      "pos": [
+        630,
+        570
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "credit",
+      "type": "backend",
+      "label": "CreditAssignment",
+      "sublabel": "how much was the action",
+      "pos": [
+        330,
+        700
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "promo",
+      "type": "security",
+      "label": "EvidencePromotion",
+      "sublabel": "dedup \u00b7 contradict \u00b7 decay",
+      "pos": [
+        630,
+        700
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "dynamics",
+      "type": "backend",
+      "label": "CausalDynamics",
+      "sublabel": "typed CausalEdge",
+      "pos": [
+        630,
+        830
+      ],
+      "size": [
+        250,
+        62
+      ]
+    },
+    {
+      "id": "passive",
+      "type": "database",
+      "label": "PassiveObservation",
+      "sublabel": "correlation, labelled",
+      "pos": [
+        30,
+        830
+      ],
+      "size": [
+        250,
+        62
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "security-group",
+      "label": "guardrails keep final authority",
+      "wraps": [
+        "continuity",
+        "safety",
+        "filters"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "kernel",
+      "to": "world",
+      "label": "sense"
+    },
+    {
+      "from": "world",
+      "to": "decide"
+    },
+    {
+      "from": "continuity",
+      "to": "decide",
+      "variant": "security"
+    },
+    {
+      "from": "decide",
+      "to": "intent",
+      "label": "hypothesis",
+      "labelAt": [
+        605,
+        256
+      ]
+    },
+    {
+      "from": "decide",
+      "to": "accum"
+    },
+    {
+      "from": "safety",
+      "to": "accum",
+      "variant": "security"
+    },
+    {
+      "from": "intent",
+      "to": "canary",
+      "label": "no intent, no run",
+      "labelAt": [
+        755,
+        256
+      ]
+    },
+    {
+      "from": "accum",
+      "to": "execute"
+    },
+    {
+      "from": "filters",
+      "to": "execute",
+      "variant": "security"
+    },
+    {
+      "from": "canary",
+      "to": "execute",
+      "label": "treatment arm"
+    },
+    {
+      "from": "canary",
+      "to": "lab"
+    },
+    {
+      "from": "execute",
+      "to": "ledger"
+    },
+    {
+      "from": "lab",
+      "to": "survival"
+    },
+    {
+      "from": "ledger",
+      "to": "credit"
+    },
+    {
+      "from": "survival",
+      "to": "promo",
+      "label": "Promote only",
+      "labelAt": [
+        755,
+        646
+      ]
+    },
+    {
+      "from": "credit",
+      "to": "promo",
+      "label": "attributed effect",
+      "labelAt": [
+        605,
+        776
+      ]
+    },
+    {
+      "from": "promo",
+      "to": "dynamics",
+      "label": "interventional",
+      "variant": "emphasis",
+      "labelAt": [
+        755,
+        776
+      ]
+    },
+    {
+      "from": "ledger",
+      "to": "passive"
+    },
+    {
+      "from": "passive",
+      "to": "dynamics",
+      "label": "passive, never trusted alone",
+      "variant": "dashed"
+    },
+    {
+      "from": "dynamics",
+      "to": "world",
+      "label": "closes the loop",
+      "variant": "emphasis",
+      "labelAt": [
+        700,
+        12
+      ],
+      "fromSide": "right",
+      "toSide": "top",
+      "via": [
+        [
+          940,
+          861
+        ],
+        [
+          940,
+          20
+        ],
+        [
+          455,
+          20
+        ]
+      ]
+    }
+  ]
+}
