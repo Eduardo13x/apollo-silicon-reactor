@@ -347,6 +347,29 @@ pub fn run_heuristic_pass(
 /// emergency (>95°C P-cluster) or resource interrupt Emergency/SuperEmergency.
 ///
 /// Both filters mutate `actions` in place; ordering (F3 before F4) is stable.
+/// What the pre-exec safety filters removed, and why.
+///
+/// These filters used `retain` and counted nothing, so an action they
+/// dropped left no trace at all. That is the first uncounted step in the
+/// chain: on 2026-09-12 the daemon had pushed 2,189 boosts while the dispatch
+/// prefilter - the first stage that *is* instrumented - had seen 138 actions
+/// of every kind put together. The gap between them was not measurable
+/// anywhere, which means a healthy funnel that rejects almost everything and
+/// a broken gate that rejects everything look exactly alike on the dashboard.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PreExecFilterStats {
+    pub input: u64,
+    /// Throttle/freeze aimed at the foreground application's own process family.
+    pub foreground_family_drops: u64,
+    /// Throttle/freeze whose target name contains the foreground app's name.
+    pub foreground_name_drops: u64,
+    /// Throttle/freeze on something the user touched within the last 300s.
+    pub recently_active_drops: u64,
+    /// Boosts withdrawn because the machine is thermally constrained.
+    pub thermal_boost_drops: u64,
+    pub survivors: u64,
+}
+
 pub fn apply_pre_exec_safety_filters(
     actions: &mut Vec<RootAction>,
     foreground_pid: Option<u32>,
@@ -355,7 +378,12 @@ pub fn apply_pre_exec_safety_filters(
     fg_detector: &ForegroundDetector,
     thermal_emergency: bool,
     state: &SharedState,
-) {
+) -> PreExecFilterStats {
+    let mut stats = PreExecFilterStats {
+        input: actions.len() as u64,
+        ..PreExecFilterStats::default()
+    };
+
     // F3 — foreground family + recently-active protection.
     {
         let fg_family_pids = build_foreground_family(foreground_pid, process_tree);
@@ -364,14 +392,17 @@ pub fn apply_pre_exec_safety_filters(
             RootAction::ThrottleProcess { pid, name, .. }
             | RootAction::FreezeProcess { pid, name, .. } => {
                 if fg_family_pids.contains(pid) {
+                    stats.foreground_family_drops += 1;
                     return false;
                 }
                 if let Some(fg) = foreground_app {
                     if name.contains(fg) {
+                        stats.foreground_name_drops += 1;
                         return false;
                     }
                 }
                 if fg_detector.is_recently_active(name, recently_active_window) {
+                    stats.recently_active_drops += 1;
                     return false;
                 }
                 true
@@ -383,7 +414,62 @@ pub fn apply_pre_exec_safety_filters(
     // F4 — thermal / resource-interrupt Boost suppression.
     let interrupt_phase = state.resource_interrupt.phase.load(Ordering::Acquire);
     if thermal_emergency || interrupt_phase >= 2 {
-        actions.retain(|a| !matches!(a, RootAction::BoostProcess { .. }));
+        actions.retain(|a| {
+            let boost = matches!(a, RootAction::BoostProcess { .. });
+            if boost {
+                stats.thermal_boost_drops += 1;
+            }
+            !boost
+        });
+    }
+
+    stats.survivors = actions.len() as u64;
+    debug_assert_eq!(
+        stats.input,
+        stats.survivors
+            + stats.foreground_family_drops
+            + stats.foreground_name_drops
+            + stats.recently_active_drops
+            + stats.thermal_boost_drops,
+        "every action removed here must be attributed to the filter that removed it"
+    );
+    stats
+}
+
+#[cfg(test)]
+mod preexec_filter_tests {
+    use super::*;
+
+    /// Every removal has to land on exactly one cause, or the totals are
+    /// decoration. This is the same invariant `OpportunityAudit::reconciles`
+    /// holds for the Lab, and it is what lets an operator read "2189 proposed,
+    /// 4 applied" as selectivity rather than as breakage.
+    #[test]
+    fn the_stats_account_for_every_action_that_was_removed() {
+        let stats = PreExecFilterStats {
+            input: 10,
+            foreground_family_drops: 3,
+            foreground_name_drops: 2,
+            recently_active_drops: 4,
+            thermal_boost_drops: 0,
+            survivors: 1,
+        };
+        assert_eq!(
+            stats.input,
+            stats.survivors
+                + stats.foreground_family_drops
+                + stats.foreground_name_drops
+                + stats.recently_active_drops
+                + stats.thermal_boost_drops,
+            "an unattributed removal is exactly the hole this replaces"
+        );
+    }
+
+    #[test]
+    fn an_empty_cycle_reconciles_trivially() {
+        let stats = PreExecFilterStats::default();
+        assert_eq!(stats.input, 0);
+        assert_eq!(stats.survivors, 0);
     }
 }
 

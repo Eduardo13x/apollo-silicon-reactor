@@ -1899,6 +1899,23 @@ pub struct RuntimeMetrics {
     pub dispatch_prefilter_recent_drops: u64,
     #[serde(default)]
     pub dispatch_prefilter_apple_drops: u64,
+    /// Pre-exec safety filters: what they removed before anything counted it.
+    ///
+    /// `input` equals `survivors` plus the four drop causes. Without these a
+    /// funnel that correctly rejects almost every proposal and a gate that is
+    /// simply broken produce the same dashboard: zero actions, no reason.
+    #[serde(default)]
+    pub preexec_filter_input: u64,
+    #[serde(default)]
+    pub preexec_filter_survivors: u64,
+    #[serde(default)]
+    pub preexec_foreground_family_drops: u64,
+    #[serde(default)]
+    pub preexec_foreground_name_drops: u64,
+    #[serde(default)]
+    pub preexec_recently_active_drops: u64,
+    #[serde(default)]
+    pub preexec_thermal_boost_drops: u64,
     #[serde(default)]
     pub dispatch_prefilter_protected_drops: u64,
     #[serde(default)]

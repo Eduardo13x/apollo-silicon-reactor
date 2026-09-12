@@ -7250,7 +7250,7 @@ fn main() -> anyhow::Result<()> {
                 // F3 + F4 — Safety Precedence + Thermal Master Switch.
                 // Extracted to daemon_action_safety::apply_pre_exec_safety_filters (Wave 36).
                 // [Fowler 2004] Strangler Fig — pure move, no semantic change.
-                daemon_action_safety::apply_pre_exec_safety_filters(
+                let preexec_stats = daemon_action_safety::apply_pre_exec_safety_filters(
                     &mut actions,
                     foreground_pid,
                     &process_tree,
@@ -7259,6 +7259,19 @@ fn main() -> anyhow::Result<()> {
                     thermal_emergency,
                     &state,
                 );
+                {
+                    // Published every cycle: this is the first place an action
+                    // can disappear, and until now it was the only one that
+                    // left no trace.
+                    let mut m = state.metrics.lock_recover();
+                    m.metrics.preexec_filter_input += preexec_stats.input;
+                    m.metrics.preexec_filter_survivors += preexec_stats.survivors;
+                    m.metrics.preexec_foreground_family_drops +=
+                        preexec_stats.foreground_family_drops;
+                    m.metrics.preexec_foreground_name_drops += preexec_stats.foreground_name_drops;
+                    m.metrics.preexec_recently_active_drops += preexec_stats.recently_active_drops;
+                    m.metrics.preexec_thermal_boost_drops += preexec_stats.thermal_boost_drops;
+                }
 
                 // ── Chromium Renderer Manager ────────────────────────────────────
                 // Extracted to daemon_chromium_tick::run_chromium_tick (Wave 11).
