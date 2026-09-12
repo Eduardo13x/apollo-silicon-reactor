@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="generator" content="archify 2.17.0-dev.1">
-  <title>Apollo — target architecture Diagram</title>
+  <title>Apollo — refined target architecture Diagram</title>
   <script>
     // Resolve the theme before first paint so light-preference users don't
     // see a dark flash. The toolbar script below re-applies with UI state.
@@ -5081,9 +5081,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
            data-preset-badge-blueprint="BLUEPRINT / REV 01"
            data-preset-badge-editorial="EDITORIAL / FIELD NOTE">
         <div class="pulse-dot"></div>
-        <h1>Apollo — target architecture</h1>
+        <h1>Apollo — refined target architecture</h1>
       </div>
-      <p class="subtitle">Evidence earns its way to the model, and the model earns its way back into the decision</p>
+      <p class="subtitle">Apollo does not learn because it acted. It learns when a measured effect was attributed, survived validation, and changed a later decision.</p>
     </div>
 
     <script id="archify-guided-views-data" type="application/json">[]</script>
@@ -5131,9 +5131,9 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
     <!-- Main Diagram -->
     <div class="diagram-container" data-detail-level="read"
          data-preset-badge-editorial-plate="ARCHIFY / PLATE 04">
-      <svg viewBox="0 0 980 1000" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="signal-flow" data-quality-profile="showcase">
-        <title id="archify-diagram-title">Apollo — target architecture</title>
-        <desc id="archify-diagram-description">Evidence earns its way to the model, and the model earns its way back into the decision</desc>
+      <svg viewBox="0 0 980 1540" role="img" lang="en" aria-labelledby="archify-diagram-title archify-diagram-description" data-preset="signal-flow" data-quality-profile="showcase">
+        <title id="archify-diagram-title">Apollo — refined target architecture</title>
+        <desc id="archify-diagram-description">Apollo does not learn because it acted. It learns when a measured effect was attributed, survived validation, and changed a later decision.</desc>
         <!-- Definitions -->
         <defs>
           <marker id="arrowhead" markerWidth="10" markerHeight="7" refX="9" refY="3.5" orient="auto">
@@ -5157,311 +5157,378 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
         <rect width="100%" height="100%" fill="url(#grid)" />
 
         <!-- Boundaries (behind everything) -->
-        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="0" data-composition-frame-label="guardrails keep final authority" x="0" y="150" width="310" height="372" rx="8" class="c-security-group" stroke-width="1"/>
+        <rect data-graph-role="structural-frame" data-composition-frame-kind="security-group" data-composition-frame-id="0" data-composition-frame-label="guardrails keep final authority" x="60" y="260" width="310" height="362" rx="8" class="c-security-group" stroke-width="1"/>
 
         <!-- Connection paths (before components for correct z-order) -->
-        <path data-edge-from="kernel" data-edge-to="world" data-edge-label="sense" data-edge-key="0" data-composition-points="280,81;330,81" d="M 280 81 L 330 81" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="world" data-edge-to="decide" data-edge-key="1" data-composition-points="455,112;455,180" d="M 455 112 L 455 180" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="continuity" data-edge-to="decide" data-edge-key="2" data-composition-points="280,211;330,211" d="M 280 211 L 330 211" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
-        <path data-edge-from="decide" data-edge-to="intent" data-edge-label="hypothesis" data-edge-key="3" data-composition-points="580,211;630,211" d="M 580 211 L 630 211" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="decide" data-edge-to="accum" data-edge-key="4" data-composition-points="455,242;455,310" d="M 455 242 L 455 310" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="safety" data-edge-to="accum" data-edge-key="5" data-composition-points="280,341;330,341" d="M 280 341 L 330 341" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
-        <path data-edge-from="intent" data-edge-to="canary" data-edge-label="no intent, no run" data-edge-key="6" data-composition-points="755,242;755,310" d="M 755 242 L 755 310" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="accum" data-edge-to="execute" data-edge-key="7" data-composition-points="455,372;455,440" d="M 455 372 L 455 440" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="filters" data-edge-to="execute" data-edge-key="8" data-composition-points="280,471;330,471" d="M 280 471 L 330 471" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
-        <path data-edge-from="canary" data-edge-to="execute" data-edge-label="treatment arm" data-edge-key="9" data-composition-points="630,341;605,341;605,471;580,471" d="M 630 341 L 613 341 Q 605 341 605 349 L 605 463 Q 605 471 597 471 L 580 471" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="canary" data-edge-to="lab" data-edge-key="10" data-composition-points="755,372;755,440" d="M 755 372 L 755 440" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="execute" data-edge-to="ledger" data-edge-key="11" data-composition-points="455,502;455,570" d="M 455 502 L 455 570" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="lab" data-edge-to="survival" data-edge-key="12" data-composition-points="755,502;755,570" d="M 755 502 L 755 570" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="ledger" data-edge-to="credit" data-edge-key="13" data-composition-points="455,632;455,700" d="M 455 632 L 455 700" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="survival" data-edge-to="promo" data-edge-label="Promote only" data-edge-key="14" data-composition-points="755,632;755,700" d="M 755 632 L 755 700" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="credit" data-edge-to="promo" data-edge-label="attributed effect" data-edge-key="15" data-composition-points="580,731;630,731" d="M 580 731 L 630 731" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="promo" data-edge-to="dynamics" data-edge-label="interventional" data-edge-key="16" data-composition-points="755,762;755,830" d="M 755 762 L 755 830" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
-        <path data-edge-from="ledger" data-edge-to="passive" data-edge-key="17" data-composition-points="330,601;305,601;305,854;280,854" d="M 330 601 L 313 601 Q 305 601 305 609 L 305 846 Q 305 854 297 854 L 280 854" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
-        <path data-edge-from="passive" data-edge-to="dynamics" data-edge-label="passive, never trusted alone" data-edge-key="18" data-composition-points="280,868;630,868" d="M 280 868 L 630 868" class="a-dashed" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
-        <path data-edge-from="dynamics" data-edge-to="world" data-edge-label="closes the loop" data-edge-key="19" data-composition-points="880,861;940,861;940,20;455,20;455,50" d="M 880 861 L 932 861 Q 940 861 940 853 L 940 28 Q 940 20 932 20 L 463 20 Q 455 20 455 28 L 455 50" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="telemetry" data-edge-to="world" data-edge-label="sense" data-edge-key="0" data-composition-points="515,102;515,165" d="M 515 102 L 515 165" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="telemetry" data-edge-to="passive" data-edge-key="1" data-composition-points="390,71;20,71;20,1446;90,1446" d="M 390 71 L 28 71 Q 20 71 20 79 L 20 1438 Q 20 1446 28 1446 L 90 1446" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="world" data-edge-to="decide" data-edge-key="2" data-composition-points="515,227;515,290" d="M 515 227 L 515 290" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="continuity" data-edge-to="decide" data-edge-key="3" data-composition-points="340,321;390,321" d="M 340 321 L 390 321" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="decide" data-edge-to="accum" data-edge-key="4" data-composition-points="515,352;515,415" d="M 515 352 L 515 415" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="decide" data-edge-to="intent" data-edge-label="hypothesis" data-edge-key="5" data-composition-points="640,321;690,321" d="M 640 321 L 690 321" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="safety" data-edge-to="accum" data-edge-key="6" data-composition-points="340,446;390,446" d="M 340 446 L 390 446" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="intent" data-edge-to="canary" data-edge-label="no intent, no run" data-edge-key="7" data-composition-points="815,352;815,415" d="M 815 352 L 815 415" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="accum" data-edge-to="execute" data-edge-key="8" data-composition-points="515,477;515,540" d="M 515 477 L 515 540" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="filters" data-edge-to="execute" data-edge-key="9" data-composition-points="340,564;390,564" d="M 340 564 L 390 564" class="a-security" stroke-width="1.5" marker-end="url(#arrowhead-security)"/>
+        <path data-edge-from="canary" data-edge-to="execute" data-edge-label="both arms" data-edge-key="10" data-composition-points="690,446;665,446;665,571;640,571" d="M 690 446 L 673 446 Q 665 446 665 454 L 665 563 Q 665 571 657 571 L 640 571" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="execute" data-edge-to="ledger" data-edge-key="11" data-composition-points="390,578;365,578;365,696;340,696" d="M 390 578 L 373 578 Q 365 578 365 586 L 365 688 Q 365 696 357 696 L 340 696" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="execute" data-edge-to="observed" data-edge-label="the action" data-edge-key="12" data-composition-points="515,602;515,665" d="M 515 602 L 515 665" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="observed" data-edge-to="credit" data-edge-key="13" data-composition-points="515,727;515,790" d="M 515 727 L 515 790" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="credit" data-edge-to="attributed" data-edge-key="14" data-composition-points="515,852;515,915" d="M 515 852 L 515 915" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="attributed" data-edge-to="lab" data-edge-key="15" data-composition-points="640,946;690,946" d="M 640 946 L 690 946" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="lab" data-edge-to="candidate" data-edge-key="16" data-composition-points="815,977;815,1040" d="M 815 977 L 815 1040" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="candidate" data-edge-to="survival" data-edge-key="17" data-composition-points="815,1102;815,1165" d="M 815 1102 L 815 1165" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="survival" data-edge-to="promo" data-edge-label="Promote only" data-edge-key="18" data-composition-points="815,1227;815,1290" d="M 815 1227 L 815 1290" class="a-default" stroke-width="1.5" marker-end="url(#arrowhead)"/>
+        <path data-edge-from="promo" data-edge-to="dynamics" data-edge-label="interventional" data-edge-key="19" data-composition-points="690,1321;640,1321" d="M 690 1321 L 640 1321" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="passive" data-edge-to="dynamics" data-edge-label="passive, never trusted alone" data-edge-key="20" data-composition-points="340,1446;365,1446;365,1321;390,1321" d="M 340 1446 L 357 1446 Q 365 1446 365 1438 L 365 1329 Q 365 1321 373 1321 L 390 1321" class="a-dashed" stroke-width="1.5" marker-end="url(#arrowhead-dashed)"/>
+        <path data-edge-from="dynamics" data-edge-to="world" data-edge-label="closes the loop" data-edge-key="21" data-composition-points="390,1321;42,1321;42,196;390,196" d="M 390 1321 L 50 1321 Q 42 1321 42 1313 L 42 204 Q 42 196 50 196 L 390 196" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
+        <path data-edge-from="telemetry" data-edge-to="observed" data-edge-label="measured, not assumed" data-edge-key="22" data-composition-points="640,71;958,71;958,696;640,696" d="M 640 71 L 950 71 Q 958 71 958 79 L 958 688 Q 958 696 950 696 L 640 696" class="a-emphasis" stroke-width="1.8" marker-end="url(#arrowhead-emphasis)"/>
 
         <!-- Components -->
-        <g id="node-kernel" data-node-id="kernel" data-node-label="macOS kernel" tabindex="0" role="button" aria-label="Focus macOS kernel, telemetry, not inference, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="telemetry, not inference" data-node-context="Architecture component">
-          <title>macOS kernel · telemetry, not inference · Architecture component</title>
-          <rect x="30" y="50" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="30" y="50" width="250" height="62" rx="6" class="c-external" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(36 56) scale(0.6875)">
+        <g id="node-telemetry" data-node-id="telemetry" data-node-label="macOS telemetry" tabindex="0" role="button" aria-label="Focus macOS telemetry, the only measurement, Architecture component" aria-pressed="false" data-node-kind="external" data-node-sublabel="the only measurement" data-node-tag="source" data-node-context="Architecture component">
+          <title>macOS telemetry · the only measurement · Architecture component · source</title>
+          <rect x="390" y="40" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="40" width="250" height="62" rx="6" class="c-external" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="external" class="semantic-sigil s-external" transform="translate(396 46) scale(0.6875)">
             <rect x="2.5" y="5" width="8.5" height="8" rx="1.5"/>
             <path d="M8 2.5h5.5V8M13.5 2.5 7.5 8.5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="155" y="79" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">macOS kernel</text>
-        <text data-detail="context" x="155" y="95" class="t-muted" font-size="9" text-anchor="middle">telemetry, not inference</text>
+          <text data-node-label="" data-detail-anchor="" x="515" y="69" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">macOS telemetry</text>
+        <text data-detail="context" x="515" y="85" class="t-muted" font-size="9" text-anchor="middle">the only measurement</text>
+        <text data-detail="fine" x="515" y="94" class="t-external" font-size="7" text-anchor="middle">source</text>
         </g>
 
-        <g id="node-world" data-node-id="world" data-node-label="WorldModel" tabindex="0" role="button" aria-label="Focus WorldModel, identity · causal priors, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="identity · causal priors" data-node-context="Architecture component">
-          <title>WorldModel · identity · causal priors · Architecture component</title>
-          <rect x="330" y="50" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="50" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(336 56) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="79" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">WorldModel</text>
-        <text data-detail="context" x="455" y="95" class="t-muted" font-size="9" text-anchor="middle">identity · causal priors</text>
-        </g>
-
-        <g id="node-continuity" data-node-id="continuity" data-node-label="Continuity" tabindex="0" role="button" aria-label="Focus Continuity, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-context="guardrails keep final authority">
-          <title>Continuity · final authority · guardrails keep final authority</title>
-          <rect x="30" y="180" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="30" y="180" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(36 186) scale(0.6875)">
-            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
-            <path d="m5.8 8 1.5 1.5 3-3"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="155" y="209" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Continuity</text>
-        <text data-detail="context" x="155" y="225" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
-        </g>
-
-        <g id="node-decide" data-node-id="decide" data-node-label="decide_actions" tabindex="0" role="button" aria-label="Focus decide_actions, scoring · candidates, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="scoring · candidates" data-node-context="Architecture component">
-          <title>decide_actions · scoring · candidates · Architecture component</title>
-          <rect x="330" y="180" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="180" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(336 186) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="209" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">decide_actions</text>
-        <text data-detail="context" x="455" y="225" class="t-muted" font-size="9" text-anchor="middle">scoring · candidates</text>
-        </g>
-
-        <g id="node-intent" data-node-id="intent" data-node-label="ExperimentIntent" tabindex="0" role="button" aria-label="Focus ExperimentIntent, hypothesis · bounds, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="hypothesis · bounds" data-node-context="Architecture component">
-          <title>ExperimentIntent · hypothesis · bounds · Architecture component</title>
-          <rect x="630" y="180" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="180" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(636 186) scale(0.6875)">
-            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
-            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
-            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
-            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="209" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">ExperimentIntent</text>
-        <text data-detail="context" x="755" y="225" class="t-muted" font-size="9" text-anchor="middle">hypothesis · bounds</text>
-        </g>
-
-        <g id="node-safety" data-node-id="safety" data-node-label="safety_me" tabindex="0" role="button" aria-label="Focus safety_me, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-context="guardrails keep final authority">
-          <title>safety_me · final authority · guardrails keep final authority</title>
-          <rect x="30" y="310" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="30" y="310" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(36 316) scale(0.6875)">
-            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
-            <path d="m5.8 8 1.5 1.5 3-3"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="155" y="339" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">safety_me</text>
-        <text data-detail="context" x="155" y="355" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
-        </g>
-
-        <g id="node-accum" data-node-id="accum" data-node-label="ActionAccumulator" tabindex="0" role="button" aria-label="Focus ActionAccumulator, proposals, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="proposals" data-node-context="Architecture component">
-          <title>ActionAccumulator · proposals · Architecture component</title>
-          <rect x="330" y="310" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="310" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(336 316) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="339" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">ActionAccumulator</text>
-        <text data-detail="context" x="455" y="355" class="t-muted" font-size="9" text-anchor="middle">proposals</text>
-        </g>
-
-        <g id="node-canary" data-node-id="canary" data-node-label="MicroCanary" tabindex="0" role="button" aria-label="Focus MicroCanary, control + treatment, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="control + treatment" data-node-context="Architecture component">
-          <title>MicroCanary · control + treatment · Architecture component</title>
-          <rect x="630" y="310" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="310" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(636 316) scale(0.6875)">
-            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
-            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
-            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
-            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="339" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">MicroCanary</text>
-        <text data-detail="context" x="755" y="355" class="t-muted" font-size="9" text-anchor="middle">control + treatment</text>
-        </g>
-
-        <g id="node-filters" data-node-id="filters" data-node-label="pre-exec filters" tabindex="0" role="button" aria-label="Focus pre-exec filters, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-context="guardrails keep final authority">
-          <title>pre-exec filters · final authority · guardrails keep final authority</title>
-          <rect x="30" y="440" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="30" y="440" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(36 446) scale(0.6875)">
-            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
-            <path d="m5.8 8 1.5 1.5 3-3"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="155" y="469" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">pre-exec filters</text>
-        <text data-detail="context" x="155" y="485" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
-        </g>
-
-        <g id="node-execute" data-node-id="execute" data-node-label="execute_actions" tabindex="0" role="button" aria-label="Focus execute_actions, the only actuator, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="the only actuator" data-node-context="Architecture component">
-          <title>execute_actions · the only actuator · Architecture component</title>
-          <rect x="330" y="440" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="440" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(336 446) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="469" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">execute_actions</text>
-        <text data-detail="context" x="455" y="485" class="t-muted" font-size="9" text-anchor="middle">the only actuator</text>
-        </g>
-
-        <g id="node-lab" data-node-id="lab" data-node-label="Lab" tabindex="0" role="button" aria-label="Focus Lab, LabObservation, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="LabObservation" data-node-context="Architecture component">
-          <title>Lab · LabObservation · Architecture component</title>
-          <rect x="630" y="440" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="440" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(636 446) scale(0.6875)">
-            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
-            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
-            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
-            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="469" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Lab</text>
-        <text data-detail="context" x="755" y="485" class="t-muted" font-size="9" text-anchor="middle">LabObservation</text>
-        </g>
-
-        <g id="node-ledger" data-node-id="ledger" data-node-label="DecisionLedger" tabindex="0" role="button" aria-label="Focus DecisionLedger, genealogy by id, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="genealogy by id" data-node-context="Architecture component">
-          <title>DecisionLedger · genealogy by id · Architecture component</title>
-          <rect x="330" y="570" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="570" width="250" height="62" rx="6" class="c-database" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(336 576) scale(0.6875)">
+        <g id="node-passive" data-node-id="passive" data-node-label="PassiveObservation" tabindex="0" role="button" aria-label="Focus PassiveObservation, correlation only, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="correlation only" data-node-tag="evidence" data-node-context="Architecture component">
+          <title>PassiveObservation · correlation only · Architecture component · evidence</title>
+          <rect x="90" y="1415" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="90" y="1415" width="250" height="62" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(96 1421) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="599" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">DecisionLedger</text>
-        <text data-detail="context" x="455" y="615" class="t-muted" font-size="9" text-anchor="middle">genealogy by id</text>
+          <text data-node-label="" data-detail-anchor="" x="215" y="1444" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">PassiveObservation</text>
+        <text data-detail="context" x="215" y="1460" class="t-muted" font-size="9" text-anchor="middle">correlation only</text>
+        <text data-detail="fine" x="215" y="1469" class="t-database" font-size="7" text-anchor="middle">evidence</text>
         </g>
 
-        <g id="node-survival" data-node-id="survival" data-node-label="Survival" tabindex="0" role="button" aria-label="Focus Survival, SurvivalVerdict, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="SurvivalVerdict" data-node-context="Architecture component">
-          <title>Survival · SurvivalVerdict · Architecture component</title>
-          <rect x="630" y="570" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="570" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(636 576) scale(0.6875)">
+        <g id="node-world" data-node-id="world" data-node-label="WorldModel" tabindex="0" role="button" aria-label="Focus WorldModel, state · causal priors, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="state · causal priors" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>WorldModel · state · causal priors · Architecture component · runtime</title>
+          <rect x="390" y="165" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="165" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 171) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="599" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Survival</text>
-        <text data-detail="context" x="755" y="615" class="t-muted" font-size="9" text-anchor="middle">SurvivalVerdict</text>
+          <text data-node-label="" data-detail-anchor="" x="515" y="194" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">WorldModel</text>
+        <text data-detail="context" x="515" y="210" class="t-muted" font-size="9" text-anchor="middle">state · causal priors</text>
+        <text data-detail="fine" x="515" y="219" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
         </g>
 
-        <g id="node-credit" data-node-id="credit" data-node-label="CreditAssignment" tabindex="0" role="button" aria-label="Focus CreditAssignment, how much was the action, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="how much was the action" data-node-context="Architecture component">
-          <title>CreditAssignment · how much was the action · Architecture component</title>
-          <rect x="330" y="700" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="330" y="700" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(336 706) scale(0.6875)">
-            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
-          </g>
-          <text data-node-label="" data-detail-anchor="" x="455" y="729" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">CreditAssignment</text>
-        <text data-detail="context" x="455" y="745" class="t-muted" font-size="9" text-anchor="middle">how much was the action</text>
-        </g>
-
-        <g id="node-promo" data-node-id="promo" data-node-label="EvidencePromotion" tabindex="0" role="button" aria-label="Focus EvidencePromotion, dedup · contradict · decay, Architecture component" aria-pressed="false" data-node-kind="security" data-node-sublabel="dedup · contradict · decay" data-node-context="Architecture component">
-          <title>EvidencePromotion · dedup · contradict · decay · Architecture component</title>
-          <rect x="630" y="700" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="700" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(636 706) scale(0.6875)">
+        <g id="node-continuity" data-node-id="continuity" data-node-label="Continuity" tabindex="0" role="button" aria-label="Focus Continuity, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-tag="guardrail" data-node-context="guardrails keep final authority">
+          <title>Continuity · final authority · guardrails keep final authority · guardrail</title>
+          <rect x="90" y="290" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="90" y="290" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(96 296) scale(0.6875)">
             <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
             <path d="m5.8 8 1.5 1.5 3-3"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="729" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">EvidencePromotion</text>
-        <text data-detail="context" x="755" y="745" class="t-muted" font-size="9" text-anchor="middle">dedup · contradict · decay</text>
+          <text data-node-label="" data-detail-anchor="" x="215" y="319" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Continuity</text>
+        <text data-detail="context" x="215" y="335" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
+        <text data-detail="fine" x="215" y="344" class="t-security" font-size="7" text-anchor="middle">guardrail</text>
         </g>
 
-        <g id="node-dynamics" data-node-id="dynamics" data-node-label="CausalDynamics" tabindex="0" role="button" aria-label="Focus CausalDynamics, typed CausalEdge, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="typed CausalEdge" data-node-context="Architecture component">
-          <title>CausalDynamics · typed CausalEdge · Architecture component</title>
-          <rect x="630" y="830" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="630" y="830" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(636 836) scale(0.6875)">
+        <g id="node-decide" data-node-id="decide" data-node-label="decide_actions" tabindex="0" role="button" aria-label="Focus decide_actions, candidates · scoring, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="candidates · scoring" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>decide_actions · candidates · scoring · Architecture component · runtime</title>
+          <rect x="390" y="290" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="290" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 296) scale(0.6875)">
             <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="755" y="859" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">CausalDynamics</text>
-        <text data-detail="context" x="755" y="875" class="t-muted" font-size="9" text-anchor="middle">typed CausalEdge</text>
+          <text data-node-label="" data-detail-anchor="" x="515" y="319" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">decide_actions</text>
+        <text data-detail="context" x="515" y="335" class="t-muted" font-size="9" text-anchor="middle">candidates · scoring</text>
+        <text data-detail="fine" x="515" y="344" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
         </g>
 
-        <g id="node-passive" data-node-id="passive" data-node-label="PassiveObservation" tabindex="0" role="button" aria-label="Focus PassiveObservation, correlation, labelled, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="correlation, labelled" data-node-context="Architecture component">
-          <title>PassiveObservation · correlation, labelled · Architecture component</title>
-          <rect x="30" y="830" width="250" height="62" rx="6" class="c-mask"/>
-          <rect x="30" y="830" width="250" height="62" rx="6" class="c-database" stroke-width="1.5"/>
-          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(36 836) scale(0.6875)">
+        <g id="node-intent" data-node-id="intent" data-node-label="ExperimentIntent" tabindex="0" role="button" aria-label="Focus ExperimentIntent, hypothesis · bounds, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="hypothesis · bounds" data-node-tag="event" data-node-context="Architecture component">
+          <title>ExperimentIntent · hypothesis · bounds · Architecture component · event</title>
+          <rect x="690" y="290" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="290" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(696 296) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="319" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">ExperimentIntent</text>
+        <text data-detail="context" x="815" y="335" class="t-muted" font-size="9" text-anchor="middle">hypothesis · bounds</text>
+        <text data-detail="fine" x="815" y="344" class="t-messagebus" font-size="7" text-anchor="middle">event</text>
+        </g>
+
+        <g id="node-safety" data-node-id="safety" data-node-label="safety_me" tabindex="0" role="button" aria-label="Focus safety_me, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-tag="guardrail" data-node-context="guardrails keep final authority">
+          <title>safety_me · final authority · guardrails keep final authority · guardrail</title>
+          <rect x="90" y="415" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="90" y="415" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(96 421) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="215" y="444" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">safety_me</text>
+        <text data-detail="context" x="215" y="460" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
+        <text data-detail="fine" x="215" y="469" class="t-security" font-size="7" text-anchor="middle">guardrail</text>
+        </g>
+
+        <g id="node-accum" data-node-id="accum" data-node-label="ActionAccumulator" tabindex="0" role="button" aria-label="Focus ActionAccumulator, proposals, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="proposals" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>ActionAccumulator · proposals · Architecture component · runtime</title>
+          <rect x="390" y="415" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="415" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 421) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="444" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">ActionAccumulator</text>
+        <text data-detail="context" x="515" y="460" class="t-muted" font-size="9" text-anchor="middle">proposals</text>
+        <text data-detail="fine" x="515" y="469" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-canary" data-node-id="canary" data-node-label="MicroCanary" tabindex="0" role="button" aria-label="Focus MicroCanary, ControlArm · TreatmentArm, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="ControlArm · TreatmentArm" data-node-tag="event" data-node-context="Architecture component">
+          <title>MicroCanary · ControlArm · TreatmentArm · Architecture component · event</title>
+          <rect x="690" y="415" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="415" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(696 421) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="444" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">MicroCanary</text>
+        <text data-detail="context" x="815" y="460" class="t-muted" font-size="9" text-anchor="middle">ControlArm · TreatmentArm</text>
+        <text data-detail="fine" x="815" y="469" class="t-messagebus" font-size="7" text-anchor="middle">event</text>
+        </g>
+
+        <g id="node-filters" data-node-id="filters" data-node-label="pre-exec filters" tabindex="0" role="button" aria-label="Focus pre-exec filters, final authority, guardrails keep final authority" aria-pressed="false" data-node-kind="security" data-node-sublabel="final authority" data-node-tag="guardrail" data-node-context="guardrails keep final authority">
+          <title>pre-exec filters · final authority · guardrails keep final authority · guardrail</title>
+          <rect x="90" y="540" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="90" y="540" width="250" height="62" rx="6" class="c-security" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="security" class="semantic-sigil s-security" transform="translate(96 546) scale(0.6875)">
+            <path d="M8 2.2 13 4v3.5c0 3.1-1.8 5.4-5 6.5-3.2-1.1-5-3.4-5-6.5V4Z"/>
+            <path d="m5.8 8 1.5 1.5 3-3"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="215" y="569" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">pre-exec filters</text>
+        <text data-detail="context" x="215" y="585" class="t-muted" font-size="9" text-anchor="middle">final authority</text>
+        <text data-detail="fine" x="215" y="594" class="t-security" font-size="7" text-anchor="middle">guardrail</text>
+        </g>
+
+        <g id="node-execute" data-node-id="execute" data-node-label="execute_actions" tabindex="0" role="button" aria-label="Focus execute_actions, success is not effect, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="success is not effect" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>execute_actions · success is not effect · Architecture component · runtime</title>
+          <rect x="390" y="540" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="540" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 546) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="569" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">execute_actions</text>
+        <text data-detail="context" x="515" y="585" class="t-muted" font-size="9" text-anchor="middle">success is not effect</text>
+        <text data-detail="fine" x="515" y="594" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-ledger" data-node-id="ledger" data-node-label="DecisionLedger" tabindex="0" role="button" aria-label="Focus DecisionLedger, records, never decides, Architecture component" aria-pressed="false" data-node-kind="database" data-node-sublabel="records, never decides" data-node-tag="genealogy" data-node-context="Architecture component">
+          <title>DecisionLedger · records, never decides · Architecture component · genealogy</title>
+          <rect x="90" y="665" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="90" y="665" width="250" height="62" rx="6" class="c-database" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="database" class="semantic-sigil s-database" transform="translate(96 671) scale(0.6875)">
             <ellipse cx="8" cy="4" rx="5" ry="2"/>
             <path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/>
           </g>
-          <text data-node-label="" data-detail-anchor="" x="155" y="859" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">PassiveObservation</text>
-        <text data-detail="context" x="155" y="875" class="t-muted" font-size="9" text-anchor="middle">correlation, labelled</text>
+          <text data-node-label="" data-detail-anchor="" x="215" y="694" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">DecisionLedger</text>
+        <text data-detail="context" x="215" y="710" class="t-muted" font-size="9" text-anchor="middle">records, never decides</text>
+        <text data-detail="fine" x="215" y="719" class="t-database" font-size="7" text-anchor="middle">genealogy</text>
+        </g>
+
+        <g id="node-observed" data-node-id="observed" data-node-label="ObservedOutcome" tabindex="0" role="button" aria-label="Focus ObservedOutcome, pre · post · window, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="pre · post · window" data-node-tag="event" data-node-context="Architecture component">
+          <title>ObservedOutcome · pre · post · window · Architecture component · event</title>
+          <rect x="390" y="665" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="665" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(396 671) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="694" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">ObservedOutcome</text>
+        <text data-detail="context" x="515" y="710" class="t-muted" font-size="9" text-anchor="middle">pre · post · window</text>
+        <text data-detail="fine" x="515" y="719" class="t-messagebus" font-size="7" text-anchor="middle">event</text>
+        </g>
+
+        <g id="node-credit" data-node-id="credit" data-node-label="CreditAssignment" tabindex="0" role="button" aria-label="Focus CreditAssignment, confounders · rivals, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="confounders · rivals" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>CreditAssignment · confounders · rivals · Architecture component · runtime</title>
+          <rect x="390" y="790" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="790" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 796) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="819" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">CreditAssignment</text>
+        <text data-detail="context" x="515" y="835" class="t-muted" font-size="9" text-anchor="middle">confounders · rivals</text>
+        <text data-detail="fine" x="515" y="844" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-attributed" data-node-id="attributed" data-node-label="AttributedOutcome" tabindex="0" role="button" aria-label="Focus AttributedOutcome, effect + confidence, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="effect + confidence" data-node-tag="event" data-node-context="Architecture component">
+          <title>AttributedOutcome · effect + confidence · Architecture component · event</title>
+          <rect x="390" y="915" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="915" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(396 921) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="944" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">AttributedOutcome</text>
+        <text data-detail="context" x="515" y="960" class="t-muted" font-size="9" text-anchor="middle">effect + confidence</text>
+        <text data-detail="fine" x="515" y="969" class="t-messagebus" font-size="7" text-anchor="middle">event</text>
+        </g>
+
+        <g id="node-lab" data-node-id="lab" data-node-label="Lab" tabindex="0" role="button" aria-label="Focus Lab, treatment − control, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="treatment − control" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>Lab · treatment − control · Architecture component · runtime</title>
+          <rect x="690" y="915" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="915" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(696 921) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="944" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Lab</text>
+        <text data-detail="context" x="815" y="960" class="t-muted" font-size="9" text-anchor="middle">treatment − control</text>
+        <text data-detail="fine" x="815" y="969" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-candidate" data-node-id="candidate" data-node-label="EvidenceCandidate" tabindex="0" role="button" aria-label="Focus EvidenceCandidate, not yet knowledge, Architecture component" aria-pressed="false" data-node-kind="messagebus" data-node-sublabel="not yet knowledge" data-node-tag="event" data-node-context="Architecture component">
+          <title>EvidenceCandidate · not yet knowledge · Architecture component · event</title>
+          <rect x="690" y="1040" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="1040" width="250" height="62" rx="6" class="c-messagebus" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="messagebus" class="semantic-sigil s-messagebus" transform="translate(696 1046) scale(0.6875)">
+            <path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/>
+            <circle cx="5" cy="4.5" r="1" class="sigil-fill"/>
+            <circle cx="10.5" cy="8" r="1" class="sigil-fill"/>
+            <circle cx="7" cy="11.5" r="1" class="sigil-fill"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="1069" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">EvidenceCandidate</text>
+        <text data-detail="context" x="815" y="1085" class="t-muted" font-size="9" text-anchor="middle">not yet knowledge</text>
+        <text data-detail="fine" x="815" y="1094" class="t-messagebus" font-size="7" text-anchor="middle">event</text>
+        </g>
+
+        <g id="node-survival" data-node-id="survival" data-node-label="Survival" tabindex="0" role="button" aria-label="Focus Survival, restart · context · regression, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="restart · context · regression" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>Survival · restart · context · regression · Architecture component · runtime</title>
+          <rect x="690" y="1165" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="1165" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(696 1171) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="1194" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">Survival</text>
+        <text data-detail="context" x="815" y="1210" class="t-muted" font-size="9" text-anchor="middle">restart · context · regression</text>
+        <text data-detail="fine" x="815" y="1219" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-promo" data-node-id="promo" data-node-label="EvidencePromotion" tabindex="0" role="button" aria-label="Focus EvidencePromotion, dedup · contradict · decay, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="dedup · contradict · decay" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>EvidencePromotion · dedup · contradict · decay · Architecture component · runtime</title>
+          <rect x="690" y="1290" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="690" y="1290" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(696 1296) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="815" y="1319" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">EvidencePromotion</text>
+        <text data-detail="context" x="815" y="1335" class="t-muted" font-size="9" text-anchor="middle">dedup · contradict · decay</text>
+        <text data-detail="fine" x="815" y="1344" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
+        </g>
+
+        <g id="node-dynamics" data-node-id="dynamics" data-node-label="CausalDynamics" tabindex="0" role="button" aria-label="Focus CausalDynamics, CausalEdge · typed support, Architecture component" aria-pressed="false" data-node-kind="backend" data-node-sublabel="CausalEdge · typed support" data-node-tag="runtime" data-node-context="Architecture component">
+          <title>CausalDynamics · CausalEdge · typed support · Architecture component · runtime</title>
+          <rect x="390" y="1290" width="250" height="62" rx="6" class="c-mask"/>
+          <rect x="390" y="1290" width="250" height="62" rx="6" class="c-backend" stroke-width="1.5"/>
+          <g aria-hidden="true" data-semantic-sigil="backend" class="semantic-sigil s-backend" transform="translate(396 1296) scale(0.6875)">
+            <path d="M6 3 3 8l3 5M10 3l3 5-3 5"/>
+          </g>
+          <text data-node-label="" data-detail-anchor="" x="515" y="1319" class="t-primary" font-size="11" font-weight="600" text-anchor="middle">CausalDynamics</text>
+        <text data-detail="context" x="515" y="1335" class="t-muted" font-size="9" text-anchor="middle">CausalEdge · typed support</text>
+        <text data-detail="fine" x="515" y="1344" class="t-backend" font-size="7" text-anchor="middle">runtime</text>
         </g>
 
         <!-- Connection labels -->
-        <g data-detail="context" data-edge-from="kernel" data-edge-to="world" data-edge-label="sense" data-edge-key="0">
-          <rect x="288" y="61" width="34" height="14" rx="3" class="c-mask"/>
-          <text x="305" y="71" class="t-muted" font-size="8" text-anchor="middle">sense</text>
-        </g>
-
-
-        <g data-detail="context" data-edge-from="decide" data-edge-to="intent" data-edge-label="hypothesis" data-edge-key="3">
-          <rect x="576" y="246" width="58" height="14" rx="3" class="c-mask"/>
-          <text x="605" y="256" class="t-muted" font-size="8" text-anchor="middle">hypothesis</text>
-        </g>
-
-
-        <g data-detail="context" data-edge-from="intent" data-edge-to="canary" data-edge-label="no intent, no run" data-edge-key="6">
-          <rect x="709.2" y="246" width="91.6" height="14" rx="3" class="c-mask"/>
-          <text x="755" y="256" class="t-muted" font-size="8" text-anchor="middle">no intent, no run</text>
-        </g>
-
-
-        <g data-detail="context" data-edge-from="canary" data-edge-to="execute" data-edge-label="treatment arm" data-edge-key="9">
-          <rect x="568.8" y="386" width="72.4" height="14" rx="3" class="c-mask"/>
-          <text x="605" y="396" class="t-muted" font-size="8" text-anchor="middle">treatment arm</text>
+        <g data-detail="context" data-edge-from="telemetry" data-edge-to="world" data-edge-label="sense" data-edge-key="0">
+          <rect x="498" y="106" width="34" height="14" rx="3" class="c-mask"/>
+          <text x="515" y="116" class="t-muted" font-size="8" text-anchor="middle">sense</text>
         </g>
 
 
 
 
-        <g data-detail="context" data-edge-from="survival" data-edge-to="promo" data-edge-label="Promote only" data-edge-key="14">
-          <rect x="721.2" y="636" width="67.6" height="14" rx="3" class="c-mask"/>
-          <text x="755" y="646" class="t-muted" font-size="8" text-anchor="middle">Promote only</text>
-        </g>
-        <g data-detail="context" data-edge-from="credit" data-edge-to="promo" data-edge-label="attributed effect" data-edge-key="15">
-          <rect x="559.2" y="766" width="91.6" height="14" rx="3" class="c-mask"/>
-          <text x="605" y="776" class="t-muted" font-size="8" text-anchor="middle">attributed effect</text>
-        </g>
-        <g data-detail="context" data-edge-from="promo" data-edge-to="dynamics" data-edge-label="interventional" data-edge-key="16">
-          <rect x="716.4" y="766" width="77.2" height="14" rx="3" class="c-mask"/>
-          <text x="755" y="776" class="t-backend" font-size="8" text-anchor="middle">interventional</text>
+        <g data-detail="context" data-edge-from="decide" data-edge-to="intent" data-edge-label="hypothesis" data-edge-key="5">
+          <rect x="636" y="356" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="665" y="366" class="t-muted" font-size="8" text-anchor="middle">hypothesis</text>
         </g>
 
-        <g data-detail="context" data-edge-from="passive" data-edge-to="dynamics" data-edge-label="passive, never trusted alone" data-edge-key="18">
-          <rect x="382.8" y="848" width="144.4" height="14" rx="3" class="c-mask"/>
-          <text x="455" y="858" class="t-messagebus" font-size="8" text-anchor="middle">passive, never trusted alone</text>
+        <g data-detail="context" data-edge-from="intent" data-edge-to="canary" data-edge-label="no intent, no run" data-edge-key="7">
+          <rect x="769.2" y="356" width="91.6" height="14" rx="3" class="c-mask"/>
+          <text x="815" y="366" class="t-muted" font-size="8" text-anchor="middle">no intent, no run</text>
         </g>
-        <g data-detail="context" data-edge-from="dynamics" data-edge-to="world" data-edge-label="closes the loop" data-edge-key="19">
-          <rect x="659" y="2" width="82" height="14" rx="3" class="c-mask"/>
-          <text x="700" y="12" class="t-backend" font-size="8" text-anchor="middle">closes the loop</text>
+
+
+        <g data-detail="context" data-edge-from="canary" data-edge-to="execute" data-edge-label="both arms" data-edge-key="10">
+          <rect x="638.4" y="488.5" width="53.199999999999996" height="14" rx="3" class="c-mask"/>
+          <text x="665" y="498.5" class="t-muted" font-size="8" text-anchor="middle">both arms</text>
+        </g>
+
+        <g data-detail="context" data-edge-from="execute" data-edge-to="observed" data-edge-label="the action" data-edge-key="12">
+          <rect x="486" y="606" width="58" height="14" rx="3" class="c-mask"/>
+          <text x="515" y="616" class="t-muted" font-size="8" text-anchor="middle">the action</text>
+        </g>
+
+
+
+
+
+        <g data-detail="context" data-edge-from="survival" data-edge-to="promo" data-edge-label="Promote only" data-edge-key="18">
+          <rect x="781.2" y="1231" width="67.6" height="14" rx="3" class="c-mask"/>
+          <text x="815" y="1241" class="t-muted" font-size="8" text-anchor="middle">Promote only</text>
+        </g>
+        <g data-detail="context" data-edge-from="promo" data-edge-to="dynamics" data-edge-label="interventional" data-edge-key="19">
+          <rect x="626.4" y="1356" width="77.2" height="14" rx="3" class="c-mask"/>
+          <text x="665" y="1366" class="t-backend" font-size="8" text-anchor="middle">interventional</text>
+        </g>
+        <g data-detail="context" data-edge-from="passive" data-edge-to="dynamics" data-edge-label="passive, never trusted alone" data-edge-key="20">
+          <rect x="292.8" y="731" width="144.4" height="14" rx="3" class="c-mask"/>
+          <text x="365" y="741" class="t-messagebus" font-size="8" text-anchor="middle">passive, never trusted alone</text>
+        </g>
+        <g data-detail="context" data-edge-from="dynamics" data-edge-to="world" data-edge-label="closes the loop" data-edge-key="21">
+          <rect x="124" y="780" width="82" height="14" rx="3" class="c-mask"/>
+          <text x="165" y="790" class="t-backend" font-size="8" text-anchor="middle">closes the loop</text>
+        </g>
+        <g data-detail="context" data-edge-from="telemetry" data-edge-to="observed" data-edge-label="measured, not assumed" data-edge-key="22">
+          <rect x="774.6" y="630" width="110.8" height="14" rx="3" class="c-mask"/>
+          <text x="830" y="640" class="t-backend" font-size="8" text-anchor="middle">measured, not assumed</text>
         </g>
 
         <!-- Boundary labels (foreground masks keep routes out of titles) -->
         <g data-graph-role="structural-frame-label" data-composition-frame-id="0" data-composition-frame-kind="security-group" data-composition-frame-label="guardrails keep final authority">
-          <rect data-graph-role="structural-frame-label-mask" x="4" y="160" width="177.4" height="16" rx="3" class="c-mask"/>
-          <text data-boundary-label="" x="8" y="173" class="t-security" font-size="9" font-weight="600">guardrails keep final authority</text>
+          <rect data-graph-role="structural-frame-label-mask" x="64" y="270" width="177.4" height="16" rx="3" class="c-mask"/>
+          <text data-boundary-label="" x="68" y="283" class="t-security" font-size="9" font-weight="600">guardrails keep final authority</text>
         </g>
 
         <!-- Legend -->
         <g data-legend="" data-legend-bridge="">
-          <text x="40" y="964" class="t-primary" font-size="12" font-weight="650">Legend</text>
-          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="40" data-legend-baseline="984" data-legend-width="78">
-            <rect x="40" y="975" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
-            <text x="62" y="984" class="t-muted" font-size="10" font-weight="500">Backend</text>
+          <text x="40" y="1504" class="t-primary" font-size="12" font-weight="650">Legend</text>
+          <g data-legend-semantic-kind="backend" data-legend-kind="backend" data-legend-label="Backend" data-legend-x="40" data-legend-baseline="1524" data-legend-width="78">
+            <rect x="40" y="1515" width="16" height="10" rx="2.5" class="c-backend" stroke-width="1"/>
+            <text x="62" y="1524" class="t-muted" font-size="10" font-weight="500">Backend</text>
           </g>
-          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="140" data-legend-baseline="984" data-legend-width="83">
-            <rect x="140" y="975" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
-            <text x="162" y="984" class="t-muted" font-size="10" font-weight="500">Database</text>
+          <g data-legend-semantic-kind="database" data-legend-kind="database" data-legend-label="Database" data-legend-x="140" data-legend-baseline="1524" data-legend-width="83">
+            <rect x="140" y="1515" width="16" height="10" rx="2.5" class="c-database" stroke-width="1"/>
+            <text x="162" y="1524" class="t-muted" font-size="10" font-weight="500">Database</text>
           </g>
-          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="Security" data-legend-x="245" data-legend-baseline="984" data-legend-width="83">
-            <rect x="245" y="975" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
-            <text x="267" y="984" class="t-muted" font-size="10" font-weight="500">Security</text>
+          <g data-legend-semantic-kind="security" data-legend-kind="security" data-legend-label="Security" data-legend-x="245" data-legend-baseline="1524" data-legend-width="83">
+            <rect x="245" y="1515" width="16" height="10" rx="2.5" class="c-security" stroke-width="1"/>
+            <text x="267" y="1524" class="t-muted" font-size="10" font-weight="500">Security</text>
           </g>
-          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="Message bus" data-legend-x="350" data-legend-baseline="984" data-legend-width="98">
-            <rect x="350" y="975" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
-            <text x="372" y="984" class="t-muted" font-size="10" font-weight="500">Message bus</text>
+          <g data-legend-semantic-kind="messagebus" data-legend-kind="messagebus" data-legend-label="Message bus" data-legend-x="350" data-legend-baseline="1524" data-legend-width="98">
+            <rect x="350" y="1515" width="16" height="10" rx="2.5" class="c-messagebus" stroke-width="1"/>
+            <text x="372" y="1524" class="t-muted" font-size="10" font-weight="500">Message bus</text>
           </g>
-          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="External" data-legend-x="470" data-legend-baseline="984" data-legend-width="83">
-            <rect x="470" y="975" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
-            <text x="492" y="984" class="t-muted" font-size="10" font-weight="500">External</text>
+          <g data-legend-semantic-kind="external" data-legend-kind="external" data-legend-label="External" data-legend-x="470" data-legend-baseline="1524" data-legend-width="83">
+            <rect x="470" y="1515" width="16" height="10" rx="2.5" class="c-external" stroke-width="1"/>
+            <text x="492" y="1524" class="t-muted" font-size="10" font-weight="500">External</text>
           </g>
         </g>
       </svg>
