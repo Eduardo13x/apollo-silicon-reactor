@@ -1,0 +1,5 @@
+-r requirements.txt
+
+# The forensic lane's tests run under `python3 -m unittest` with nothing
+# installed, which is deliberate. These are for the analysis lane only.
+pytest==8.2.0

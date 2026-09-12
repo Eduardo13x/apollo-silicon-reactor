@@ -22,6 +22,8 @@ librust_out.rlib
 
 # Python bytecode from scripts/
 __pycache__/
+.venv/
+scripts/.venv/
 *.py[cod]
 
 # Local policy scratch, not part of the shipped configuration

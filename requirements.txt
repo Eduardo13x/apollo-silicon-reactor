@@ -1,0 +1,14 @@
+# Analysis lane only. The forensic lane under scripts/apollo_audit and
+# scripts/audit is standard library on purpose: it runs as root during
+# incidents, on the system Python, with no environment to activate first.
+#
+#   python3 -m venv .venv
+#   .venv/bin/pip install -r requirements.txt
+#   .venv/bin/python scripts/analysis/<tool>.py
+#
+# Pinned because an analysis whose result depends on which minor version
+# happened to be installed is not a result.
+numpy==1.26.4
+pandas==2.2.2
+scikit-learn==1.4.2
+matplotlib==3.8.4
