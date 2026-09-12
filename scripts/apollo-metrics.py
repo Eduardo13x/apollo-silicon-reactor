@@ -7,6 +7,10 @@ Usage:
 """
 
 import json, os, sys, time, subprocess
+from pathlib import Path as _P
+
+sys.path.insert(0, str(_P(__file__).resolve().parent))
+import apollo_audit
 from pathlib import Path
 from datetime import datetime
 
@@ -19,10 +23,18 @@ GOVERNOR = STATE_DIR / "governor_state.json"
 FROZEN = STATE_DIR / "frozen_state.json"
 
 def load_json(path):
-    try:
-        return json.loads(path.read_text())
-    except:
+    """The document, or None with the reason printed.
+
+    A bare `except:` used to swallow this, which catches KeyboardInterrupt and
+    SystemExit as well as the I/O error it was aimed at - so Ctrl-C during a
+    read looked like a missing file. It also made "the daemon has not written
+    this yet" and "you are not root" the same answer.
+    """
+    result = apollo_audit.read_json(_P(path))
+    if not result:
+        print("  ! {}".format(result.error), file=sys.stderr)
         return None
+    return result.value
 
 def fmt_bytes(b):
     if b > 1e9: return f"{b/1e9:.1f}GB"
@@ -31,25 +43,33 @@ def fmt_bytes(b):
 
 def get_pressure():
     """Read kern.memorystatus_level via sysctl."""
+    out = apollo_audit.run_command(["sysctl", "-n", "kern.memorystatus_level"], timeout=2)
+    if not out:
+        print("  ! pressure unavailable: {}".format(out.error), file=sys.stderr)
+        return None
     try:
-        r = subprocess.run(["sysctl", "-n", "kern.memorystatus_level"],
-                          capture_output=True, text=True, timeout=2)
-        return int(r.stdout.strip()) if r.returncode == 0 else None
-    except:
+        return int(out.value.strip())
+    except ValueError:
+        print("  ! pressure was not a number: {!r}".format(out.value), file=sys.stderr)
         return None
 
 def get_vm_stats():
     """Parse vm_stat for compressor and page-in data."""
+    out = apollo_audit.run_command(["vm_stat"], timeout=2)
+    if not out:
+        print("  ! vm_stat unavailable: {}".format(out.error), file=sys.stderr)
+        return {}
     try:
-        r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=2)
         stats = {}
-        for line in r.stdout.splitlines():
+        for line in out.value.splitlines():
             if ":" in line:
                 key, val = line.split(":", 1)
                 val = val.strip().rstrip(".")
                 try:
                     stats[key.strip()] = int(val)
-                except:
+                except ValueError:
+                    # A non-numeric vm_stat row is expected (the header line);
+                    # skipping it is correct, unlike swallowing everything.
                     pass
         page_size = 16384  # ARM64
         return {
@@ -61,7 +81,8 @@ def get_vm_stats():
             "swapouts": stats.get("Swapouts", 0),
             "compressor_bytes": stats.get("Pages stored in compressor", 0) * page_size,
         }
-    except:
+    except (KeyError, TypeError, ValueError) as error:
+        print("  ! vm_stat output not understood: {}".format(error), file=sys.stderr)
         return {}
 
 def show_metrics():
@@ -182,3 +203,7 @@ if __name__ == "__main__":
             print("\nStopped.")
     else:
         show_metrics()
+        # A viewer that displayed nothing and exited 0 is indistinguishable to
+        # anything wrapping it from a machine with nothing to show.
+        if load_json(METRICS) is None:
+            sys.exit(apollo_audit.EXIT_UNMEASURABLE)

@@ -43,6 +43,10 @@ import re
 import signal
 import subprocess
 import sys
+from pathlib import Path as _P
+
+sys.path.insert(0, str(_P(__file__).resolve().parent))
+import apollo_audit
 import time
 
 PAGESIZE_DEFAULT = 16384  # confirmed on M1 8GB; overridden live from vm_stat header
@@ -121,21 +125,56 @@ signal.signal(signal.SIGINT, _signal_handler)
 signal.signal(signal.SIGTERM, _signal_handler)
 
 
+_INSTRUMENTS_DOWN = []
+
+
+def _instrument_down(reason):
+    """Record a measurement that could not be taken, once, and say so.
+
+    A benchmark that loses an instrument and keeps reporting numbers is worse
+    than one that stops: the numbers look like the machine and are actually
+    the hole where the instrument was.
+    """
+    if reason not in _INSTRUMENTS_DOWN:
+        _INSTRUMENTS_DOWN.append(reason)
+        print("  ! instrument unavailable: %s" % reason, file=sys.stderr)
+
+
+def instruments_down():
+    return list(_INSTRUMENTS_DOWN)
+
+
 # ----------------------------- measurement -------------------------------------
 def read_pagesize():
-    try:
-        out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"page size of (\d+) bytes", out)
+    """The real page size, or the ARM64 default with a warning.
+
+    Falling back silently meant a wrong page size turned every byte figure in
+    the report into a wrong byte figure, with nothing on screen to say the
+    measurement had been guessed.
+    """
+    out = apollo_audit.run_command(["vm_stat"], timeout=5)
+    if out:
+        m = re.search(r"page size of (\d+) bytes", out.value)
         if m:
             return int(m.group(1))
-    except Exception:
-        pass
+        _instrument_down("vm_stat gave no page size; assuming %d" % PAGESIZE_DEFAULT)
+    else:
+        _instrument_down("page size: %s; assuming %d" % (out.error, PAGESIZE_DEFAULT))
     return PAGESIZE_DEFAULT
 
 
 def vm_stat_counters():
-    """Return dict of raw vm_stat page counters (swapouts/swapins/compressions...)."""
-    out = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5).stdout
+    """Raw vm_stat page counters. Empty dict when vm_stat did not answer.
+
+    This had no error handling at all, so a failing vm_stat raised mid-run and
+    took the benchmark down with it. An empty dict is recoverable; the warning
+    is what stops it being mistaken for a machine that swapped nothing.
+    """
+    result = apollo_audit.run_command(["vm_stat"], timeout=5)
+    if not result:
+        _instrument_down("vm_stat: %s" % result.error)
+        return {}
+    out = result.value
     d = {}
     for line in out.splitlines():
         m = re.match(r'\s*"?([^":]+)"?:\s+([\d.]+)\.?', line)
@@ -150,25 +189,27 @@ def vm_stat_counters():
 
 def memory_pressure_pct():
     """System memory pressure in [0,1] from `memory_pressure` free%; None on failure."""
-    try:
-        out = subprocess.run(["memory_pressure"], capture_output=True, text=True, timeout=8).stdout
-        m = re.search(r"System-wide memory free percentage:\s*(\d+)%", out)
+    result = apollo_audit.run_command(["memory_pressure"], timeout=8)
+    if result:
+        m = re.search(r"System-wide memory free percentage:\s*(\d+)%", result.value)
         if m:
             return max(0.0, min(1.0, 1.0 - int(m.group(1)) / 100.0))
-    except Exception:
-        pass
+        _instrument_down("memory_pressure output not understood")
+    else:
+        _instrument_down("memory_pressure: %s" % result.error)
     return None
 
 
 def swap_used_mb():
     """Used swap in MiB from sysctl vm.swapusage; None on failure."""
-    try:
-        out = subprocess.run(["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True, timeout=5).stdout
-        m = re.search(r"used\s*=\s*([\d.]+)M", out)
+    result = apollo_audit.run_command(["sysctl", "-n", "vm.swapusage"], timeout=5)
+    if result:
+        m = re.search(r"used\s*=\s*([\d.]+)M", result.value)
         if m:
             return float(m.group(1))
-    except Exception:
-        pass
+        _instrument_down("vm.swapusage output not understood")
+    else:
+        _instrument_down("swap: %s" % result.error)
     return None
 
 
@@ -177,13 +218,18 @@ def compressed_ratio(counters):
     occ = counters.get("pages_occupied_by_compressor") or counters.get("pages_used_by_compressor")
     if occ is None:
         return None
-    try:
-        memsize = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=5).stdout.strip())
-        pagesize = read_pagesize()
-        total_pages = memsize / pagesize
-        return occ / total_pages if total_pages else None
-    except Exception:
+    memsize_out = apollo_audit.run_command(["sysctl", "-n", "hw.memsize"], timeout=5)
+    if not memsize_out:
+        _instrument_down("hw.memsize: %s" % memsize_out.error)
         return None
+    try:
+        memsize = int(memsize_out.value.strip())
+    except ValueError:
+        _instrument_down("hw.memsize was not a number: %r" % memsize_out.value)
+        return None
+    pagesize = read_pagesize()
+    total_pages = memsize / pagesize
+    return occ / total_pages if total_pages else None
 
 
 def first_existing(paths):
@@ -209,10 +255,14 @@ def read_runtime_metrics():
 
 def protected_set():
     """Set of protected process names currently running (substring match on `ps comm`)."""
-    try:
-        out = subprocess.run(["ps", "-axo", "comm"], capture_output=True, text=True, timeout=8).stdout
-    except Exception:
+    # An empty set here reads as "no protected process is running", which is
+    # a claim about the machine. If `ps` did not answer, that is a claim about
+    # the instrument, and the two must not look alike.
+    result = apollo_audit.run_command(["ps", "-axo", "comm"], timeout=8)
+    if not result:
+        _instrument_down("ps: %s" % result.error)
         return set()
+    out = result.value
     present = set()
     low = out.lower()
     for name in PROTECTED_NAMES:

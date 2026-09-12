@@ -211,20 +211,12 @@ def read_sysctls():
     out = {}
     for key in SYSCTL_KEYS:
         val = None
-        try:
-            r = subprocess.run(
-                ["sysctl", "-n", key],
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                timeout=2,
-            )
-            if r.returncode == 0:
-                txt = r.stdout.decode("utf-8", "replace").strip()
-                try:
-                    val = int(txt)
-                except (ValueError, TypeError):
-                    val = None
-        except Exception:
-            val = None
+        r = apollo_audit.run_command(["sysctl", "-n", key], timeout=2)
+        if r:
+            try:
+                val = int(r.value.strip())
+            except (ValueError, TypeError):
+                val = None
         out[key] = val
     return out
 

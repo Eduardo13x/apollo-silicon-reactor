@@ -11,6 +11,11 @@ the fix is reasoned on-demand (supervision doctrine: the human is gatekeeper).
 Exit code: 0 = clean, 1 = findings (severity in the report).
 """
 import json
+import sys as _sys
+from pathlib import Path as _P
+
+_sys.path.insert(0, str(_P(__file__).resolve().parent))
+import apollo_audit
 import sys
 import os
 from datetime import datetime, timezone
@@ -23,11 +28,17 @@ FLAG = "/var/run/apollo-audit-alert"  # presence = HIGH finding pending
 
 
 def load(path):
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except Exception as e:
-        return {"__error__": str(e)}
+    """The document, or `{'__error__': ...}`.
+
+    Already reported every failure, which is right. What it did not do was
+    escalate: a plain `open()` fails for a non-root caller even though the
+    tool is normally run under sudo, and the reason came back as a bare errno
+    rather than something an operator can act on.
+    """
+    result = apollo_audit.read_json(_P(path))
+    if not result:
+        return {"__error__": result.error}
+    return result.value
 
 
 def audit(state, metrics, policy):
@@ -158,20 +169,33 @@ def main():
     try:
         with open(LOG, "a") as f:
             f.write(line + "\n")
-    except Exception:
-        print(line)  # fallback if log not writable
+    except OSError as error:
+        # Still say it, and say why it is not on disk. A run whose findings
+        # exist only on a terminal nobody kept is a run that did not happen.
+        print("  ! audit log not written ({}): {}".format(error, LOG))
 
     # HIGH findings raise the flag; clean runs clear it.
+    # The flag is how a HIGH finding reaches anything that is not watching
+    # this terminal. `except: pass` meant a finding that could not raise the
+    # flag raised nothing at all, and - the other way round - a stale alert
+    # that could not be cleared stayed up for ever, both in silence.
     try:
         if high:
             with open(FLAG, "w") as f:
                 f.write(line)
         elif os.path.exists(FLAG):
             os.remove(FLAG)
-    except Exception:
-        pass
+    except OSError as error:
+        print("  ! alert flag not updated ({}): {}".format(error, FLAG))
+        findings.append(
+            ("HIGH", "alert-flag-unwritable", "{}: {}".format(FLAG, error))
+        )
 
     print(line)
+    # A run that could not read what it audits is not a clean run.
+    if any(code.endswith("-unreadable") or "__error__" in str(detail)
+           for _, code, detail in findings):
+        return apollo_audit.EXIT_UNMEASURABLE
     return 1 if findings else 0
 
 
