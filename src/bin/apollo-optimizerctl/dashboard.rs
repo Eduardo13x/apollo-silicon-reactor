@@ -1561,6 +1561,25 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             format_number(m.world_model_dynamics_validation_samples),
             m.world_model_dynamics_validation_mae * 100.0
         ));
+        // What fraction of the model's diet came from Apollo actually doing
+        // something. 14 authoritative models out of 256 reads as a broken or
+        // over-strict world model; it is neither. Measured on 2026-09-12 the
+        // model had taken 1,647,756 no-action updates against 9,253 gold
+        // ones, so 0.56% of what it learned from was an intervention. The
+        // ladder works - 256 action models, 67 ready, 57 ranking, 14
+        // authoritative - and is simply not being fed. Lowering a threshold
+        // would move the number without changing that.
+        let diet = m
+            .world_model_dynamics_gold_updates
+            .saturating_add(m.world_model_dynamics_no_action_updates);
+        if diet > 0 {
+            lines.push(format!(
+                "       act{:.2}% G{} idle{}",
+                100.0 * m.world_model_dynamics_gold_updates as f64 / diet as f64,
+                format_number(m.world_model_dynamics_gold_updates),
+                format_number(m.world_model_dynamics_no_action_updates),
+            ));
+        }
         if m.world_model_dynamics_predictions_total > 0
             || m.world_model_dynamics_baseline_uses_total > 0
         {
