@@ -1199,12 +1199,23 @@ pub fn run_markov_tick(
         };
         if canary_withholds {
             state.micro_canary.lock_recover().confirm_control_honoured();
-            decision_events.push(markov_event(
+            let withhold_correlation = match &canary_decision {
+                apollo_engine::engine::micro_canary::ArmDecision::WithholdAsControl {
+                    correlation,
+                    ..
+                } => Some(correlation.ledger_correlation_id()),
+                _ => None,
+            };
+            let mut event = markov_event(
                 pred.app_name.clone(),
                 cycle_count,
                 ActuatorDecisionOutcome::Blocked,
                 "micro-canary control: pre-warm withheld",
-            ));
+            );
+            if let Some(correlation_id) = withhold_correlation {
+                event = event.with_correlation(correlation_id);
+            }
+            decision_events.push(event);
         }
 
         if markov_prewarm.is_none() && prewarm_eligible && !canary_withholds {

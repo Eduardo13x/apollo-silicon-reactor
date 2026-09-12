@@ -2330,13 +2330,22 @@ fn update_acceleration_lease_inner(
                         apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::Cancelled,
                     );
                 }
-                decision_events.push(acceleration_event(
-                    "interaction_qos:foreground",
-                    selection_root_pid,
-                    cycle,
-                    ActuatorDecisionOutcome::Blocked,
-                    "micro-canary control: acceleration withheld",
-                ));
+                decision_events.push(
+                    acceleration_event(
+                        "interaction_qos:foreground",
+                        selection_root_pid,
+                        cycle,
+                        ActuatorDecisionOutcome::Blocked,
+                        "micro-canary control: acceleration withheld",
+                    )
+                    .with_correlation(match &canary_decision {
+                        apollo_engine::engine::micro_canary::ArmDecision::WithholdAsControl {
+                            correlation,
+                            ..
+                        } => correlation.ledger_correlation_id(),
+                        _ => 0,
+                    }),
+                );
                 return (decision_events, canary_utility_windows);
             }
             let (acquired, identity_recheck_failed) = acquire_acceleration_lease(

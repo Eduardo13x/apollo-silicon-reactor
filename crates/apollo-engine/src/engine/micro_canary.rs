@@ -34,11 +34,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::decision_ledger::{ExecutionDisposition, ResolvedDecisionEpisode};
 use crate::engine::exploration_pair::{
-    ArmTerminalState, CompletedExplorationPair, ExperimentId, ExplorationArmOutcome,
-    PairAssemblyError,
+    close_from_observed_dispositions, ArmTerminalState, CompletedExplorationPair, ExperimentId,
+    ExplorationArmOutcome, ObservedArmClose, PairAssemblyError, ReceiptCensorCause,
 };
 use crate::engine::exploration_scheduler::{ActionClass, ExplorationArm, ProbeCorrelation};
+use crate::engine::microexperiment_actions::catalogued_effect_needs_revert;
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
 /// Sampled opportunities per thousand eligible. 10 ‰ = 1.0 %, the ceiling for
@@ -107,6 +109,12 @@ pub enum CensorCause {
     Incomplete,
     /// The two arms could not be measured on equal terms at all.
     NotComparable,
+    MissingReceipt,
+    Blocked,
+    Failed,
+    NoOp,
+    ControlApplied,
+    RevertUnobserved,
 }
 
 /// What the caller should do with an opportunity.
@@ -192,6 +200,18 @@ pub struct MicroCanaryMetrics {
     /// Experiments that left the estimator without contributing an effect,
     /// whatever the cause. The denominator for an attrition rate.
     pub pairs_censored: u64,
+    #[serde(default)]
+    pub censored_blocked: u64,
+    #[serde(default)]
+    pub censored_failed: u64,
+    #[serde(default)]
+    pub censored_noop: u64,
+    #[serde(default)]
+    pub censored_missing_receipt: u64,
+    #[serde(default)]
+    pub censored_control_applied: u64,
+    #[serde(default)]
+    pub censored_revert_unobserved: u64,
     /// Predictions that resolved, by arm. Diagnostic only — it shows whether
     /// the two arms drew equivalent opportunities. It is never the effect,
     /// because whether a prediction comes true is not something a pre-warm can
@@ -225,6 +245,10 @@ struct OpenExperiment {
     complement_served: bool,
     treatment: Option<ExplorationArmOutcome>,
     control: Option<ExplorationArmOutcome>,
+    #[serde(default)]
+    treatment_dispositions: Vec<ExecutionDisposition>,
+    #[serde(default)]
+    control_dispositions: Vec<ExecutionDisposition>,
 }
 
 impl OpenExperiment {
@@ -482,6 +506,8 @@ impl MicroCanary {
             complement_served: false,
             treatment: None,
             control: None,
+            treatment_dispositions: Vec::new(),
+            control_dispositions: Vec::new(),
         });
         self.metrics.sampled = self.metrics.sampled.saturating_add(1);
 
@@ -619,6 +645,102 @@ impl MicroCanary {
         })
     }
 
+    /// Remember receipts that belong to an open arm. The utility sample that
+    /// later closes the arm arrives tens of cycles after `recent` has rotated
+    /// the episode out, so the observation has to live on the experiment.
+    pub fn observe_resolved_episode(&mut self, episode: &ResolvedDecisionEpisode) {
+        let Some(receipt) = episode.envelope.receipt.as_ref() else {
+            return;
+        };
+        let ledger_id = episode.envelope.ledger_correlation.or_else(|| {
+            episode
+                .envelope
+                .exploration
+                .as_ref()
+                .map(|metadata| metadata.correlation.ledger_correlation_id())
+        });
+        let Some(ledger_id) = ledger_id else {
+            return;
+        };
+        let Some(experiment) = self.open.iter_mut().find(|e| {
+            e.treatment_correlation.ledger_correlation_id() == ledger_id
+                || e.control_correlation.ledger_correlation_id() == ledger_id
+        }) else {
+            return;
+        };
+        let slot = if experiment.treatment_correlation.ledger_correlation_id() == ledger_id {
+            &mut experiment.treatment_dispositions
+        } else {
+            &mut experiment.control_dispositions
+        };
+        if slot.len() >= 8 {
+            return;
+        }
+        if !slot.contains(&receipt.disposition) {
+            slot.push(receipt.disposition);
+        }
+    }
+
+    /// Close one utility-window key from receipts that were observed, never
+    /// from the family of the action.
+    pub fn settle_from_observed_receipt(
+        &mut self,
+        ledger_id: u64,
+        settled_cycle: u64,
+        utility_micros: i64,
+        extra_dispositions: &[ExecutionDisposition],
+    ) -> Option<CompletedExplorationPair> {
+        let (experiment_id, is_treatment, _) = self.arm_for_ledger_id(ledger_id)?;
+        let index = self
+            .open
+            .iter()
+            .position(|e| e.experiment_id == experiment_id)?;
+        let correlation = if is_treatment {
+            self.open[index].treatment_correlation
+        } else {
+            self.open[index].control_correlation
+        };
+        let mut dispositions = if is_treatment {
+            self.open[index].treatment_dispositions.clone()
+        } else {
+            self.open[index].control_dispositions.clone()
+        };
+        for disposition in extra_dispositions {
+            if dispositions.len() >= 8 {
+                break;
+            }
+            if !dispositions.contains(disposition) {
+                dispositions.push(*disposition);
+            }
+        }
+        let needs_revert = catalogued_effect_needs_revert(
+            self.open[index].family,
+            self.open[index].action_class,
+            self.open[index].arm,
+        );
+        match close_from_observed_dispositions(is_treatment, &dispositions, needs_revert) {
+            ObservedArmClose::Censor(cause) => {
+                let mapped = match cause {
+                    ReceiptCensorCause::MissingReceipt => CensorCause::MissingReceipt,
+                    ReceiptCensorCause::Blocked => CensorCause::Blocked,
+                    ReceiptCensorCause::Failed => CensorCause::Failed,
+                    ReceiptCensorCause::NoOp => CensorCause::NoOp,
+                    ReceiptCensorCause::ControlApplied => CensorCause::ControlApplied,
+                    ReceiptCensorCause::RevertUnobserved => CensorCause::RevertUnobserved,
+                };
+                self.censor(experiment_id, Some(is_treatment), mapped);
+                None
+            }
+            ObservedArmClose::Terminal(terminal) => self.record_arm(
+                experiment_id,
+                correlation,
+                settled_cycle,
+                terminal,
+                utility_micros,
+            ),
+        }
+    }
+
     /// Both correlations of an open experiment.
     ///
     /// **Not for opening both utility windows on one cycle.** The medallion
@@ -681,10 +803,36 @@ impl MicroCanary {
             (CensorCause::Incomplete, Some(false)) => {
                 self.metrics.control_incomplete = self.metrics.control_incomplete.saturating_add(1)
             }
+            (CensorCause::Blocked, _) => {
+                self.metrics.censored_blocked = self.metrics.censored_blocked.saturating_add(1)
+            }
+            (CensorCause::Failed, _) => {
+                self.metrics.censored_failed = self.metrics.censored_failed.saturating_add(1)
+            }
+            (CensorCause::NoOp, _) => {
+                self.metrics.censored_noop = self.metrics.censored_noop.saturating_add(1)
+            }
+            (CensorCause::MissingReceipt, _) => {
+                self.metrics.censored_missing_receipt =
+                    self.metrics.censored_missing_receipt.saturating_add(1)
+            }
+            (CensorCause::ControlApplied, _) => {
+                self.metrics.censored_control_applied =
+                    self.metrics.censored_control_applied.saturating_add(1)
+            }
+            (CensorCause::RevertUnobserved, _) => {
+                self.metrics.censored_revert_unobserved =
+                    self.metrics.censored_revert_unobserved.saturating_add(1)
+            }
             _ => {}
         }
-        self.metrics.abandoned_not_comparable =
-            self.metrics.abandoned_not_comparable.saturating_add(1);
+        if matches!(
+            cause,
+            CensorCause::Confounded | CensorCause::Incomplete | CensorCause::NotComparable
+        ) {
+            self.metrics.abandoned_not_comparable =
+                self.metrics.abandoned_not_comparable.saturating_add(1);
+        }
         dropped
     }
 
@@ -869,6 +1017,12 @@ impl MicroCanary {
         out.canary_treatment_incomplete = m.treatment_incomplete;
         out.canary_control_incomplete = m.control_incomplete;
         out.canary_pairs_censored = m.pairs_censored;
+        out.canary_censored_blocked = m.censored_blocked;
+        out.canary_censored_failed = m.censored_failed;
+        out.canary_censored_noop = m.censored_noop;
+        out.canary_censored_missing_receipt = m.censored_missing_receipt;
+        out.canary_censored_control_applied = m.censored_control_applied;
+        out.canary_censored_revert_unobserved = m.censored_revert_unobserved;
     }
 
     /// Observed sampling rate per thousand. For a kill condition that reads
@@ -1305,6 +1459,12 @@ mod tests {
         assert_eq!(out.canary_pairs_completed, 1);
         assert_eq!(out.canary_assembly_refused, 0);
         assert_eq!(out.canary_pairs_censored, 0);
+        assert_eq!(out.canary_censored_blocked, 0);
+        assert_eq!(out.canary_censored_failed, 0);
+        assert_eq!(out.canary_censored_noop, 0);
+        assert_eq!(out.canary_censored_missing_receipt, 0);
+        assert_eq!(out.canary_censored_control_applied, 0);
+        assert_eq!(out.canary_censored_revert_unobserved, 0);
         assert_eq!(out.canary_treatment_confounded, 0);
         assert_eq!(out.canary_control_incomplete, 0);
         assert!(out.canary_open_high_watermark >= 1);
@@ -2098,5 +2258,286 @@ mod tests {
         };
         assert!(!arm_has_comparable_window(&decision, false));
         assert!(arm_has_comparable_window(&decision, true));
+    }
+
+    fn markov_treatment_meta(
+        correlation: ProbeCorrelation,
+    ) -> crate::engine::exploration_scheduler::ExplorationMetadata {
+        crate::engine::exploration_scheduler::ExplorationMetadata {
+            correlation,
+            family: ActuatorFamily::MarkovPrewarm,
+            key: crate::engine::exploration_scheduler::ExplorationKey {
+                family: ActuatorFamily::MarkovPrewarm,
+                mode: crate::engine::exploration_scheduler::ExplorationMode::Treatment,
+                arm: ExplorationArm::MarkovCacheOnly,
+                action_class: ActionClass::MarkovPredictedApp,
+                context: crate::engine::exploration_scheduler::ExplorationContext::General,
+            },
+            arm: ExplorationArm::MarkovCacheOnly,
+            treatment: true,
+            committed: true,
+            cancelled: None,
+        }
+    }
+
+    fn ingest_applied(
+        ledger: &mut crate::engine::decision_ledger::DecisionLedger,
+        correlation: ProbeCorrelation,
+        family_key: &str,
+        metadata: crate::engine::exploration_scheduler::ExplorationMetadata,
+    ) -> crate::engine::decision_ledger::ResolvedDecisionEpisode {
+        let mut events = crate::engine::decision_ledger::CycleDecisionEvents::default();
+        events.push(
+            crate::engine::decision_ledger::ActuatorDecisionEvent::local(
+                family_key,
+                "target",
+                9,
+                crate::engine::decision_ledger::ActuatorDecisionOutcome::Applied,
+                "test",
+                "applied",
+            )
+            .with_exploration(metadata),
+        );
+        let mut episodes = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(episodes.len(), 1, "{correlation:?} must settle");
+        let _ = correlation;
+        episodes.pop().expect("episode")
+    }
+
+    #[test]
+    fn a_resolved_episode_closes_the_arm_from_its_receipt() {
+        let mut c = canary();
+        c.arm_burst(8, 1);
+        let mut decision = None;
+        for cycle in 1..200u64 {
+            match c.offer(
+                ActuatorFamily::MarkovPrewarm,
+                ActionClass::MarkovPredictedApp,
+                ExplorationArm::MarkovCacheOnly,
+                "markov_prewarm:predicted_app@cache_only",
+                3,
+                cycle,
+            ) {
+                ArmDecision::Treatment {
+                    experiment_id,
+                    correlation,
+                } => {
+                    decision = Some((experiment_id, correlation));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let (_id, correlation) = decision.expect("treatment sampled");
+        let mut ledger = crate::engine::decision_ledger::DecisionLedger::new();
+        let episode = ingest_applied(
+            &mut ledger,
+            correlation,
+            "markov_prewarm:predicted_app",
+            markov_treatment_meta(correlation),
+        );
+        c.observe_resolved_episode(&episode);
+        let pair = c.settle_from_observed_receipt(
+            correlation.ledger_correlation_id(),
+            episode.settled_cycle,
+            12,
+            &[],
+        );
+        assert!(pair.is_none(), "one arm does not complete a pair");
+        let m = c.metrics();
+        assert_eq!(m.arms_applied_no_revert, 1);
+        assert_eq!(
+            m.arms_applied_reverted, 0,
+            "Markov must not inherit a QoS terminal"
+        );
+        assert_eq!(m.pairs_censored, 0);
+        assert_eq!(m.pairs_completed, 0);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.canary_arms_applied_no_revert, 1);
+        assert_eq!(out.canary_censored_revert_unobserved, 0);
+    }
+
+    #[test]
+    fn qos_applied_without_revert_is_censored_not_credited() {
+        let mut c = canary();
+        c.arm_burst(32, 1);
+        let mut treatment = None;
+        for cycle in 1..400u64 {
+            match offer_qos(&mut c, cycle) {
+                ArmDecision::Treatment {
+                    experiment_id,
+                    correlation,
+                } => {
+                    treatment = Some((experiment_id, correlation));
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let (_id, correlation) = treatment.expect("qos treatment");
+        assert!(c
+            .settle_from_observed_receipt(
+                correlation.ledger_correlation_id(),
+                40,
+                1,
+                &[ExecutionDisposition::Applied],
+            )
+            .is_none());
+        let m = c.metrics();
+        assert_eq!(m.censored_revert_unobserved, 1);
+        assert_eq!(m.arms_applied_reverted, 0);
+        assert_eq!(m.arms_applied_no_revert, 0);
+        assert_eq!(m.pairs_completed, 0);
+        assert_eq!(m.abandoned_not_comparable, 0);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.canary_censored_revert_unobserved, 1);
+    }
+
+    #[test]
+    fn blocked_failed_and_noop_each_have_their_own_censor_counter() {
+        let cases = [
+            ExecutionDisposition::Blocked,
+            ExecutionDisposition::Failed,
+            ExecutionDisposition::NoOp,
+        ];
+        for disposition in cases {
+            let mut c = canary();
+            c.arm_burst(8, 1);
+            let mut treatment = None;
+            for cycle in 1..200u64 {
+                match c.offer(
+                    ActuatorFamily::MarkovPrewarm,
+                    ActionClass::MarkovPredictedApp,
+                    ExplorationArm::MarkovCacheOnly,
+                    "markov_prewarm:predicted_app@cache_only",
+                    3,
+                    cycle,
+                ) {
+                    ArmDecision::Treatment { correlation, .. } => {
+                        treatment = Some(correlation);
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            let correlation = treatment.expect("treatment");
+            c.settle_from_observed_receipt(
+                correlation.ledger_correlation_id(),
+                9,
+                0,
+                &[disposition],
+            );
+            let m = c.metrics();
+            match disposition {
+                ExecutionDisposition::Blocked => assert_eq!(m.censored_blocked, 1),
+                ExecutionDisposition::Failed => assert_eq!(m.censored_failed, 1),
+                ExecutionDisposition::NoOp => assert_eq!(m.censored_noop, 1),
+                _ => unreachable!(),
+            }
+            assert_eq!(m.pairs_completed, 0);
+            assert_eq!(m.arms_applied_no_revert + m.arms_applied_reverted, 0);
+        }
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        let mut c = canary();
+        c.metrics.censored_blocked = 1;
+        c.metrics.censored_failed = 2;
+        c.metrics.censored_noop = 3;
+        c.publish(&mut out);
+        assert_eq!(out.canary_censored_blocked, 1);
+        assert_eq!(out.canary_censored_failed, 2);
+        assert_eq!(out.canary_censored_noop, 3);
+    }
+
+    #[test]
+    fn missing_receipt_censors_and_does_not_fabricate_a_terminal() {
+        let mut c = canary();
+        c.arm_burst(8, 1);
+        let mut treatment = None;
+        for cycle in 1..200u64 {
+            match c.offer(
+                ActuatorFamily::MarkovPrewarm,
+                ActionClass::MarkovPredictedApp,
+                ExplorationArm::MarkovCacheOnly,
+                "markov_prewarm:predicted_app@cache_only",
+                3,
+                cycle,
+            ) {
+                ArmDecision::Treatment { correlation, .. } => {
+                    treatment = Some(correlation);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let correlation = treatment.expect("treatment");
+        c.settle_from_observed_receipt(correlation.ledger_correlation_id(), 9, 0, &[]);
+        let m = c.metrics();
+        assert_eq!(m.censored_missing_receipt, 1);
+        assert_eq!(m.arms_applied_no_revert + m.arms_applied_reverted, 0);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.canary_censored_missing_receipt, 1);
+    }
+
+    #[test]
+    fn control_with_an_applied_receipt_is_censored_not_credited() {
+        let mut c = canary();
+        c.arm_burst(8, 1);
+        let mut control = None;
+        for cycle in 1..200u64 {
+            match c.offer(
+                ActuatorFamily::MarkovPrewarm,
+                ActionClass::MarkovPredictedApp,
+                ExplorationArm::MarkovCacheOnly,
+                "markov_prewarm:predicted_app@cache_only",
+                3,
+                cycle,
+            ) {
+                ArmDecision::WithholdAsControl { correlation, .. } => {
+                    control = Some(correlation);
+                    break;
+                }
+                _ => continue,
+            }
+        }
+        let correlation = control.expect("control");
+        c.settle_from_observed_receipt(
+            correlation.ledger_correlation_id(),
+            9,
+            0,
+            &[ExecutionDisposition::Applied],
+        );
+        let m = c.metrics();
+        assert_eq!(m.censored_control_applied, 1);
+        assert_eq!(m.arms_withheld, 0);
+        assert_eq!(m.pairs_completed, 0);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.canary_censored_control_applied, 1);
+    }
+
+    #[test]
+    fn a_censored_arm_does_not_complete_or_penalize_a_pair() {
+        let mut c = canary();
+        c.arm_burst(8, 1);
+        let d = offer_until_sampled(&mut c, 10).expect("sampled");
+        let (id, corr) = ids(&d);
+        assert!(c
+            .settle_from_observed_receipt(
+                corr.ledger_correlation_id(),
+                11,
+                0,
+                &[ExecutionDisposition::Blocked],
+            )
+            .is_none());
+        assert_eq!(c.open_len(), 0);
+        assert_eq!(c.metrics().pairs_completed, 0);
+        assert_eq!(c.metrics().assembly_refused, 0);
+        assert!(
+            !c.censor(id, Some(true), CensorCause::Blocked),
+            "already gone; censoring is not a second penalty"
+        );
     }
 }

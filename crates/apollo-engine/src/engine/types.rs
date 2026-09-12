@@ -1222,6 +1222,20 @@ pub struct RuntimeMetrics {
     /// Experiments that left the estimator without contributing an effect.
     #[serde(default)]
     pub canary_pairs_censored: u64,
+    /// Receipt-censor causes. Each is its own counter so a silent machine is
+    /// distinguishable from one that is refusing to credit a blocked arm.
+    #[serde(default)]
+    pub canary_censored_blocked: u64,
+    #[serde(default)]
+    pub canary_censored_failed: u64,
+    #[serde(default)]
+    pub canary_censored_noop: u64,
+    #[serde(default)]
+    pub canary_censored_missing_receipt: u64,
+    #[serde(default)]
+    pub canary_censored_control_applied: u64,
+    #[serde(default)]
+    pub canary_censored_revert_unobserved: u64,
     /// Pairs no longer open, whatever ended them. Renamed from
     /// `microexperiment_completed_pairs`, which read as "finished" while every
     /// one of the 9 it reported had been interrupted.

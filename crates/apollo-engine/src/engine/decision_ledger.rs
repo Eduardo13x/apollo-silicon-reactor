@@ -279,6 +279,11 @@ pub struct DecisionEnvelope {
     /// receipt, including rejection, veto, and expiry.
     pub terminal_attribution: Option<ReceiptAttribution>,
     pub receipt: Option<ExecutionReceipt>,
+    /// Namespaced probe correlation from the originating event, when one was
+    /// supplied. Survives settle so a later utility sample keyed by
+    /// `ProbeCorrelation::ledger_correlation_id` can still find this envelope.
+    #[serde(default)]
+    pub ledger_correlation: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -715,6 +720,9 @@ impl DecisionLedger {
             let id = self.propose(event.proposal);
             if let Some(correlation_id) = event.correlation_id {
                 self.pending_correlations.insert(correlation_id, id);
+                if let Some(envelope) = self.pending.get_mut(&id) {
+                    envelope.ledger_correlation = Some(correlation_id);
+                }
                 self.begin_execution(id);
                 return None;
             }
@@ -739,6 +747,9 @@ impl DecisionLedger {
             .and_then(|correlation_id| self.pending_correlations.get(&correlation_id).copied())
             .unwrap_or_else(|| self.propose(event.proposal));
         if let Some(envelope) = self.pending.get_mut(&id) {
+            if envelope.ledger_correlation.is_none() {
+                envelope.ledger_correlation = event.correlation_id;
+            }
             if let Some(terminal) = terminal_exploration {
                 if terminal.valid()
                     && envelope.exploration.as_ref().is_some_and(|pending| {
@@ -843,6 +854,7 @@ impl DecisionLedger {
             terminal_attribution: None,
             terminal_reason: String::new(),
             receipt: None,
+            ledger_correlation: None,
         };
         self.pending.insert(id, envelope);
         self.pending_order.push_back(id);
@@ -853,14 +865,18 @@ impl DecisionLedger {
         let Some(envelope) = self.pending.get_mut(&id) else {
             return false;
         };
-        if envelope.receipt.is_some() {
+        let receipt = receipt.bounded();
+        let upgrading_applied_to_reverted = envelope.receipt.as_ref().is_some_and(|existing| {
+            existing.disposition == ExecutionDisposition::Applied
+                && receipt.disposition == ExecutionDisposition::Reverted
+        });
+        if envelope.receipt.is_some() && !upgrading_applied_to_reverted {
             self.duplicate_receipts_total = self.duplicate_receipts_total.saturating_add(1);
             return true;
         }
-        if envelope.lifecycle.is_terminal() {
+        if envelope.lifecycle.is_terminal() && !upgrading_applied_to_reverted {
             return false;
         }
-        let receipt = receipt.bounded();
         if receipt.disposition == ExecutionDisposition::Applied && receipt.attribution.is_none() {
             self.unattributed_applied_total = self.unattributed_applied_total.saturating_add(1);
         }
@@ -933,6 +949,45 @@ impl DecisionLedger {
 
     pub fn recent(&self) -> &VecDeque<ResolvedDecisionEpisode> {
         &self.recent
+    }
+
+    fn envelope_matches_ledger_correlation(
+        envelope: &DecisionEnvelope,
+        ledger_correlation_id: u64,
+    ) -> bool {
+        if ledger_correlation_id == 0 {
+            return false;
+        }
+        envelope.ledger_correlation == Some(ledger_correlation_id)
+            || envelope.exploration.as_ref().is_some_and(|metadata| {
+                metadata.correlation.ledger_correlation_id() == ledger_correlation_id
+            })
+    }
+
+    /// Receipts observed for one namespaced canary correlation, oldest first.
+    ///
+    /// Walks pending then recent. Episodic is a clone of the authority-eligible
+    /// recent subset, so it is not consulted — that would double-count Applied.
+    pub fn dispositions_for_ledger_correlation(
+        &self,
+        ledger_correlation_id: u64,
+    ) -> Vec<ExecutionDisposition> {
+        let mut out = Vec::new();
+        let mut push = |envelope: &DecisionEnvelope| {
+            if !Self::envelope_matches_ledger_correlation(envelope, ledger_correlation_id) {
+                return;
+            }
+            if let Some(receipt) = envelope.receipt.as_ref() {
+                out.push(receipt.disposition);
+            }
+        };
+        for envelope in self.pending.values() {
+            push(envelope);
+        }
+        for episode in &self.recent {
+            push(&episode.envelope);
+        }
+        out
     }
 
     pub fn episodic(&self) -> &VecDeque<ResolvedDecisionEpisode> {
@@ -1454,7 +1509,9 @@ mod tests {
         MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS, MAX_PENDING_DECISIONS,
         MAX_PREDICTIONS,
     };
+    use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
+    use crate::engine::telemetry_medallion::ActuatorFamily;
 
     fn valid_survival_support() -> SurvivalSupportTag {
         SurvivalSupportTag {
@@ -1539,6 +1596,79 @@ mod tests {
         assert_eq!(envelope.lifecycle, DecisionLifecycle::Failed);
         assert_eq!(envelope.receipt.as_ref().unwrap().receipt_id, 9);
         assert_eq!(ledger.duplicate_receipts_total(), 1);
+    }
+
+    #[test]
+    fn an_applied_receipt_may_upgrade_to_reverted_on_the_same_decision() {
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal::default());
+        assert!(ledger.record_execution(
+            id,
+            ExecutionReceipt {
+                receipt_id: 1,
+                disposition: ExecutionDisposition::Applied,
+                observed_cycle: 3,
+                attribution: Some(ReceiptAttribution::local("lease")),
+                ..ExecutionReceipt::default()
+            },
+        ));
+        assert!(ledger.record_execution(
+            id,
+            ExecutionReceipt {
+                receipt_id: 2,
+                disposition: ExecutionDisposition::Reverted,
+                observed_cycle: 4,
+                attribution: Some(ReceiptAttribution::local("lease")),
+                detail: "ttl released".to_string(),
+                ..ExecutionReceipt::default()
+            },
+        ));
+        let envelope = ledger.pending(id).unwrap();
+        assert_eq!(envelope.lifecycle, DecisionLifecycle::Reverted);
+        assert_eq!(
+            envelope.receipt.as_ref().unwrap().disposition,
+            ExecutionDisposition::Reverted
+        );
+        assert_eq!(ledger.duplicate_receipts_total(), 0);
+    }
+
+    #[test]
+    fn dispositions_follow_the_ledger_correlation_not_the_family() {
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        let metadata = crate::engine::exploration_scheduler::ExplorationMetadata {
+            correlation: ProbeCorrelation(11),
+            family: ActuatorFamily::MarkovPrewarm,
+            key: crate::engine::exploration_scheduler::ExplorationKey {
+                family: ActuatorFamily::MarkovPrewarm,
+                mode: crate::engine::exploration_scheduler::ExplorationMode::Treatment,
+                arm: crate::engine::exploration_scheduler::ExplorationArm::MarkovCacheOnly,
+                action_class: crate::engine::exploration_scheduler::ActionClass::MarkovPredictedApp,
+                context: crate::engine::exploration_scheduler::ExplorationContext::General,
+            },
+            arm: crate::engine::exploration_scheduler::ExplorationArm::MarkovCacheOnly,
+            treatment: true,
+            committed: true,
+            cancelled: None,
+        };
+        events.push(
+            ActuatorDecisionEvent::local(
+                "markov_prewarm:predicted_app",
+                "Safari",
+                9,
+                ActuatorDecisionOutcome::Applied,
+                "focus-markov",
+                "cache-only",
+            )
+            .with_exploration(metadata),
+        );
+        assert_eq!(ledger.ingest_cycle_events(&mut events).len(), 1);
+        let dispositions = ledger
+            .dispositions_for_ledger_correlation(ProbeCorrelation(11).ledger_correlation_id());
+        assert_eq!(dispositions, vec![ExecutionDisposition::Applied]);
+        assert!(ledger
+            .dispositions_for_ledger_correlation(ProbeCorrelation(12).ledger_correlation_id())
+            .is_empty());
     }
 
     #[test]

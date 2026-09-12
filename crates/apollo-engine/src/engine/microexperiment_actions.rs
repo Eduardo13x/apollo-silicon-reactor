@@ -115,6 +115,24 @@ pub fn family_horizon_cycles(family: ActuatorFamily) -> Option<u32> {
     }
 }
 
+/// Whether a catalogued action holds kernel state that must later revert.
+///
+/// `None` means the triple is not in the catalog, so a caller must not claim
+/// [`crate::engine::exploration_pair::ArmTerminalState::AppliedNoRevertNeeded`].
+/// The QoS lease entries need a revert; the Markov cache-only entry does not.
+pub fn catalogued_effect_needs_revert(
+    family: ActuatorFamily,
+    action_class: ActionClass,
+    arm: ExplorationArm,
+) -> Option<bool> {
+    canonical_action_key(family, action_class, arm)?;
+    match family {
+        ActuatorFamily::InteractionQos => Some(true),
+        ActuatorFamily::MarkovPrewarm => Some(false),
+        _ => None,
+    }
+}
+
 /// Single normalization entry point for every action key that crosses the
 /// experiment boundary.
 pub fn parse_action_key(key: &str) -> Result<CanonicalAction, ActionKeyError> {
@@ -229,7 +247,22 @@ mod tests {
             assert_eq!(parsed.family, family);
             assert_eq!(parsed.action_class, class);
             assert_eq!(parsed.arm(), Some(arm));
+            let needs = catalogued_effect_needs_revert(family, class, arm);
+            assert_eq!(
+                needs,
+                Some(family == ActuatorFamily::InteractionQos),
+                "{family:?} catalog entry must declare reversibility"
+            );
         }
+        assert_eq!(
+            catalogued_effect_needs_revert(
+                ActuatorFamily::Boost,
+                ActionClass::BoostBackground,
+                ExplorationArm::BoostOmission,
+            ),
+            None,
+            "uncatalogued triples cannot claim no-revert"
+        );
     }
 
     #[test]

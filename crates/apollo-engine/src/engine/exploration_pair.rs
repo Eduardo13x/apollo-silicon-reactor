@@ -39,6 +39,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::decision_ledger::ExecutionDisposition;
 use crate::engine::exploration_scheduler::{ActionClass, ExplorationArm, ProbeCorrelation};
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
@@ -82,6 +83,83 @@ impl ArmTerminalState {
 
     fn is_control(self) -> bool {
         matches!(self, Self::WithheldByHoldout)
+    }
+}
+
+/// Why an arm must leave the estimator without a terminal state.
+///
+/// Distinct from assembly refusal: the producer observed something that is
+/// not a comparable treatment or control, so no terminal is fabricated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReceiptCensorCause {
+    MissingReceipt,
+    Blocked,
+    Failed,
+    NoOp,
+    ControlApplied,
+    RevertUnobserved,
+}
+
+/// Close an arm from receipts that were actually observed. Nothing else may
+/// mint an [`ArmTerminalState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObservedArmClose {
+    Terminal(ArmTerminalState),
+    Censor(ReceiptCensorCause),
+}
+
+/// Map observed dispositions onto a terminal or a named censor.
+///
+/// `needs_revert` is the catalog's declaration for this exact action, not a
+/// family guess at the call site. `None` means the action is uncatalogued, so
+/// `AppliedNoRevertNeeded` cannot be claimed.
+pub fn close_from_observed_dispositions(
+    is_treatment: bool,
+    dispositions: &[ExecutionDisposition],
+    needs_revert: Option<bool>,
+) -> ObservedArmClose {
+    if dispositions.is_empty() {
+        return ObservedArmClose::Censor(ReceiptCensorCause::MissingReceipt);
+    }
+    let saw_applied = dispositions.contains(&ExecutionDisposition::Applied);
+    let saw_reverted = dispositions.contains(&ExecutionDisposition::Reverted);
+    let non_apply = dispositions.iter().copied().find(|d| {
+        matches!(
+            d,
+            ExecutionDisposition::Blocked
+                | ExecutionDisposition::Failed
+                | ExecutionDisposition::NoOp
+        )
+    });
+
+    if !is_treatment {
+        if saw_applied || saw_reverted {
+            return ObservedArmClose::Censor(ReceiptCensorCause::ControlApplied);
+        }
+        return match non_apply {
+            Some(ExecutionDisposition::Blocked)
+            | Some(ExecutionDisposition::Failed)
+            | Some(ExecutionDisposition::NoOp) => {
+                ObservedArmClose::Terminal(ArmTerminalState::WithheldByHoldout)
+            }
+            _ => ObservedArmClose::Censor(ReceiptCensorCause::MissingReceipt),
+        };
+    }
+
+    if !saw_applied && !saw_reverted {
+        return ObservedArmClose::Censor(match non_apply {
+            Some(ExecutionDisposition::Blocked) => ReceiptCensorCause::Blocked,
+            Some(ExecutionDisposition::Failed) => ReceiptCensorCause::Failed,
+            Some(ExecutionDisposition::NoOp) => ReceiptCensorCause::NoOp,
+            _ => ReceiptCensorCause::MissingReceipt,
+        });
+    }
+    if saw_reverted {
+        return ObservedArmClose::Terminal(ArmTerminalState::AppliedAndReverted);
+    }
+    match needs_revert {
+        Some(false) => ObservedArmClose::Terminal(ArmTerminalState::AppliedNoRevertNeeded),
+        Some(true) | None => ObservedArmClose::Censor(ReceiptCensorCause::RevertUnobserved),
     }
 }
 
@@ -307,5 +385,88 @@ mod tests {
         assert!(ExperimentId::new(0, 1).is_none());
         assert!(ExperimentId::new(1, 0).is_none());
         assert!(ExperimentId::new(1, 1).is_some());
+    }
+
+    #[test]
+    fn treatment_applied_then_reverted_is_the_reverted_terminal() {
+        assert_eq!(
+            close_from_observed_dispositions(
+                true,
+                &[
+                    ExecutionDisposition::Applied,
+                    ExecutionDisposition::Reverted
+                ],
+                Some(true),
+            ),
+            ObservedArmClose::Terminal(ArmTerminalState::AppliedAndReverted)
+        );
+    }
+
+    #[test]
+    fn treatment_applied_only_when_the_catalog_requires_revert_is_censored() {
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::Applied], Some(true),),
+            ObservedArmClose::Censor(ReceiptCensorCause::RevertUnobserved)
+        );
+    }
+
+    #[test]
+    fn treatment_applied_on_a_non_kernel_catalog_entry_needs_no_revert() {
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::Applied], Some(false),),
+            ObservedArmClose::Terminal(ArmTerminalState::AppliedNoRevertNeeded)
+        );
+    }
+
+    #[test]
+    fn uncatalogued_applied_cannot_claim_no_revert_needed() {
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::Applied], None,),
+            ObservedArmClose::Censor(ReceiptCensorCause::RevertUnobserved)
+        );
+    }
+
+    #[test]
+    fn blocked_failed_and_noop_censor_with_distinct_causes() {
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::Blocked], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::Blocked)
+        );
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::Failed], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::Failed)
+        );
+        assert_eq!(
+            close_from_observed_dispositions(true, &[ExecutionDisposition::NoOp], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::NoOp)
+        );
+    }
+
+    #[test]
+    fn a_missing_receipt_does_not_fabricate_a_terminal() {
+        assert_eq!(
+            close_from_observed_dispositions(true, &[], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::MissingReceipt)
+        );
+        assert_eq!(
+            close_from_observed_dispositions(false, &[], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::MissingReceipt)
+        );
+    }
+
+    #[test]
+    fn control_with_an_applied_receipt_is_censored() {
+        assert_eq!(
+            close_from_observed_dispositions(false, &[ExecutionDisposition::Applied], Some(false)),
+            ObservedArmClose::Censor(ReceiptCensorCause::ControlApplied)
+        );
+    }
+
+    #[test]
+    fn control_with_a_withhold_receipt_is_holdout() {
+        assert_eq!(
+            close_from_observed_dispositions(false, &[ExecutionDisposition::Blocked], Some(false)),
+            ObservedArmClose::Terminal(ArmTerminalState::WithheldByHoldout)
+        );
     }
 }

@@ -9214,8 +9214,11 @@ fn main() -> anyhow::Result<()> {
                 // arm. Everything else goes to the endpoint adapter as before.
                 {
                     let mut canary = state.micro_canary.lock_recover();
+                    for episode in &resolved_decisions {
+                        canary.observe_resolved_episode(episode);
+                    }
                     for sample in &microexperiment_utilities {
-                        let Some((experiment_id, is_treatment, family)) =
+                        let Some((experiment_id, is_treatment, _)) =
                             canary.arm_for_ledger_id(sample.decision_id)
                         else {
                             continue;
@@ -9236,30 +9239,13 @@ fn main() -> anyhow::Result<()> {
                             );
                             continue;
                         }
-                        let terminal = if is_treatment {
-                            // The honest closure differs by family. A cache-only
-                            // pre-warm holds no kernel state and needs no
-                            // revert; a QoS acceleration is applied and then
-                            // released at its TTL, and saying otherwise would
-                            // describe an effect that is still standing.
-                            if family == apollo_engine::engine::telemetry_medallion::ActuatorFamily::InteractionQos {
-                                apollo_engine::engine::exploration_pair::ArmTerminalState::AppliedAndReverted
-                            } else {
-                                apollo_engine::engine::exploration_pair::ArmTerminalState::AppliedNoRevertNeeded
-                            }
-                        } else {
-                            apollo_engine::engine::exploration_pair::ArmTerminalState::WithheldByHoldout
-                        };
-                        let correlation =
-                            apollo_engine::engine::exploration_scheduler::ProbeCorrelation(
-                                sample.decision_id & !(1_u64 << 63),
-                            );
-                        if let Some(pair) = canary.record_arm(
-                            experiment_id,
-                            correlation,
+                        let extra =
+                            decision_ledger.dispositions_for_ledger_correlation(sample.decision_id);
+                        if let Some(pair) = canary.settle_from_observed_receipt(
+                            sample.decision_id,
                             sample.resolved_cycle,
-                            terminal,
                             sample.utility_micros,
+                            &extra,
                         ) {
                             let m = canary.metrics();
                             let (issued, honoured) = (m.control_issued, m.control_honoured);
