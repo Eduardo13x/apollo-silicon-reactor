@@ -1,0 +1,273 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Apollo Silicon Reactor",
+    "subtitle": "The decision loop, its guardrails, and the link the learning loop is missing",
+    "visual_preset": "signal-flow",
+    "viewBox": [
+      930,
+      880
+    ]
+  },
+  "components": [
+    {
+      "id": "kernel",
+      "type": "external",
+      "label": "macOS kernel",
+      "sublabel": "procs \u00b7 pressure",
+      "pos": [
+        30,
+        60
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "world",
+      "type": "backend",
+      "label": "WorldIdentity",
+      "sublabel": "epoch \u00b7 capability",
+      "pos": [
+        330,
+        60
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "continuity",
+      "type": "security",
+      "label": "Continuity",
+      "sublabel": "speculation gate",
+      "pos": [
+        30,
+        200
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "decide",
+      "type": "backend",
+      "label": "decide_actions",
+      "sublabel": "scorer \u00b7 gates",
+      "pos": [
+        330,
+        200
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "safety",
+      "type": "security",
+      "label": "safety.rs",
+      "sublabel": "protection oracle",
+      "pos": [
+        30,
+        340
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "accum",
+      "type": "backend",
+      "label": "ActionAccumulator",
+      "sublabel": "2189 in 32 min",
+      "pos": [
+        330,
+        340
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "filters",
+      "type": "security",
+      "label": "pre-exec filters",
+      "sublabel": "138 in \u00b7 99 out",
+      "pos": [
+        30,
+        480
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "execute",
+      "type": "backend",
+      "label": "execute_actions",
+      "sublabel": "mach_qos \u00b7 io_tier",
+      "pos": [
+        330,
+        480
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "canary",
+      "type": "messagebus",
+      "label": "MicroCanary",
+      "sublabel": "intent unset",
+      "pos": [
+        630,
+        480
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "ledger",
+      "type": "database",
+      "label": "DecisionLedger",
+      "sublabel": "receipts \u00b7 journal",
+      "pos": [
+        330,
+        620
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "lab",
+      "type": "messagebus",
+      "label": "Lab",
+      "sublabel": "2756 shadow \u00b7 0 open",
+      "pos": [
+        630,
+        620
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "dynamics",
+      "type": "backend",
+      "label": "CausalDynamics",
+      "sublabel": "14 trusted of 256",
+      "pos": [
+        330,
+        760
+      ],
+      "size": [
+        250,
+        66
+      ]
+    },
+    {
+      "id": "survival",
+      "type": "backend",
+      "label": "Survival",
+      "sublabel": "scar \u2192 simulation",
+      "pos": [
+        630,
+        760
+      ],
+      "size": [
+        250,
+        66
+      ]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "security-group",
+      "label": "guardrails",
+      "wraps": [
+        "continuity",
+        "safety",
+        "filters"
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "from": "kernel",
+      "to": "world"
+    },
+    {
+      "from": "world",
+      "to": "decide"
+    },
+    {
+      "from": "continuity",
+      "to": "decide",
+      "variant": "security"
+    },
+    {
+      "from": "decide",
+      "to": "accum"
+    },
+    {
+      "from": "safety",
+      "to": "accum",
+      "variant": "security"
+    },
+    {
+      "from": "accum",
+      "to": "execute"
+    },
+    {
+      "from": "filters",
+      "to": "execute",
+      "variant": "security"
+    },
+    {
+      "from": "execute",
+      "to": "canary"
+    },
+    {
+      "from": "execute",
+      "to": "ledger"
+    },
+    {
+      "from": "canary",
+      "to": "lab"
+    },
+    {
+      "from": "ledger",
+      "to": "dynamics",
+      "label": "Gold only",
+      "variant": "emphasis",
+      "labelAt": [
+        455,
+        700
+      ]
+    },
+    {
+      "from": "lab",
+      "to": "survival"
+    },
+    {
+      "from": "lab",
+      "to": "dynamics",
+      "label": "never arrives",
+      "variant": "dashed"
+    }
+  ]
+}
