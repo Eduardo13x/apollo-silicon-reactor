@@ -206,6 +206,66 @@ def read_jsonl(path: Path, keep: Optional[Callable[[dict], bool]] = None) -> Rea
     )
 
 
+def read_jsonl_tail(path: Path, lines: int) -> Read:
+    """The last `lines` records, without reading the whole file.
+
+    The journal reaches megabytes on a machine that has been up for a while,
+    and every caller here only ever wants its tail. Seeking from the end and
+    growing the window keeps that cheap. The first partial line of the window
+    is dropped rather than counted as malformed - it is an artefact of where
+    the seek landed, not of the file.
+    """
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        return failed("{} does not exist".format(path))
+    except PermissionError:
+        # Fall back to the full read, which knows how to escalate.
+        return read_jsonl(path)
+    except OSError as error:
+        return failed("{} unreadable: {}".format(path, error))
+
+    if size == 0:
+        return Read(
+            value={"records": [], "malformed": 0},
+            source=Source.DIRECT,
+            age_secs=_age_of(path),
+        )
+
+    window = min(size, max(65536, lines * 1024))
+    try:
+        with path.open("rb") as handle:
+            while True:
+                handle.seek(size - window)
+                blob = handle.read()
+                if window < size:
+                    blob = blob.split(b"\n", 1)[-1]
+                raw = blob.split(b"\n")
+                if len(raw) > lines or window >= size:
+                    break
+                window = min(size, window * 2)
+    except PermissionError:
+        return read_jsonl(path)
+    except OSError as error:
+        return failed("{} unreadable: {}".format(path, error))
+
+    records = []
+    malformed = 0
+    for line in raw[-lines:]:
+        text = line.strip()
+        if not text:
+            continue
+        try:
+            records.append(json.loads(text.decode("utf-8", errors="replace")))
+        except json.JSONDecodeError:
+            malformed += 1
+    return Read(
+        value={"records": records, "malformed": malformed},
+        source=Source.DIRECT,
+        age_secs=_age_of(path),
+    )
+
+
 def ctl_status() -> Read:
     """The daemon's own answer, which is the only reading that is current.
 

@@ -72,6 +72,10 @@ import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import apollo_audit  # noqa: E402
 
 # ── Paths ─────────────────────────────────────────────────────────────────────
 STATE_DIR = "/var/lib/apollo"
@@ -114,54 +118,59 @@ PROTECTED_NAMES = [
 ]
 
 
-# ── Loaders (never crash) ─────────────────────────────────────────────────────
+_JOURNAL_ERROR = []
+
+
+# ── Loaders (report, never crash) ─────────────────────────────────────────────────────
 def load(path):
-    """Load a JSON file. Returns {} on missing/unreadable, {'__error__': ..} on
-    a parse error. Never raises."""
-    try:
-        with open(path) as f:
-            return json.load(f)
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        return {"__error__": str(e)}
+    """Load a JSON file, or say why it could not be loaded.
+
+    Returns `{'__error__': ...}` for **every** failure, not just a parse
+    error. It used to return a bare `{}` when the file was missing or
+    unreadable, and `{}` is a dict without an `__error__` key, so it flowed
+    straight past the guards at :308, :472 and :730 as though it were valid
+    metrics that simply had no fields. The most common failure in practice -
+    running without root, so `/var/lib/apollo` is unreadable - therefore
+    produced a clean "no regression" report from a probe that had read
+    nothing. The finding at :921 was already waiting to say so; it just never
+    fired for anything but malformed JSON.
+    """
+    result = apollo_audit.read_json(Path(path))
+    if not result:
+        return {"__error__": result.error}
+    if not isinstance(result.value, dict):
+        return {"__error__": "{} is JSON but not an object".format(path)}
+    return result.value
 
 
 def read_journal_tail(path, n):
-    """Read the last n parseable JSON lines of a .jsonl file, efficiently
-    (seek from the end so we don't slurp a multi-MB journal). Returns a list of
-    dicts in chronological order. Never raises."""
-    try:
-        size = os.path.getsize(path)
-    except Exception:
+    """The last n parseable journal records, oldest first.
+
+    The seek-from-the-end read moved to `apollo_audit.read_jsonl_tail`, which
+    keeps the same optimisation - a journal reaches megabytes and every caller
+    wants only its tail - and escalates to `sudo -n` when the direct read is
+    refused instead of returning an empty list.
+
+    Still returns a list, because every caller here iterates it. An unreadable
+    journal is reported once, by `journal_unreadable()`, so that a probe which
+    could not read production cannot exit clean.
+    """
+    result = apollo_audit.read_jsonl_tail(Path(path), n)
+    if not result:
+        _JOURNAL_ERROR.append(result.error)
         return []
-    if size == 0:
-        return []
-    # Read a tail chunk sized generously for n lines; grow if we came up short.
-    chunk = min(size, max(65536, n * 1024))
-    try:
-        with open(path, "rb") as f:
-            while True:
-                f.seek(size - chunk)
-                data = f.read()
-                # Drop a possibly-partial first line unless we're at file start.
-                blob = data if chunk >= size else data.split(b"\n", 1)[-1]
-                lines = blob.split(b"\n")
-                if len(lines) > n or chunk >= size:
-                    break
-                chunk = min(size, chunk * 2)
-    except Exception:
-        return []
-    out = []
-    for raw in lines[-n:]:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            out.append(json.loads(raw))
-        except Exception:
-            continue  # skip malformed
-    return out
+    if result.value["malformed"]:
+        _JOURNAL_ERROR.append(
+            "{} record(s) in the journal tail would not parse".format(
+                result.value["malformed"]
+            )
+        )
+    return result.value["records"]
+
+
+def journal_unreadable():
+    """Why the journal could not be read, if it could not. Empty otherwise."""
+    return list(_JOURNAL_ERROR)
 
 
 def fresh_entries(journal_tail, minutes):
@@ -920,6 +929,8 @@ def main(argv):
     high = [f for f in findings if f[0] == "HIGH"]
     if rt.get("__error__"):
         findings.insert(0, ("HIGH", "metrics-unreadable", rt["__error__"]))
+    for reason in journal_unreadable():
+        findings.insert(0, ("HIGH", "journal-unreadable", reason))
         high = [f for f in findings if f[0] == "HIGH"]
 
     # Persisted-actionable: a MED present in BOTH this run and the previous
@@ -977,6 +988,13 @@ def main(argv):
     elif high:
         print("[{}] {} HIGH finding(s) — see {}".format(ts, len(high), LOG))
 
+    # "I read production and it is degraded" and "I could not read production"
+    # are different answers and must not share an exit code. A cron job that
+    # treats 2 as "page someone" would otherwise page for a missing sudo
+    # ticket, and - far worse before this - a blind run exited 0 and was
+    # counted as a healthy sample.
+    if any(code in ("metrics-unreadable", "journal-unreadable") for _, code, _ in findings):
+        return apollo_audit.EXIT_UNMEASURABLE
     if high:
         return 2
     return 1 if findings else 0

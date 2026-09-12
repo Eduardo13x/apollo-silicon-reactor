@@ -27,6 +27,7 @@ from .read import (
     failed,
     read_json,
     read_jsonl,
+    read_jsonl_tail,
     read_text,
     run_command,
 )
@@ -49,6 +50,7 @@ __all__ = [
     "learned_state",
     "read_json",
     "read_jsonl",
+    "read_jsonl_tail",
     "read_text",
     "run_command",
     "runtime_metrics",
