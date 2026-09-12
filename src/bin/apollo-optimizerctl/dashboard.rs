@@ -762,6 +762,42 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             compact_counter(m.microexperiment_protocol_pairs_validated),
             compact_counter(m.microexperiment_shadow_measurements_proven_total),
         ));
+        // Why an arm produced no evidence. A censored arm is refused credit on
+        // purpose, but a censor nobody can see is indistinguishable from a
+        // machine that had no opportunities - and that is exactly how a
+        // treatment arm emitting no correlated receipt would have looked:
+        // permanently silent, permanently fine.
+        let censored = m
+            .canary_censored_missing_receipt
+            .saturating_add(m.canary_censored_revert_unobserved)
+            .saturating_add(m.canary_censored_blocked)
+            .saturating_add(m.canary_censored_failed)
+            .saturating_add(m.canary_censored_noop)
+            .saturating_add(m.canary_censored_control_applied);
+        if censored > 0 {
+            lines.push(format!(
+                "       cens{} noRcpt{} noRvrt{} blk{} fail{} noop{} ctrlApp{}",
+                compact_counter(censored),
+                compact_counter(m.canary_censored_missing_receipt),
+                compact_counter(m.canary_censored_revert_unobserved),
+                compact_counter(m.canary_censored_blocked),
+                compact_counter(m.canary_censored_failed),
+                compact_counter(m.canary_censored_noop),
+                compact_counter(m.canary_censored_control_applied),
+            ));
+        }
+        // Why no experiment opened, which `open0` alone cannot say.
+        if m.microexperiment_opportunities_observed > 0 {
+            lines.push(format!(
+                "       opp{} allow{} defer{} veto{} shadow{} [{}]",
+                compact_counter(m.microexperiment_opportunities_observed),
+                compact_counter(m.microexperiment_opportunities_allowed),
+                compact_counter(m.microexperiment_opportunities_deferred),
+                compact_counter(m.microexperiment_opportunities_vetoed),
+                compact_counter(m.microexperiment_opportunities_shadow_only),
+                m.microexperiment_disposition,
+            ));
+        }
         if m.microexperiment_progress_resets_total > 0 {
             lines.push(format!(
                 "       reset{} {}",
@@ -2738,6 +2774,27 @@ mod tests {
         assert!(render_header_v2(&status)[0].contains("c-p95 37ms"));
         let sense = render_sense_q(&status);
         assert!(sense.iter().any(|line| line == "UX-p   responsive 18%"));
+
+        // A censored arm must be visible. The QoS treatment emitted no
+        // correlated receipt, so every arm closed as `missing-receipt` and the
+        // Lab looked like a machine with no opportunities rather than one
+        // refusing to credit arms it could not find. A counter that reaches
+        // RuntimeMetrics and stops there does not fix that.
+        {
+            let mut censoring = status.clone();
+            censoring.metrics.microexperiment_phase = "shadow".to_string();
+            censoring.metrics.canary_censored_missing_receipt = 7;
+            censoring.metrics.canary_censored_revert_unobserved = 3;
+            let think = render_think_q(&censoring);
+            let line = think
+                .iter()
+                .find(|line| line.contains("cens"))
+                .expect("a censored arm has to reach the screen");
+            assert!(
+                line.contains("noRcpt7") && line.contains("noRvrt3"),
+                "each cause keeps its own number, got {line}"
+            );
+        }
 
         // The seam the fix depends on: the daemon can say "I had no evidence",
         // and the operator has to see that instead of a number. Unit tests on

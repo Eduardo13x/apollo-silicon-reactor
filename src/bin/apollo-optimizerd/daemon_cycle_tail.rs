@@ -749,6 +749,15 @@ struct ActiveAccelerationLease {
     ttl_band: LeaseTtlBand,
     ttl_exploratory: bool,
     exploration: Option<ExplorationMetadata>,
+    /// The canary treatment arm this lease belongs to, if any.
+    ///
+    /// The arm's close needs a `Reverted` receipt it can find, and the revert
+    /// happens here, later, in a different call than the one that served the
+    /// arm. Without carrying the correlation across that gap the revert is
+    /// emitted under `interaction_qos:task_qos` with no correlation at all,
+    /// the arm only ever sees its `Applied`, and every QoS treatment closes as
+    /// `RevertUnobserved`.
+    canary_correlation: Option<u64>,
 }
 
 /// Short-lived, bounded acceleration ownership for the active application
@@ -1974,6 +1983,7 @@ fn acquire_acceleration_lease(
                 ttl_band: ttl_decision.band,
                 ttl_exploratory: ttl_decision.exploratory,
                 exploration: None,
+                canary_correlation: None,
             });
         }
     }
@@ -2367,6 +2377,34 @@ fn update_acceleration_lease_inner(
                 .active
                 .as_ref()
                 .is_some_and(|lease| lease.root_pid == selection_root_pid);
+            // The treatment arm's own receipt, and the correlation the
+            // revert will need. The control has emitted a correlated
+            // `Blocked` since this pairing existed; the treatment emitted
+            // nothing the canary could find, so every QoS arm closed on an
+            // empty disposition set.
+            if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
+                correlation, ..
+            } = &canary_decision
+            {
+                let correlation_id = correlation.ledger_correlation_id();
+                if let Some(active) = controller.active.as_mut() {
+                    active.canary_correlation = Some(correlation_id);
+                }
+                decision_events.push(
+                    acceleration_event(
+                        "interaction_qos:foreground",
+                        selection_root_pid,
+                        cycle,
+                        if treatment_mutated {
+                            ActuatorDecisionOutcome::Applied
+                        } else {
+                            ActuatorDecisionOutcome::NoOp
+                        },
+                        "micro-canary treatment: acceleration attempted",
+                    )
+                    .with_correlation(correlation_id),
+                );
+            }
             if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
                 &canary_decision,
                 treatment_mutated,
@@ -2688,6 +2726,25 @@ pub fn release_acceleration_lease(
         reverted_members = reverted_members.saturating_add(u64::from(member_reverted));
     }
 
+    // The revert the arm is waiting for. Member events carry their own action
+    // keys and no correlation, so without this the arm sees only its `Applied`
+    // and is censored as `RevertUnobserved` forever.
+    if let Some(correlation_id) = lease.canary_correlation {
+        decision_events.push(
+            acceleration_event(
+                "interaction_qos:foreground",
+                lease.root_pid,
+                cycle,
+                if reverted_effects > 0 {
+                    ActuatorDecisionOutcome::Reverted
+                } else {
+                    ActuatorDecisionOutcome::NoOp
+                },
+                "micro-canary treatment: acceleration released",
+            )
+            .with_correlation(correlation_id),
+        );
+    }
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.interaction_qos_reverts =
         metrics.metrics.interaction_qos_reverts.saturating_add(1);

@@ -1256,6 +1256,32 @@ pub fn run_markov_tick(
                     })
                     .count();
                 let applied = !members.is_empty();
+                // The treatment arm's own receipt.
+                //
+                // The control path has emitted a correlated `Blocked` since
+                // this pairing existed; the treatment emitted nothing the
+                // canary could find. Coalition member events cannot stand in
+                // for it: they describe several processes, so a `Failed` from
+                // an unrelated member would censor an arm that applied
+                // perfectly well. One event, one arm, one correlation.
+                if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
+                    correlation,
+                    ..
+                } = &canary_decision
+                {
+                    let mut event = markov_event(
+                        pred.app_name.clone(),
+                        cycle_count,
+                        if applied {
+                            ActuatorDecisionOutcome::Applied
+                        } else {
+                            ActuatorDecisionOutcome::NoOp
+                        },
+                        "micro-canary treatment: pre-warm attempted",
+                    );
+                    event = event.with_correlation(correlation.ledger_correlation_id());
+                    decision_events.push(event);
+                }
                 if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
                     &canary_decision,
                     applied,
