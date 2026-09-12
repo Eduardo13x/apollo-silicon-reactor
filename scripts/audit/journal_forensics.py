@@ -141,6 +141,24 @@ def boost_chronology(records: list) -> None:
             by_name[action_name(entry)] += 1
     say("   success=True : {:,}".format(ok_counts.get(True, 0)))
     say("   success=False: {:,}".format(ok_counts.get(False, 0)))
+
+    # By day, because "it has never worked" and "it has not been tried since
+    # the fix" are different conclusions and the totals cannot tell them
+    # apart. setpriority was corrected on 2026-09-06; whether a throttle was
+    # even attempted after that is the whole question.
+    by_day = collections.Counter()
+    for entry in records:
+        if action_key(entry) != "ThrottleProcess":
+            continue
+        day = str(entry.get("timestamp", ""))[:10]
+        by_day[(day, bool(entry.get("success")))] += 1
+    if by_day:
+        days = sorted({day for day, _ in by_day})
+        say("\n   attempts by day (ok/failed):")
+        for day in days:
+            ok = by_day.get((day, True), 0)
+            bad = by_day.get((day, False), 0)
+            say("      {}  {:>4} ok  {:>5} failed".format(day, ok, bad))
     if by_reason:
         say("\n   reasons when it FAILS (top 15):")
         for reason, count in by_reason.most_common(15):
