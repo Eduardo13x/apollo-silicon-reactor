@@ -193,6 +193,7 @@ pub mod webflow_controller;
 pub mod webflow_native;
 pub mod webflow_types;
 pub mod window_sensor;
+pub mod windowed_counter;
 pub mod work_session;
 pub mod workload_classifier;
 pub mod workload_phase;

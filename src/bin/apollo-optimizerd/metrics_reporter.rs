@@ -933,6 +933,39 @@ pub fn merge_cycle_metrics<'a>(
     // File parsing happens on the AIS worker; this poll is non-blocking.
     let ais_snapshot = ais_worker.poll_and_schedule(cycle_count, optional_work_allowed);
 
+    // Windowed alongside the lifetime totals. `throttles_applied = 0` could
+    // not say whether throttling broke an hour ago or had never once worked,
+    // and answering that took a day of journal forensics; `_last_2h` answers
+    // it from the status socket.
+    {
+        use apollo_engine::engine::windowed_counter::WindowedCounter;
+        use std::sync::Mutex;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        static ACTUATION: Mutex<Option<[WindowedCounter; 3]>> = Mutex::new(None);
+        let minute = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() / 60)
+            .unwrap_or(0);
+        let mut guard = ACTUATION.lock().unwrap_or_else(|e| e.into_inner());
+        let counters = guard.get_or_insert_with(|| {
+            [
+                WindowedCounter::new(),
+                WindowedCounter::new(),
+                WindowedCounter::new(),
+            ]
+        });
+        counters[0].record(minute, exec_outcomes.boosts_applied);
+        counters[1].record(minute, exec_outcomes.throttles_applied);
+        counters[2].record(minute, exec_outcomes.freezes_applied);
+        let mut m = state.metrics.lock_recover();
+        m.metrics.boosts_applied_last_5m = counters[0].in_last(5);
+        m.metrics.boosts_applied_last_2h = counters[0].in_last(120);
+        m.metrics.throttles_applied_last_5m = counters[1].in_last(5);
+        m.metrics.throttles_applied_last_2h = counters[1].in_last(120);
+        m.metrics.freezes_applied_last_5m = counters[2].in_last(5);
+        m.metrics.freezes_applied_last_2h = counters[2].in_last(120);
+    }
+
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.boosts_applied += exec_outcomes.boosts_applied;
     metrics.metrics.throttles_applied += exec_outcomes.throttles_applied;

@@ -1916,6 +1916,23 @@ pub struct RuntimeMetrics {
     pub preexec_recently_active_drops: u64,
     #[serde(default)]
     pub preexec_thermal_boost_drops: u64,
+    /// Actuation over a window, beside the lifetime totals.
+    ///
+    /// A lifetime `throttles_applied = 0` cannot distinguish "this broke an
+    /// hour ago" from "this has never worked once", and that ambiguity cost a
+    /// day of journal forensics to resolve. These answer it from the socket.
+    #[serde(default)]
+    pub boosts_applied_last_5m: u64,
+    #[serde(default)]
+    pub boosts_applied_last_2h: u64,
+    #[serde(default)]
+    pub throttles_applied_last_5m: u64,
+    #[serde(default)]
+    pub throttles_applied_last_2h: u64,
+    #[serde(default)]
+    pub freezes_applied_last_5m: u64,
+    #[serde(default)]
+    pub freezes_applied_last_2h: u64,
     #[serde(default)]
     pub dispatch_prefilter_protected_drops: u64,
     #[serde(default)]
