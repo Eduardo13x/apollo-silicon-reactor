@@ -68,6 +68,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-test-check) SKIP_TEST_CHECK=1; shift ;;
     --dry-run) DRY_RUN=1; shift ;;
+    # Deploy without a readable baseline. gate-3 then checks only the
+    # absolute AIS floor, not regression against the previous build.
+    --no-baseline) ACCEPT_NO_BASELINE=1; shift ;;
     --auto-revert) AUTO_REVERT=1; shift ;;
     --expected-head) EXPECTED_HEAD="${2:?--expected-head needs a SHA}"; shift 2 ;;
     --expected-daemon-sha) EXPECTED_DAEMON_SHA="${2:?--expected-daemon-sha needs a SHA-256}"; shift 2 ;;
@@ -168,14 +171,33 @@ handle_failure_rollback() {
   return 1
 }
 
+# Capture one metrics snapshot. Returns non-zero when it could not.
+#
+# This used to write `{}` for every failure and return success, so a snapshot
+# that could not be taken was indistinguishable from a daemon reporting
+# nothing. That is not a cosmetic difference: `{}` yields ais_score 0, and a
+# pre-AIS of 0 sends the health verdict down its "no baseline" branch, where
+# the regression check is never applied at all. A deploy that dropped AIS ten
+# points would pass, because there was nothing left to say it had dropped.
 capture_runtime_metrics() {
   local output_path="$1"
-  if sudo "$INSTALLED_CTL" status \
-      | python3 -c 'import json,sys; json.dump(json.load(sys.stdin).get("metrics", {}), sys.stdout)' \
-      > "$output_path" 2>/dev/null; then
-    return 0
+  local raw
+  if ! raw=$(sudo "$INSTALLED_CTL" status 2>/dev/null); then
+    echo '{}' > "$output_path"
+    return 1
   fi
-  echo '{}' > "$output_path"
+  if ! printf '%s' "$raw" \
+      | python3 -c 'import json,sys
+d = json.load(sys.stdin)
+m = d.get("metrics")
+if not isinstance(m, dict) or not m:
+    raise SystemExit(1)
+json.dump(m, sys.stdout)' \
+      > "$output_path" 2>/dev/null; then
+    echo '{}' > "$output_path"
+    return 1
+  fi
+  return 0
 }
 
 # ── Gate 1: test evidence ────────────────────────────────────────────
@@ -271,7 +293,23 @@ fi
 
 # ── Gate 2: pre-snapshot ─────────────────────────────────────────────
 PRE_SNAP="/tmp/apollo_pre_snap_$$.json"
-capture_runtime_metrics "$PRE_SNAP"
+PRE_SNAP_OK=1
+capture_runtime_metrics "$PRE_SNAP" || PRE_SNAP_OK=0
+if [ "$PRE_SNAP_OK" = "0" ]; then
+  # An unread baseline is not a baseline of zero. Carrying on would hand the
+  # health verdict pre_ais=0, which is its "first deploy, nothing to compare"
+  # branch - so the regression check would be skipped silently and a deploy
+  # that lost ten points of AIS would pass unremarked.
+  yellow "[gate-2] no pre-snapshot: the daemon did not answer."
+  yellow "[gate-2] Continuing WITHOUT a baseline means gate-3 cannot detect an"
+  yellow "[gate-2] AIS regression, only an absolute floor breach. Re-run once"
+  yellow "[gate-2] the daemon is reachable, or pass --no-baseline to accept that."
+  if [ "${ACCEPT_NO_BASELINE:-0}" != "1" ]; then
+    red "[gate-2] FAILED: refusing to deploy against a baseline that was never read."
+    exit 2
+  fi
+  yellow "[gate-2] --no-baseline given; proceeding with the absolute floor only."
+fi
 PRE_AIS=$(python3 -c "import json; print(json.load(open('$PRE_SNAP')).get('ais_score', 0))")
 PRE_CYCLES=$(python3 -c "import json; print(json.load(open('$PRE_SNAP')).get('cycles', 0))")
 PRE_FAILS=$(python3 -c "import json; print(json.load(open('$PRE_SNAP')).get('failures', 0))")
