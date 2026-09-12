@@ -1964,6 +1964,11 @@ fn main() -> anyhow::Result<()> {
             // Keep the last real sample for the responsiveness estimator and a
             // bounded window for an explicitly-labelled scheduler p95.
             let mut last_schedule_jitter_us: u64 = 0;
+            // When that reading was taken. `last_schedule_jitter_us` is only
+            // assigned on a non-zero sample and never cleared, so without a
+            // timestamp it is a value from an unknown past presented as the
+            // present. An absent timestamp means no sample has ever arrived.
+            let mut last_schedule_jitter_at: Option<Instant> = None;
             let mut schedule_jitter_samples_us: VecDeque<u64> = VecDeque::with_capacity(120);
             let mut last_fg_name: Option<String> = None;
             // Cached user context assertion state — assertion signals are collected
@@ -5706,19 +5711,23 @@ fn main() -> anyhow::Result<()> {
                 let _latency_score_val = {
                     if jitter_us > 0 {
                         last_schedule_jitter_us = jitter_us;
+                        last_schedule_jitter_at = Some(Instant::now());
                         schedule_jitter_samples_us.push_back(jitter_us);
                         if schedule_jitter_samples_us.len() > 120 {
                             schedule_jitter_samples_us.pop_front();
                         }
                     }
-                    let fg_cpu = foreground_pid
-                        .and_then(|pid| {
-                            proc_snaps
-                                .iter()
-                                .find(|s| s.pid == pid)
-                                .map(|s| s.cpu_percent as f64)
-                        })
-                        .unwrap_or(0.0);
+                    // `unwrap_or(0.0)` used to turn "could not read the
+                    // foreground process" into "the foreground process is
+                    // getting no CPU", which the latency formula reads as
+                    // starvation. That is how a missing reading became
+                    // `UX-p broken 100%`. Absence stays absent.
+                    let fg_cpu = foreground_pid.and_then(|pid| {
+                        proc_snaps
+                            .iter()
+                            .find(|s| s.pid == pid)
+                            .map(|s| s.cpu_percent as f64)
+                    });
                     let fg_csw = foreground_pid
                         .and_then(proc_taskinfo::get_task_info)
                         .map(|ti| {
@@ -5729,22 +5738,41 @@ fn main() -> anyhow::Result<()> {
                                 .map(|s| s.process_uptime_secs.max(1))
                                 .unwrap_or(1);
                             ti.context_switches as f64 / uptime as f64
-                        })
-                        .unwrap_or(0.0);
-                    let latency = latency_monitor::compute_latency(&LatencySignals {
-                        jitter_us: last_schedule_jitter_us as f64,
-                        windowserver_cpu: local_policy_learning::windowserver_cpu(&snapshot) as f64,
+                        });
+                    let observation = latency_monitor::LatencyObservation {
+                        jitter_us: last_schedule_jitter_at.map(|_| last_schedule_jitter_us as f64),
+                        windowserver_cpu: Some(
+                            local_policy_learning::windowserver_cpu(&snapshot) as f64
+                        ),
                         foreground_cpu: fg_cpu,
                         foreground_csw_per_sec: fg_csw,
                         has_foreground: foreground_pid.is_some(),
+                        sample_count: schedule_jitter_samples_us.len() as u64,
+                        sample_age: last_schedule_jitter_at.map(|at| at.elapsed()),
+                    };
+                    let assessment = latency_monitor::assess_latency(&observation);
+                    let latency = latency_monitor::compute_latency(&LatencySignals {
+                        jitter_us: last_schedule_jitter_us as f64,
+                        windowserver_cpu: local_policy_learning::windowserver_cpu(&snapshot) as f64,
+                        foreground_cpu: fg_cpu.unwrap_or(0.0),
+                        foreground_csw_per_sec: fg_csw.unwrap_or(0.0),
+                        has_foreground: foreground_pid.is_some(),
                     });
-                    if latency.needs_boost {
+                    // The assessment decides, not the raw score: it is the one
+                    // that knows whether there was evidence behind the number.
+                    // `needs_boost` is false for Unknown and
+                    // InsufficientSamples by construction, so a missing sensor
+                    // can no longer ask the reactor to work harder.
+                    if assessment.needs_boost {
                         // Elevate reactor weight → faster tick + more aggressive decisions.
                         reactor_weight = (reactor_weight + 0.25).min(1.0);
                     }
                     {
                         let mut metrics = state.metrics.lock_recover();
-                        metrics.metrics.perceptual_latency_score = latency.score;
+                        // Set once, from the assessment, below. A score
+                        // written here would be the raw formula's, which does
+                        // not know whether it had evidence.
+
                         // Non-browser observer: window statistics only, from
                         // signals Apollo already collects. No new permission,
                         // no kernel access, and never a fabricated breakdown.
@@ -5762,9 +5790,12 @@ fn main() -> anyhow::Result<()> {
                                                 .as_ref()
                                                 .map_or("", |app| app.name.as_str()),
                                         ),
-                                    perceptual_latency_score: f64::from(latency.score),
+                                    perceptual_latency_score: assessment.score.unwrap_or(0.0),
                                     fluidity_score: f64::from(metrics.metrics.fluidity_score),
-                                    human_active: latency.score > 0.0,
+                                    // Evidence, not an inference from a score
+                                    // that may have been computed from a
+                                    // missing reading.
+                                    human_active: assessment.score.is_some_and(|score| score > 0.0),
                                 },
                                 webflow_now_ms,
                             );
@@ -5776,8 +5807,15 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        metrics.metrics.perceptual_latency_category =
-                            latency.category.as_str().to_string();
+                        metrics.metrics.perceptual_latency_health =
+                            assessment.health.as_str().to_string();
+                        // A band is a reading of a score. With no score there
+                        // is no band, and saying so is the whole point.
+                        metrics.metrics.perceptual_latency_category = match assessment.score {
+                            Some(_) => latency.category.as_str().to_string(),
+                            None => assessment.health.as_str().to_string(),
+                        };
+                        metrics.metrics.perceptual_latency_score = assessment.score.unwrap_or(0.0);
                         metrics.metrics.perceptual_latency_source =
                             "scheduler-windowserver-foreground-proxy".to_string();
                         metrics.metrics.scheduler_jitter_p95_ms =

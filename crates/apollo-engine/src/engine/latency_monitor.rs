@@ -18,6 +18,13 @@
 //! When score > 0.5, Apollo should immediately boost the foreground app
 //! and throttle background noise more aggressively.
 
+use std::time::Duration;
+
+/// Minimum number of valid observations required for a measured assessment.
+pub const LATENCY_MIN_SAMPLES: u64 = 3;
+/// Maximum accepted age of the newest observation.
+pub const LATENCY_MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
+
 /// Per-process CPU and scheduler thresholds. These inputs use macOS-normalized
 /// units and are independent of the number of physical cores.
 const JITTER_NOMINAL_US: f64 = 50.0;
@@ -51,6 +58,53 @@ pub struct LatencyScore {
     pub needs_boost: bool,
     /// Human-readable category.
     pub category: LatencyCategory,
+}
+
+/// Evidence-aware health state for a perceptual latency observation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyHealth {
+    Healthy,
+    Degraded,
+    Broken,
+    Unknown,
+    InsufficientSamples,
+}
+
+impl LatencyHealth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Healthy => "healthy",
+            Self::Degraded => "degraded",
+            Self::Broken => "broken",
+            Self::Unknown => "unknown",
+            Self::InsufficientSamples => "insufficient-samples",
+        }
+    }
+}
+
+/// Optional inputs and evidence metadata for an honest latency assessment.
+///
+/// `sample_age` is the age of the newest scheduler observation. Missing input,
+/// stale evidence, and non-finite values are not converted to numeric zero.
+#[derive(Debug, Clone)]
+pub struct LatencyObservation {
+    pub jitter_us: Option<f64>,
+    pub windowserver_cpu: Option<f64>,
+    pub foreground_cpu: Option<f64>,
+    pub foreground_csw_per_sec: Option<f64>,
+    pub has_foreground: bool,
+    pub sample_count: u64,
+    pub sample_age: Option<Duration>,
+}
+
+/// Result of evidence-aware latency assessment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LatencyAssessment {
+    /// Present only when all required evidence is sufficient and fresh.
+    pub score: Option<f64>,
+    /// Always false for unknown or insufficient evidence.
+    pub needs_boost: bool,
+    pub health: LatencyHealth,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +211,80 @@ pub fn compute_latency(signals: &LatencySignals) -> LatencyScore {
     }
 }
 
+/// Assess perceptual latency only when the observation is complete and fresh.
+///
+/// This is additive to [`compute_latency`], which retains its legacy contract.
+pub fn assess_latency(observation: &LatencyObservation) -> LatencyAssessment {
+    if !observation.has_foreground {
+        return unavailable_assessment(LatencyHealth::Unknown);
+    }
+
+    if observation.sample_count < LATENCY_MIN_SAMPLES {
+        return unavailable_assessment(LatencyHealth::InsufficientSamples);
+    }
+
+    let Some(sample_age) = observation.sample_age else {
+        return unavailable_assessment(LatencyHealth::Unknown);
+    };
+    if sample_age > LATENCY_MAX_SAMPLE_AGE {
+        return unavailable_assessment(LatencyHealth::Unknown);
+    }
+
+    let (
+        Some(jitter_us),
+        Some(windowserver_cpu),
+        Some(foreground_cpu),
+        Some(foreground_csw_per_sec),
+    ) = (
+        observation.jitter_us,
+        observation.windowserver_cpu,
+        observation.foreground_cpu,
+        observation.foreground_csw_per_sec,
+    )
+    else {
+        return unavailable_assessment(LatencyHealth::Unknown);
+    };
+
+    if ![
+        jitter_us,
+        windowserver_cpu,
+        foreground_cpu,
+        foreground_csw_per_sec,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    {
+        return unavailable_assessment(LatencyHealth::Unknown);
+    }
+
+    let latency = compute_latency(&LatencySignals {
+        jitter_us,
+        windowserver_cpu,
+        foreground_cpu,
+        foreground_csw_per_sec,
+        has_foreground: true,
+    });
+    let health = match latency.category {
+        LatencyCategory::Responsive => LatencyHealth::Healthy,
+        LatencyCategory::Noticeable | LatencyCategory::Sluggish => LatencyHealth::Degraded,
+        LatencyCategory::Broken => LatencyHealth::Broken,
+    };
+
+    LatencyAssessment {
+        score: Some(latency.score),
+        needs_boost: latency.needs_boost,
+        health,
+    }
+}
+
+fn unavailable_assessment(health: LatencyHealth) -> LatencyAssessment {
+    LatencyAssessment {
+        score: None,
+        needs_boost: false,
+        health,
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -250,5 +378,158 @@ mod tests {
         assert!(!score.needs_boost);
         assert_ne!(score.category, LatencyCategory::Sluggish);
         assert_ne!(score.category, LatencyCategory::Broken);
+    }
+
+    fn fresh_observation() -> LatencyObservation {
+        LatencyObservation {
+            jitter_us: Some(30.0),
+            windowserver_cpu: Some(10.0),
+            foreground_cpu: Some(15.0),
+            foreground_csw_per_sec: Some(200.0),
+            has_foreground: true,
+            sample_count: LATENCY_MIN_SAMPLES,
+            sample_age: Some(Duration::from_secs(1)),
+        }
+    }
+
+    #[test]
+    fn zero_samples_are_insufficient() {
+        let mut observation = fresh_observation();
+        observation.sample_count = 0;
+        observation.sample_age = None;
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::InsufficientSamples);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn one_sample_is_insufficient() {
+        let mut observation = fresh_observation();
+        observation.sample_count = 1;
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::InsufficientSamples);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn three_fresh_samples_are_healthy() {
+        let assessment = assess_latency(&fresh_observation());
+
+        assert_eq!(assessment.health, LatencyHealth::Healthy);
+        assert!(assessment.score.is_some());
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn noticeable_or_sluggish_score_is_degraded() {
+        let mut observation = fresh_observation();
+        observation.jitter_us = Some(3000.0);
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Degraded);
+        assert!(assessment.score.is_some());
+    }
+
+    #[test]
+    fn broken_score_is_broken() {
+        let observation = LatencyObservation {
+            jitter_us: Some(5000.0),
+            windowserver_cpu: Some(70.0),
+            foreground_cpu: Some(0.5),
+            foreground_csw_per_sec: Some(8000.0),
+            has_foreground: true,
+            sample_count: LATENCY_MIN_SAMPLES,
+            sample_age: Some(Duration::from_secs(1)),
+        };
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Broken);
+        assert_eq!(assessment.score, Some(1.0));
+        assert!(assessment.needs_boost);
+    }
+
+    #[test]
+    fn no_foreground_is_unknown_for_observation_assessment() {
+        let mut observation = fresh_observation();
+        observation.has_foreground = false;
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Unknown);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn partial_observation_is_unknown() {
+        let mut observation = fresh_observation();
+        observation.foreground_cpu = None;
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Unknown);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn stale_observation_is_unknown() {
+        let mut observation = fresh_observation();
+        observation.sample_age = Some(LATENCY_MAX_SAMPLE_AGE + Duration::from_millis(1));
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Unknown);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn non_finite_observation_is_unknown() {
+        let mut observation = fresh_observation();
+        observation.jitter_us = Some(f64::INFINITY);
+
+        let assessment = assess_latency(&observation);
+
+        assert_eq!(assessment.health, LatencyHealth::Unknown);
+        assert_eq!(assessment.score, None);
+        assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn production_regression_stale_jitter_or_absent_cpu_never_boosts() {
+        let stale = LatencyObservation {
+            jitter_us: Some(5000.0),
+            windowserver_cpu: Some(70.0),
+            foreground_cpu: Some(0.5),
+            foreground_csw_per_sec: Some(8000.0),
+            has_foreground: true,
+            sample_count: 120,
+            sample_age: Some(Duration::from_secs(60)),
+        };
+        let stale_assessment = assess_latency(&stale);
+
+        assert_eq!(stale_assessment.health, LatencyHealth::Unknown);
+        assert_eq!(stale_assessment.score, None);
+        assert!(!stale_assessment.needs_boost);
+
+        let fresh_but_partial = LatencyObservation {
+            foreground_cpu: None,
+            sample_age: Some(Duration::from_secs(1)),
+            ..stale
+        };
+        let partial_assessment = assess_latency(&fresh_but_partial);
+
+        assert_eq!(partial_assessment.health, LatencyHealth::Unknown);
+        assert_eq!(partial_assessment.score, None);
+        assert!(!partial_assessment.needs_boost);
     }
 }

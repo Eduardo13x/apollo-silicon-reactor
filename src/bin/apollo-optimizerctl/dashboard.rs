@@ -369,15 +369,24 @@ fn render_sense_q(status: &DaemonStatus) -> Vec<String> {
 
     lines.push(format!("Throttle {}", status.throttle_level));
     lines.push(format!("WS     {}% CPU", m.windowserver_cpu_pct as i32));
-    lines.push(format!(
-        "UX-p   {} {:.0}%",
-        if m.perceptual_latency_category.is_empty() {
-            "unmeasured"
-        } else {
-            m.perceptual_latency_category.as_str()
-        },
-        m.perceptual_latency_score * 100.0
-    ));
+    // A percentage is a reading of evidence. When the daemon reports that it
+    // had none - no scheduler sample yet, a stale one, or a foreground process
+    // it could not read - printing a number next to the word "broken" states a
+    // measurement that was never taken. `UX-p broken 100%` on a responsive
+    // machine was exactly that: a missing CPU reading treated as zero.
+    let health = m.perceptual_latency_health.as_str();
+    let unmeasured = matches!(health, "unknown" | "insufficient-samples");
+    lines.push(if unmeasured {
+        format!("UX-p   {health}")
+    } else if m.perceptual_latency_category.is_empty() {
+        "UX-p   unmeasured".to_string()
+    } else {
+        format!(
+            "UX-p   {} {:.0}%",
+            m.perceptual_latency_category.as_str(),
+            m.perceptual_latency_score * 100.0
+        )
+    });
     if m.scheduler_jitter_samples > 0 {
         lines.push(format!(
             "Sched  p95 {:.2}ms n{}",
@@ -2729,6 +2738,28 @@ mod tests {
         assert!(render_header_v2(&status)[0].contains("c-p95 37ms"));
         let sense = render_sense_q(&status);
         assert!(sense.iter().any(|line| line == "UX-p   responsive 18%"));
+
+        // The seam the fix depends on: the daemon can say "I had no evidence",
+        // and the operator has to see that instead of a number. Unit tests on
+        // `assess_latency` prove the engine can produce the state; this proves
+        // the state survives the trip to the screen.
+        for absent in ["unknown", "insufficient-samples"] {
+            let mut blind = status.clone();
+            blind.metrics.perceptual_latency_health = absent.to_string();
+            blind.metrics.perceptual_latency_category = absent.to_string();
+            blind.metrics.perceptual_latency_score = 1.0;
+            let sense = render_sense_q(&blind);
+            assert!(
+                sense.iter().any(|line| line == &format!("UX-p   {absent}")),
+                "no evidence must read as no evidence, never as a percentage"
+            );
+            assert!(
+                !sense
+                    .iter()
+                    .any(|line| line.contains("UX-p") && line.contains('%')),
+                "a score computed from absent inputs must not reach the screen"
+            );
+        }
         assert!(sense.iter().any(|line| line == "Sched  p95 0.12ms n42"));
         let act = render_act_q(&status);
         assert!(act.iter().any(|line| line == "Ep#7 gold q94%"));

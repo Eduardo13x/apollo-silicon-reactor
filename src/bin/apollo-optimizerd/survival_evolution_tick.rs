@@ -18,11 +18,11 @@ use apollo_engine::engine::installation_identity::InstallationId;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::microexperiment_lab::PairGoldRecord;
 use apollo_engine::engine::survival_evolution::{
-    simulate_request, CensorReason, DecisionDisposition, IncidentKind, IncidentSignal,
-    SafeActionClass, StrategyStep, StrategyTiming, SurvivalBlocker, SurvivalEvolutionEngine,
-    SurvivalEvolutionStatus, SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalJobKey,
-    SurvivalLifecycle, SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
-    SurvivalSimulationResult, SurvivalSourceAvailability, SURVIVAL_CONTEXT_SCHEMA_VERSION,
+    CensorReason, DecisionDisposition, IncidentKind, IncidentSignal, SafeActionClass, StrategyStep,
+    StrategyTiming, SurvivalBlocker, SurvivalEvolutionEngine, SurvivalEvolutionStatus,
+    SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalJobKey, SurvivalLifecycle,
+    SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
+    SurvivalSourceAvailability, VerifiedSurvivalSimulation, SURVIVAL_CONTEXT_SCHEMA_VERSION,
     SURVIVAL_MODEL_SOURCE_CAUSAL, SURVIVAL_MODEL_SOURCE_GPU, SURVIVAL_MODEL_SOURCE_MARKOV,
     SURVIVAL_MODEL_SOURCE_MPC, SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD,
 };
@@ -615,7 +615,7 @@ struct WorkerResult {
     /// how long the search took, and charging it the queue delay would reject
     /// work that was well inside its budget.
     completed_mono_ms: u64,
-    result: SurvivalSimulationResult,
+    result: VerifiedSurvivalSimulation,
 }
 
 enum WorkerCommand {
@@ -718,11 +718,12 @@ impl SurvivalEvolutionRuntime {
                     match command {
                         WorkerCommand::Simulate(request) => {
                             let started = Instant::now();
-                            let mut result = simulate_request(&request);
+                            let captured_mono_ms = request.captured_mono_ms;
+                            let mut result = VerifiedSurvivalSimulation::run(request);
                             // Stamped by the worker, so the deadline is checked
                             // against how long the search took rather than how
                             // long the daemon took to notice it was done.
-                            let completed_mono_ms = request.captured_mono_ms.saturating_add(
+                            let completed_mono_ms = captured_mono_ms.saturating_add(
                                 started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
                             );
                             // The engine checks the budget too, and until now
@@ -730,7 +731,7 @@ impl SurvivalEvolutionRuntime {
                             // with. Carrying the figure on the result is what
                             // makes the two agree; the engine still clamps it
                             // to the interval it can verify.
-                            result.completed_mono_ms = completed_mono_ms;
+                            result.set_completion_time(completed_mono_ms);
                             match result_tx.try_send(WorkerResult {
                                 completed_mono_ms,
                                 result,
@@ -1149,7 +1150,7 @@ impl SurvivalEvolutionRuntime {
                 // result was rejected as stale, but the fresh permit had
                 // already been taken and closed as cancelled, and the work it
                 // was granted for could never complete.
-                let arriving = SurvivalJobKey::for_result(&worker.result);
+                let arriving = SurvivalJobKey::for_result(worker.result.result());
                 if self
                     .in_flight_permit
                     .as_ref()
@@ -1162,12 +1163,12 @@ impl SurvivalEvolutionRuntime {
                     self.dropped_total = self.dropped_total.saturating_add(1);
                     return;
                 };
-                let available_source_mask = worker.result.available_source_mask;
-                let consumed_source_mask = worker.result.consumed_source_mask;
-                let decisive_source_mask = worker.result.decisive_source_mask;
+                let available_source_mask = worker.result.result().available_source_mask;
+                let consumed_source_mask = worker.result.result().consumed_source_mask;
+                let decisive_source_mask = worker.result.result().decisive_source_mask;
                 let accepted =
                     self.engine
-                        .accept_simulation_result(world, monotonic_ms, worker.result);
+                        .accept_verified_simulation(world, monotonic_ms, worker.result);
                 if !accepted {
                     self.stale_total = self.stale_total.saturating_add(1);
                 } else {

@@ -884,6 +884,29 @@ pub struct SurvivalSimulationResult {
     pub completed_mono_ms: u64,
 }
 
+/// In-process oracle output. Private fields prevent deserialized or modified
+/// results from bypassing deterministic validation on the receive path.
+#[derive(Debug, Clone)]
+pub struct VerifiedSurvivalSimulation {
+    request: SurvivalSimulationRequest,
+    result: SurvivalSimulationResult,
+}
+
+impl VerifiedSurvivalSimulation {
+    pub fn run(request: SurvivalSimulationRequest) -> Self {
+        let result = simulate_request(&request);
+        Self { request, result }
+    }
+
+    pub fn result(&self) -> &SurvivalSimulationResult {
+        &self.result
+    }
+
+    pub fn set_completion_time(&mut self, monotonic_ms: u64) {
+        self.result.completed_mono_ms = monotonic_ms;
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SimulationStatus {
@@ -1741,6 +1764,8 @@ pub struct SurvivalEvolutionEngine {
     active: Option<ActiveEpisode>,
     active_prearm_intent: Option<SurvivalStrategyIntent>,
     pending_simulation: Option<PendingSimulation>,
+    // Only a contextual restore can prove archived scars belong to this host.
+    restored_local_episodes: Vec<(u64, u64)>,
     in_flight_simulation: Option<SurvivalSimulationRequest>,
     prehistory: VecDeque<SurvivalFrame>,
     episodes: VecDeque<SurvivalEpisode>,
@@ -1787,6 +1812,7 @@ impl SurvivalEvolutionEngine {
             active: None,
             active_prearm_intent: None,
             pending_simulation: None,
+            restored_local_episodes: Vec::new(),
             in_flight_simulation: None,
             prehistory: VecDeque::with_capacity(MAX_FRAMES),
             episodes: VecDeque::with_capacity(MAX_EPISODES),
@@ -1834,15 +1860,33 @@ impl SurvivalEvolutionEngine {
     ) -> Result<Self, PersistedStateError> {
         let schema_is_current = state.schema_version == SURVIVAL_SCHEMA_VERSION;
         let mut state = sanitize_persisted_state(state)?;
-        if schema_is_current {
-            state.retain_authority_for(origin, capability_revision, context_schema_version);
+        let compatible = if schema_is_current {
+            state.retain_authority_for(origin, capability_revision, context_schema_version)
         } else {
             // A schema migration does not carry component-level authority.
             // Preserve the incident history, but do not retain a strategy
             // whose provenance format predates the current contract.
             state.strategies.clear();
-        }
-        Ok(Self::from_sanitized_persisted(state))
+            false
+        };
+        let mut engine = Self::from_sanitized_persisted(state);
+        engine.restored_local_episodes = engine
+            .episodes
+            .iter()
+            .map(|episode| {
+                let capability = if compatible
+                    && episode
+                        .closed_identity
+                        .is_some_and(|identity| identity.capability_revision == capability_revision)
+                {
+                    capability_revision
+                } else {
+                    0
+                };
+                (episode.id, capability)
+            })
+            .collect();
+        Ok(engine)
     }
 
     fn from_sanitized_persisted(state: SurvivalEvolutionPersisted) -> Self {
@@ -2443,6 +2487,27 @@ impl SurvivalEvolutionEngine {
         )
     }
 
+    /// Bounded receipt validation for results computed by the worker's oracle.
+    pub fn accept_verified_simulation(
+        &mut self,
+        world: &WorldStateSnapshot,
+        monotonic_ms: u64,
+        verified: VerifiedSurvivalSimulation,
+    ) -> bool {
+        if self.in_flight_simulation.as_ref() != Some(&verified.request) {
+            self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
+            return false;
+        }
+        self.accept_checked_simulation_result(
+            world.identity,
+            world.identity.kill_switch,
+            world.identity.sleeping,
+            monotonic_ms,
+            verified.result,
+            true,
+        )
+    }
+
     pub fn advisory_prearm_intent(
         &self,
         world: &WorldStateSnapshot,
@@ -2669,6 +2734,22 @@ impl SurvivalEvolutionEngine {
     /// historical identity is gone with the previous process, so the episode is
     /// re-offered under today's identity; the origin and censoring rules that
     /// keep an incompatible episode descriptive are unchanged and still apply.
+    fn episode_is_compatible(
+        &self,
+        episode: &SurvivalEpisode,
+        historical: WorldIdentity,
+        current: WorldIdentity,
+    ) -> bool {
+        if let Some((_, capability)) = self
+            .restored_local_episodes
+            .iter()
+            .find(|(id, _)| *id == episode.id)
+        {
+            return *capability != 0 && *capability == current.capability_revision;
+        }
+        historical.shares_authority_with(current)
+    }
+
     fn reselect_pending_simulation(&mut self, identity: WorldIdentity) -> bool {
         if self.pending_simulation.is_some() {
             return true;
@@ -2680,6 +2761,11 @@ impl SurvivalEvolutionEngine {
             .find(|episode| {
                 episode.closure == Some(EpisodeClosure::Closed)
                     && episode.simulation_outcome == EpisodeSimulationOutcome::Pending
+                    && self.episode_is_compatible(
+                        episode,
+                        episode.closed_identity.unwrap_or(identity),
+                        identity,
+                    )
             })
             .cloned()
         else {
@@ -2735,28 +2821,10 @@ impl SurvivalEvolutionEngine {
         let Some(pending) = self.pending_simulation.take() else {
             return None;
         };
-        // The episode's identity is historical — it records the machine as it
-        // was when the scar closed. The permit necessarily arrives on a later
-        // cycle, and the world revision advances every cycle by construction,
-        // so requiring equality here meant no closed scar could ever be
-        // simulated: the work was charged to `dropped_optional_work` and
-        // dropped, every time.
-        //
-        // `accepts_recent_result_for` is the line that was wanted, and the
-        // result path already used it — Apollo would accept a simulation from
-        // the next revision while refusing to ever ask for one. Every
-        // authoritative boundary (daemon epoch, workload, capability, thermal,
-        // process, session, kill switch, sleep) must still match exactly; only
-        // `revision` may advance, and only within the freshness window.
-        // The scar's age is not the permit's freshness. The simulation runs
-        // against `identity` - the request below is stamped with the current
-        // world, not the archived one - so what has to hold is that no
-        // authority boundary was crossed since the scar closed. Running it
-        // through the result-freshness window instead meant a closed scar had
-        // to be simulated within two revisions of closing or never: on a
-        // machine that has been up for an hour, every local scar was charged
-        // to `dropped_optional_work` and thrown away.
-        if !pending.identity.shares_authority_with(identity)
+        // Archive compatibility is separate from live execution freshness.
+        // A contextual restore may cross daemon epochs; results below still
+        // have to match this newly issued request and its live authority.
+        if !self.episode_is_compatible(&pending.episode, pending.identity, identity)
             || pending.episode.closure != Some(EpisodeClosure::Closed)
         {
             self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
@@ -2796,6 +2864,25 @@ impl SurvivalEvolutionEngine {
         monotonic_ms: u64,
         result: SurvivalSimulationResult,
     ) -> bool {
+        self.accept_checked_simulation_result(
+            identity,
+            kill_switch,
+            sleeping,
+            monotonic_ms,
+            result,
+            false,
+        )
+    }
+
+    fn accept_checked_simulation_result(
+        &mut self,
+        identity: WorldIdentity,
+        kill_switch: bool,
+        sleeping: bool,
+        monotonic_ms: u64,
+        result: SurvivalSimulationResult,
+        oracle_verified: bool,
+    ) -> bool {
         if kill_switch || sleeping {
             self.in_flight_simulation = None;
             self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
@@ -2828,15 +2915,17 @@ impl SurvivalEvolutionEngine {
             self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
             return false;
         }
-        let mut expected = simulate_request(&request);
-        // `simulate_request` is deterministic in the request, so it cannot
-        // reproduce a wall-clock reading. The completion time is metadata
-        // about when the answer arrived, not part of the answer; it is
-        // validated by the clamped budget check above, not by this comparison.
-        expected.completed_mono_ms = result.completed_mono_ms;
-        if result != expected {
-            self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
-            return false;
+        if !oracle_verified {
+            let mut expected = simulate_request(&request);
+            // `simulate_request` is deterministic in the request, so it cannot
+            // reproduce a wall-clock reading. The completion time is metadata
+            // about when the answer arrived, not part of the answer; it is
+            // validated by the clamped budget check above, not by this comparison.
+            expected.completed_mono_ms = result.completed_mono_ms;
+            if result != expected {
+                self.dropped_optional_work = self.dropped_optional_work.saturating_add(1);
+                return false;
+            }
         }
         if result.steps.is_empty() {
             // The search ran and found nothing worth advising. That is an

@@ -542,6 +542,14 @@ pub struct RuntimeMetrics {
     pub perceptual_latency_score: f64,
     #[serde(default)]
     pub perceptual_latency_category: String,
+    /// Evidence-aware state behind `perceptual_latency_category`: healthy,
+    /// degraded, broken, unknown or insufficient-samples.
+    ///
+    /// The category alone could not tell "the interface is broken" apart from
+    /// "the sensor said nothing and absence was read as zero CPU", which is
+    /// how `UX-p broken 100%` was reported on a responsive machine.
+    #[serde(default)]
+    pub perceptual_latency_health: String,
     #[serde(default)]
     pub perceptual_latency_source: String,
     /// Reserved for direct local HID/browser bridges. None means unmeasured;

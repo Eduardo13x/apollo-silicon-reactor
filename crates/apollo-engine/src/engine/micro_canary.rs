@@ -425,9 +425,15 @@ impl MicroCanary {
         // different one. Opening both windows at a single opportunity would
         // subtract one system-wide utility delta from itself, which is zero by
         // construction and describes an action that was never taken.
-        if let Some(pending) =
-            self.serve_pending_complement(family, canonical_key, stratum_hash, policy_version)
-        {
+        if let Some(pending) = self.serve_pending_complement(
+            family,
+            action_class,
+            arm,
+            canonical_key,
+            stratum_hash,
+            policy_version,
+            cycle,
+        ) {
             return pending;
         }
         // Draw first, budget second: a budget-refused draw must still consume
@@ -531,15 +537,21 @@ impl MicroCanary {
     fn serve_pending_complement(
         &mut self,
         family: ActuatorFamily,
+        action_class: ActionClass,
+        arm: ExplorationArm,
         canonical_key: &str,
         stratum_hash: u64,
         policy_version: u32,
+        cycle: u64,
     ) -> Option<ArmDecision> {
         let id = self
             .open
             .iter()
             .find(|e| {
                 e.family == family
+                    && e.action_class == action_class
+                    && e.arm == arm
+                    && cycle <= e.expires_after_cycle
                     && e.canonical_key == canonical_key
                     && e.stratum_hash == stratum_hash
                     && e.policy_version == policy_version

@@ -2909,3 +2909,70 @@ fn adversarial_worker_finishes_in_budget_but_receipt_is_delayed() {
         "receive delay must not masquerade as worker execution duration"
     );
 }
+#[test]
+fn local_scar_survives_a_real_daemon_epoch_change() {
+    let old = world(5);
+    let origin = InstallationId(77);
+    let mut engine = SurvivalEvolutionEngine::new();
+    close_memory_episode(&mut engine, &old);
+    for (installation, epoch_delta, capability_delta, eligible) in [
+        (origin, 1, 0, true),
+        (InstallationId(78), 1, 0, false),
+        (InstallationId(78), 0, 0, false),
+        (origin, 1, 1, false),
+    ] {
+        let archived = engine.persisted_state_for(origin, old.identity.capability_revision);
+        let mut restored = SurvivalEvolutionEngine::from_persisted_for_context(
+            archived,
+            installation,
+            old.identity.capability_revision,
+            1,
+        )
+        .unwrap();
+        let mut restarted = world(6);
+        restarted.identity.daemon_epoch += epoch_delta;
+        restarted.identity.capability_revision += capability_delta;
+        restored.observe(&restarted, RECOVERY_MS + 2, &[], 30.0);
+        assert_eq!(
+            restored
+                .take_simulation_request(
+                    &restarted,
+                    RECOVERY_MS + 3,
+                    RECOVERY_MS + 1_003,
+                    &[safe_step(SafeActionClass::ReduceSpeculation)]
+                )
+                .is_some(),
+            eligible
+        );
+    }
+}
+#[test]
+fn worker_verified_result_preserves_freshness_and_matches_the_oracle() {
+    use apollo_engine::engine::survival_evolution::VerifiedSurvivalSimulation;
+    for stale in [false, true] {
+        let snapshot = world(5);
+        let mut engine = SurvivalEvolutionEngine::new();
+        close_memory_episode(&mut engine, &snapshot);
+        let request = engine
+            .take_simulation_request(
+                &snapshot,
+                RECOVERY_MS + 2,
+                RECOVERY_MS + 1_002,
+                &[safe_step(SafeActionClass::ReduceSpeculation)],
+            )
+            .unwrap();
+        let expected = simulate_request(&request);
+        let mut verified = VerifiedSurvivalSimulation::run(request);
+        assert_eq!(verified.result(), &expected);
+        verified.set_completion_time(RECOVERY_MS + 3);
+        let mut current = snapshot.clone();
+        if stale {
+            current.identity.daemon_epoch += 1;
+        }
+        assert_eq!(
+            engine.accept_verified_simulation(&current, RECOVERY_MS + 4, verified),
+            !stale
+        );
+        assert_eq!(engine.strategies().len(), usize::from(!stale));
+    }
+}

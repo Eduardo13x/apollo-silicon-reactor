@@ -997,7 +997,22 @@ fn sanitize_dwell_sample(value: f64) -> f64 {
 fn sanitize_state(state: &mut MarkovState) -> bool {
     let reset_calibration = state.prewarm_calibration_schema < PREWARM_CALIBRATION_SCHEMA;
     for targets in state.transitions.values_mut() {
+        // Legacy history contributes at most four observations per source,
+        // distributed proportionally rather than four for every destination.
+        let legacy_total: f64 = targets
+            .values()
+            .filter(|stats| stats.recency_weight.is_none())
+            .map(|stats| f64::from(stats.count))
+            .sum();
         for stats in targets.values_mut() {
+            if stats.recency_weight.is_none() {
+                stats.recency_weight = Some(if legacy_total > 0.0 {
+                    f64::from(stats.count) / legacy_total
+                        * legacy_total.min(f64::from(RECENCY_PRIOR_CAP))
+                } else {
+                    0.0
+                });
+            }
             if !stats.total_dwell_secs.is_finite() || stats.total_dwell_secs < 0.0 {
                 stats.total_dwell_secs = 0.0;
             }
