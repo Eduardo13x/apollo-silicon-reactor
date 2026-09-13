@@ -1433,15 +1433,30 @@ impl DecisionLedger {
             })
     }
 
-    /// Attribute every attached measurement against the others that share a
-    /// window. Called after attach so the cohort is the ledger's, not a stale
-    /// health cache built earlier in the cycle.
+    /// Attribute every attached measurement that has not been attributed yet,
+    /// against the others that share a window. Called after attach so the
+    /// cohort is the ledger's, not a stale health cache built earlier in the
+    /// cycle.
+    ///
+    /// Deliberately a one-shot per envelope, not a continuous recompute: the
+    /// cohort behind `attached_observed_outcomes` is bounded
+    /// (`recent`/`episodic`) and silently evicts, so re-running `attribute`
+    /// against it on every cycle would raise a decision's confidence the
+    /// moment a discounting rival's envelope aged out — a rise with zero new
+    /// evidence behind it, purely because history was forgotten. Skipping
+    /// envelopes that already carry an `attributed_outcome` makes that
+    /// impossible: once computed, an attribution is frozen against the
+    /// cohort that existed at that moment, and forgetting a rival afterward
+    /// cannot touch it.
     pub fn attribute_attached_outcomes(&mut self) {
         let outcomes = self.attached_observed_outcomes();
         if outcomes.is_empty() {
             return;
         }
         let assign = |envelope: &mut DecisionEnvelope| {
+            if envelope.attributed_outcome.is_some() {
+                return;
+            }
             if let Some(observed) = envelope.observed_outcome.as_ref() {
                 envelope.attributed_outcome = Some(attribute(observed, &outcomes));
             }
@@ -2174,6 +2189,7 @@ mod tests {
         MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS,
         MAX_PENDING_DECISIONS, MAX_PREDICTIONS, MAX_RECENT_DECISIONS,
     };
+    use crate::engine::credit_assignment::AttributionConfidence;
     use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
     use crate::engine::telemetry_medallion::{
@@ -2746,6 +2762,91 @@ mod tests {
             ledger.revision(),
             before,
             "an attach that only reaches episodic must still invalidate a cache"
+        );
+    }
+
+    /// `attribute_attached_outcomes` unconditionally recomputed every attached
+    /// envelope's attribution from `attached_observed_outcomes()` — the
+    /// current live cohort — every time it ran. That cohort is bounded
+    /// (`recent`/`episodic`, 64/128) and silently evicts. So when a rival
+    /// decision's envelope aged out of the cohort, the next recompute raised
+    /// the surviving decision's confidence with zero new evidence, purely
+    /// because history was forgotten. That contradicts the causal-honesty
+    /// discounting this project already applies elsewhere (causal_graph.rs,
+    /// Pearl 2009): an attribution must never become more confident because a
+    /// rival decision was forgotten.
+    #[test]
+    fn forgetting_a_rival_must_never_raise_the_survivors_confidence() {
+        let mut ledger = DecisionLedger::new();
+        // The rival: `imported` so it is never authority-eligible and lives
+        // only in `recent` (episodic never gets a copy), which makes it easy
+        // to age out on its own without touching `a`'s envelope.
+        let mut rival_events = CycleDecisionEvents::default();
+        rival_events.push(ActuatorDecisionEvent::imported(
+            "boost:Editor",
+            "Editor:pid:900",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "external decision, not Apollo's",
+        ));
+        let rival = ledger.ingest_cycle_events(&mut rival_events).remove(0);
+        let a = applied_episode(&mut ledger, 10);
+
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(7, a.id, &pre, &post, 3)));
+        assert!(ledger.attach_observed_outcome(measured(8, rival.id, &pre, &post, 3)));
+
+        ledger.attribute_attached_outcomes();
+        let discounted = match ledger
+            .attributed_outcome(a.id)
+            .expect("a was attributed")
+            .attribution_confidence()
+        {
+            AttributionConfidence::Known(value) => value,
+            AttributionConfidence::Unknown => panic!("a's window is attributable"),
+        };
+        assert!(
+            discounted < 0.93,
+            "an overlapping rival must discount confidence below raw quality"
+        );
+
+        // Age the rival out of `recent`. It has no episodic copy, so this
+        // removes it from the ledger entirely. Exactly MAX_RECENT_DECISIONS - 1
+        // pushes evict only the rival (oldest) and leave `a` (pushed second)
+        // in place — one more would evict `a` too.
+        for i in 0..(MAX_RECENT_DECISIONS as u64 - 1) {
+            applied_episode(&mut ledger, 11 + i);
+        }
+        assert!(
+            ledger.recent().iter().all(|episode| episode.id != rival.id),
+            "the rival must have aged out of recent"
+        );
+        assert!(
+            ledger
+                .episodic()
+                .iter()
+                .all(|episode| episode.id != rival.id),
+            "an imported decision was never authority-eligible for episodic"
+        );
+        assert!(
+            ledger.recent().iter().any(|episode| episode.id == a.id),
+            "a must still be present to make this a fair comparison"
+        );
+
+        ledger.attribute_attached_outcomes();
+        let after_forgetting = match ledger
+            .attributed_outcome(a.id)
+            .expect("a is still attributed")
+            .attribution_confidence()
+        {
+            AttributionConfidence::Known(value) => value,
+            AttributionConfidence::Unknown => panic!("a's window is still attributable"),
+        };
+        assert!(
+            after_forgetting <= discounted,
+            "a's confidence rose from {discounted} to {after_forgetting} purely because \
+             the rival aged out of the bounded cohort — no new evidence justified that"
         );
     }
 
