@@ -2553,6 +2553,13 @@ fn main() -> anyhow::Result<()> {
                         decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
                     telemetry_medallion.stage_decision_episodes(&resolved_decisions);
 
+                    // A kill-switch pause is operational, not experimental: an
+                    // open MicroCanary experiment must still age out past its
+                    // horizon while paused, or it occupies its
+                    // MAX_OPEN_GLOBAL/MAX_OPEN_PER_FAMILY slot for the whole
+                    // pause, however long that lasts.
+                    state.micro_canary.lock_recover().expire(cycle_count);
+
                     wait_for_cycle_signal(&state.cycle_condvar, Duration::from_secs(5));
                     continue;
                 }
@@ -9531,6 +9538,14 @@ fn main() -> anyhow::Result<()> {
                             canary = state.micro_canary.lock_recover();
                         }
                     }
+                    // Abandon anything that aged past its horizon this cycle.
+                    // Without this an experiment whose arm never gets a
+                    // matching disposition (its ledger decision can age out of
+                    // `recent`/`episodic` retention before the horizon closes,
+                    // so `arm_for_ledger_id` never fires for it) occupies its
+                    // slot until a daemon restart — MicroCanary is not
+                    // persisted, so nothing else clears it.
+                    canary.expire(cycle_count);
                 }
                 microexperiment_runtime.observe_utilities(&microexperiment_utilities, cycle_count);
 
