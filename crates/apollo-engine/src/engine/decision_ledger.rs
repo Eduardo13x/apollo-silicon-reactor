@@ -302,6 +302,23 @@ pub struct ExternalContext {
     pub operation_failures_delta: u64,
 }
 
+impl ExternalContext {
+    /// The only derivation of this type, so `measured` and `validate` cannot
+    /// drift into disagreeing about what a restored record should have said.
+    pub fn between(
+        pre_state: &TelemetryContextSummary,
+        post_state: &TelemetryContextSummary,
+    ) -> Self {
+        Self {
+            workload_changed: pre_state.workload != post_state.workload,
+            thermal_shift: post_state.thermal_score - pre_state.thermal_score,
+            operation_failures_delta: post_state
+                .operation_failures_total
+                .saturating_sub(pre_state.operation_failures_total),
+        }
+    }
+}
+
 /// Both ends of one closed telemetry window: the only thing an
 /// `ObservedOutcome` can be built from.
 ///
@@ -433,13 +450,7 @@ impl ObservedOutcome {
                 utility_delta,
                 quality,
             },
-            external_context: ExternalContext {
-                workload_changed: pre_state.workload != post_state.workload,
-                thermal_shift: post_state.thermal_score - pre_state.thermal_score,
-                operation_failures_delta: post_state
-                    .operation_failures_total
-                    .saturating_sub(pre_state.operation_failures_total),
-            },
+            external_context: ExternalContext::between(pre_state, post_state),
             measurement_window: window,
             provenance,
             tier: quarantine_experimental_tier(provenance, proposed_tier),
@@ -465,8 +476,20 @@ impl ObservedOutcome {
         if self.post_state.cycle <= self.pre_state.cycle {
             return Err("the closing context must be later than the opening one");
         }
+        // The window is the one part of the sample the producer hands over
+        // whole instead of deriving, so it is the one part that can describe a
+        // span nobody measured. Cycles 500..900 over contexts at 10..13 is a
+        // measurement of a different pair of instants.
+        if self.measurement_window.opened_cycle != self.pre_state.cycle
+            || self.measurement_window.closed_cycle != self.post_state.cycle
+        {
+            return Err("the measurement window must name the contexts it measured");
+        }
         if self.timestamp_unix <= 0 {
             return Err("the closing context must carry the time it was admitted");
+        }
+        if self.timestamp_unix != self.post_state.timestamp_unix {
+            return Err("the outcome timestamp must come from the closing context");
         }
         if !self.observed_metrics.state_delta.is_finite()
             || !self.observed_metrics.utility_delta.is_finite()
@@ -479,6 +502,19 @@ impl ObservedOutcome {
         }
         if !self.external_context.thermal_shift.is_finite() {
             return Err("a context that is not a number explains nothing");
+        }
+        // The remaining three fields are computed by `measured` from the two
+        // contexts and by nothing else. Deserialisation skips that arithmetic,
+        // which is the one way a file on disk can carry a zeroed effect or an
+        // erased confounder beside the telemetry that contradicts it. Recompute
+        // rather than trust: the inputs are stored right here.
+        if self.observed_metrics.state_delta
+            != WorldStateDelta::between(&self.pre_state, &self.post_state)
+        {
+            return Err("a measured effect must be derived from the contexts it names");
+        }
+        if self.external_context != ExternalContext::between(&self.pre_state, &self.post_state) {
+            return Err("external context must be derived from the contexts it names");
         }
         if self.provenance != EvidenceProvenance::ObservedLocal && self.tier != EvidenceTier::Bronze
         {
@@ -1954,7 +1990,7 @@ mod tests {
     use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
     use crate::engine::telemetry_medallion::{
-        ActuatorFamily, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+        ActuatorFamily, EvidenceProvenance, EvidenceTier, TelemetryContextSummary, WorldStateDelta,
     };
 
     fn valid_survival_support() -> SurvivalSupportTag {
@@ -2244,6 +2280,165 @@ mod tests {
             sanitized_observed_outcome(Some(outcome), DecisionId(episode.id.0 + 1)),
             None,
             "an outcome may only stay on the decision it measured"
+        );
+    }
+
+    /// The window is the only field of the sample the producer hands in whole
+    /// rather than deriving, so it is the only one that can disagree with the
+    /// contexts it claims to span. A window naming cycles 500..900 over two
+    /// contexts at 10..13 describes a measurement nobody took.
+    #[test]
+    fn a_window_that_does_not_name_the_contexts_it_measured_is_refused() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+
+        assert!(
+            ObservedOutcome::measured(
+                9,
+                DecisionId(11),
+                TelemetryOutcomeSample::for_test(
+                    &pre,
+                    &post,
+                    MeasurementWindow {
+                        opened_cycle: 500,
+                        closed_cycle: 900,
+                        horizon_cycles: 400,
+                    },
+                    0.12,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .is_none(),
+            "a window spanning cycles 500..900 did not measure contexts at 10..13"
+        );
+    }
+
+    /// `measured` derives the effect, the external context and the timestamp
+    /// from the two contexts. Deserialisation does not, so a hand-edited file
+    /// is the one place those three can be replaced with something the
+    /// contexts do not support — a zeroed effect, an erased confounder.
+    #[test]
+    fn a_restored_measurement_that_contradicts_its_own_contexts_is_dropped() {
+        let id = DecisionId(41);
+        let mut pre = context(10, 0.62);
+        let mut post = context(13, 0.41);
+        pre.thermal_score = 0.0;
+        post.thermal_score = 0.66;
+        pre.operation_failures_total = 4;
+        post.operation_failures_total = 5;
+        let original = measured(9, id, &pre, &post, 3);
+        assert_eq!(
+            sanitized_observed_outcome(Some(original.clone()), id),
+            Some(original.clone()),
+            "a measurement the constructor produced must survive restore"
+        );
+
+        let mut forged_effect = original.clone();
+        forged_effect.observed_metrics.state_delta = WorldStateDelta::default();
+        assert_eq!(
+            forged_effect.validate(),
+            Err("a measured effect must be derived from the contexts it names")
+        );
+
+        let mut forged_thermal = original.clone();
+        forged_thermal.external_context.thermal_shift = 0.0;
+        assert_eq!(
+            forged_thermal.validate(),
+            Err("external context must be derived from the contexts it names")
+        );
+
+        let mut forged_failures = original.clone();
+        forged_failures.external_context.operation_failures_delta = 0;
+        assert_eq!(
+            forged_failures.validate(),
+            Err("external context must be derived from the contexts it names")
+        );
+
+        let mut forged_window = original.clone();
+        forged_window.measurement_window.opened_cycle = 1;
+        assert_eq!(
+            forged_window.validate(),
+            Err("the measurement window must name the contexts it measured")
+        );
+
+        let mut forged_timestamp = original;
+        forged_timestamp.timestamp_unix += 900;
+        assert_eq!(
+            forged_timestamp.validate(),
+            Err("the outcome timestamp must come from the closing context")
+        );
+    }
+
+    /// The two refusals a reader of `validate` is most likely to read as
+    /// belt-and-braces and delete. An outcome with no actuation identity can
+    /// never be credited to an action, and a utility delta outside [-1, 1] is
+    /// not the normalised quantity every consumer downstream assumes.
+    #[test]
+    fn an_outcome_without_an_actuation_identity_is_not_a_measurement() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+
+        assert!(
+            ObservedOutcome::measured(
+                0,
+                DecisionId(11),
+                TelemetryOutcomeSample::for_test(
+                    &pre,
+                    &post,
+                    MeasurementWindow {
+                        opened_cycle: 10,
+                        closed_cycle: 13,
+                        horizon_cycles: 3,
+                    },
+                    0.12,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .is_none(),
+            "action id 0 names no actuation, so nothing can be credited for it"
+        );
+    }
+
+    #[test]
+    fn a_utility_delta_outside_the_normalised_range_is_not_a_measurement() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let refuse = |utility_delta: f64| {
+            ObservedOutcome::measured(
+                9,
+                DecisionId(11),
+                TelemetryOutcomeSample::for_test(
+                    &pre,
+                    &post,
+                    MeasurementWindow {
+                        opened_cycle: 10,
+                        closed_cycle: 13,
+                        horizon_cycles: 3,
+                    },
+                    utility_delta,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+        };
+
+        assert!(refuse(f64::NAN).is_none(), "NaN is not a measured utility");
+        assert!(
+            refuse(f64::INFINITY).is_none(),
+            "an unbounded utility is not a measured one"
+        );
+        assert!(
+            refuse(1.5).is_none(),
+            "utility_delta is normalised to [-1, 1] and every consumer assumes it"
+        );
+        assert!(
+            refuse(-1.5).is_none(),
+            "the lower bound is the same claim as the upper one"
         );
     }
 
