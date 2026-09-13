@@ -20,8 +20,13 @@ treat a missing ledger, a missing field, or an unreadable file as zero. Live
 metrics from the deployed daemon are labelled as a snapshot of that daemon,
 not as an old-vs-new delta.
 
+A labelled fixture under `scripts/analysis/fixtures/` supplies ranking-eligible
+envelopes so the comparison has a stated N when production is unreadable or
+has no ledger. Every fixture line is marked SIMULATION. It is not production.
+
     .venv/bin/python scripts/analysis/decision_ledger_replay.py
     .venv/bin/python scripts/analysis/decision_ledger_replay.py --json
+    .venv/bin/python scripts/analysis/decision_ledger_replay.py --skip-fixture
 """
 
 from __future__ import annotations
@@ -47,6 +52,12 @@ APPLIED_LIFECYCLES = frozenset({"applied", "settled", "executing", "no-op", "noo
 DEFERRED_LIFECYCLES = frozenset({"expired"})
 
 OUT_DIR = Path.home() / ".apollo-audit" / "replays"
+DEFAULT_FIXTURE = (
+    Path(__file__).resolve().parent
+    / "fixtures"
+    / "ranking_eligible_decision_envelopes.json"
+)
+SIMULATION_TAG = "[simulation-fixture]"
 
 LIVE_METRIC_KEYS = (
     "cycles",
@@ -191,6 +202,29 @@ def extract_envelopes(learned_state: Any, journal_records: Any) -> list:
             if envelope is not None:
                 envelopes.append(envelope)
     return envelopes
+
+
+def collect_trusted_keys(
+    learned_state: Any,
+    envelopes: list,
+    extra: Optional[set] = None,
+) -> set:
+    """C7 trusted keys, plus any extra the caller labelled, plus influence keys.
+
+    Influence on an envelope is a production fallback when causal_dynamics is
+    missing from the file. Extra keys exist so a simulation fixture can name
+    the C8 rank_new set without pretending those edges were on disk.
+    """
+    trusted = trusted_keys_from_learned_state(learned_state)
+    keys = trusted if trusted is not None else set()
+    if extra:
+        keys.update(extra)
+    for envelope in envelopes:
+        if _influence_valid(envelope.get("causal_influence")):
+            key = envelope.get("action_key")
+            if isinstance(key, str) and key:
+                keys.add(key)
+    return keys
 
 
 def trusted_keys_from_learned_state(learned_state: Any) -> Optional[set]:
@@ -479,9 +513,12 @@ def compare_envelopes(envelopes: list, trusted_keys: set) -> dict:
             },
             "regressions": regressions,
             "estimated_utility": {
-                "old": float(frame["old_utility"].sum()),
-                "new": float(frame["new_utility"].sum()),
-                "delta": float(frame["new_utility"].sum() - frame["old_utility"].sum()),
+                "old": round(float(frame["old_utility"].sum()), 6),
+                "new": round(float(frame["new_utility"].sum()), 6),
+                "delta": round(
+                    float(frame["new_utility"].sum() - frame["old_utility"].sum()),
+                    6,
+                ),
                 "denominator": "n_ranking_eligible={}".format(n_rank),
             },
             "false_positives": false_positives,
@@ -581,13 +618,10 @@ def replay(
         (journal.value.get("records") if journal and isinstance(journal.value, dict) else None),
     )
 
-    trusted = trusted_keys_from_learned_state(learned.value if learned else None)
-    trusted_keys = trusted if trusted is not None else set()
-    for envelope in envelopes:
-        if _influence_valid(envelope.get("causal_influence")):
-            key = envelope.get("action_key")
-            if isinstance(key, str) and key:
-                trusted_keys.add(key)
+    trusted_keys = collect_trusted_keys(
+        learned.value if learned else None,
+        envelopes,
+    )
 
     if envelopes:
         comparison = compare_envelopes(envelopes, trusted_keys)
@@ -691,8 +725,142 @@ def replay(
     }
 
 
-def render(report: dict) -> str:
+def fixture_is_labelled(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if data.get("not_production") is True:
+        return True
+    label = "{} {}".format(data.get("label") or "", data.get("provenance") or "")
+    return "simulation" in label.lower()
+
+
+def load_fixture(path: Path) -> dict:
+    raw = path.read_text(encoding="utf-8")
+    data = json.loads(raw)
+    if not fixture_is_labelled(data):
+        raise ValueError(
+            "refusing to replay {}: it is not labelled as a simulation fixture".format(
+                path
+            )
+        )
+    return data
+
+
+def fixture_regression_significance(comparison: dict) -> dict:
+    """Whether a fixture regression count is a significance claim. It is not.
+
+    A labelled fixture can contain a designed negative utility_delta so the
+    comparison prints a count. That count has a denominator. It does not have
+    a hypothesis test, and it is not production.
+    """
+    n_env = comparison.get("n_envelopes")
+    n_rank = comparison.get("n_ranking_eligible")
+    regressions = comparison.get("regressions") or {}
+    estimated = comparison.get("estimated_utility") or {}
+    note = (
+        "SIMULATION. Significance on this fixture is not a production "
+        "finding. Replay does not recommend activation."
+    )
+    if not isinstance(regressions, dict) or regressions.get("value") is None:
+        return {
+            "significant": None,
+            "value": None,
+            "reason": "undefined ({})".format(
+                regressions.get("reason") if isinstance(regressions, dict) else "no comparison"
+            ),
+            "denominator": "n_ranking_eligible={} / n_envelopes={}".format(n_rank, n_env),
+            "note": note,
+        }
+    count = regressions.get("value")
+    denom = regressions.get("denominator")
+    delta = estimated.get("delta") if isinstance(estimated, dict) else None
+    return {
+        "significant": None,
+        "value": None,
+        "fixture_regression_count": count,
+        "estimated_utility_delta": delta,
+        "reason": (
+            "significance undefined: simulation fixture, "
+            "{} , n_ranking_eligible={}, n_envelopes={}. "
+            "A count is not a test."
+        ).format(denom, n_rank, n_env),
+        "denominator": denom,
+        "note": note,
+    }
+
+
+def replay_fixture(path: Optional[Path] = None) -> dict:
+    """Old vs C8 on a labelled simulation fixture. Never production."""
+    fixture_path = Path(path) if path is not None else DEFAULT_FIXTURE
+    data = load_fixture(fixture_path)
+    learned = data.get("learned_state")
+    extra = set()
+    for key in data.get("trusted_keys") or []:
+        if isinstance(key, str) and key:
+            extra.add(key)
+    journal_records = data.get("envelopes") if isinstance(data.get("envelopes"), list) else None
+    envelopes = extract_envelopes(learned, journal_records)
+    trusted_keys = collect_trusted_keys(learned, envelopes, extra=extra)
+    comparison = compare_envelopes(envelopes, trusted_keys)
+    n_env = comparison.get("n_envelopes")
+    n_rank = comparison.get("n_ranking_eligible")
+    return {
+        "provenance": "simulation-fixture",
+        "label": data.get("label") or "simulation-fixture",
+        "not_production": True,
+        "path": str(fixture_path),
+        "note": (
+            "SIMULATION. Labelled fixture, not production. "
+            "Denominator is this file's n_envelopes and n_ranking_eligible."
+        ),
+        "n_envelopes": n_env,
+        "n_ranking_eligible": n_rank,
+        "trusted_keys": sorted(trusted_keys),
+        "comparison": comparison,
+        "regression_significance": fixture_regression_significance(comparison),
+        "denominators": {
+            "n_envelopes": n_env,
+            "n_ranking_eligible": n_rank,
+            "source": "simulation-fixture",
+        },
+    }
+
+
+def combine_report(production: dict, fixture: Optional[dict]) -> dict:
+    return {
+        "production": production,
+        "fixture": fixture,
+        "note": (
+            "Production and simulation fixture are separate blocks. "
+            "Fixture N does not fill in an unreadable production read. "
+            "Replay does not recommend activation."
+        ),
+    }
+
+
+COMPARISON_KEYS = (
+    "additional_actions",
+    "dropped_actions",
+    "vetoes",
+    "deferrals",
+    "regressions",
+    "estimated_utility",
+    "false_positives",
+    "cpu_cost",
+    "decision_p95",
+)
+
+
+def _format_comparison_line(key: str, payload: Any, prefix: str = "") -> str:
+    label = "{}{:<28}".format(prefix, key)
+    if isinstance(payload, dict) and payload.get("value") is None and "reason" in payload:
+        return "{} undefined  ({})".format(label, payload["reason"])
+    return "{} {}".format(label, payload)
+
+
+def render_production(report: dict) -> str:
     lines = []
+    lines.append("=== production ===")
     lines.append("Decision Ledger replay  (old ranking vs C8 trusted-edge ranking)")
     lines.append("sources:")
     for name, src in report["sources"].items():
@@ -707,22 +875,8 @@ def render(report: dict) -> str:
         lines.append("  reason: {}".format(elig["reason"]))
     lines.append("comparison:")
     cmp_ = report["comparison"]
-    for key in (
-        "additional_actions",
-        "dropped_actions",
-        "vetoes",
-        "deferrals",
-        "regressions",
-        "estimated_utility",
-        "false_positives",
-        "cpu_cost",
-        "decision_p95",
-    ):
-        payload = cmp_.get(key)
-        if isinstance(payload, dict) and payload.get("value") is None and "reason" in payload:
-            lines.append("  {:<28} undefined  ({})".format(key, payload["reason"]))
-        else:
-            lines.append("  {:<28} {}".format(key, payload))
+    for key in COMPARISON_KEYS:
+        lines.append(_format_comparison_line(key, cmp_.get(key), prefix="  "))
     live = report["live_snapshot"]
     lines.append("live snapshot: {}".format(live.get("describe")))
     if live.get("note"):
@@ -749,6 +903,50 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
+def render_fixture(report: dict) -> str:
+    tag = SIMULATION_TAG + " "
+    lines = []
+    lines.append("=== simulation fixture (not production) ===")
+    lines.append("{}SIMULATION — not production".format(tag))
+    lines.append("{}path={}".format(tag, report.get("path")))
+    lines.append("{}{}".format(tag, report.get("note")))
+    lines.append(
+        "{}n_envelopes={} n_ranking_eligible={}  (denominator = this fixture)".format(
+            tag,
+            report.get("n_envelopes"),
+            report.get("n_ranking_eligible"),
+        )
+    )
+    lines.append("{}trusted_keys={}".format(tag, report.get("trusted_keys")))
+    lines.append("{}comparison:".format(tag))
+    cmp_ = report.get("comparison") or {}
+    for key in COMPARISON_KEYS:
+        lines.append(_format_comparison_line(key, cmp_.get(key), prefix="  " + tag))
+    significance = report.get("regression_significance") or {}
+    lines.append(
+        "{}regression_significance significant={}  ({})".format(
+            tag,
+            significance.get("significant"),
+            significance.get("reason"),
+        )
+    )
+    if significance.get("note"):
+        lines.append("{}{}".format(tag, significance["note"]))
+    return "\n".join(lines)
+
+
+def render(report: dict) -> str:
+    if "production" in report and "eligibility" not in report:
+        parts = [render_production(report["production"])]
+        if report.get("note"):
+            parts.append(report["note"])
+        if report.get("fixture"):
+            parts.append("")
+            parts.append(render_fixture(report["fixture"]))
+        return "\n".join(parts)
+    return render_production(report)
+
+
 def load_production() -> tuple:
     return (
         apollo_audit.runtime_metrics(),
@@ -761,10 +959,23 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--out", type=Path, default=OUT_DIR)
+    parser.add_argument(
+        "--fixture",
+        type=Path,
+        default=DEFAULT_FIXTURE,
+        help="labelled simulation fixture (not production)",
+    )
+    parser.add_argument(
+        "--skip-fixture",
+        action="store_true",
+        help="production block only; fixture N stays unprinted, not zero",
+    )
     args = parser.parse_args(argv)
 
     metrics, journal, learned = load_production()
-    report = replay(metrics, journal, learned)
+    production = replay(metrics, journal, learned)
+    fixture = None if args.skip_fixture else replay_fixture(args.fixture)
+    report = combine_report(production, fixture)
 
     if args.json:
         print(json.dumps(report, indent=2, default=str))

@@ -1,0 +1,96 @@
+{
+  "label": "simulation-fixture",
+  "provenance": "simulation-fixture",
+  "not_production": true,
+  "note": "SIMULATION. Labelled DecisionEnvelope-shaped records for old-vs-C8 ranking replay. Not production, not a live DecisionLedger, not an activation signal. Trusted keys match C8 rank_new (boost prefer-trusted, throttle +0.15).",
+  "trusted_keys": ["boost:editor", "throttle:helper"],
+  "learned_state": {
+    "causal_dynamics": {
+      "edges": [
+        {"cause": "boost:editor", "trusted": true, "interventional_support": 4},
+        {"cause": "throttle:helper", "trusted": true, "interventional_support": 3},
+        {"cause": "throttle:noise", "trusted": false, "passive_support": 9}
+      ]
+    },
+    "decision_ledger": {
+      "recent": [
+        {
+          "id": 1,
+          "action_key": "throttle:helper",
+          "target": "helper",
+          "lifecycle": "applied",
+          "alternatives": [
+            {"action_key": "throttle:helper", "expected_utility": 0.10},
+            {"action_key": "throttle:noise", "expected_utility": 0.12}
+          ],
+          "predictions": [{"source": "fixture", "expected_utility": 0.10}],
+          "observed_outcome": {
+            "observed_metrics": {"utility_delta": -0.04}
+          }
+        },
+        {
+          "id": 2,
+          "action_key": "boost:editor",
+          "target": "editor",
+          "lifecycle": "applied",
+          "alternatives": [
+            {"action_key": "boost:editor", "expected_utility": 0.40},
+            {"action_key": "boost:loud", "expected_utility": 0.90}
+          ],
+          "predictions": [{"source": "fixture", "expected_utility": 0.40}],
+          "observed_outcome": {
+            "observed_metrics": {"utility_delta": 0.06}
+          }
+        },
+        {
+          "id": 3,
+          "action_key": "throttle:other",
+          "target": "other",
+          "lifecycle": "applied",
+          "alternatives": [
+            {"action_key": "throttle:other", "expected_utility": 0.20},
+            {"action_key": "throttle:idle", "expected_utility": 0.08}
+          ],
+          "predictions": [{"source": "fixture", "expected_utility": 0.20}]
+        },
+        {
+          "id": 4,
+          "action_key": "freeze:WindowServer",
+          "target": "WindowServer",
+          "lifecycle": "vetoed",
+          "alternatives": [
+            {"action_key": "freeze:WindowServer", "expected_utility": 0.50},
+            {"action_key": "throttle:helper", "expected_utility": 0.10}
+          ],
+          "predictions": [{"source": "fixture", "expected_utility": 0.50}],
+          "causal_influence": {"evidence_id": 77, "model_revision": 3}
+        }
+      ],
+      "pending": {
+        "5": {
+          "id": 5,
+          "action_key": "boost:background",
+          "target": "background",
+          "lifecycle": "expired",
+          "alternatives": [
+            {"action_key": "boost:background", "expected_utility": 0.30},
+            {"action_key": "boost:other", "expected_utility": 0.25}
+          ],
+          "predictions": [{"source": "fixture", "expected_utility": 0.30}]
+        }
+      },
+      "episodic": [
+        {
+          "envelope": {
+            "id": 6,
+            "action_key": "throttle:solo",
+            "target": "solo",
+            "lifecycle": "applied",
+            "alternatives": [],
+            "predictions": [{"source": "fixture", "expected_utility": 0.15}]
+          }
+        }
+      ]
+    }
+  }
+}

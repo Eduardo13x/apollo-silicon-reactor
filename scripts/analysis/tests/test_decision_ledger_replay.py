@@ -9,6 +9,7 @@ read is a different case from a failed one, and both are covered.
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -95,8 +96,25 @@ class AbsenceIsNotAValue(unittest.TestCase):
         )
         self.assertEqual(report["eligibility"]["status"], "none")
         self.assertEqual(report["eligibility"]["n_envelopes"], 0)
+        self.assertEqual(report["eligibility"]["n_ranking_eligible"], 0)
+        self.assertIsNotNone(report["eligibility"]["n_envelopes"])
+        self.assertIn("absent", report["eligibility"]["reason"])
+        self.assertIn("no DecisionEnvelope", report["eligibility"]["reason"])
         self.assertIsNone(report["comparison"]["additional_actions"]["value"])
         self.assertIn("n_ranking_eligible=0", report["comparison"]["additional_actions"]["reason"])
+
+    def test_readable_learned_state_without_ledger_is_zero_not_unknown(self):
+        report = replay.replay(
+            metrics(),
+            failed("journal.jsonl needs root"),
+            ok({"version": 2, "causal_dynamics": {"edges": []}}),
+        )
+        self.assertEqual(report["eligibility"]["status"], "none")
+        self.assertEqual(report["eligibility"]["n_envelopes"], 0)
+        self.assertEqual(report["denominators"]["n_envelopes"], 0)
+        self.assertFalse(report["denominators"]["learned_state_has_decision_ledger"])
+        self.assertIn("decision_ledger absent", report["eligibility"]["reason"])
+        self.assertIsNone(report["comparison"]["additional_actions"]["value"])
 
     def test_journal_root_action_is_not_an_envelope(self):
         records = [
@@ -260,6 +278,93 @@ class Ranking(unittest.TestCase):
         self.assertFalse(replay._influence_valid({"evidence_id": 0, "model_revision": 1}))
         self.assertFalse(replay._influence_valid({"evidence_id": 4, "model_revision": 0}))
         self.assertTrue(replay._influence_valid({"evidence_id": 4, "model_revision": 1}))
+
+
+class FixtureReplay(unittest.TestCase):
+    """The labelled fixture has a stated N. Production stays its own block."""
+
+    def test_fixture_n_is_counted(self):
+        report = replay.replay_fixture(replay.DEFAULT_FIXTURE)
+        self.assertTrue(report["not_production"])
+        self.assertEqual(report["provenance"], "simulation-fixture")
+        self.assertEqual(report["n_envelopes"], 6)
+        self.assertEqual(report["n_ranking_eligible"], 5)
+        self.assertEqual(report["denominators"]["n_envelopes"], 6)
+        self.assertEqual(report["denominators"]["n_ranking_eligible"], 5)
+        self.assertEqual(report["denominators"]["source"], "simulation-fixture")
+        comparison = report["comparison"]
+        self.assertEqual(comparison["n_envelopes"], 6)
+        self.assertEqual(comparison["n_ranking_eligible"], 5)
+        self.assertEqual(comparison["additional_actions"]["value"], 2)
+        self.assertEqual(
+            comparison["additional_actions"]["denominator"],
+            "n_ranking_eligible=5",
+        )
+        self.assertEqual(comparison["vetoes"]["historical"], 1)
+        self.assertEqual(comparison["vetoes"]["influenced_then_vetoed"], 1)
+        self.assertEqual(comparison["vetoes"]["denominator"], "n_envelopes=6")
+        self.assertEqual(comparison["deferrals"]["historical_expired"], 1)
+        self.assertEqual(comparison["regressions"]["value"], 1)
+        self.assertIn("n_realized=2", comparison["regressions"]["denominator"])
+        self.assertEqual(comparison["false_positives"]["value"], 1)
+        self.assertAlmostEqual(comparison["estimated_utility"]["old"], 1.62)
+        self.assertAlmostEqual(comparison["estimated_utility"]["new"], 1.40)
+        self.assertAlmostEqual(comparison["estimated_utility"]["delta"], -0.22)
+        self.assertEqual(
+            comparison["estimated_utility"]["denominator"],
+            "n_ranking_eligible=5",
+        )
+        self.assertIn("boost:editor", report["trusted_keys"])
+        self.assertIn("throttle:helper", report["trusted_keys"])
+
+    def test_fixture_cpu_and_p95_stay_undefined(self):
+        report = replay.replay_fixture(replay.DEFAULT_FIXTURE)
+        comparison = report["comparison"]
+        self.assertIsNone(comparison["cpu_cost"]["value"])
+        self.assertIsNone(comparison["decision_p95"]["value"])
+        self.assertIn("not stored", comparison["cpu_cost"]["reason"])
+        self.assertIn("not stored", comparison["decision_p95"]["reason"])
+
+    def test_fixture_regression_significance_is_undefined(self):
+        report = replay.replay_fixture(replay.DEFAULT_FIXTURE)
+        significance = report["regression_significance"]
+        self.assertIsNone(significance["significant"])
+        self.assertIsNone(significance["value"])
+        self.assertEqual(significance["fixture_regression_count"], 1)
+        self.assertIn("SIMULATION", significance["note"])
+        self.assertIn("undefined", significance["reason"])
+
+    def test_fixture_does_not_fill_in_unreadable_production(self):
+        production = replay.replay(
+            failed("runtime_metrics.json does not exist"),
+            failed("journal.jsonl needs root"),
+            failed("learned_state.json needs root"),
+        )
+        fixture = replay.replay_fixture(replay.DEFAULT_FIXTURE)
+        combined = replay.combine_report(production, fixture)
+        self.assertIsNone(combined["production"]["eligibility"]["n_envelopes"])
+        self.assertIsNone(combined["production"]["denominators"]["n_envelopes"])
+        self.assertEqual(combined["fixture"]["n_envelopes"], 6)
+        self.assertTrue(combined["fixture"]["not_production"])
+        rendered = replay.render(combined)
+        self.assertIn("n_envelopes=None", rendered)
+        self.assertIn(replay.SIMULATION_TAG, rendered)
+        self.assertIn("SIMULATION", rendered)
+        self.assertIn("not production", rendered.lower())
+
+    def test_unlabelled_fixture_is_refused(self):
+        self.assertFalse(replay.fixture_is_labelled({"envelopes": []}))
+        self.assertFalse(replay.fixture_is_labelled({"learned_state": {}}))
+        self.assertTrue(
+            replay.fixture_is_labelled(
+                {"not_production": True, "label": "simulation-fixture"}
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            unlabelled = Path(tmp) / "unlabelled.json"
+            unlabelled.write_text('{"envelopes": []}\n', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                replay.load_fixture(unlabelled)
 
 
 if __name__ == "__main__":
