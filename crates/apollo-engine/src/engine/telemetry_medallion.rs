@@ -23,6 +23,10 @@ use crate::engine::decision_ledger::{
     DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
     ResolvedDecisionEpisode,
 };
+use crate::engine::evidence::EvidenceId;
+use crate::engine::evidence_promotion::{
+    EvidencePromotion, EvidencePromotionStore, PromotionResult,
+};
 use crate::engine::execute_actions::ExecuteOutcomes;
 use crate::engine::gpu_imagination::GpuImaginationResult;
 use crate::engine::installation_identity::InstallationId;
@@ -36,6 +40,7 @@ use crate::engine::model_calibration::{
 };
 use crate::engine::predictive_agent::Intervention;
 use crate::engine::signal_intelligence::SignalDigest;
+use crate::engine::survival_evolution::SurvivalEvidenceDecision;
 use crate::engine::telemetry_context_admission::{
     classify, ContextAdmission, ContextAdmissionInput, ContextField, ContextFieldViolation,
     ContextReasonCounters, ContextTier,
@@ -1410,6 +1415,8 @@ pub struct TelemetryMedallionPersisted {
     #[serde(default)]
     pub causal_dynamics: CausalDynamicsModel,
     #[serde(default)]
+    pub evidence_promotions: EvidencePromotionStore,
+    #[serde(default)]
     pub gpu_prediction_schema_version: u32,
     #[serde(default)]
     pub gpu_predictions: Vec<GpuPredictionEvidence>,
@@ -1551,6 +1558,7 @@ pub struct TelemetryMedallion {
     controlled_holdout_resolved_total: u64,
     controlled_holdout_rejected_total: u64,
     causal_dynamics: CausalDynamicsModel,
+    evidence_promotions: EvidencePromotionStore,
     gpu_predictions: VecDeque<GpuPredictionEvidence>,
     gpu_calibration_models: BTreeMap<String, GpuCalibrationStats>,
     gpu_same_cycle_consumed: BTreeSet<(u64, String, String)>,
@@ -1628,6 +1636,7 @@ impl Default for TelemetryMedallion {
             controlled_holdout_resolved_total: 0,
             controlled_holdout_rejected_total: 0,
             causal_dynamics: CausalDynamicsModel::default(),
+            evidence_promotions: EvidencePromotionStore::default(),
             gpu_predictions: VecDeque::new(),
             gpu_calibration_models: BTreeMap::new(),
             gpu_same_cycle_consumed: BTreeSet::new(),
@@ -3551,6 +3560,30 @@ impl TelemetryMedallion {
         &self.causal_dynamics
     }
 
+    /// C6. Survival produces a verdict; promotion decides whether that verdict
+    /// becomes durable evidence. This path has no actuator authority.
+    pub fn consider_survival_evidence(
+        &mut self,
+        decision: &SurvivalEvidenceDecision,
+    ) -> PromotionResult {
+        let now_unix = self
+            .latest
+            .as_ref()
+            .or(self.last_admitted_live.as_ref())
+            .map(|ctx| ctx.timestamp_unix)
+            .unwrap_or(0);
+        self.evidence_promotions
+            .consider(&decision.candidate, &decision.verdict, now_unix)
+    }
+
+    pub fn evidence_promotions(&self) -> &EvidencePromotionStore {
+        &self.evidence_promotions
+    }
+
+    pub fn promoted_evidence(&self, evidence_id: EvidenceId) -> Option<&EvidencePromotion> {
+        self.evidence_promotions.promotion(evidence_id)
+    }
+
     /// Drain only Gold outcomes resolved since the previous call. This queue
     /// is intentionally not persisted: consumers must never replay historical
     /// outcomes after a daemon restart.
@@ -3716,6 +3749,7 @@ impl TelemetryMedallion {
             controlled_holdout_rejected_total: self.controlled_holdout_rejected_total,
             controlled_holdout_pending_total: self.pending_controlled_holdouts.len() as u64,
             causal_dynamics: self.causal_dynamics.clone(),
+            evidence_promotions: self.evidence_promotions.clone(),
             gpu_prediction_schema_version: GPU_PREDICTION_SCHEMA_VERSION,
             gpu_predictions: self.gpu_predictions.iter().cloned().collect(),
             gpu_calibration_models: self.gpu_calibration_models.clone(),
@@ -4013,6 +4047,7 @@ impl TelemetryMedallion {
         self.causal_dynamics = state
             .causal_dynamics
             .sanitized_for_restore(self.installation_id, same_origin);
+        self.evidence_promotions = state.evidence_promotions.sanitized_for_restore(same_origin);
         let reset_gpu_predictions =
             !same_origin || state.gpu_prediction_schema_version < GPU_PREDICTION_SCHEMA_VERSION;
         self.gpu_predictions.clear();
@@ -4153,6 +4188,7 @@ impl TelemetryMedallion {
             self.controlled_holdout_resolved_total = 0;
             self.controlled_holdout_rejected_total = 0;
             self.causal_dynamics = CausalDynamicsModel::new(self.installation_id);
+            self.evidence_promotions = EvidencePromotionStore::default();
             self.gpu_predictions.clear();
             self.gpu_calibration_models.clear();
             self.gpu_same_cycle_consumed.clear();
@@ -8343,6 +8379,117 @@ mod tests {
         let mut foreign = TelemetryMedallion::new(InstallationId(99));
         foreign.restore(persisted);
         assert_eq!(foreign.causal_dynamics.metrics(None).action_models, 0);
+    }
+
+    fn lab_candidate(experiment_id: u128) -> crate::engine::evidence::EvidenceCandidate {
+        use crate::engine::credit_assignment::attribute;
+        let context = |cycle: u64, memory_pressure: f64| TelemetryContextSummary {
+            cycle,
+            timestamp_unix: 1_760_000_000 + cycle as i64,
+            workload: "idle".to_string(),
+            memory_pressure,
+            fluidity_score: 1.0,
+            ..TelemetryContextSummary::default()
+        };
+        let measured = |action_id,
+                        decision_id,
+                        pre: &TelemetryContextSummary,
+                        post: &TelemetryContextSummary| {
+            ObservedOutcome::measured(
+                action_id,
+                DecisionId(decision_id),
+                TelemetryOutcomeSample::for_test(
+                    pre,
+                    post,
+                    MeasurementWindow {
+                        opened_cycle: pre.cycle,
+                        closed_cycle: post.cycle,
+                        horizon_cycles: post.cycle.saturating_sub(pre.cycle),
+                    },
+                    0.12,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .expect("telemetry supplied both ends of a window")
+        };
+        let control_pre = context(10, 0.62);
+        let control_post = context(13, 0.55);
+        let treatment_pre = context(20, 0.62);
+        let treatment_post = context(23, 0.41);
+        let control = attribute(&measured(7, 11, &control_pre, &control_post), &[]);
+        let treatment = attribute(&measured(8, 21, &treatment_pre, &treatment_post), &[]);
+        crate::engine::evidence::EvidenceCandidate::from_attributed_pair(
+            experiment_id,
+            &treatment,
+            &control,
+        )
+        .expect("a local comparison is a candidate")
+    }
+
+    #[test]
+    fn promote_verdict_becomes_a_persisted_evidence_promotion() {
+        use crate::engine::survival_evolution::{
+            SurvivalEvidenceDecision, SurvivalEvidenceVerdictKind, SurvivalVerdict,
+        };
+
+        let mut json = serde_json::to_value(TelemetryMedallionPersisted {
+            installation_id: LOCAL_ID,
+            context_schema_version: TELEMETRY_CONTEXT_SCHEMA_VERSION,
+            ..TelemetryMedallionPersisted::default()
+        })
+        .unwrap();
+        json.as_object_mut().unwrap().remove("evidence_promotions");
+        let parsed: TelemetryMedallionPersisted =
+            serde_json::from_value(json).expect("C5 checkpoints omit promotions");
+        assert!(parsed.evidence_promotions.is_empty());
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(
+            &mut medallion,
+            20,
+            &ExecuteOutcomes::default(),
+            &healthy_runtime(),
+        );
+        let candidate = lab_candidate(91);
+        let decision = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: false,
+                confidence_delta: 0.10,
+                verdict: SurvivalEvidenceVerdictKind::Promote,
+            },
+        };
+        let result = medallion.consider_survival_evidence(&decision);
+        assert!(
+            result.accepted_new,
+            "Promote produces an EvidenceCandidate promotion"
+        );
+        assert!(medallion
+            .promoted_evidence(candidate.evidence_id())
+            .is_some());
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted.clone());
+        assert!(
+            restored
+                .promoted_evidence(candidate.evidence_id())
+                .is_some(),
+            "promotions restore on boot"
+        );
+
+        let mut foreign = TelemetryMedallion::new(InstallationId(99));
+        foreign.restore(persisted);
+        assert!(
+            foreign.promoted_evidence(candidate.evidence_id()).is_none(),
+            "foreign origin must not inherit promotions"
+        );
     }
 
     #[test]

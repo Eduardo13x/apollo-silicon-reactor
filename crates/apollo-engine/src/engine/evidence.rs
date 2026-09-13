@@ -109,6 +109,17 @@ impl EvidenceCandidate {
     pub fn environment_context(&self) -> &AttributionContext {
         &self.environment_context
     }
+
+    /// Promotion's own structural gate. Survival already judged the candidate;
+    /// this rejects records that cannot be stored as durable evidence.
+    pub fn structurally_valid(&self) -> bool {
+        self.evidence_id.0 != 0
+            && self.experiment_id != 0
+            && self.intervention.action_id() != 0
+            && self.confidence.is_finite()
+            && (0.0..=1.0).contains(&self.confidence)
+            && self.repetitions > 0
+    }
 }
 
 #[cfg(test)]
