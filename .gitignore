@@ -19,6 +19,7 @@ evolve/
 librust_out.rlib
 .codex/
 .superpowers/
+.worktrees/
 
 # Python bytecode from scripts/
 __pycache__/
