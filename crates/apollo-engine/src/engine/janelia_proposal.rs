@@ -111,6 +111,37 @@ impl JaneliaProvenance {
     pub fn runtime_version(&self) -> &str {
         &self.runtime_version
     }
+
+    /// Whether every field was actually stamped, rather than left at a
+    /// placeholder. Only [`Self::stamp`] constructs a provenance in
+    /// production, and it always fills every field from a real constant or a
+    /// real clock reading — so this exists for J4's fail-closed check at
+    /// evaluation, guarding against a hand-edited or truncated disk record
+    /// the way [`crate::engine::decision_ledger::ObservedOutcome::validate`]
+    /// guards its own restored fields.
+    pub fn is_complete(&self) -> bool {
+        !self.dataset.is_empty()
+            && !self.circuit_hash.is_empty()
+            && !self.runtime_version.is_empty()
+            && self.load_timestamp > 0
+            && self.event_timestamp > 0
+    }
+
+    /// In-crate test construction of an incomplete record. `cfg(test)` and
+    /// `pub(crate)` together, matching
+    /// [`crate::engine::telemetry_medallion::TelemetryOutcomeSample::for_test`]:
+    /// present for unit tests, absent from the daemon binary, invisible to an
+    /// integration test or any other crate.
+    #[cfg(test)]
+    pub(crate) fn incomplete_for_test(event_timestamp: u64) -> Self {
+        Self {
+            dataset: String::new(),
+            circuit_hash: CIRCUIT_SHA256.to_string(),
+            load_timestamp: 1,
+            event_timestamp,
+            runtime_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
 }
 
 /// One shadow reading, bound to the decision it was made about.
@@ -214,6 +245,34 @@ impl JaneliaShadowProposal {
     /// Always [`JaneliaAuthority::Shadow`] — there is no other value.
     pub fn authority(&self) -> JaneliaAuthority {
         self.authority
+    }
+
+    /// In-crate test construction, bypassing the runtime's four stages.
+    /// J4's fail-closed tests correlate a proposal with an outcome; they do
+    /// not need to re-derive one from a stimulus, so this builds one
+    /// directly from the fields evaluation actually reads. `cfg(test)` +
+    /// `pub(crate)`, same convention as [`JaneliaProvenance::incomplete_for_test`].
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn for_test(
+        decision_id: DecisionId,
+        recommendation: JaneliaRecommendation,
+        confidence: f64,
+        expected_effect: WorldStateDelta,
+        context_revision: WorldIdentity,
+        provenance: JaneliaProvenance,
+    ) -> Self {
+        Self {
+            decision_id,
+            opportunity_id: 0,
+            recommendation,
+            confidence,
+            expected_effect,
+            context_revision,
+            janelia_snapshot: [0.0; crate::engine::janelia_runtime::STIMULUS_CHANNELS],
+            provenance,
+            authority: JaneliaAuthority::Shadow,
+        }
     }
 }
 

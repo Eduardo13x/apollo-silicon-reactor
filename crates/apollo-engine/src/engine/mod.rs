@@ -88,6 +88,7 @@ pub mod intelligence_score;
 pub mod io_tiering;
 pub mod iokit_sensors;
 pub mod ioreport;
+pub mod janelia_evaluation;
 pub mod janelia_opportunity;
 pub mod janelia_proposal;
 pub mod janelia_runtime;
