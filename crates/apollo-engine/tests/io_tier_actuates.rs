@@ -1,30 +1,16 @@
-//! `apply_io_tier` is the only knob a non-aggressive throttle actually moves —
-//! the scheduling, latency and throughput tiers it sets are each that knob's
-//! own default, so they never mutate anything. Three weeks of production:
-//! 1535 throttles, every one `aggressive: false`, every one `success: false`.
-//!
-//! The call was `setpriority(PRIO_DARWIN_BG, pid, 1)`. `PRIO_DARWIN_BG`
-//! (0x1000) is a priority *value*, not a `which` selector, so it was being
-//! passed in the wrong slot and Darwin returned EINVAL for every process,
-//! including the caller's own. Measured 2026-09-06:
-//!
-//! ```text
-//! setpriority(PRIO_DARWIN_BG, pid, 1)                  rc=-1  EINVAL
-//! setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG) rc=0   OK
-//! ```
-//!
-//! No unit test could have caught it: the function returns `bool` and every
-//! caller treats `false` as "already in that state".
+//! Process-scoped I/O policy requires a task port. Darwin `setpriority` can
+//! background only the calling thread, not an arbitrary PID, so the public
+//! fallback must abstain rather than issue an invalid syscall or use `nice`.
 
 #![cfg(target_os = "macos")]
 
 use apollo_engine::engine::io_tiering::{apply_io_tier, IOTier};
 use std::process::{Command, Stdio};
 
-/// Spawns a real child and asks the kernel to background it. A syscall that
-/// cannot succeed on a live process we own is not a tiering policy.
+/// A live child is still not authority to apply process-scoped Darwin I/O
+/// policy without a task port. The fallback must be explicit about that.
 #[test]
-fn backgrounding_a_live_child_actually_succeeds() {
+fn process_fallback_abstains_without_task_port() {
     let mut child = Command::new("/bin/sleep")
         .arg("10")
         .stdout(Stdio::null())
@@ -40,20 +26,18 @@ fn backgrounding_a_live_child_actually_succeeds() {
     let _ = child.wait();
 
     assert!(
-        throttled,
-        "PRIO_DARWIN_BG on a live child must succeed; EINVAL here is the \
-         argument order, not a permission"
+        !throttled,
+        "without a task port the fallback must abstain rather than fake a tier"
     );
     assert!(
-        restored,
-        "the throttle must be reversible — a tier we cannot lift is a leak"
+        !restored,
+        "a missing task port must not turn restoration into a nice-based mutation"
     );
 }
 
-/// Every tier has to reach the kernel, or the ones that do not are silent
-/// no-ops wearing a policy name.
+/// All fallback tiers have the same explicit abstention behavior.
 #[test]
-fn every_tier_reaches_the_kernel() {
+fn every_fallback_tier_abstains_without_task_port() {
     let mut child = Command::new("/bin/sleep")
         .arg("10")
         .stdout(Stdio::null())
@@ -76,13 +60,13 @@ fn every_tier_reaches_the_kernel() {
     let _ = child.kill();
     let _ = child.wait();
 
-    let failed: Vec<&IOTier> = results
+    let applied: Vec<&IOTier> = results
         .iter()
-        .filter(|(_, ok)| !ok)
+        .filter(|(_, ok)| *ok)
         .map(|(tier, _)| tier)
         .collect();
     assert!(
-        failed.is_empty(),
-        "these tiers never reach the kernel: {failed:?}"
+        applied.is_empty(),
+        "fallback reported process authority it does not possess: {applied:?}"
     );
 }

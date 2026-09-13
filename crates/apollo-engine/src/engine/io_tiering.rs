@@ -153,50 +153,16 @@ pub fn throttle_plan(aggressive: bool) -> ThrottlePlan {
     }
 }
 
-/// Darwin background scheduling tier constant (sys/resource.h).
-/// `setpriority(PRIO_DARWIN_BG, pid, 1)` puts a process into background
-/// scheduling class — lower CPU + IO priority, but **turnstile-compatible**:
-/// the kernel can temporarily override it for priority inheritance when a
-/// higher-priority thread blocks on an IPC from a background process.
-/// Unlike `setpriority(PRIO_PROCESS, pid, 20)` (nice=20), this does NOT
-/// create a hard scheduling floor that breaks the turnstile chain.
-/// Darwin's background-QoS *priority value*, from `<sys/resource.h>`. It goes
-/// in `setpriority`'s third argument, never the first: the first selects
-/// *which* entity is addressed, and 0x1000 is not one of those. Passing it
-/// there returned EINVAL for every process, including the caller's own, which
-/// is why no throttle Apollo ever issued mutated anything.
-#[cfg(target_os = "macos")]
-const PRIO_DARWIN_BG: libc::c_int = 0x1000;
-/// The `which` selector that addresses a whole process, from the same header.
-#[cfg(target_os = "macos")]
-const PRIO_DARWIN_PROCESS: libc::c_int = 4;
-
-/// Apply an I/O tier to a process via `PRIO_DARWIN_BG`.
-/// Best-effort: returns false on failure but does not panic.
+/// There is no `setpriority` selector that assigns Darwin background QoS to
+/// another process. `PRIO_DARWIN_THREAD` applies only to the calling thread;
+/// treating its value as a process selector produced `EINVAL` for every PID.
 ///
-/// Uses `PRIO_DARWIN_BG` (Darwin background QoS) instead of
-/// `PRIO_PROCESS + nice=20`. The distinction matters for system stability:
-/// nice=20 permanently degrades CPU scheduling and breaks the Mach turnstile
-/// priority-inheritance chain. Darwin background QoS is overrideable by the
-/// kernel when a higher-priority thread (e.g. WindowServer, Finder) blocks
-/// on an IPC from a backgrounded process.
+/// Keep this compatibility fallback fail-closed. Process I/O tiers must flow
+/// through [`apply_io_tier_direct`], which owns a task port and calls
+/// `task_policy_set`; callers without that authority may not substitute nice.
 pub fn apply_io_tier(pid: u32, tier: IOTier) -> bool {
-    #[cfg(target_os = "macos")]
-    match tier {
-        IOTier::Interactive | IOTier::Standard => {
-            // Remove Darwin background status — restore normal scheduling.
-            unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid, 0) == 0 }
-        }
-        IOTier::Utility | IOTier::Throttle | IOTier::Passive => {
-            // Set Darwin background (turnstile-compatible background QoS).
-            unsafe { libc::setpriority(PRIO_DARWIN_PROCESS, pid, PRIO_DARWIN_BG) == 0 }
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (pid, tier);
-        false
-    }
+    let _ = (pid, tier);
+    false
 }
 
 /// Apply an I/O tier via direct Mach syscall through MachQoSManager.
@@ -212,7 +178,8 @@ pub fn apply_io_tier_direct(
             return true;
         }
     }
-    // Fallback to CLI.
+    // No task port means no process-scoped Darwin I/O policy. Do not silently
+    // substitute `nice`: it is not reversible for an unprivileged caller.
     apply_io_tier(pid, tier)
 }
 

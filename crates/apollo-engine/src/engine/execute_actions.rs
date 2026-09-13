@@ -789,6 +789,7 @@ pub fn execute_actions(
                     // disagreements into the rollback trigger window.
                     let mut tier_syscall_ok = false;
                     let mut latency_syscall_ok = false;
+                    let mut io_syscall_ok = false;
                     if !dry_run {
                         if caps.can_taskpolicy {
                             // Phase 2: direct Mach syscalls (~50µs vs ~5ms fork/exec).
@@ -804,6 +805,10 @@ pub fn execute_actions(
                                     LatencyTier::Interactive,
                                     ThroughputTier::High,
                                 );
+                                io_syscall_ok = mgr.set_io_tier(
+                                    *pid,
+                                    crate::engine::io_tiering::IOTier::Interactive as i32,
+                                );
                                 latency_syscall_ok = latency_outcome.mutated;
                                 drop(mgr);
                                 // Round-4 (2026-06-07): use `mutated` not
@@ -817,9 +822,6 @@ pub fn execute_actions(
                                 // KERN_SUCCESS from apply_task_policy.
                                 tier_syscall_ok = outcome.mutated;
                             }
-                            // Boost I/O tier to Interactive.
-                            action_applied |=
-                                apply_io_tier(*pid, crate::engine::io_tiering::IOTier::Interactive);
                         }
                         let nice_prior = set_nice(*pid, -10).ok().flatten();
                         let nice_applied = nice_prior.is_some();
@@ -829,7 +831,8 @@ pub fn execute_actions(
                                 BOOST_EFFECT_TTL,
                             );
                         }
-                        action_applied |= tier_syscall_ok || latency_syscall_ok || nice_applied;
+                        action_applied |=
+                            tier_syscall_ok || latency_syscall_ok || io_syscall_ok || nice_applied;
                         // Evolve iter-4 (2026-06-10): unified EffectLedger
                         // replaces the ad-hoc boost_ledger. Both side-effects
                         // of a boost (nice -10 + Foreground tier) are now
@@ -1033,19 +1036,15 @@ pub fn execute_actions(
                                 ThroughputTier::Default
                             };
                             let latency_outcome = mgr.set_latency_and_throughput(*pid, lat, thr);
-                            action_applied |= tier_outcome.mutated || latency_outcome.mutated;
+                            let io_ok = mgr.set_io_tier(*pid, plan.io_tier as i32);
+                            action_applied |=
+                                tier_outcome.mutated || latency_outcome.mutated || io_ok;
                             drop(mgr);
                         }
                     }
-                    // Granular I/O tiering. This is the whole of a gentle
-                    // throttle and half of an aggressive one, so it runs for
-                    // both. apply_io_tier uses PRIO_DARWIN_BG which is
-                    // turnstile-compatible — do NOT also set nice=20 via
-                    // PRIO_PROCESS, as that breaks the Mach
-                    // priority-inheritance chain (Finder/Settings hangs).
-                    if !dry_run && caps.can_taskpolicy {
-                        action_applied |= apply_io_tier(*pid, plan.io_tier);
-                    }
+                    // I/O policy is applied only above through MachQoSManager,
+                    // which owns a verified task port. There is no valid
+                    // setpriority fallback for an arbitrary target PID.
                     out.throttles_applied += (action_applied || dry_run) as u64;
                     // Say which of the four it was, so the journal entry is
                     // evidence rather than a shrug. Only when nothing moved —
