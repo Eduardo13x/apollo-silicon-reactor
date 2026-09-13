@@ -1532,6 +1532,14 @@ impl DecisionLedger {
         self.next_id = self.next_id.max(high_water);
     }
 
+    /// Replace this ledger with a persisted snapshot while keeping any
+    /// already-seeded high-water so decision IDs never rewind across restart.
+    pub fn restore_from(&mut self, persisted: Self) {
+        let high_water = self.high_water();
+        *self = persisted;
+        self.seed_high_water(high_water);
+    }
+
     pub fn recent(&self) -> &VecDeque<ResolvedDecisionEpisode> {
         &self.recent
     }

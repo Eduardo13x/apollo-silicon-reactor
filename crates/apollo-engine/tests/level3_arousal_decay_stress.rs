@@ -127,6 +127,7 @@ fn fresh_state(ot: OutcomeTrackerPersisted, arousal: Option<ArousalState>) -> Le
         policy_aggregator_mode: None,
         exploration_scheduler: None,
         microexperiment_lab: None,
+        decision_ledger: None,
     }
 }
 

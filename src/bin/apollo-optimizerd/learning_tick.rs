@@ -23,6 +23,7 @@ use apollo_engine::collector::SystemSnapshot;
 use apollo_engine::engine::blocked_action_journal::emit_audit_async;
 use apollo_engine::engine::daemon_helpers::{hop_groups_path, signal_intelligence_path};
 use apollo_engine::engine::daemon_state::SharedState;
+use apollo_engine::engine::decision_ledger::DecisionLedger;
 use apollo_engine::engine::effectiveness_tracker::EffectivenessTracker;
 use apollo_engine::engine::execute_actions::ExecuteOutcomes;
 use apollo_engine::engine::exploration_scheduler::ExplorationScheduler;
@@ -176,6 +177,7 @@ pub fn run_learning_tick<'a>(
     lctx: &mut LearningContext<'a>,
     learning_pipeline: &mut LearningPipeline,
     telemetry_medallion: &mut TelemetryMedallion,
+    decision_ledger: &DecisionLedger,
     effectiveness_tracker: &mut EffectivenessTracker,
     restore_monitor: &mut RestoreQualityMonitor,
     last_restore_quality: &mut Option<f64>,
@@ -1044,6 +1046,7 @@ pub fn run_learning_tick<'a>(
                 meta_cognition: Some(meta_cognition.clone()),
                 medallion_state: Some(learning_pipeline.medallion_snapshot()),
                 telemetry_medallion_state: Some(telemetry_medallion.snapshot()),
+                decision_ledger: Some(decision_ledger.clone()),
                 exploration_scheduler: Some(exploration_scheduler.persisted()),
                 microexperiment_lab: microexperiment_lab.cloned(),
                 ..LearnedStateSupplement::default()

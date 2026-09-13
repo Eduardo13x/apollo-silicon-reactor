@@ -21,6 +21,7 @@ use std::collections::HashMap;
 use crate::engine::causal_graph::{CausalEdge, CausalGraph};
 use crate::engine::companion_graph::CompanionGraph;
 use crate::engine::data_medallion::DataMedallionPersisted;
+use crate::engine::decision_ledger::DecisionLedger;
 use crate::engine::effectiveness_tracker::{EffectivenessTracker, ProcessEffectiveness};
 use crate::engine::exploration_scheduler::ExplorationSchedulerPersisted;
 use crate::engine::local_consolidation::LocalConsolidator;
@@ -482,6 +483,12 @@ pub struct LearnedState {
     #[serde(default)]
     pub telemetry_medallion_state: Option<TelemetryMedallionPersisted>,
 
+    /// Bounded DecisionLedger (recent, episodic, pending). Collect leaves
+    /// `None`; the live snapshot is supplied via `LearnedStateSupplement`.
+    /// Absence (old files) is an empty ledger — do not bump schema version.
+    #[serde(default)]
+    pub decision_ledger: Option<DecisionLedger>,
+
     /// Per-process hardware counter baselines for behavioral anomaly detection.
     /// EMA + EMA-MAD per {ipc, wakeup_rate, disk_mbps} per process name.
     /// Persisted so warm baselines (≥ 5 obs) survive daemon restarts — without this,
@@ -609,6 +616,7 @@ pub struct LearnedStateSupplement {
     pub companion_graph: Option<CompanionGraph>,
     pub medallion_state: Option<DataMedallionPersisted>,
     pub telemetry_medallion_state: Option<TelemetryMedallionPersisted>,
+    pub decision_ledger: Option<DecisionLedger>,
     pub exploration_scheduler: Option<ExplorationSchedulerPersisted>,
     pub microexperiment_lab: Option<MicroexperimentLabPersisted>,
     pub perceptual_store: Option<crate::engine::perceptual::store::PerceptualStorePersisted>,
@@ -730,6 +738,9 @@ impl LearnedState {
         if self.telemetry_medallion_state.is_none() {
             self.telemetry_medallion_state = previous.telemetry_medallion_state;
         }
+        if self.decision_ledger.is_none() {
+            self.decision_ledger = previous.decision_ledger;
+        }
         if self.policy_aggregator_mode.is_none() {
             self.policy_aggregator_mode = previous.policy_aggregator_mode;
         }
@@ -797,6 +808,7 @@ impl LearnedState {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         }
     }
 
@@ -1174,6 +1186,7 @@ impl LearnedState {
         state.companion_graph = supplement.companion_graph;
         state.medallion_state = supplement.medallion_state;
         state.telemetry_medallion_state = supplement.telemetry_medallion_state;
+        state.decision_ledger = supplement.decision_ledger;
         state.exploration_scheduler = supplement.exploration_scheduler;
         state.microexperiment_lab = supplement.microexperiment_lab;
         state.perceptual_store = supplement.perceptual_store;
@@ -1993,6 +2006,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         state.self_improve();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2034,6 +2048,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         state.self_improve();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2073,6 +2088,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         assert_eq!(
             state
@@ -2131,6 +2147,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         state.self_improve();
         assert_eq!(
@@ -2186,6 +2203,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         state.validate();
         let si = state.signal_intelligence.as_ref().unwrap();
@@ -2242,6 +2260,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         state.validate();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2624,6 +2643,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         seed.persist(&tmp);
         let loaded = LearnedState::load_local_consolidator(&tmp)
@@ -2698,6 +2718,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         let migrated = try_migrate(0, state);
         assert_eq!(
@@ -2744,6 +2765,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         let migrated = try_migrate(1, state);
         assert_eq!(migrated.version, CURRENT_SCHEMA_VERSION);
@@ -2918,6 +2940,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         blank.persist(&path);
 
@@ -3082,6 +3105,7 @@ mod tests {
             policy_aggregator_mode: None,
             exploration_scheduler: None,
             microexperiment_lab: None,
+            decision_ledger: None,
         };
         let mut lp = LearnableParams::default();
         let pre = lp.zone_alpha;
@@ -3297,5 +3321,102 @@ mod tests {
         assert_eq!(restored.len(), 2);
         assert!(restored.contains(&"zone_alpha"));
         assert!(restored.contains(&"rl_band_upper"));
+    }
+
+    #[test]
+    fn decision_ledger_recent_and_episodic_survive_learned_state_restart() {
+        use crate::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionLedger,
+        };
+        use crate::engine::effectiveness_tracker::EffectivenessTracker;
+        use crate::engine::optimization_skills::SkillRegistry;
+        use crate::engine::outcome_tracker::OutcomeTracker;
+        use crate::engine::predictive_agent::SpecialistAccuracyTracker;
+        use crate::engine::signal_intelligence::SignalIntelligence;
+
+        let mut live = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "freeze:background",
+            "app-class",
+            12,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "applied freeze",
+        ));
+        let ingested = live.ingest_cycle_events(&mut events);
+        assert_eq!(
+            ingested.len(),
+            1,
+            "precondition: ingest one applied episode"
+        );
+        assert_eq!(
+            live.recent().len(),
+            1,
+            "precondition: recent envelope exists"
+        );
+        assert_eq!(
+            live.episodic().len(),
+            1,
+            "precondition: episodic envelope exists"
+        );
+        let expected_id = ingested[0].id;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("learned_state.json");
+        let si = SignalIntelligence::new();
+        let ot = OutcomeTracker::new();
+        let sa = SpecialistAccuracyTracker::new();
+        let sr = SkillRegistry::new();
+        let et = EffectivenessTracker::new();
+        let maint = MaintenanceState::default();
+
+        LearnedState::persist_improved(
+            &si,
+            &ot,
+            &sa,
+            &sr,
+            &et,
+            None,
+            None,
+            &path,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &maint,
+            LearnedStateSupplement {
+                decision_ledger: Some(live.clone()),
+                ..LearnedStateSupplement::default()
+            },
+        );
+
+        let loaded = LearnedState::load(&path).expect("learned-state checkpoint must load");
+        let mut cold = DecisionLedger::new();
+        cold.seed_high_water(live.high_water());
+        if let Some(persisted) = loaded.decision_ledger {
+            cold.restore_from(persisted);
+        }
+
+        assert_eq!(
+            cold.recent().len(),
+            1,
+            "decision ledger recent envelopes must survive learned-state restart"
+        );
+        assert_eq!(
+            cold.episodic().len(),
+            1,
+            "decision ledger episodic envelopes must survive learned-state restart"
+        );
+        assert_eq!(cold.recent()[0].id, expected_id);
+        assert_eq!(cold.episodic()[0].id, expected_id);
+        assert!(
+            cold.high_water() >= live.high_water(),
+            "restored ledger must preserve seeded high-water"
+        );
     }
 }

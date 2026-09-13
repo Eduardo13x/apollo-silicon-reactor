@@ -1463,6 +1463,7 @@ fn main() -> anyhow::Result<()> {
             let mut restored_local_consolidator: Option<LocalConsolidator> = None;
             let mut restored_microexperiment_lab = None;
             let mut restored_perceptual_store = None;
+            let mut restored_decision_ledger = None;
             if let Some(learned) = LearnedState::load(ls_path) {
                 persist_generations = learned.persist_generations;
                 last_restore_quality = learned.last_restore_quality;
@@ -1470,6 +1471,7 @@ fn main() -> anyhow::Result<()> {
                 restored_local_consolidator = learned.local_consolidator.clone();
                 restored_microexperiment_lab = learned.microexperiment_lab.clone();
                 restored_perceptual_store = learned.perceptual_store.clone();
+                restored_decision_ledger = learned.decision_ledger.clone();
                 if let Some(persisted) = learned.exploration_scheduler.clone() {
                     let (restored, disposition) =
                         apollo_engine::engine::exploration_scheduler::ExplorationScheduler::restore(
@@ -1613,6 +1615,17 @@ fn main() -> anyhow::Result<()> {
                 restore_monitor = RestoreQualityMonitor::new();
             }
             decision_ledger.seed_high_water(telemetry_medallion.decision_id_high_water());
+            if let Some(persisted) = restored_decision_ledger {
+                let recent = persisted.recent().len();
+                let episodic = persisted.episodic().len();
+                decision_ledger.restore_from(persisted);
+                tracing::info!(
+                    recent,
+                    episodic,
+                    high_water = decision_ledger.high_water(),
+                    "restored decision ledger"
+                );
+            }
             // Temporal app predictor: time-of-day aware app launch prediction.
             // Shin et al. 2012 — temporal patterns predict app launches with ~80% accuracy.
             // Combined with Markov chain for 85% top-3 accuracy (Baeza-Yates et al. 2015).
@@ -8773,6 +8786,7 @@ fn main() -> anyhow::Result<()> {
                         &mut lctx,
                         &mut learning_pipeline,
                         &mut telemetry_medallion,
+                        &decision_ledger,
                         &mut effectiveness_tracker,
                         &mut restore_monitor,
                         &mut last_restore_quality,
@@ -9805,6 +9819,7 @@ fn main() -> anyhow::Result<()> {
                     companion_graph: Some(companion_graph.clone()),
                     medallion_state: Some(learning_pipeline.medallion_snapshot()),
                     telemetry_medallion_state: Some(telemetry_medallion.snapshot()),
+                    decision_ledger: Some(decision_ledger.clone()),
                     exploration_scheduler: Some(exploration_scheduler.persisted()),
                     microexperiment_lab: Some(microexperiment_runtime.persisted()),
                     perceptual_store: Some(perceptual_store.persisted()),
