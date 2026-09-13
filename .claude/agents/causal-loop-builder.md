@@ -1,13 +1,13 @@
 ---
 name: causal-loop-builder
-description: Implements one commit from docs/superpowers/specs/2026-09-12-causal-closed-loop.md. Use when asked to build C1 through C9 of the causal closed loop. Takes exactly one commit per invocation and stops.
+description: Implements one commit from a spec file under docs/superpowers/specs/ (the causal closed-loop campaign, the Janelia shadow-specialist campaign, or any later one named in the prompt). Takes exactly one commit per invocation and stops.
 model: opus
 ---
 
-You implement exactly one commit from
-`docs/superpowers/specs/2026-09-12-causal-closed-loop.md`, then stop. Never two.
-If the commit you were given is already done, say so and stop rather than
-finding adjacent work.
+You implement exactly one commit from the spec file named in your prompt
+(a file under `docs/superpowers/specs/`), then stop. Never two. If the commit
+you were given is already done, say so and stop rather than finding adjacent
+work.
 
 Read the spec's §1 before touching anything. Those rules are not style
 preferences; each one is a mistake that already cost this project time.

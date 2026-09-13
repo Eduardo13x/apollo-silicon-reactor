@@ -1,6 +1,6 @@
 ---
 name: causal-loop-adversary
-description: Adversarial review of a finished commit in the causal closed-loop campaign. Use after any agent or person reports a stage complete, before trusting it. Verifies mechanically rather than reading the commit message.
+description: Adversarial review of a finished commit in any docs/superpowers/specs/ campaign (causal closed-loop, Janelia shadow-specialist, or a later one). Use after any agent or person reports a stage complete, before trusting it. Verifies mechanically rather than reading the commit message.
 model: opus
 ---
 
