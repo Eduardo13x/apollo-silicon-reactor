@@ -51,7 +51,6 @@ use crate::engine::janelia_evaluation::{
 use crate::engine::janelia_opportunity::JaneliaOpportunity;
 use crate::engine::janelia_proposal::JaneliaShadowProposal;
 use crate::engine::janelia_runtime::{JaneliaRecommendation, JaneliaRuntime};
-use crate::engine::predictive_agent::SpecialistVote;
 use crate::engine::telemetry_medallion::actuator_action_key;
 use crate::engine::windowed_counter::WindowedCounter;
 
@@ -64,6 +63,10 @@ const MAX_CONTEXT_BUCKETS: usize = 16;
 /// observed outcome. Applied *after* the sample is scored, so this sample's
 /// baseline error uses the mean as it stood at prediction time.
 const BASELINE_STEP: f64 = 0.1;
+/// Constant forecast used as the uninformed Brier baseline. A circuit that
+/// has never seen the world still has 0.5; Hold's construction-time
+/// confidence of 0 is scored against this, not excused by it.
+const UNINFORMED_CONFIDENCE: f64 = 0.5;
 
 /// Every stage of the Janelia funnel, as `WindowedCounter`s. Field names carry
 /// no `janelia_` prefix, matching `ClosedLoopFunnel`'s own convention: the
@@ -92,8 +95,6 @@ pub struct JaneliaFunnel {
     by_context: HashMap<u64, WindowedCounter>,
     evaluate_latency_ns_sum: u128,
     evaluate_latency_samples: u64,
-    specialist_comparisons: WindowedCounter,
-    specialist_agreements: WindowedCounter,
 }
 
 /// Lifetime totals, ready to publish onto `RuntimeMetrics`, plus the two
@@ -134,6 +135,16 @@ pub struct JaneliaClassQuality {
     pub samples: u64,
     pub model_error: f64,
     pub baseline_error: f64,
+    /// Sum of `(confidence - y)²` where `y` is 1 if Janelia agreed with
+    /// Apollo's actual decision and 0 otherwise. Divide by `samples` for
+    /// the Brier score. This is the measurement J2 deferred: whether the
+    /// circuit's commitment is a calibrated probability. Hold is born at
+    /// confidence 0, so a Hold that agrees scores 1.0 — that is the
+    /// finding, not a bug.
+    pub confidence_brier: f64,
+    /// Same Brier against a constant 0.5 forecast — an uninformed baseline
+    /// that has not seen the connectome.
+    pub uninformed_brier: f64,
 }
 
 /// J6 snapshot. These numbers never feed AIS.
@@ -143,10 +154,10 @@ pub struct JaneliaQualitySnapshot {
     pub hold: JaneliaClassQuality,
     pub agreed: u64,
     pub disagreed: u64,
+    pub agreed_last_5m: u64,
+    pub disagreed_last_5m: u64,
     pub evaluate_latency_ns_mean: u64,
     pub evaluate_latency_samples: u64,
-    pub specialist_comparisons: u64,
-    pub specialist_agreements: u64,
     /// Distinct `workload_id` buckets that have received at least one
     /// evaluable sample. The per-bucket counts stay on the funnel as
     /// `WindowedCounter`s; this is the occupancy.
@@ -157,10 +168,22 @@ pub struct JaneliaQualitySnapshot {
 struct PerClassError {
     model_error: f64,
     baseline_error: f64,
+    confidence_brier: f64,
+    uninformed_brier: f64,
     samples: u64,
     /// Running mean of observed pressure deltas, updated after each sample
     /// the way `AssociativeSurvival::base` is.
     baseline: f64,
+}
+
+fn class_quality(slot: &PerClassError) -> JaneliaClassQuality {
+    JaneliaClassQuality {
+        samples: slot.samples,
+        model_error: slot.model_error,
+        baseline_error: slot.baseline_error,
+        confidence_brier: slot.confidence_brier,
+        uninformed_brier: slot.uninformed_brier,
+    }
 }
 
 impl JaneliaFunnel {
@@ -215,13 +238,15 @@ impl JaneliaFunnel {
         }
     }
 
-    /// J6: score one J4 evaluation against the pressure delta it predicted.
+    /// J6: score one J4 evaluation against the pressure delta it predicted
+    /// and against whether its `confidence` matched the observed agreement.
     ///
     /// No-ops when `evaluation` is not evaluable (those records belong to
     /// J5's rejection counters), when `id` was already scored, or when the
-    /// observed pressure is non-finite. A synthetic evaluation cannot be
-    /// assembled by hand — [`JaneliaShadowEvaluation`]'s only constructors
-    /// are J4's `evaluate` / `from_envelope`.
+    /// observed pressure or confidence is non-finite. A synthetic
+    /// evaluation cannot be assembled by hand —
+    /// [`JaneliaShadowEvaluation`]'s only constructors are J4's `evaluate`
+    /// / `from_envelope`.
     pub fn record_quality(
         &mut self,
         minute: u64,
@@ -247,6 +272,11 @@ impl JaneliaFunnel {
         if !predicted.is_finite() {
             return;
         }
+        let raw_confidence = evaluation.proposal_summary().confidence;
+        if !raw_confidence.is_finite() {
+            return;
+        }
+        let confidence = raw_confidence.clamp(0.0, 1.0);
 
         if self.scored_ids.len() >= MAX_SCORED_IDS {
             self.scored_ids.pop_front();
@@ -260,6 +290,12 @@ impl JaneliaFunnel {
         };
         slot.model_error += (predicted - observed).powi(2);
         slot.baseline_error += (slot.baseline - observed).powi(2);
+        let y = match evaluation.agreement() {
+            Agreement::Agreed => 1.0,
+            Agreement::Disagreed => 0.0,
+        };
+        slot.confidence_brier += (confidence - y).powi(2);
+        slot.uninformed_brier += (UNINFORMED_CONFIDENCE - y).powi(2);
         slot.samples = slot.samples.saturating_add(1);
         slot.baseline += BASELINE_STEP * (observed - slot.baseline);
 
@@ -289,44 +325,23 @@ impl JaneliaFunnel {
         self.evaluate_latency_samples = self.evaluate_latency_samples.saturating_add(1);
     }
 
-    /// Compare Janelia's recommendation to specialist votes **for this
-    /// decision** when the caller actually has some.
-    ///
-    /// Production does not currently attach `SpecialistVote`s to a
-    /// `DecisionId`: the cognitive tick votes on a cycle-level
-    /// `Intervention` (`Observe` / `TightenThresholds` / …) that is a
-    /// different vocabulary from Janelia's per-candidate Intervene/Hold.
-    /// Passing an empty slice is the honest production call; it does not
-    /// invent a comparison. A non-empty slice is still ignored unless a
-    /// future seam names the same decision — we do not map those
-    /// vocabularies here.
-    pub fn record_specialist_comparison(&mut self, _minute: u64, votes: &[SpecialistVote]) {
-        let _ = votes;
-    }
-
     pub fn quality_snapshot(&self) -> JaneliaQualitySnapshot {
         let samples = self.evaluate_latency_samples;
+        let agreed = self.agreed.snapshot();
+        let disagreed = self.disagreed.snapshot();
         JaneliaQualitySnapshot {
-            intervene: JaneliaClassQuality {
-                samples: self.intervene_error.samples,
-                model_error: self.intervene_error.model_error,
-                baseline_error: self.intervene_error.baseline_error,
-            },
-            hold: JaneliaClassQuality {
-                samples: self.hold_error.samples,
-                model_error: self.hold_error.model_error,
-                baseline_error: self.hold_error.baseline_error,
-            },
-            agreed: self.agreed.lifetime(),
-            disagreed: self.disagreed.lifetime(),
+            intervene: class_quality(&self.intervene_error),
+            hold: class_quality(&self.hold_error),
+            agreed: agreed.lifetime,
+            disagreed: disagreed.lifetime,
+            agreed_last_5m: agreed.last_5m,
+            disagreed_last_5m: disagreed.last_5m,
             evaluate_latency_ns_mean: if samples == 0 {
                 0
             } else {
                 (self.evaluate_latency_ns_sum / u128::from(samples)) as u64
             },
             evaluate_latency_samples: samples,
-            specialist_comparisons: self.specialist_comparisons.lifetime(),
-            specialist_agreements: self.specialist_agreements.lifetime(),
             context_buckets: self.by_context.len() as u64,
         }
     }
@@ -456,6 +471,45 @@ mod tests {
         }
     }
 
+    fn hold_agreed_evaluation() -> JaneliaShadowEvaluation {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let observed = crate::engine::decision_ledger::ObservedOutcome::measured(
+            7,
+            DecisionId(9),
+            crate::engine::decision_ledger::TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                crate::engine::decision_ledger::MeasurementWindow {
+                    opened_cycle: pre.cycle,
+                    closed_cycle: post.cycle,
+                    horizon_cycles: post.cycle - pre.cycle,
+                },
+                0.12,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Gold,
+            ),
+        )
+        .expect("telemetry supplies both ends of the window");
+
+        crate::engine::janelia_evaluation::evaluate(
+            &JaneliaShadowProposal::for_test(
+                DecisionId(9),
+                crate::engine::janelia_runtime::JaneliaRecommendation::Hold,
+                0.0,
+                Default::default(),
+                identity(),
+                JaneliaProvenance::stamp(1, 100),
+            ),
+            identity(),
+            100,
+            DecisionLifecycle::Proposed,
+            &observed,
+            None,
+        )
+    }
+
     fn evaluation(
         evaluable: bool,
         rejection: Option<EvaluationRejection>,
@@ -583,7 +637,16 @@ mod tests {
             first.intervene.model_error > 0.0,
             "predicted pressure delta is not the observed one; MSE must move"
         );
+        assert!(
+            (first.intervene.confidence_brier - 0.25).abs() < 1e-9,
+            "Intervene@0.5 that Agreed scores (0.5-1)² = 0.25"
+        );
+        assert!(
+            (first.intervene.uninformed_brier - 0.25).abs() < 1e-9,
+            "the uninformed 0.5 forecast matches this fixture's Brier"
+        );
         assert_eq!(first.agreed + first.disagreed, 1);
+        assert_eq!(first.agreed_last_5m + first.disagreed_last_5m, 1);
         assert_eq!(first.context_buckets, 1);
 
         funnel.record_quality(0, DecisionId(1), 1, &evaluable);
@@ -593,6 +656,10 @@ mod tests {
             "a duplicate evaluation must not move calibration"
         );
         assert_eq!(dup.intervene.model_error, first.intervene.model_error);
+        assert_eq!(
+            dup.intervene.confidence_brier,
+            first.intervene.confidence_brier
+        );
 
         let rejected = evaluation(false, None);
         assert!(!rejected.evaluable());
@@ -604,22 +671,44 @@ mod tests {
             "an evaluation marked evaluable: false must not contribute to calibration"
         );
         assert_eq!(
+            after_reject.intervene.confidence_brier, first.intervene.confidence_brier,
+            "a rejection must not move Brier either"
+        );
+        assert_eq!(
             funnel.snapshot().rejected_for_provenance,
             1,
             "the same rejection still counts on the J5 funnel"
         );
     }
 
-    /// Specialist votes live on a different vocabulary (cycle-level
-    /// `Intervention`) and are not attached to a `DecisionId`. An empty
-    /// slice — the production call — must not invent a comparison.
+    /// Hold is born at confidence 0. When it Agrees, Brier is 1.0 — worse
+    /// than the uninformed 0.5 forecast. That is the measurement J2
+    /// deferred, not a number we should paper over.
     #[test]
-    fn specialist_comparison_does_not_fire_without_a_shared_decision() {
+    fn hold_confidence_zero_scores_brier_one_when_it_agrees() {
         let mut funnel = JaneliaFunnel::default();
-        funnel.record_specialist_comparison(0, &[]);
+        let hold = hold_agreed_evaluation();
+        assert!(hold.evaluable());
+        assert_eq!(hold.agreement(), Agreement::Agreed);
+        assert_eq!(hold.proposal_summary().confidence, 0.0);
+
+        funnel.record_quality(0, DecisionId(9), 1, &hold);
         let snap = funnel.quality_snapshot();
-        assert_eq!(snap.specialist_comparisons, 0);
-        assert_eq!(snap.specialist_agreements, 0);
+        assert_eq!(snap.hold.samples, 1);
+        assert!(
+            (snap.hold.confidence_brier - 1.0).abs() < 1e-9,
+            "Hold@0 that Agreed scores (0-1)² = 1.0"
+        );
+        assert!(
+            (snap.hold.uninformed_brier - 0.25).abs() < 1e-9,
+            "uninformed 0.5 still scores (0.5-1)² = 0.25"
+        );
+        assert!(
+            snap.hold.confidence_brier > snap.hold.uninformed_brier,
+            "a zero-confidence Hold that agrees is worse than chance"
+        );
+        assert_eq!(snap.agreed_last_5m, 1);
+        assert_eq!(snap.disagreed_last_5m, 0);
     }
 
     /// Latency is counted around the real `propose` call, including a

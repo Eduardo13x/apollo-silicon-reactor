@@ -787,7 +787,8 @@ pub struct RuntimeMetrics {
     pub janelia_evaluation_rate: f64,
     /// J6 quality. Never feeds AIS. Calibration is MSE of predicted vs
     /// observed pressure, per recommendation class, against a running-mean
-    /// baseline that has not seen the connectome.
+    /// baseline that has not seen the connectome; plus Brier of the
+    /// circuit's own `confidence` against whether it agreed with Apollo.
     #[serde(default)]
     pub janelia_intervene_samples: u64,
     #[serde(default)]
@@ -795,23 +796,31 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub janelia_intervene_baseline_error: f64,
     #[serde(default)]
+    pub janelia_intervene_confidence_brier: f64,
+    #[serde(default)]
+    pub janelia_intervene_uninformed_brier: f64,
+    #[serde(default)]
     pub janelia_hold_samples: u64,
     #[serde(default)]
     pub janelia_hold_model_error: f64,
     #[serde(default)]
     pub janelia_hold_baseline_error: f64,
     #[serde(default)]
+    pub janelia_hold_confidence_brier: f64,
+    #[serde(default)]
+    pub janelia_hold_uninformed_brier: f64,
+    #[serde(default)]
     pub janelia_agreed: u64,
     #[serde(default)]
     pub janelia_disagreed: u64,
     #[serde(default)]
+    pub janelia_agreed_last_5m: u64,
+    #[serde(default)]
+    pub janelia_disagreed_last_5m: u64,
+    #[serde(default)]
     pub janelia_evaluate_latency_ns_mean: u64,
     #[serde(default)]
     pub janelia_evaluate_latency_samples: u64,
-    #[serde(default)]
-    pub janelia_specialist_comparisons: u64,
-    #[serde(default)]
-    pub janelia_specialist_agreements: u64,
     #[serde(default)]
     pub janelia_context_buckets: u64,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.

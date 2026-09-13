@@ -205,8 +205,9 @@ impl JaneliaShadowProposal {
     }
 
     /// The circuit's own commitment in `0..=1`. Not a calibrated probability.
-    /// J6 scores the predicted pressure delta; this field is still the
-    /// graph's own displacement fraction.
+    /// J6 scores it as a Brier forecast against whether the recommendation
+    /// agreed with Apollo; this field is still the graph's own displacement
+    /// fraction, not a probability the circuit claimed.
     pub fn confidence(&self) -> f64 {
         self.confidence
     }

@@ -190,10 +190,11 @@ impl JaneliaInterpretation {
     /// How much of the readout population the action moved, in `0..=1`.
     ///
     /// This is a measure of the circuit's own commitment, **not** a calibrated
-    /// probability, and nothing may treat it as one. J6 scores the predicted
-    /// pressure delta against the realised `ObservedOutcome` for the same
-    /// decision; this number still only says how strongly the graph
-    /// distinguished the case.
+    /// probability, and nothing may treat it as one. J6 scores it as a Brier
+    /// forecast against whether the recommendation agreed with Apollo, and
+    /// scores the predicted pressure delta against the realised
+    /// `ObservedOutcome` for the same decision; this number still only says
+    /// how strongly the graph distinguished the case.
     pub fn confidence(&self) -> f64 {
         self.confidence
     }
