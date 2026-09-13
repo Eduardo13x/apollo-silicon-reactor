@@ -5,6 +5,7 @@ use std::fmt;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::engine::credit_assignment::{attribute, AttributedOutcome};
 use crate::engine::exploration_scheduler::ExplorationMetadata;
 use crate::engine::survival_evolution::SafeActionClass;
 use crate::engine::telemetry_medallion::{
@@ -547,6 +548,11 @@ pub struct DecisionEnvelope {
     /// close it.
     #[serde(default)]
     pub observed_outcome: Option<ObservedOutcome>,
+    /// Whether the measurement above can be believed as caused by this action.
+    /// Recomputed from the attached cohort after attach; skipped on disk
+    /// because competitors only exist as a set once the windows are together.
+    #[serde(skip)]
+    pub attributed_outcome: Option<AttributedOutcome>,
     /// Namespaced probe correlation from the originating event, when one was
     /// supplied. Survives settle so a later utility sample keyed by
     /// `ProbeCorrelation::ledger_correlation_id` can still find this envelope.
@@ -1127,6 +1133,7 @@ impl DecisionLedger {
             terminal_reason: String::new(),
             receipt: None,
             observed_outcome: None,
+            attributed_outcome: None,
             ledger_correlation: None,
         };
         self.pending.insert(id, envelope);
@@ -1194,6 +1201,47 @@ impl DecisionLedger {
                 self.observed_outcomes_unmatched_total.saturating_add(1);
         }
         attached
+    }
+
+    /// Attribute every attached measurement against the others that share a
+    /// window. Called after attach so the cohort is the ledger's, not a stale
+    /// health cache built earlier in the cycle.
+    pub fn attribute_attached_outcomes(&mut self) {
+        let outcomes = self.attached_observed_outcomes();
+        if outcomes.is_empty() {
+            return;
+        }
+        let assign = |envelope: &mut DecisionEnvelope| {
+            if let Some(observed) = envelope.observed_outcome.as_ref() {
+                envelope.attributed_outcome = Some(attribute(observed, &outcomes));
+            }
+        };
+        for envelope in self.pending.values_mut() {
+            assign(envelope);
+        }
+        for episode in self.recent.iter_mut().chain(self.episodic.iter_mut()) {
+            assign(&mut episode.envelope);
+        }
+    }
+
+    fn attached_observed_outcomes(&self) -> Vec<ObservedOutcome> {
+        let mut by_decision = BTreeMap::new();
+        let mut push = |outcome: &ObservedOutcome| {
+            by_decision
+                .entry(outcome.decision_id())
+                .or_insert_with(|| outcome.clone());
+        };
+        for envelope in self.pending.values() {
+            if let Some(outcome) = envelope.observed_outcome.as_ref() {
+                push(outcome);
+            }
+        }
+        for episode in self.recent.iter().chain(self.episodic.iter()) {
+            if let Some(outcome) = episode.envelope.observed_outcome.as_ref() {
+                push(outcome);
+            }
+        }
+        by_decision.into_values().collect()
     }
 
     pub fn begin_execution(&mut self, id: DecisionId) -> bool {
@@ -1462,6 +1510,7 @@ impl DecisionLedger {
                 .collect(),
             MAX_EPISODIC_DECISIONS,
         );
+        self.attribute_attached_outcomes();
     }
 
     fn insert_restored_pending(
@@ -1580,6 +1629,7 @@ impl DecisionEnvelope {
                 });
         self.receipt = self.receipt.map(ExecutionReceipt::bounded);
         self.observed_outcome = sanitized_observed_outcome(self.observed_outcome, id);
+        self.attributed_outcome = None;
         self
     }
 }

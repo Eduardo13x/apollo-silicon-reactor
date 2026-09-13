@@ -9205,6 +9205,10 @@ fn main() -> anyhow::Result<()> {
                 for outcome in telemetry_medallion.drain_observed_outcomes() {
                     decision_ledger.attach_observed_outcome(outcome);
                 }
+                // Attribution reads the ledger after attach. The unified
+                // learning health cache for this cycle was already built
+                // further up; it is not the attributed result.
+                decision_ledger.attribute_attached_outcomes();
                 {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.observed_outcomes_unmatched_total =

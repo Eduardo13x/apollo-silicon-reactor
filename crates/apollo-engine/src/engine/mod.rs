@@ -40,6 +40,7 @@ pub mod continuity;
 pub mod coreaudio_active;
 pub mod coreml_predictor;
 pub mod cpu_saturation;
+pub mod credit_assignment;
 pub mod cusum;
 pub mod cycle_snapshot;
 pub mod daemon_helpers;
