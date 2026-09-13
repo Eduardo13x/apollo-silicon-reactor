@@ -20,6 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::collector::SystemSnapshot;
 use crate::engine::causal_dynamics::CausalDynamicsModel;
 use crate::engine::closed_loop_metrics::{ClosedLoopFunnel, ClosedLoopFunnelSnapshot};
+use crate::engine::credit_assignment::THERMAL_CONFOUNDER_THRESHOLD;
 use crate::engine::decision_ledger::{
     DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
     ResolvedDecisionEpisode,
@@ -2702,7 +2703,8 @@ impl TelemetryMedallion {
             self.actuator_issued_total > pending.issued_total_at_start,
         ));
         confounders = confounders.saturating_add(u8::from(
-            (pending.before.thermal_score - after.thermal_score).abs() > 0.34,
+            (pending.before.thermal_score - after.thermal_score).abs()
+                > THERMAL_CONFOUNDER_THRESHOLD,
         ));
         confounders = confounders.saturating_add(u8::from(
             after.operation_failures_total > pending.before.operation_failures_total,
@@ -3756,7 +3758,8 @@ impl TelemetryMedallion {
             let confounded = !raw_delta.is_finite()
                 || quality < 0.85
                 || window.before.workload != after.workload
-                || (window.before.thermal_score - after.thermal_score).abs() > 0.34
+                || (window.before.thermal_score - after.thermal_score).abs()
+                    > THERMAL_CONFOUNDER_THRESHOLD
                 || after.operation_failures_total > window.before.operation_failures_total;
             if self.lab_samples.len() >= MAX_LAB_SAMPLES {
                 self.lab_samples.pop_front();

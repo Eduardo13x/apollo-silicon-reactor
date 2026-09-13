@@ -163,14 +163,28 @@ fn windows_overlap(left: MeasurementWindow, right: MeasurementWindow) -> bool {
 
 fn confounders_from_external(external: ExternalContext) -> Vec<ExternalEventKind> {
     // Map the thermal movement C2 already recorded onto the event kind the
-    // graph already discounts. Not a second model: same `ThermalThrottle` tag
-    // and the same `EXTERNAL_BLAME_PENALTY`.
-    if external.thermal_shift.is_finite() && external.thermal_shift != 0.0 {
+    // graph already discounts. Not a second model: same `ThermalThrottle` tag,
+    // the same `EXTERNAL_BLAME_PENALTY`, and the same `THERMAL_CONFOUNDER_THRESHOLD`
+    // telemetry_medallion.rs's own tier-quarantine confounder count uses — a
+    // single quantized thermal-pressure step must not count as confounding
+    // for one model and not the other.
+    if external.thermal_shift.is_finite()
+        && external.thermal_shift.abs() > THERMAL_CONFOUNDER_THRESHOLD
+    {
         vec![ExternalEventKind::ThermalThrottle]
     } else {
         Vec::new()
     }
 }
+
+/// `thermal_score` (telemetry_medallion.rs) quantizes macOS thermal-pressure
+/// levels to exactly `{0.0, 0.33, 0.66, 1.0}`, so a single-step transition
+/// yields a shift of 0.33. That must not count as a thermal confounder; a
+/// two-step-or-larger shift (0.66 or more) must. One number, named once, so
+/// C2's confounder detection here and C3's tier-quarantine confounder count
+/// in telemetry_medallion.rs cannot silently disagree about what counts as a
+/// thermal confounder again.
+pub const THERMAL_CONFOUNDER_THRESHOLD: f64 = 0.34;
 
 fn discount_for_confounders(confidence: f64, confounders: &[ExternalEventKind]) -> f64 {
     if confounders.is_empty() {
@@ -435,6 +449,73 @@ mod tests {
             attributed_synthetic.attribution_confidence(),
             AttributionConfidence::Unknown,
             "a synthetic provenance is not an intervention we may believe"
+        );
+    }
+
+    /// `thermal_score` (telemetry_medallion.rs) quantizes macOS thermal
+    /// pressure to exactly `{0.0, 0.33, 0.66, 1.0}`. A single-step transition
+    /// therefore yields a `thermal_shift` of 0.33 — nonzero, but not a real
+    /// confounder by C3's own tier-quarantine threshold (`> 0.34`). Before
+    /// this fix, C2 flagged any nonzero shift as `ThermalThrottle`, so a
+    /// one-band move was discounted here but not considered confounding by
+    /// C3 — two models, one number apart.
+    #[test]
+    fn a_one_band_thermal_move_is_not_a_throttle_confounder() {
+        let pre = context(10, 0.62, "idle");
+        let mut post = context(13, 0.62, "idle");
+        post.thermal_score = 0.33;
+        let outcome = measured(
+            7,
+            11,
+            &pre,
+            &post,
+            EvidenceProvenance::ObservedLocal,
+            EvidenceTier::Gold,
+        );
+        assert_eq!(outcome.external_context().thermal_shift, 0.33);
+
+        let attributed = attribute(&outcome, &[outcome.clone()]);
+        assert_eq!(
+            known(attributed.attribution_confidence()),
+            outcome.observed_metrics().quality,
+            "a one-band thermal move must not discount attribution confidence"
+        );
+        assert!(
+            !attributed
+                .confounders()
+                .contains(&ExternalEventKind::ThermalThrottle),
+            "a one-band move is not a ThermalThrottle confounder"
+        );
+    }
+
+    /// A two-band move (e.g. `light`/`moderate` -> `critical`, 0.0 -> 1.0, or
+    /// as here 0.0 -> 0.66) is the shape C3's own `> 0.34` threshold already
+    /// treats as confounding. C2 must agree.
+    #[test]
+    fn a_two_band_thermal_move_is_still_a_throttle_confounder() {
+        let pre = context(10, 0.62, "idle");
+        let mut post = context(13, 0.62, "idle");
+        post.thermal_score = 0.66;
+        let outcome = measured(
+            7,
+            11,
+            &pre,
+            &post,
+            EvidenceProvenance::ObservedLocal,
+            EvidenceTier::Gold,
+        );
+        assert_eq!(outcome.external_context().thermal_shift, 0.66);
+
+        let attributed = attribute(&outcome, &[outcome.clone()]);
+        assert!(
+            known(attributed.attribution_confidence()) < outcome.observed_metrics().quality,
+            "a two-band thermal move must still discount attribution confidence"
+        );
+        assert!(
+            attributed
+                .confounders()
+                .contains(&ExternalEventKind::ThermalThrottle),
+            "a two-band move is still a ThermalThrottle confounder"
         );
     }
 }
