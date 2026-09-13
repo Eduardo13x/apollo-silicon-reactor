@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use super::world_state::WorldStateSnapshot;
 
-const CELLS: usize = super::malecns_circuit::MBON_COUNT;
-const ACTIVE: usize = 8;
+pub(crate) const CELLS: usize = super::malecns_circuit::MBON_COUNT;
+pub(crate) const ACTIVE: usize = 8;
 const HORIZON_MS: u64 = 30_000;
 const MAX_GAP_MS: u64 = 5_000;
 
@@ -188,9 +188,18 @@ fn quantize(value: f64) -> u16 {
 /// Eight readout winners from the measured graph, evaluated only when opening
 /// a forecast (at most once per complete horizon during continuous coverage).
 fn sparse_code(values: &[f32]) -> Option<[usize; ACTIVE]> {
-    let outputs = super::malecns_circuit::encode(values)?;
+    Some(winners(&super::malecns_circuit::encode(values)?))
+}
+
+/// The readout population for an MBON output: the `ACTIVE` most active cells,
+/// most active first, ties resolved by cell index.
+///
+/// Split out of [`sparse_code`] so [`crate::engine::janelia_runtime`] reads the
+/// same code out of the same graph instead of rolling a second winner-take-all.
+/// The selection itself is unchanged.
+pub(crate) fn winners(outputs: &[f32; CELLS]) -> [usize; ACTIVE] {
     let mut winners = [(f32::NEG_INFINITY, 0); ACTIVE];
-    for (cell, score) in outputs.into_iter().enumerate() {
+    for (cell, score) in outputs.iter().copied().enumerate() {
         if let Some(position) = winners.iter().position(|(old, _)| score > *old) {
             for i in (position + 1..ACTIVE).rev() {
                 winners[i] = winners[i - 1];
@@ -198,7 +207,7 @@ fn sparse_code(values: &[f32]) -> Option<[usize; ACTIVE]> {
             winners[position] = (score, cell);
         }
     }
-    Some(winners.map(|(_, index)| index))
+    winners.map(|(_, index)| index)
 }
 
 #[cfg(test)]
