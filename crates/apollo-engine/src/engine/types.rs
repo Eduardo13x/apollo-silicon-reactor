@@ -755,6 +755,36 @@ pub struct RuntimeMetrics {
     /// These counters never feed AIS.
     #[serde(default)]
     pub closed_loop: crate::engine::closed_loop_metrics::ClosedLoopFunnelSnapshot,
+    /// Janelia shadow-specialist funnel (J5). `opportunities_seen` is bumped
+    /// unconditionally at the same scope check that gates
+    /// `janelia_opportunities`, independently of whether anything downstream
+    /// ever runs — so it and `janelia_shadow_runs` diverging (seen climbing,
+    /// runs flat) is the mechanical signature of broken wiring, not of
+    /// Janelia finding nothing. These counters never feed AIS.
+    #[serde(default)]
+    pub janelia_opportunities_seen: u64,
+    #[serde(default)]
+    pub janelia_opportunities_eligible: u64,
+    #[serde(default)]
+    pub janelia_shadow_runs: u64,
+    #[serde(default)]
+    pub janelia_shadow_predictions: u64,
+    #[serde(default)]
+    pub janelia_predictions_with_outcome: u64,
+    #[serde(default)]
+    pub janelia_predictions_evaluable: u64,
+    #[serde(default)]
+    pub janelia_predictions_rejected_for_freshness: u64,
+    #[serde(default)]
+    pub janelia_predictions_rejected_for_provenance: u64,
+    #[serde(default)]
+    pub janelia_predictions_rejected_for_revision: u64,
+    /// `janelia_shadow_runs / janelia_opportunities_eligible`.
+    #[serde(default)]
+    pub janelia_coverage: f64,
+    /// `janelia_predictions_evaluable / janelia_predictions_with_outcome`.
+    #[serde(default)]
+    pub janelia_evaluation_rate: f64,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.
     #[serde(default)]
     pub decision_event_overflow_summaries_total: u64,

@@ -9,7 +9,7 @@ use crate::engine::action_policy::ActionContext;
 use crate::engine::amx_detector;
 use crate::engine::audit_types::DecisionReason;
 use crate::engine::blocked_action_journal::BlockerKind;
-use crate::engine::janelia_opportunity::JaneliaOpportunity;
+use crate::engine::janelia_opportunity::{in_janelia_scope, JaneliaOpportunity};
 use crate::engine::outcome_tracker::{HopGroupWeight, PatternWeight, WorkloadHop};
 use crate::engine::overflow_guard::OverflowThresholds;
 use crate::engine::safety::ProtectionLevel;
@@ -134,6 +134,14 @@ pub struct DecisionOutput {
     /// path reads this field, and that is the guardrail, not an omission.
     /// See [`crate::engine::janelia_opportunity`].
     pub janelia_opportunities: Vec<JaneliaOpportunity>,
+    /// Count of candidates this cycle for which [`in_janelia_scope`] was
+    /// true, taken at the same call site as `janelia_opportunities` but
+    /// **unconditionally** — independent of whether a `WorldIdentity` was
+    /// published and so independent of whether `janelia_opportunities`
+    /// actually gained an entry. J5's `opportunities_seen` counter is this
+    /// field, summed across cycles; it is the half of the divergence check
+    /// that has no dependency on anything downstream ever running.
+    pub janelia_opportunities_seen: u64,
 }
 
 /// Returns true if the process name contains a known interactive app pattern.
@@ -529,6 +537,7 @@ pub fn decide_actions(
 
     let mut actions = Vec::new();
     let mut janelia_opportunities: Vec<JaneliaOpportunity> = Vec::new();
+    let mut janelia_opportunities_seen: u64 = 0;
     let mut low_value_skipped: Vec<String> = Vec::new();
     // Observability counters for enriched telemetry.
     let mut display_boosts_emitted: usize = 0;
@@ -1800,10 +1809,23 @@ pub fn decide_actions(
                     // the `cctx` that produced it; synthesizes nothing.
                     // [Nygard 2018 §8.5] — same "observe without authority"
                     // shape as the shadow scorer above.
-                    if let Some(opportunity) = actions.last().and_then(|emitted| {
-                        JaneliaOpportunity::observe(emitted, &cctx, world_identity)
-                    }) {
-                        janelia_opportunities.push(opportunity);
+                    //
+                    // `janelia_opportunities_seen` is bumped here,
+                    // unconditionally, from the same `in_janelia_scope` check
+                    // `JaneliaOpportunity::observe` runs internally — before
+                    // knowing whether a `WorldIdentity` was even published.
+                    // See `DecisionOutput::janelia_opportunities_seen` (J5):
+                    // this is the half of the wiring that has no dependency
+                    // on anything downstream of `decide_actions` running.
+                    if let Some(emitted) = actions.last() {
+                        if in_janelia_scope(emitted) {
+                            janelia_opportunities_seen += 1;
+                        }
+                        if let Some(opportunity) =
+                            JaneliaOpportunity::observe(emitted, &cctx, world_identity)
+                        {
+                            janelia_opportunities.push(opportunity);
+                        }
                     }
                 }
             }
@@ -1834,6 +1856,7 @@ pub fn decide_actions(
             display_boosts_emitted,
             freeze_gate,
             janelia_opportunities,
+            janelia_opportunities_seen,
         }
     }
 }
@@ -2655,6 +2678,7 @@ mod tests {
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
             janelia_opportunities: vec![],
+            janelia_opportunities_seen: 0,
         };
         // Debug should not panic.
         let dbg = format!("{:?}", output);
@@ -2874,6 +2898,7 @@ mod tests {
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
             janelia_opportunities: vec![],
+            janelia_opportunities_seen: 0,
         };
         let cloned = output.clone();
         assert_eq!(cloned.actions.len(), 1);

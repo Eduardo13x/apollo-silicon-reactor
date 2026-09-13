@@ -425,7 +425,13 @@ impl ExecuteOutcomes {
     }
 }
 
-fn root_action_target(action: &RootAction) -> String {
+/// The same `"{name}:pid:{pid}"` identity the real actuator boundary stamps
+/// onto every `ActuatorDecisionEvent` it emits. `pub(crate)` so
+/// `janelia_metrics::correlate_and_propose` can recompute the identical
+/// string for an opportunity's candidate and match it against a
+/// `ResolvedDecisionEpisode::envelope.target` byte for byte, rather than
+/// reimplementing this format and risking drift from the real one.
+pub(crate) fn root_action_target(action: &RootAction) -> String {
     match action {
         RootAction::BoostProcess { pid, name, .. }
         | RootAction::ThrottleProcess { pid, name, .. }

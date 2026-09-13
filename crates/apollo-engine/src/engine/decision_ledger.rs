@@ -8,12 +8,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::engine::credit_assignment::{attribute, AttributedOutcome};
 use crate::engine::evidence::EvidenceId;
 use crate::engine::exploration_scheduler::ExplorationMetadata;
+use crate::engine::janelia_evaluation::JaneliaShadowEvaluation;
 use crate::engine::janelia_proposal::JaneliaShadowProposal;
 use crate::engine::survival_evolution::SafeActionClass;
 use crate::engine::telemetry_medallion::{
     quarantine_experimental_tier, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
     WorldStateDelta,
 };
+use crate::engine::world_state::WorldIdentity;
 
 pub const MAX_PENDING_DECISIONS: usize = 192;
 pub const MAX_RECENT_DECISIONS: usize = 64;
@@ -1391,6 +1393,44 @@ impl DecisionLedger {
             .chain(self.episodic.iter())
             .find(|episode| episode.id == id)
             .and_then(|episode| episode.envelope.janelia_shadow_proposal.as_ref())
+    }
+
+    /// J4's [`crate::engine::janelia_evaluation::from_envelope`], reached
+    /// through the ledger's own envelope store rather than requiring a
+    /// caller to already hold a `&DecisionEnvelope`. Mirrors
+    /// [`Self::janelia_shadow_proposal`]'s and [`Self::attributed_outcome`]'s
+    /// own search order: pending first, then the settled queues.
+    ///
+    /// `None` whenever `from_envelope` would be: no proposal, no observed
+    /// outcome, or no live envelope for `id` at all. This is J5's real caller
+    /// for J4's evaluation seam — the first one it has had.
+    pub fn evaluate_janelia_shadow_proposal(
+        &self,
+        id: DecisionId,
+        current_identity: WorldIdentity,
+        now_ms: u64,
+    ) -> Option<JaneliaShadowEvaluation> {
+        if let Some(envelope) = self.pending.get(&id) {
+            if let Some(evaluation) =
+                crate::engine::janelia_evaluation::from_envelope(envelope, current_identity, now_ms)
+            {
+                return Some(evaluation);
+            }
+        }
+        self.recent
+            .iter()
+            .chain(self.episodic.iter())
+            .find_map(|episode| {
+                (episode.id == id)
+                    .then(|| {
+                        crate::engine::janelia_evaluation::from_envelope(
+                            &episode.envelope,
+                            current_identity,
+                            now_ms,
+                        )
+                    })
+                    .flatten()
+            })
     }
 
     /// Attribute every attached measurement against the others that share a

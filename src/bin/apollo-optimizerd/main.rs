@@ -1860,6 +1860,18 @@ fn main() -> anyhow::Result<()> {
             // observed. This single-slot handoff is consumed on the next
             // cycle, then cleared whether accepted or rejected.
             let mut survival_prearm_advice = None;
+            // Janelia shadow specialist (J5). Not persisted across restarts —
+            // unlike `survival_evolution_runtime` above, nothing here needs to
+            // survive one: the connectome reloads (idempotent, `OnceLock`) and
+            // the funnel counters are cycle-count observability, not learned
+            // state. `daemon_start.elapsed()` here and at every later read is
+            // the same monotonic clock `AssociativeSurvival` already takes as
+            // `now`.
+            let mut janelia_runtime = apollo_engine::engine::janelia_runtime::JaneliaRuntime::new(
+                daemon_start.elapsed().as_millis() as u64,
+            );
+            let mut janelia_funnel =
+                apollo_engine::engine::janelia_metrics::JaneliaFunnel::default();
             // Phase 0B observatory. Observes only: it never emits an action,
             // grants credit or promotes to Gold.
             let mut perceptual_observatory =
@@ -6189,6 +6201,21 @@ fn main() -> anyhow::Result<()> {
                     apollo_engine::engine::lse_counters::CycleStage::ReasonDecide,
                     _t_decide_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
+                // Janelia funnel, half one (J5): `opportunities_seen` is
+                // `decision.janelia_opportunities_seen`, bumped inside
+                // `decide_actions` unconditionally at the scope check —
+                // independent of everything below, including whether this
+                // cycle ever reaches the runtime. `opportunities_eligible` is
+                // the subset that also got a `JaneliaOpportunity` recorded.
+                let janelia_minute = apollo_engine::engine::janelia_metrics::minute_from_unix(
+                    snapshot.timestamp.timestamp(),
+                );
+                janelia_funnel
+                    .record_opportunities_seen(janelia_minute, decision.janelia_opportunities_seen);
+                janelia_funnel.record_opportunities_eligible(
+                    janelia_minute,
+                    decision.janelia_opportunities.len() as u64,
+                );
                 state.process.lock_recover().last_blockers = decision.blockers.clone();
                 state.metrics.lock_recover().thermal_state =
                     process_enrichment::context_to_thermal(decision.context);
@@ -9229,6 +9256,30 @@ fn main() -> anyhow::Result<()> {
                 }
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
+                // Janelia funnel, half two (J5): the real call. Correlate this
+                // cycle's opportunities (recorded far above, at the
+                // `decide_actions` seam) with the decisions they just became,
+                // run the measured connectome on each match, and attach every
+                // proposal produced to the real ledger. `shadow_runs` moves
+                // only here — inside the actual call into `JaneliaRuntime` —
+                // which is what makes its divergence from `opportunities_seen`
+                // (bumped far above, unconditionally) a detectable signature
+                // of broken wiring rather than "Janelia found nothing".
+                {
+                    let janelia_now_ms = daemon_start.elapsed().as_millis() as u64;
+                    let janelia_proposals =
+                        apollo_engine::engine::janelia_metrics::correlate_and_propose(
+                            &mut janelia_runtime,
+                            &mut janelia_funnel,
+                            &decision.janelia_opportunities,
+                            &resolved_decisions,
+                            janelia_minute,
+                            janelia_now_ms,
+                        );
+                    for proposal in janelia_proposals {
+                        decision_ledger.attach_janelia_shadow_proposal(proposal);
+                    }
+                }
                 telemetry_medallion.observe_closed_loop_decisions(&resolved_decisions);
                 telemetry_medallion.observe_closed_loop_lab(
                     lab_proposed_total,
@@ -9243,13 +9294,36 @@ fn main() -> anyhow::Result<()> {
                 // different party — the medallion is the only one holding both
                 // ends of a window. The decisions they name settled cycles ago,
                 // so they reach the archived envelopes rather than pending ones.
+                let mut janelia_outcome_decision_ids: Vec<
+                    apollo_engine::engine::decision_ledger::DecisionId,
+                > = Vec::new();
                 for outcome in telemetry_medallion.drain_observed_outcomes() {
+                    janelia_outcome_decision_ids.push(outcome.decision_id());
                     decision_ledger.attach_observed_outcome(outcome);
                 }
                 // Attribution reads the ledger after attach. The unified
                 // learning health cache for this cycle was already built
                 // further up; it is not the attributed result.
                 decision_ledger.attribute_attached_outcomes();
+                // Janelia funnel, half three (J5): the evaluation side. Only
+                // decisions that just received a real `ObservedOutcome` this
+                // cycle are candidates; `evaluate_janelia_shadow_proposal`
+                // itself returns `None` for any of them that never carried a
+                // `janelia_shadow_proposal`, so only envelopes Janelia
+                // actually predicted on ever move these counters — never a
+                // count of "outcomes attached" in general.
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    let janelia_now_ms = daemon_start.elapsed().as_millis() as u64;
+                    for id in &janelia_outcome_decision_ids {
+                        if let Some(evaluation) = decision_ledger.evaluate_janelia_shadow_proposal(
+                            *id,
+                            world.identity,
+                            janelia_now_ms,
+                        ) {
+                            janelia_funnel.record_evaluation(janelia_minute, &evaluation);
+                        }
+                    }
+                }
                 microexperiment_runtime.consider_attributed_pairs(&decision_ledger);
                 let evidence_candidates = microexperiment_runtime.drain_evidence_candidates();
                 telemetry_medallion
@@ -9258,6 +9332,26 @@ fn main() -> anyhow::Result<()> {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.observed_outcomes_unmatched_total =
                         decision_ledger.observed_outcomes_unmatched_total();
+                    let janelia_snapshot = janelia_funnel.snapshot();
+                    metrics.metrics.janelia_opportunities_seen =
+                        janelia_snapshot.opportunities_seen;
+                    metrics.metrics.janelia_opportunities_eligible =
+                        janelia_snapshot.opportunities_eligible;
+                    metrics.metrics.janelia_shadow_runs = janelia_snapshot.shadow_runs;
+                    metrics.metrics.janelia_shadow_predictions =
+                        janelia_snapshot.shadow_predictions;
+                    metrics.metrics.janelia_predictions_with_outcome =
+                        janelia_snapshot.predictions_with_outcome;
+                    metrics.metrics.janelia_predictions_evaluable =
+                        janelia_snapshot.predictions_evaluable;
+                    metrics.metrics.janelia_predictions_rejected_for_freshness =
+                        janelia_snapshot.rejected_for_freshness;
+                    metrics.metrics.janelia_predictions_rejected_for_provenance =
+                        janelia_snapshot.rejected_for_provenance;
+                    metrics.metrics.janelia_predictions_rejected_for_revision =
+                        janelia_snapshot.rejected_for_revision;
+                    metrics.metrics.janelia_coverage = janelia_snapshot.coverage;
+                    metrics.metrics.janelia_evaluation_rate = janelia_snapshot.evaluation_rate;
                 }
                 if let Some(world) = value_metrics.world_snapshot.as_deref() {
                     survival_evolution_runtime.attach_resolved_decisions(
