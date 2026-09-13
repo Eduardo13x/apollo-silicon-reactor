@@ -1166,8 +1166,9 @@ fn saturated_selection_reports_at_most_twelve_plus_two_hundred_fifty_six_work() 
 #[test]
 fn a_complementary_arm_cannot_cross_policy_versions() {
     use apollo_engine::engine::exploration_scheduler::ExplorationArm;
-    use apollo_engine::engine::micro_canary::{ArmDecision, MicroCanary};
+    use apollo_engine::engine::micro_canary::{ArmDecision, ExperimentIntent, MicroCanary};
     let mut canary = MicroCanary::new(19);
+    canary.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
     assert_eq!(canary.arm_burst(1, 1), 1);
     let first = canary.offer_with_stratum(
         ActuatorFamily::MarkovPrewarm,

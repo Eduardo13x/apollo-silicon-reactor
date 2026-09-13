@@ -698,6 +698,23 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             // machine still reaches its pair.
             let mut canary = state.micro_canary.lock_recover();
             if enabled {
+                // Starting B is exactly where the experiment has to say what
+                // it tests. Restored when one was already declared, so a
+                // switch flipped twice does not start a second experiment
+                // under the first one's name.
+                match apollo_engine::engine::canary_intent::ensure_experiment(std::path::Path::new(
+                    apollo_engine::engine::daemon_helpers::canary_intent_path(),
+                )) {
+                    Ok(experiment) => canary.declare_intent(experiment),
+                    Err(error) => {
+                        return DaemonResponse::Error {
+                            message: format!(
+                                "canary not enabled: an experiment must say what it \
+                                 tests and none could be declared ({error})"
+                            ),
+                        };
+                    }
+                }
                 canary.enable();
             } else {
                 canary.disable();

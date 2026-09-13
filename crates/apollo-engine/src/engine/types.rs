@@ -1159,6 +1159,12 @@ pub struct RuntimeMetrics {
     pub canary_refused_disabled: u64,
     #[serde(default)]
     pub canary_refused_context: u64,
+    /// Offers refused because no experiment had been declared. Distinct from
+    /// `canary_refused_disabled`: one means the operator never asked for an
+    /// experiment here, the other that the experiment never said what it was
+    /// for.
+    #[serde(default)]
+    pub canary_refused_no_intent: u64,
     /// Arms handed to the caller. `control_issued` counts real actions
     /// withheld from the machine — the size of the intervention.
     #[serde(default)]
@@ -3715,12 +3721,22 @@ pub struct RuntimeMetrics {
     /// A closed scar is waiting for a permit right now.
     #[serde(default)]
     pub survival_simulation_pending: bool,
+    /// The id of the experiment the micro-canary is running, or "unset" when
+    /// none has been declared — in which case it draws nothing whatever the
+    /// operator asked for.
+    ///
+    /// This used to carry the operator's switch, which made `unset` unreadable:
+    /// it could mean nobody enabled the canary or that the experiment never
+    /// said what it tests, and those want different fixes. The switch moved to
+    /// `canary_operator_intent`.
+    #[serde(default)]
+    pub canary_intent: String,
     /// What the operator last asked of the micro-canary — "unset", "on" or
     /// "off" — as distinct from `canary_enabled`, which is whether it is
     /// sampling. The two differing is the interesting case: it means a restart
     /// or a gate is standing between the instruction and the behaviour.
     #[serde(default)]
-    pub canary_intent: String,
+    pub canary_operator_intent: String,
     #[serde(default)]
     pub survival_model_advice_attached_total: u64,
     #[serde(default)]

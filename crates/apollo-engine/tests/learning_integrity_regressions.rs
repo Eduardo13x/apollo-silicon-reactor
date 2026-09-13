@@ -1,5 +1,5 @@
 use apollo_engine::engine::exploration_scheduler::{ActionClass, ExplorationArm};
-use apollo_engine::engine::micro_canary::{ArmDecision, MicroCanary};
+use apollo_engine::engine::micro_canary::{ArmDecision, ExperimentIntent, MicroCanary};
 use apollo_engine::engine::microexperiment_lab::{
     OpportunityAudit, PairDisposition, PairGateBlocker, PairGates,
 };
@@ -25,6 +25,7 @@ fn complementary_arm_requires_matching_class_arm_and_live_horizon() {
         ),
     ] {
         let mut canary = MicroCanary::new(19);
+        canary.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
         canary.arm_burst(1, 1);
         let key = "markov_prewarm:predicted_app@cache_only";
         assert_ne!(

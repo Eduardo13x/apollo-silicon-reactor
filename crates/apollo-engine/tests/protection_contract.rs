@@ -293,6 +293,25 @@ fn the_canary_intent_is_read_at_boot_and_written_at_the_switch() {
         store < next_arm,
         "the write must sit inside the SetCanaryEnabled arm"
     );
+
+    // And both routes that start the canary have to hand it a declared
+    // experiment, or `offer_with_stratum` refuses every opportunity and the
+    // operator's `on` is a switch wired to nothing.
+    assert!(
+        boot.contains("canary_intent::ensure_experiment"),
+        "startup must restore the declared experiment"
+    );
+    assert!(
+        boot.contains("canary.declare_intent"),
+        "and hand it to the producer"
+    );
+    let declared = switch[toggle..]
+        .find("canary_intent::ensure_experiment")
+        .expect("the switch must declare an experiment before enabling");
+    assert!(
+        declared < next_arm,
+        "the declaration must sit inside the SetCanaryEnabled arm"
+    );
 }
 
 /// The Survival counters must reach an operator, and the canary must publish
@@ -313,6 +332,7 @@ fn survival_and_canary_state_reach_the_metrics() {
         "survival_simulations_stale_total",
         "survival_simulation_pending",
         "canary_intent",
+        "canary_operator_intent",
     ] {
         assert!(
             published.contains(field),
@@ -325,11 +345,21 @@ fn survival_and_canary_state_reach_the_metrics() {
         "m.metrics.survival_simulations_submitted_total",
         "m.metrics.survival_simulations_stale_total",
         "m.metrics.survival_simulation_pending",
-        "m.metrics.canary_intent",
+        // The operator's switch. The experiment's own identity is published by
+        // the canary, asserted below: publishing one string for both is what
+        // made `intent unset` mean either "nobody enabled it" or "it never
+        // said what it was for".
+        "m.metrics.canary_operator_intent",
     ] {
         assert!(
             daemon.contains(wiring),
             "{wiring} must be populated, or the field is a declaration"
         );
     }
+
+    let canary = include_str!("../src/engine/micro_canary.rs");
+    assert!(
+        canary.contains("out.canary_intent ="),
+        "the experiment's identity must travel with the counters it produced"
+    );
 }

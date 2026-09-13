@@ -50,6 +50,8 @@ SAMPLED = [
     "canary_eligible_seen",
     "canary_sampled",
     "canary_intent",
+    "canary_operator_intent",
+    "canary_refused_no_intent",
     "microexperiment_phase",
     "microexperiment_shadow_would_open_total",
     "microexperiment_open_pairs",

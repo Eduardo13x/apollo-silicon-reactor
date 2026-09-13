@@ -826,7 +826,28 @@ fn main() -> anyhow::Result<()> {
                     ))
                     .enables_at_boot()
                     {
-                        canary.enable();
+                        // And an experiment says what it tests before it may
+                        // withhold anything. Restored rather than re-declared,
+                        // so evidence from either side of a deploy belongs to
+                        // one experiment and not to two sharing a name.
+                        match apollo_engine::engine::canary_intent::ensure_experiment(
+                            std::path::Path::new(
+                                apollo_engine::engine::daemon_helpers::canary_intent_path(),
+                            ),
+                        ) {
+                            Ok(experiment) => {
+                                canary.declare_intent(experiment);
+                                canary.enable();
+                            }
+                            // Enabled without a declaration would draw nothing
+                            // and count `canary_refused_no_intent`; leaving it
+                            // off says the same thing without pretending the
+                            // instruction took effect.
+                            Err(error) => tracing::warn!(
+                                %error,
+                                "micro-canary stays off: no experiment could be declared"
+                            ),
+                        }
                     }
                     canary
                 })),
@@ -6775,7 +6796,10 @@ fn main() -> anyhow::Result<()> {
                             survival_runtime_output.stale_total;
                         m.metrics.survival_simulation_pending =
                             survival_runtime_output.pending_simulation;
-                        m.metrics.canary_intent =
+                        // The operator's switch. What the *experiment* is for
+                        // is `canary_intent`, published by the canary itself:
+                        // one string for both made `unset` unreadable.
+                        m.metrics.canary_operator_intent =
                             apollo_engine::engine::canary_intent::load_intent(
                                 std::path::Path::new(
                                     apollo_engine::engine::daemon_helpers::canary_intent_path(),

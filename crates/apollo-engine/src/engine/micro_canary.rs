@@ -100,6 +100,190 @@ pub fn arm_has_comparable_window(decision: &ArmDecision, treatment_mutated: bool
 /// Cycles an experiment may stay open before both arms are abandoned.
 pub const EXPERIMENT_HORIZON_CYCLES: u64 = 240;
 
+/// What an experiment is for, said out loud before it may withhold anything.
+///
+/// The producer below could already take a real action away from the machine,
+/// and nothing recorded what that withholding was meant to find out. A pair
+/// produced that way is a number with no question attached: any sign reads as
+/// confirming something, because nothing was claimed in advance. So the
+/// declaration comes first and `offer_with_stratum` refuses without one.
+///
+/// It is **not** the operator's switch. `canary_intent::CanaryIntent` records
+/// whether the operator permits experimenting here at all; this records what
+/// the experiment tests. One string for both is how `intent unset` became
+/// unreadable — it could mean "nobody enabled it" or "it never said what it
+/// was for", and those want different fixes.
+///
+/// The fields are private and the only public constructor validates, so an
+/// incomplete declaration cannot be built. `validate` runs again after
+/// deserialisation, because a file on disk did not come through `declare`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct ExperimentIntent {
+    /// Identity of the *question*, stable across restarts and across pairs.
+    /// Distinct from `ExperimentId`, which identifies one sampled pair.
+    id: String,
+    hypothesis: String,
+    /// The action under test, in the words its caller uses for it.
+    candidate_action: String,
+    expected_effect: ExpectedEffect,
+    target_metric: String,
+    /// What the treatment is compared against. For this producer that is the
+    /// withheld-action control arm and nothing else: a baseline that is not a
+    /// control arm is a before/after, which is not what a pair measures.
+    baseline: String,
+    /// How long an arm may stay open. Load-bearing rather than descriptive —
+    /// it is the horizon each experiment expires at, so a shorter declared
+    /// window is a shorter real one.
+    observation_window_cycles: u64,
+    /// The bar evidence has to clear before anything may believe it. Nothing
+    /// in this commit tests against it; the Lab and Survival do.
+    confidence_required: f64,
+    /// Guards that stay in force while the experiment runs. An experiment
+    /// naming none is not bounded, so `declare` refuses it.
+    safety_bounds: Vec<String>,
+    /// What else moves inside the window and could explain the effect.
+    causal_variables: Vec<String>,
+}
+
+/// Which way the target metric is claimed to move. There is deliberately no
+/// `NoChange`: an experiment that predicts nothing cannot be wrong, and one
+/// that cannot be wrong is not an experiment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ExpectedEffect {
+    Increase,
+    Decrease,
+}
+
+impl ExperimentIntent {
+    /// Declare an experiment. Every field has to say something, and the error
+    /// names the one that did not.
+    ///
+    /// ponytail: the error is a `&'static str` naming the field rather than a
+    /// typed enum. Upgrade it when a caller needs to branch on *which* field
+    /// is missing; today both callers only report it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn declare(
+        id: &str,
+        hypothesis: &str,
+        candidate_action: &str,
+        expected_effect: ExpectedEffect,
+        target_metric: &str,
+        baseline: &str,
+        observation_window_cycles: u64,
+        confidence_required: f64,
+        safety_bounds: &[&str],
+        causal_variables: &[&str],
+    ) -> Result<Self, &'static str> {
+        let intent = Self {
+            id: id.trim().to_string(),
+            hypothesis: hypothesis.trim().to_string(),
+            candidate_action: candidate_action.trim().to_string(),
+            expected_effect,
+            target_metric: target_metric.trim().to_string(),
+            baseline: baseline.trim().to_string(),
+            observation_window_cycles,
+            confidence_required,
+            safety_bounds: safety_bounds.iter().map(|b| b.trim().to_string()).collect(),
+            causal_variables: causal_variables
+                .iter()
+                .map(|v| v.trim().to_string())
+                .collect(),
+        };
+        intent.validate()?;
+        Ok(intent)
+    }
+
+    /// The same completeness rule applied to a declaration that arrived from
+    /// disk. Deserialisation does not go through `declare`, and a hand-edited
+    /// or truncated file is the one place an empty hypothesis could get in.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for (value, missing) in [
+            (&self.id, "an experiment needs an id"),
+            (&self.hypothesis, "an experiment needs a hypothesis"),
+            (
+                &self.candidate_action,
+                "an experiment needs the action it tests",
+            ),
+            (
+                &self.target_metric,
+                "an experiment needs the metric it reads",
+            ),
+            (
+                &self.baseline,
+                "an experiment needs the baseline it compares against",
+            ),
+        ] {
+            if value.is_empty() {
+                return Err(missing);
+            }
+        }
+        if self.observation_window_cycles == 0 {
+            return Err("an experiment needs a window to be observed over");
+        }
+        // NaN fails `contains`, which is the answer wanted: a confidence bar
+        // that is not a number is not a bar.
+        if !(0.0..=1.0).contains(&self.confidence_required) || self.confidence_required == 0.0 {
+            return Err("confidence required must sit in (0, 1]");
+        }
+        if self.safety_bounds.iter().all(|b| b.is_empty()) {
+            return Err("an experiment that names no safety bound is not bounded");
+        }
+        if self.causal_variables.iter().all(|v| v.is_empty()) {
+            return Err("an experiment needs the variables that could explain its effect");
+        }
+        Ok(())
+    }
+
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The horizon this experiment expires at, in cycles.
+    pub fn observation_window_cycles(&self) -> u64 {
+        self.observation_window_cycles
+    }
+
+    /// The experiment this producer runs today: withholding an actuation that
+    /// was already going to happen, to see what its absence costs.
+    ///
+    /// Declared in code rather than by an operator command because the two
+    /// enabled families are fixed here too; when a family becomes selectable
+    /// this grows a parameter. Restored from disk rather than re-declared at
+    /// each boot, so evidence gathered either side of a deploy belongs to one
+    /// experiment and not to two with the same name.
+    pub fn standing() -> Result<Self, &'static str> {
+        Self::declare(
+            "withheld-actuation-v1",
+            "An already-eligible actuation changes system utility over the \
+             observation window, and withholding it on an equivalent \
+             opportunity is the only way to see by how much.",
+            "the eligible actuation the caller was about to perform \
+             (MarkovPrewarm or InteractionQos)",
+            ExpectedEffect::Increase,
+            "medallion system utility over the arm window, in micros",
+            "the paired control arm: an equivalent opportunity with the action \
+             withheld",
+            EXPERIMENT_HORIZON_CYCLES,
+            0.95,
+            &[
+                "safety.rs veto",
+                "Continuity gate",
+                "pre-exec filters",
+                "one open experiment per family, two globally",
+                "the operator kill switch",
+            ],
+            &[
+                "memory_pressure",
+                "user_presence",
+                "actuator_family",
+                "policy_version",
+            ],
+        )
+    }
+}
+
 /// Why an experiment left the estimator without contributing an effect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CensorCause {
@@ -153,6 +337,11 @@ pub struct MicroCanaryMetrics {
     /// Offers without a stable context identity. They cannot be paired safely.
     #[serde(default)]
     pub refused_context: u64,
+    /// Offers refused because no experiment had been declared. An enabled
+    /// canary sitting at zero draws with this climbing is the readable
+    /// version of what `intent unset` used to hide.
+    #[serde(default)]
+    pub refused_no_intent: u64,
     /// Experiments where both arms settled and the pair assembled.
     pub pairs_completed: u64,
     /// Experiments abandoned at their horizon with an arm missing.
@@ -274,6 +463,10 @@ pub struct MicroCanary {
     burst_expires_cycle: u64,
     open: Vec<OpenExperiment>,
     metrics: MicroCanaryMetrics,
+    /// What this producer is testing. `None` is not a default to fall back
+    /// from: without it the producer answers `Proceed` to everything.
+    #[serde(default)]
+    intent: Option<ExperimentIntent>,
 }
 
 impl MicroCanary {
@@ -305,6 +498,7 @@ impl MicroCanary {
             burst_expires_cycle: 0,
             open: Vec::with_capacity(MAX_OPEN_GLOBAL),
             metrics: MicroCanaryMetrics::default(),
+            intent: None,
         }
     }
 
@@ -353,6 +547,19 @@ impl MicroCanary {
 
     pub fn is_enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Say what this producer is testing. Until it does, it draws nothing.
+    ///
+    /// Separate from `enable` because they answer different questions and were
+    /// conflated once already: enabling is the operator permitting an
+    /// experiment here, declaring is the experiment stating what it is for.
+    pub fn declare_intent(&mut self, intent: ExperimentIntent) {
+        self.intent = Some(intent);
+    }
+
+    pub fn intent(&self) -> Option<&ExperimentIntent> {
+        self.intent.as_ref()
     }
 
     /// MarkovPrewarm and, as a bootstrap, InteractionQos. Boost stays out.
@@ -438,6 +645,17 @@ impl MicroCanary {
             self.metrics.refused_family = self.metrics.refused_family.saturating_add(1);
             return ArmDecision::Proceed;
         }
+        // An experiment has to say what it tests before it may take an action
+        // away from the machine. The window is read out here rather than held
+        // as a borrow: the counters below are mutable state on the same self.
+        let Some(observation_window) = self
+            .intent
+            .as_ref()
+            .map(ExperimentIntent::observation_window_cycles)
+        else {
+            self.metrics.refused_no_intent = self.metrics.refused_no_intent.saturating_add(1);
+            return ArmDecision::Proceed;
+        };
         if stratum_hash == 0 {
             self.metrics.refused_context = self.metrics.refused_context.saturating_add(1);
             return ArmDecision::Proceed;
@@ -501,7 +719,9 @@ impl MicroCanary {
             treatment_correlation,
             control_correlation,
             opened_cycle: cycle,
-            expires_after_cycle: cycle.saturating_add(EXPERIMENT_HORIZON_CYCLES),
+            // The horizon the experiment declared, not a constant the
+            // experiment never saw.
+            expires_after_cycle: cycle.saturating_add(observation_window),
             treatment_issued_first: treatment_first,
             complement_served: false,
             treatment: None,
@@ -996,6 +1216,15 @@ impl MicroCanary {
         out.canary_refused_family = m.refused_family;
         out.canary_refused_disabled = m.refused_disabled;
         out.canary_refused_context = m.refused_context;
+        out.canary_refused_no_intent = m.refused_no_intent;
+        // Published here rather than in the daemon loop, beside every other
+        // canary counter, so the experiment's identity travels with the
+        // numbers it produced.
+        out.canary_intent = self
+            .intent
+            .as_ref()
+            .map_or("unset", ExperimentIntent::id)
+            .to_string();
         out.canary_treatment_issued = m.treatment_issued;
         out.canary_control_issued = m.control_issued;
         out.canary_control_honoured = m.control_honoured;
@@ -1042,7 +1271,15 @@ mod tests {
     const BOOT: u64 = 0x5EED;
 
     fn canary() -> MicroCanary {
-        MicroCanary::new(BOOT)
+        declared(BOOT)
+    }
+
+    /// An enabled producer that has said what it tests. Every test below one
+    /// of these is about something other than the declaration itself.
+    fn declared(boot: u64) -> MicroCanary {
+        let mut c = MicroCanary::new(boot);
+        c.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
+        c
     }
 
     /// Offer until one opportunity is sampled, or give up. Deterministic: the
@@ -1110,6 +1347,218 @@ mod tests {
         c.record_arm(id, corr2, cycle + 2, second_state, second_utility)
     }
 
+    /// A declaration with a window of the caller's choosing, for the tests
+    /// that care what the window does rather than what it says.
+    fn intent_with_window(cycles: u64) -> ExperimentIntent {
+        ExperimentIntent::declare(
+            "withheld-actuation-test",
+            "withholding an eligible actuation changes system utility",
+            "markov prewarm, cache only",
+            ExpectedEffect::Increase,
+            "medallion system utility, micros",
+            "the paired control arm",
+            cycles,
+            0.95,
+            &["safety.rs veto", "the operator kill switch"],
+            &["memory_pressure", "user_presence"],
+        )
+        .expect("a complete declaration")
+    }
+
+    // ── 0. an experiment must say what it tests ─────────────────────────────
+
+    /// Test A. A producer that cannot say what it is testing may not withhold
+    /// anything, however enabled it is.
+    #[test]
+    fn a_canary_without_a_declared_experiment_cannot_run() {
+        let mut c = MicroCanary::new(BOOT);
+        assert!(c.is_enabled(), "enabled — and still it may not draw");
+        assert!(c.intent().is_none());
+        for cycle in 0..50_000u64 {
+            assert_eq!(
+                c.offer(
+                    ActuatorFamily::MarkovPrewarm,
+                    ActionClass::MarkovPredictedApp,
+                    ExplorationArm::MarkovCacheOnly,
+                    "markov_prewarm:predicted_app@cache_only",
+                    1,
+                    cycle,
+                ),
+                ArmDecision::Proceed,
+                "an experiment that never said what it tests may not take an \
+                 action away from the machine"
+            );
+        }
+        let m = c.metrics();
+        assert_eq!(m.sampled, 0);
+        assert_eq!(m.control_issued, 0, "nothing was withheld");
+        assert_eq!(m.treatment_issued, 0);
+        assert_eq!(
+            m.refused_no_intent, 50_000,
+            "and the refusal is counted, not silent"
+        );
+        assert_eq!(c.open_len(), 0);
+
+        // The published string says which of the two "unset"s this is: the
+        // experiment never declared, not the operator never asked.
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.canary_intent, "unset");
+        assert_eq!(out.canary_refused_no_intent, 50_000);
+
+        // The same producer, once it says what it tests, draws.
+        c.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
+        assert!(
+            offer_until_sampled(&mut c, 1).is_some(),
+            "a declared experiment may draw"
+        );
+        c.publish(&mut out);
+        assert_eq!(out.canary_intent, "withheld-actuation-v1");
+    }
+
+    /// The standing declaration has to hold to the same rule it enforces.
+    #[test]
+    fn the_standing_declaration_is_complete() {
+        let standing = ExperimentIntent::standing().expect("standing declaration");
+        assert_eq!(standing.validate(), Ok(()));
+        assert_eq!(
+            standing.observation_window_cycles(),
+            EXPERIMENT_HORIZON_CYCLES
+        );
+    }
+
+    /// Each field is load-bearing: an incomplete declaration cannot be built,
+    /// and cannot be smuggled past `declare` through a file either.
+    #[test]
+    fn an_incomplete_declaration_is_refused() {
+        assert_eq!(
+            ExperimentIntent::declare(
+                "",
+                "h",
+                "a",
+                ExpectedEffect::Increase,
+                "m",
+                "b",
+                10,
+                0.9,
+                &["bound"],
+                &["var"],
+            ),
+            Err("an experiment needs an id")
+        );
+        for (window, confidence, bounds, variables, expected) in [
+            (
+                0,
+                0.9,
+                &["bound"][..],
+                &["var"][..],
+                "an experiment needs a window to be observed over",
+            ),
+            (
+                10,
+                0.0,
+                &["bound"][..],
+                &["var"][..],
+                "confidence required must sit in (0, 1]",
+            ),
+            (
+                10,
+                1.5,
+                &["bound"][..],
+                &["var"][..],
+                "confidence required must sit in (0, 1]",
+            ),
+            (
+                10,
+                0.9,
+                &[][..],
+                &["var"][..],
+                "an experiment that names no safety bound is not bounded",
+            ),
+            (
+                10,
+                0.9,
+                &["bound"][..],
+                &[""][..],
+                "an experiment needs the variables that could explain its effect",
+            ),
+        ] {
+            assert_eq!(
+                ExperimentIntent::declare(
+                    "id",
+                    "h",
+                    "a",
+                    ExpectedEffect::Increase,
+                    "m",
+                    "b",
+                    window,
+                    confidence,
+                    bounds,
+                    variables,
+                ),
+                Err(expected)
+            );
+        }
+        // And the same rule survives a round trip through JSON, which is the
+        // path `declare` cannot guard.
+        let raw = serde_json::to_string(&intent_with_window(30)).expect("serialise");
+        let holed = raw.replace(
+            "\"hypothesis\":\"withholding an eligible actuation changes system utility\"",
+            "\"hypothesis\":\"\"",
+        );
+        assert_ne!(raw, holed, "the hypothesis field is where it was expected");
+        let from_disk: ExperimentIntent = serde_json::from_str(&holed).expect("deserialise");
+        assert_eq!(
+            from_disk.validate(),
+            Err("an experiment needs a hypothesis"),
+            "a declaration read from disk is held to the rule it was built under"
+        );
+    }
+
+    /// Test K. Neither a horizon that passes nor a prediction that resolves is
+    /// an intervention: nothing was applied and nothing was withheld, so
+    /// neither may be counted as one, and neither may reach the estimator.
+    #[test]
+    fn a_timeout_or_a_passive_prediction_is_not_an_executed_intervention() {
+        let mut c = MicroCanary::new(BOOT);
+        // A window shorter than the shipped horizon, so what expires the
+        // experiment is demonstrably the declared window and not a constant.
+        c.declare_intent(intent_with_window(30));
+        let decision = offer_until_sampled(&mut c, 10).expect("sampled");
+        let (id, _) = ids(&decision);
+
+        // Whether a prediction came true is not something the action under
+        // test can change, so it is a diagnostic and never an outcome.
+        c.note_prediction_resolved(true);
+        c.note_prediction_resolved(false);
+
+        assert_eq!(c.expire(40), 0, "inside the window it declared, it stands");
+        assert_eq!(
+            c.expire(41),
+            1,
+            "and it lapses at the window the experiment declared, not at the \
+             shipped horizon"
+        );
+        assert!(c.complementary_arm(id).is_none(), "the experiment is gone");
+
+        let m = c.metrics();
+        assert_eq!(m.treatment_predictions_resolved, 1);
+        assert_eq!(m.control_predictions_resolved, 1);
+        assert_eq!(m.pairs_expired, 1);
+        assert_eq!(
+            m.pairs_censored, 1,
+            "a lapsed experiment is censored, never an observation of zero"
+        );
+        assert_eq!(
+            m.arms_applied_reverted + m.arms_applied_no_revert + m.arms_withheld,
+            0,
+            "a horizon passing and a prediction resolving executed no \
+             intervention between them"
+        );
+        assert_eq!(m.pairs_completed, 0);
+        assert_eq!(m.control_honoured, 0, "nothing was confirmed withheld");
+    }
+
     // ── 1. assignment ───────────────────────────────────────────────────────
 
     #[test]
@@ -1160,10 +1609,10 @@ mod tests {
 
     #[test]
     fn a_restart_cannot_reuse_a_previous_boots_identity() {
-        let mut a = MicroCanary::new(7);
+        let mut a = declared(7);
         let da = offer_until_sampled(&mut a, 1).expect("sampled");
         let (ida, _) = ids(&da);
-        let mut b = MicroCanary::new(8);
+        let mut b = declared(8);
         let db = offer_until_sampled(&mut b, 1).expect("sampled");
         let (idb, _) = ids(&db);
         assert_ne!(ida, idb, "identity must not repeat across boots");
@@ -1519,6 +1968,7 @@ mod tests {
     #[test]
     fn enabling_is_the_only_thing_that_starts_it() {
         let mut c = MicroCanary::new_disabled(BOOT);
+        c.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
         assert!(offer_until_sampled(&mut c, 1).is_none(), "off means off");
         c.enable();
         assert!(
@@ -2072,7 +2522,7 @@ mod tests {
         // an opportunity is an experiment must not touch *which* arm it gets.
         let mut treatments_first = 0u32;
         for seed in 0..200u64 {
-            let mut c = MicroCanary::new(BOOT + seed);
+            let mut c = declared(BOOT + seed);
             c.arm_burst(1, 0);
             let d = offer_qos(&mut c, 0);
             if matches!(d, ArmDecision::Treatment { .. }) {

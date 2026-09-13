@@ -3701,9 +3701,10 @@ mod rollout_tests {
     #[test]
     fn producer_to_pair_to_lab_to_gate_end_to_end() {
         use crate::engine::exploration_pair::ArmTerminalState;
-        use crate::engine::micro_canary::{ArmDecision, MicroCanary};
+        use crate::engine::micro_canary::{ArmDecision, ExperimentIntent, MicroCanary};
 
         let mut canary = MicroCanary::new(0x5EED);
+        canary.declare_intent(ExperimentIntent::standing().expect("standing declaration"));
         let mut lab = MicroexperimentLab::cold_start(origin());
         let mut produced = 0_u64;
         let mut cycle = 0_u64;
