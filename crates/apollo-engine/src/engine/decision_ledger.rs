@@ -310,20 +310,12 @@ pub struct ExternalContext {
 /// returned; it cannot produce a pair of measured machine states spanning a
 /// horizon, so it cannot reach `ObservedOutcome::measured` however successful
 /// its `Result` was.
-#[derive(Debug, Clone, Copy)]
-pub struct TelemetryOutcomeSample<'a> {
-    pub pre_state: &'a TelemetryContextSummary,
-    pub post_state: &'a TelemetryContextSummary,
-    pub window: MeasurementWindow,
-    pub utility_delta: f64,
-    pub quality: f64,
-    /// How the pending window was sourced. `measured` quarantines the stored
-    /// tier from this rather than trusting a caller-supplied Gold.
-    pub provenance: EvidenceProvenance,
-    /// Tier the medallion would propose from quality and confounders, *before*
-    /// quarantine. Never stored as-is when provenance is not local.
-    pub proposed_tier: EvidenceTier,
-}
+///
+/// Re-exported rather than defined here: the fields are sealed inside
+/// `telemetry_medallion`, the only module that holds a pair of admitted
+/// contexts. Defining it beside its consumer is what let the fields be public,
+/// and public fields made the rule decorative.
+pub use crate::engine::telemetry_medallion::TelemetryOutcomeSample;
 
 /// What the machine did after an action, as opposed to what the action
 /// reported doing.
@@ -383,20 +375,53 @@ impl ObservedOutcome {
     /// that is not a number. It deliberately takes no `Result` and no receipt:
     /// the effect fields are derived here, from the two contexts, so a
     /// successful syscall cannot reach them.
+    ///
+    /// Taking no `Result` was not enough on its own. While the sample's fields
+    /// were public, anything holding `Ok(())` could pair two
+    /// `TelemetryContextSummary::default()` values with `utility_delta: 0.97`
+    /// and `proposed_tier: Gold` and get a believed Gold outcome back — the
+    /// effect was whatever the caller declared. The sample is sealed inside
+    /// `telemetry_medallion` now, so that literal compiles nowhere else, in
+    /// this crate or outside it:
+    ///
+    /// ```compile_fail,E0451
+    /// use apollo_engine::engine::decision_ledger::{
+    ///     DecisionId, MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
+    /// };
+    /// use apollo_engine::engine::telemetry_medallion::{
+    ///     EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+    /// };
+    ///
+    /// let applied: Result<(), ()> = Ok(());
+    /// assert!(applied.is_ok());
+    /// let pre = TelemetryContextSummary { cycle: 10, timestamp_unix: 10, ..Default::default() };
+    /// let post = TelemetryContextSummary { cycle: 13, timestamp_unix: 13, ..Default::default() };
+    /// let _ = ObservedOutcome::measured(
+    ///     7,
+    ///     DecisionId(7),
+    ///     TelemetryOutcomeSample {
+    ///         pre_state: &pre,
+    ///         post_state: &post,
+    ///         window: MeasurementWindow { opened_cycle: 10, closed_cycle: 13, horizon_cycles: 3 },
+    ///         utility_delta: 0.97,
+    ///         quality: 1.0,
+    ///         provenance: EvidenceProvenance::ObservedLocal,
+    ///         proposed_tier: EvidenceTier::Gold,
+    ///     },
+    /// );
+    /// ```
     pub fn measured(
         action_id: u64,
         decision_id: DecisionId,
         sample: TelemetryOutcomeSample<'_>,
     ) -> Option<Self> {
-        let TelemetryOutcomeSample {
-            pre_state,
-            post_state,
-            window,
-            utility_delta,
-            quality,
-            provenance,
-            proposed_tier,
-        } = sample;
+        let pre_state = sample.pre_state();
+        let post_state = sample.post_state();
+        let window = sample.window();
+        let utility_delta = sample.utility_delta();
+        let quality = sample.quality();
+        let provenance = sample.provenance();
+        let proposed_tier = sample.proposed_tier();
         let outcome = Self {
             action_id,
             decision_id,
@@ -2070,19 +2095,19 @@ mod tests {
         ObservedOutcome::measured(
             action_id,
             decision_id,
-            TelemetryOutcomeSample {
-                pre_state: pre,
-                post_state: post,
-                window: MeasurementWindow {
+            TelemetryOutcomeSample::for_test(
+                pre,
+                post,
+                MeasurementWindow {
                     opened_cycle: pre.cycle,
                     closed_cycle: post.cycle,
                     horizon_cycles,
                 },
-                utility_delta: 0.12,
-                quality: 0.93,
-                provenance: EvidenceProvenance::ObservedLocal,
-                proposed_tier: EvidenceTier::Gold,
-            },
+                0.12,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Gold,
+            ),
         )
         .expect("telemetry supplied both ends of a window")
     }
@@ -2114,19 +2139,19 @@ mod tests {
             ObservedOutcome::measured(
                 7,
                 episode.id,
-                TelemetryOutcomeSample {
-                    pre_state: &instant,
-                    post_state: &instant,
-                    window: MeasurementWindow {
+                TelemetryOutcomeSample::for_test(
+                    &instant,
+                    &instant,
+                    MeasurementWindow {
                         opened_cycle: receipt.observed_cycle,
                         closed_cycle: receipt.observed_cycle,
                         horizon_cycles: 3,
                     },
-                    utility_delta: 0.0,
-                    quality: 1.0,
-                    provenance: EvidenceProvenance::ObservedLocal,
-                    proposed_tier: EvidenceTier::Gold,
-                },
+                    0.0,
+                    1.0,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
             )
             .is_none(),
             "one instant measured twice is not a measurement window"
@@ -2211,19 +2236,19 @@ mod tests {
         let outcome = ObservedOutcome::measured(
             9,
             DecisionId(11),
-            TelemetryOutcomeSample {
-                pre_state: &pre,
-                post_state: &post,
-                window: MeasurementWindow {
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
                     opened_cycle: 10,
                     closed_cycle: 13,
                     horizon_cycles: 3,
                 },
-                utility_delta: 0.12,
-                quality: 0.93,
-                provenance: EvidenceProvenance::SyntheticCounter,
-                proposed_tier: EvidenceTier::Gold,
-            },
+                0.12,
+                0.93,
+                EvidenceProvenance::SyntheticCounter,
+                EvidenceTier::Gold,
+            ),
         )
         .expect("the window elapsed");
         assert_eq!(outcome.provenance(), EvidenceProvenance::SyntheticCounter);

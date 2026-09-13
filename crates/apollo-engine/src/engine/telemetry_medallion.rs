@@ -21,7 +21,7 @@ use crate::collector::SystemSnapshot;
 use crate::engine::causal_dynamics::CausalDynamicsModel;
 use crate::engine::decision_ledger::{
     DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
-    ResolvedDecisionEpisode, TelemetryOutcomeSample,
+    ResolvedDecisionEpisode,
 };
 use crate::engine::execute_actions::ExecuteOutcomes;
 use crate::engine::gpu_imagination::GpuImaginationResult;
@@ -215,6 +215,96 @@ pub fn quarantine_experimental_tier(
         proposed
     } else {
         EvidenceTier::Bronze
+    }
+}
+
+/// Both ends of one closed telemetry window: the only thing an
+/// `ObservedOutcome` can be built from.
+///
+/// It lives here, with every field private, because that is what makes C2's
+/// rule structural rather than stylistic. `ObservedOutcome::measured` taking a
+/// sample instead of a `Result` was not enough on its own: while these fields
+/// were public, anything holding `Ok(())` could pair two
+/// `TelemetryContextSummary::default()` values with `utility_delta: 0.97` and
+/// `proposed_tier: Gold` and mint a believed Gold outcome — the effect was
+/// whatever the caller declared. `pub(crate)` would not have closed it either,
+/// because `execute_actions` is in this crate.
+///
+/// Only `telemetry_medallion` can write this literal now, and the medallion is
+/// the one party holding a pair of admitted contexts spanning a horizon. An
+/// execution path holds one instant and a return code, so it cannot present a
+/// window it did not measure.
+///
+/// The residual channel is serde: `ObservedOutcome` is public and derives
+/// `Deserialize`, so a record can still be fabricated as JSON. That is the
+/// restore path, where `sanitized_observed_outcome` checks it; it is not
+/// reachable from a `Result`.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryOutcomeSample<'a> {
+    pre_state: &'a TelemetryContextSummary,
+    post_state: &'a TelemetryContextSummary,
+    window: MeasurementWindow,
+    utility_delta: f64,
+    quality: f64,
+    /// How the pending window was sourced. `measured` quarantines the stored
+    /// tier from this rather than trusting a caller-supplied Gold.
+    provenance: EvidenceProvenance,
+    /// Tier the medallion would propose from quality and confounders, *before*
+    /// quarantine. Never stored as-is when provenance is not local.
+    proposed_tier: EvidenceTier,
+}
+
+impl<'a> TelemetryOutcomeSample<'a> {
+    pub fn pre_state(&self) -> &'a TelemetryContextSummary {
+        self.pre_state
+    }
+
+    pub fn post_state(&self) -> &'a TelemetryContextSummary {
+        self.post_state
+    }
+
+    pub fn window(&self) -> MeasurementWindow {
+        self.window
+    }
+
+    pub fn utility_delta(&self) -> f64 {
+        self.utility_delta
+    }
+
+    pub fn quality(&self) -> f64 {
+        self.quality
+    }
+
+    pub fn provenance(&self) -> EvidenceProvenance {
+        self.provenance
+    }
+
+    pub fn proposed_tier(&self) -> EvidenceTier {
+        self.proposed_tier
+    }
+
+    /// In-crate test construction. `cfg(test)` and `pub(crate)` together, so it
+    /// is absent from the daemon binary and invisible to an integration test or
+    /// any other crate — the sealed boundary is the one production sees.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        pre_state: &'a TelemetryContextSummary,
+        post_state: &'a TelemetryContextSummary,
+        window: MeasurementWindow,
+        utility_delta: f64,
+        quality: f64,
+        provenance: EvidenceProvenance,
+        proposed_tier: EvidenceTier,
+    ) -> Self {
+        Self {
+            pre_state,
+            post_state,
+            window,
+            utility_delta,
+            quality,
+            provenance,
+            proposed_tier,
+        }
     }
 }
 

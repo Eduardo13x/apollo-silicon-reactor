@@ -211,19 +211,19 @@ mod tests {
         ObservedOutcome::measured(
             action_id,
             DecisionId(decision_id),
-            TelemetryOutcomeSample {
-                pre_state: pre,
-                post_state: post,
-                window: MeasurementWindow {
+            TelemetryOutcomeSample::for_test(
+                pre,
+                post,
+                MeasurementWindow {
                     opened_cycle: pre.cycle,
                     closed_cycle: post.cycle,
                     horizon_cycles: post.cycle.saturating_sub(pre.cycle),
                 },
-                utility_delta: 0.12,
-                quality: 0.93,
+                0.12,
+                0.93,
                 provenance,
                 proposed_tier,
-            },
+            ),
         )
         .expect("telemetry supplied both ends of a window")
     }
