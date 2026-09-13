@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::causal_dynamics::{CausalDynamicsMetrics, CausalDynamicsModel};
 use crate::engine::causal_graph::CausalGraph;
+use crate::engine::decision_ledger::CausalDecisionInfluence;
 use crate::engine::gpu_imagination::{GpuCandidateAdvice, GpuImaginationResult};
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::local_consolidation::LocalConsolidationView;
@@ -1605,6 +1606,23 @@ impl WorldModel {
 
     pub fn causal_dynamics_metrics(&self) -> CausalDynamicsMetrics {
         self.causal_dynamics.metrics(self.latest_context.as_ref())
+    }
+
+    /// Ranking-time lineage for a trusted C7 edge. Continuity and safety
+    /// still have final authority; this only names which evidence the scorer
+    /// already used.
+    pub fn trusted_causal_influence(&self, action_key: &str) -> Option<CausalDecisionInfluence> {
+        let context = self.latest_context.as_ref()?;
+        let evidence_id = self.causal_dynamics.trusted_evidence_for_action(
+            action_key,
+            &context.workload,
+            context.timestamp_unix,
+        )?;
+        let influence = CausalDecisionInfluence {
+            evidence_id,
+            model_revision: self.causal_dynamics.publication_revision(),
+        };
+        influence.valid().then_some(influence)
     }
 
     pub fn authority_phase(&self) -> ModelAuthorityPhase {

@@ -792,7 +792,7 @@ pub fn decide_actions(
             // throttling X doesn't actually reduce pressure — skip it.
             // Thermal emergencies bypass this (safety first).
             if !matches!(context, InteractiveContext::ThermalConstrained) {
-                let causal_key = format!("throttle:{}", name);
+                let causal_key = format!("throttle:{name}");
                 if let Some(&conf) = causal_confidence.get(&causal_key) {
                     if conf < 0.20 {
                         low_value_skipped.push(format!("causal-skip:{}", name));
@@ -1816,7 +1816,8 @@ pub fn decide_actions(
     }
 
     {
-        let actions = order_actions_by_causal_impact(actions, causal_confidence, causal_impact);
+        let actions =
+            order_actions_by_causal_impact(actions, causal_confidence, causal_impact, world_model);
 
         DecisionOutput {
             // Report effective_context (the context actually used for decisions),
@@ -1854,16 +1855,21 @@ fn order_actions_by_causal_impact(
     actions: Vec<RootAction>,
     causal_confidence: &HashMap<String, f32>,
     causal_impact: &HashMap<String, f32>,
+    world_model: &crate::engine::world_model::WorldModel,
 ) -> Vec<RootAction> {
     let mut boosts = Vec::new();
     let mut throttles = Vec::new();
     let mut others = Vec::new();
     for action in actions {
         match &action {
-            RootAction::BoostProcess { .. } => boosts.push(action),
+            RootAction::BoostProcess { name, .. } => {
+                let causal_key = format!("boost:{name}");
+                let trusted = world_model.trusted_causal_influence(&causal_key).is_some();
+                boosts.push((trusted, action));
+            }
             RootAction::ThrottleProcess { name, .. } => {
-                let causal_key = format!("throttle:{}", name);
-                let impact = match causal_impact.get(&causal_key) {
+                let causal_key = format!("throttle:{name}");
+                let mut impact = match causal_impact.get(&causal_key) {
                     Some(&v) => v,
                     None => {
                         // Fallback: discount confidence by 0.6x since we have no measured impact.
@@ -1872,13 +1878,17 @@ fn order_actions_by_causal_impact(
                         causal_confidence.get(&causal_key).copied().unwrap_or(0.3) * 0.6
                     }
                 };
+                if world_model.trusted_causal_influence(&causal_key).is_some() {
+                    impact += 0.15;
+                }
                 throttles.push((impact, action));
             }
             _ => others.push(action),
         }
     }
+    boosts.sort_by(|left, right| right.0.cmp(&left.0));
     throttles.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-    let mut ordered = boosts;
+    let mut ordered: Vec<_> = boosts.into_iter().map(|(_, action)| action).collect();
     ordered.extend(throttles.into_iter().map(|(_, a)| a));
     ordered.extend(others);
     ordered
@@ -2680,7 +2690,12 @@ mod tests {
         causal_impact.insert("throttle:low-impact-high-confidence".to_string(), 0.03);
         causal_impact.insert("throttle:high-impact-lower-confidence".to_string(), 0.12);
 
-        let ordered = order_actions_by_causal_impact(actions, &causal_confidence, &causal_impact);
+        let ordered = order_actions_by_causal_impact(
+            actions,
+            &causal_confidence,
+            &causal_impact,
+            &crate::engine::world_model::WorldModel::default(),
+        );
 
         let throttle_names: Vec<&str> = ordered
             .iter()

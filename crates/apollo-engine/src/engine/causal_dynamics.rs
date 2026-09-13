@@ -143,6 +143,10 @@ pub struct DynamicsForecast {
     pub scope: DynamicsEvidenceScope,
     pub ranking_eligible: bool,
     pub authoritative: bool,
+    /// Present only when a C7 trusted interventional edge supports this
+    /// forecast. C8 copies the ID at ranking time into ledger lineage.
+    pub evidence_id: Option<EvidenceId>,
+    pub model_revision: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -292,6 +296,17 @@ impl CausalEdge {
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
             && self.contradiction_count < self.interventional_support;
         true
+    }
+
+    pub(crate) fn trusted_evidence_at(&self, now_unix: i64) -> Option<EvidenceId> {
+        if !self.trusted || now_unix < self.last_verified || self.last_verified <= 0 {
+            return None;
+        }
+        let age = now_unix.saturating_sub(self.last_verified) as f64;
+        let decayed = self.confidence * 0.5_f64.powf(age / MODEL_HALF_LIFE_SECS);
+        (decayed >= MIN_INTERVENTIONAL_CONFIDENCE)
+            .then(|| self.evidence_ids.last().copied())
+            .flatten()
     }
 
     fn sanitize(&mut self, key: &str, installation_id: InstallationId) -> bool {
@@ -646,6 +661,8 @@ impl DynamicsRegressor {
             scope,
             ranking_eligible,
             authoritative,
+            evidence_id: None,
+            model_revision: 0,
         })
     }
 
@@ -896,7 +913,15 @@ impl CausalDynamicsModel {
             let Some(model) = key.and_then(|key| self.action_models.get(key)) else {
                 continue;
             };
-            if let Some(forecast) = model.forecast(&features, context, installation_id, scope) {
+            if let Some(mut forecast) = model.forecast(&features, context, installation_id, scope) {
+                forecast.evidence_id = key.and_then(|key| {
+                    self.causal_edges
+                        .get(key)
+                        .and_then(|edge| edge.trusted_evidence_at(context.timestamp_unix))
+                });
+                if forecast.evidence_id.is_some() {
+                    forecast.model_revision = self.publication_revision();
+                }
                 return Some(forecast);
             }
         }
@@ -992,6 +1017,31 @@ impl CausalDynamicsModel {
 
     pub fn causal_edge(&self, key: &str) -> Option<&CausalEdge> {
         self.causal_edges.get(key)
+    }
+
+    pub fn trusted_evidence_for_action(
+        &self,
+        action_key: &str,
+        workload: &str,
+        now_unix: i64,
+    ) -> Option<EvidenceId> {
+        let workload_key = format!("{workload}|{action_key}");
+        let family_key = action_key
+            .split_once(':')
+            .map(|(family, _)| format!("{family}:*"));
+        for key in [
+            Some(workload_key.as_str()),
+            Some(action_key),
+            family_key.as_deref(),
+        ] {
+            if let Some(evidence) = key
+                .and_then(|key| self.causal_edges.get(key))
+                .and_then(|edge| edge.trusted_evidence_at(now_unix))
+            {
+                return Some(evidence);
+            }
+        }
+        None
     }
 
     pub fn metrics(&self, context: Option<&TelemetryContextSummary>) -> CausalDynamicsMetrics {

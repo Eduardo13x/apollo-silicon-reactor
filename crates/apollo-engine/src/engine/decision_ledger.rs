@@ -6,6 +6,7 @@ use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::engine::credit_assignment::{attribute, AttributedOutcome};
+use crate::engine::evidence::EvidenceId;
 use crate::engine::exploration_scheduler::ExplorationMetadata;
 use crate::engine::survival_evolution::SafeActionClass;
 use crate::engine::telemetry_medallion::{
@@ -195,6 +196,31 @@ pub struct AdviserContribution {
     pub adviser: String,
     pub support: f64,
     pub uncertainty: f64,
+}
+
+/// Lineage captured at ranking time when a promoted causal edge contributes to
+/// a decision. This metadata cannot authorize execution; it only lets the
+/// ledger prove which C7 evidence influenced a later C8 decision.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CausalDecisionInfluence {
+    pub evidence_id: EvidenceId,
+    pub model_revision: u64,
+}
+
+impl Default for CausalDecisionInfluence {
+    fn default() -> Self {
+        Self {
+            evidence_id: EvidenceId(0),
+            model_revision: 0,
+        }
+    }
+}
+
+impl CausalDecisionInfluence {
+    pub fn valid(self) -> bool {
+        self.evidence_id.0 != 0 && self.model_revision > 0
+    }
 }
 
 /// Explicit provenance for an execution receipt. Imported or omitted
@@ -575,6 +601,8 @@ pub struct DecisionProposal {
     pub hierarchy: HierarchyCoordinates,
     pub predictions: Vec<PredictionRecord>,
     pub adviser_contributions: Vec<AdviserContribution>,
+    #[serde(default)]
+    pub causal_influence: Option<CausalDecisionInfluence>,
     pub exploration: Option<ExplorationMetadata>,
     /// Advisory provenance only. The ledger does not consult this metadata
     /// when determining lifecycle, actuator eligibility, or learning authority.
@@ -594,6 +622,8 @@ pub struct DecisionEnvelope {
     pub hierarchy: HierarchyCoordinates,
     pub predictions: Vec<PredictionRecord>,
     pub adviser_contributions: Vec<AdviserContribution>,
+    #[serde(default)]
+    pub causal_influence: Option<CausalDecisionInfluence>,
     pub exploration: Option<ExplorationMetadata>,
     #[serde(default)]
     pub survival_support: Option<SurvivalSupportTag>,
@@ -750,6 +780,17 @@ impl ActuatorDecisionEvent {
         self
     }
 
+    pub fn with_causal_influence(mut self, evidence_id: EvidenceId, model_revision: u64) -> Self {
+        let influence = CausalDecisionInfluence {
+            evidence_id,
+            model_revision,
+        };
+        if influence.valid() {
+            self.proposal.causal_influence = Some(influence);
+        }
+        self
+    }
+
     pub fn set_cycle(&mut self, cycle: u64) {
         self.proposal.proposed_cycle = cycle;
         self.observed_cycle = cycle;
@@ -807,6 +848,32 @@ impl CycleDecisionEvents {
     pub fn extend_buffer_at_cycle(&mut self, source: &CycleDecisionEvents, cycle: u64) {
         self.dropped_total = self.dropped_total.saturating_add(source.dropped_total);
         self.extend_at_cycle(source.as_slice(), cycle);
+    }
+
+    /// Attach C8 lineage to every event for the ranked action before ledger
+    /// ingestion. This intentionally includes later Blocked/Vetoed outcomes so
+    /// the ledger can prove that safety remained authoritative.
+    pub fn attach_causal_influence(
+        &mut self,
+        action_key: &str,
+        evidence_id: EvidenceId,
+        model_revision: u64,
+    ) -> usize {
+        let influence = CausalDecisionInfluence {
+            evidence_id,
+            model_revision,
+        };
+        if !influence.valid() {
+            return 0;
+        }
+        let mut attached = 0;
+        for event in &mut self.events {
+            if event.proposal.action_key == action_key {
+                event.proposal.causal_influence = Some(influence);
+                attached += 1;
+            }
+        }
+        attached
     }
 
     /// Ensure overflow itself receives a DecisionId. When the buffer is full,
@@ -1185,6 +1252,9 @@ impl DecisionLedger {
                 .map(AdviserContribution::bounded)
                 .take(MAX_ADVISER_CONTRIBUTIONS)
                 .collect(),
+            causal_influence: proposal
+                .causal_influence
+                .filter(|influence| influence.valid()),
             exploration: proposal.exploration,
             survival_support: proposal
                 .survival_support
@@ -1696,6 +1766,7 @@ impl DecisionEnvelope {
             .map(AdviserContribution::bounded)
             .take(MAX_ADVISER_CONTRIBUTIONS)
             .collect();
+        self.causal_influence = self.causal_influence.filter(|influence| influence.valid());
         self.survival_support = self
             .survival_support
             .and_then(SurvivalSupportTag::sanitized);

@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::action_types::RootAction;
+use crate::engine::decision_ledger::CausalDecisionInfluence;
 use crate::engine::gpu_imagination::GpuImaginationResult;
 use crate::engine::telemetry_medallion::{actuator_action_key, DecisionAttribution};
 
@@ -80,6 +81,9 @@ pub struct PlanReport {
     /// Per-admitted-action provenance. Execution later filters this list by
     /// confirmed audit traces before the medallion can consume it.
     pub decision_attributions: Vec<DecisionAttribution>,
+    /// Ranking-time C8 lineage. Copied onto ledger events before ingest so
+    /// C9 can count `learned_edges_used_in_decision` from links, not queries.
+    pub causal_influences: Vec<(String, CausalDecisionInfluence)>,
 }
 
 /// A root-planner ranking that was measurably tilted by a fresh GPU forecast.

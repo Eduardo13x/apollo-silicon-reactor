@@ -8,6 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::engine::causal_dynamics::{CausalDynamicsModel, DynamicsState};
+use crate::engine::evidence::EvidenceId;
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::telemetry_medallion::{
     ActionModelStats, HardwareRegime, TelemetryContextSummary, WorldStateDelta,
@@ -31,6 +32,8 @@ pub struct SequenceActionScore {
     pub expected_gain: f64,
     pub uncertainty: f64,
     pub exact_evidence: bool,
+    pub evidence_id: Option<EvidenceId>,
+    pub model_revision: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -138,6 +141,8 @@ struct Candidate {
     dynamics: bool,
     dynamics_ranking_eligible: bool,
     dynamics_authoritative: bool,
+    evidence_id: Option<EvidenceId>,
+    dynamics_model_revision: u64,
     dispatchable: bool,
 }
 
@@ -307,6 +312,8 @@ pub fn plan_temporal_sequence_with_dynamics(
                 expected_gain: score,
                 uncertainty: candidate.uncertainty,
                 exact_evidence: candidate.exact,
+                evidence_id: candidate.evidence_id,
+                model_revision: candidate.dynamics_model_revision,
             },
         );
         if candidate.authoritative {
@@ -316,6 +323,8 @@ pub fn plan_temporal_sequence_with_dynamics(
                     expected_gain: score,
                     uncertainty: candidate.uncertainty,
                     exact_evidence: true,
+                    evidence_id: candidate.evidence_id,
+                    model_revision: candidate.dynamics_model_revision,
                 },
             );
             plan.authoritative_sequences_evaluated =
@@ -398,6 +407,8 @@ pub fn plan_temporal_sequence_with_dynamics(
                     expected_gain: score,
                     uncertainty,
                     exact_evidence: exact,
+                    evidence_id: first.evidence_id,
+                    model_revision: first.dynamics_model_revision,
                 };
             }
             if authoritative {
@@ -412,6 +423,8 @@ pub fn plan_temporal_sequence_with_dynamics(
                         expected_gain: score,
                         uncertainty,
                         exact_evidence: true,
+                        evidence_id: first.evidence_id,
+                        model_revision: first.dynamics_model_revision,
                     };
                 }
             }
@@ -549,7 +562,10 @@ fn candidate_for_key(
         )
     });
     let dynamics_weight = forecast.map_or(0.0, |forecast| {
-        if forecast.authoritative {
+        let trusted = forecast.evidence_id.is_some();
+        if trusted && forecast.authoritative {
+            0.85
+        } else if forecast.authoritative {
             0.70
         } else if forecast.ranking_eligible {
             (forecast.effective_evidence / (forecast.effective_evidence + 24.0) * 0.35)
@@ -588,6 +604,8 @@ fn candidate_for_key(
         dynamics: forecast.is_some(),
         dynamics_ranking_eligible: forecast.is_some_and(|forecast| forecast.ranking_eligible),
         dynamics_authoritative: forecast.is_some_and(|forecast| forecast.authoritative),
+        evidence_id: forecast.and_then(|forecast| forecast.evidence_id),
+        dynamics_model_revision: forecast.map_or(0, |forecast| forecast.model_revision),
         dispatchable,
     })
 }
@@ -723,6 +741,8 @@ fn action_cost(key: &str) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::evidence::EvidenceCandidate;
+    use crate::engine::evidence_promotion::EvidencePromotion;
 
     const LOCAL_ID: InstallationId = InstallationId(7);
 
@@ -1099,6 +1119,260 @@ mod tests {
         assert!(
             reason.contains("latency"),
             "the reason names the missing work: {reason}"
+        );
+    }
+
+    fn train_action(
+        dynamics: &mut CausalDynamicsModel,
+        action_key: &str,
+        family: &str,
+        last_sample_id: u64,
+        fluidity: f64,
+        pressure: f64,
+    ) {
+        for sample in 1..=40 {
+            let before = context(sample);
+            let sample_id = if sample == 40 { last_sample_id } else { sample };
+            dynamics.observe_action(
+                action_key,
+                family,
+                "coding",
+                &before,
+                WorldStateDelta {
+                    fluidity,
+                    pressure,
+                    ..WorldStateDelta::default()
+                },
+                4,
+                0.98,
+                before.timestamp_unix + 4,
+                HardwareRegime::from_context(&before),
+                LOCAL_ID,
+                sample_id,
+            );
+        }
+    }
+
+    fn promotion_for_sample(sample_id: u64, evidence_id: u128) -> EvidencePromotion {
+        use crate::engine::credit_assignment::attribute;
+        use crate::engine::decision_ledger::{
+            DecisionId, MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
+        };
+        use crate::engine::telemetry_medallion::{EvidenceProvenance, EvidenceTier};
+
+        let measured = |action_id, decision_id, pre: &TelemetryContextSummary, post| {
+            ObservedOutcome::measured(
+                action_id,
+                DecisionId(decision_id),
+                TelemetryOutcomeSample::for_test(
+                    pre,
+                    post,
+                    MeasurementWindow {
+                        opened_cycle: pre.cycle,
+                        closed_cycle: post.cycle,
+                        horizon_cycles: post.cycle.saturating_sub(pre.cycle),
+                    },
+                    0.12,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .expect("telemetry supplied both ends of a window")
+        };
+        let control_pre = context(10);
+        let mut control_post = context(13);
+        control_post.memory_pressure = 0.55;
+        let treatment_pre = context(20);
+        let mut treatment_post = context(23);
+        treatment_post.memory_pressure = 0.41;
+        let control = attribute(&measured(7, 11, &control_pre, &control_post), &[]);
+        let treatment = attribute(
+            &measured(sample_id, 21, &treatment_pre, &treatment_post),
+            &[],
+        );
+        let candidate = EvidenceCandidate::from_attributed_pair(evidence_id, &treatment, &control)
+            .expect("a local comparison is a candidate");
+        let now = treatment_post.timestamp_unix;
+        EvidencePromotion {
+            evidence_id: EvidenceId(evidence_id),
+            candidate,
+            confidence: 0.92,
+            repetitions: 3,
+            contradiction_count: 0,
+            first_seen_unix: now,
+            last_verified_unix: now,
+        }
+    }
+
+    fn score_key(
+        dynamics: &CausalDynamicsModel,
+        action_key: &str,
+        extra: &[(&str, f64, f64)],
+    ) -> SequenceActionScore {
+        let mut memory = TemporalMemory::default();
+        let mut latest = context(100);
+        for cycle in 95..=100 {
+            latest = context(cycle);
+            memory.observe(&latest);
+        }
+        let mut models = HashMap::from([(action_key.to_string(), model(&latest, 0.02, 0.01))]);
+        for (key, utility, fluidity) in extra {
+            models.insert((*key).to_string(), model(&latest, *utility, *fluidity));
+        }
+        let proposed: Vec<String> = std::iter::once(action_key.to_string())
+            .chain(extra.iter().map(|(key, _, _)| (*key).to_string()))
+            .collect();
+        let plan = plan_temporal_sequence_with_dynamics(
+            &memory,
+            Some(&latest),
+            LOCAL_ID,
+            true,
+            &models,
+            Some(dynamics),
+            &proposed,
+            "coding",
+        );
+        plan.action_scores
+            .get(action_key)
+            .copied()
+            .expect("scorer ranked the learned action")
+    }
+
+    /// Test F. A trusted edge later changes an action's scoring.
+    #[test]
+    fn a_trusted_edge_later_changes_an_actions_scoring() {
+        let mut dynamics = CausalDynamicsModel::new(LOCAL_ID);
+        train_action(&mut dynamics, "boost:Editor", "boost", 40, 0.06, -0.01);
+        let before = score_key(&dynamics, "boost:Editor", &[]);
+        assert!(
+            before.evidence_id.is_none(),
+            "passive Gold is not a trusted C8 ranking link"
+        );
+
+        let promotion = promotion_for_sample(40, 91);
+        let now = promotion.last_verified_unix;
+        assert!(
+            dynamics.promote_interventional(&promotion, now),
+            "C7 promotion must land on the trained sample"
+        );
+        assert!(
+            dynamics
+                .causal_edge("boost:Editor")
+                .is_some_and(|edge| edge.trusted),
+            "C8 reads the C7 trusted flag; Contradict does not destust it"
+        );
+
+        let after = score_key(&dynamics, "boost:Editor", &[]);
+        assert_ne!(
+            before.expected_gain, after.expected_gain,
+            "a trusted edge later changes an action's scoring"
+        );
+        assert_eq!(
+            after.evidence_id,
+            Some(EvidenceId(91)),
+            "the scoring change is attributable through evidence_id"
+        );
+        assert!(after.model_revision > 0);
+    }
+
+    /// Test G. That change is recorded in the DecisionLedger.
+    #[test]
+    fn that_change_is_recorded_in_the_decision_ledger() {
+        use crate::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionLedger,
+        };
+
+        let mut dynamics = CausalDynamicsModel::new(LOCAL_ID);
+        train_action(&mut dynamics, "boost:Editor", "boost", 40, 0.06, -0.01);
+        let before = score_key(&dynamics, "boost:Editor", &[]);
+        let promotion = promotion_for_sample(40, 91);
+        let now = promotion.last_verified_unix;
+        assert!(dynamics.promote_interventional(&promotion, now));
+        let after = score_key(&dynamics, "boost:Editor", &[]);
+        assert_ne!(
+            before.expected_gain, after.expected_gain,
+            "a trusted edge later changes an action's scoring"
+        );
+        let evidence_id = after
+            .evidence_id
+            .expect("that change is recorded in the DecisionLedger");
+
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "Editor:pid:7",
+                100,
+                ActuatorDecisionOutcome::Applied,
+                "world-sequence",
+                "trusted-edge",
+            )
+            .with_causal_influence(evidence_id, after.model_revision),
+        );
+        let mut ledger = DecisionLedger::new();
+        let episode = ledger.ingest_cycle_events(&mut events).remove(0);
+        let influence = episode
+            .envelope
+            .causal_influence
+            .expect("that change is recorded in the DecisionLedger");
+        assert_eq!(influence.evidence_id, evidence_id);
+        assert_eq!(influence.model_revision, after.model_revision);
+    }
+
+    /// Test J. Continuity/safety still veto what the causal model recommends.
+    #[test]
+    fn continuity_and_safety_still_veto_what_the_causal_model_recommends() {
+        use crate::engine::action_types::RootAction;
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::continuity::{AuthorityPurpose, ContinuityGuardian, ContinuityIdentity};
+
+        let mut dynamics = CausalDynamicsModel::new(LOCAL_ID);
+        train_action(
+            &mut dynamics,
+            "freeze:WindowServer",
+            "freeze",
+            40,
+            0.08,
+            -0.04,
+        );
+        let promotion = promotion_for_sample(40, 77);
+        let now = promotion.last_verified_unix;
+        assert!(dynamics.promote_interventional(&promotion, now));
+        let recommended = score_key(&dynamics, "freeze:WindowServer", &[]);
+        assert!(
+            recommended.evidence_id.is_some(),
+            "the causal model recommends freeze:WindowServer via a trusted edge"
+        );
+
+        assert!(
+            !crate::engine::safety::can_freeze("WindowServer"),
+            "safety still vetoes what the causal model recommends"
+        );
+        assert!(
+            crate::engine::safety::freeze_is_permitted("WindowServer", &[], None).is_err(),
+            "safety still vetoes what the causal model recommends"
+        );
+
+        let mut continuity = ContinuityGuardian::new(ContinuityIdentity {
+            cycle: 0,
+            daemon_epoch: 1,
+            capability_revision: 1,
+            monotonic_ms: 0,
+        });
+        let freeze = RootAction::FreezeProcess {
+            pid: 88,
+            name: "WindowServer".to_string(),
+            reason: "trusted-causal-edge".to_string(),
+            start_sec: 1,
+            start_usec: 1,
+            decision_reason: DecisionReason::PressureContext,
+        };
+        assert!(
+            continuity
+                .authorize_root_action(&freeze, AuthorityPurpose::Normal)
+                .is_err(),
+            "Continuity still vetoes what the causal model recommends"
         );
     }
 }

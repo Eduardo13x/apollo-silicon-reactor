@@ -9202,6 +9202,13 @@ fn main() -> anyhow::Result<()> {
                         cycle_count,
                     );
                 }
+                for (action_key, influence) in &plan_report.causal_influences {
+                    cycle_decision_events.attach_causal_influence(
+                        action_key,
+                        influence.evidence_id,
+                        influence.model_revision,
+                    );
+                }
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
                 telemetry_medallion.stage_decision_episodes(&resolved_decisions);

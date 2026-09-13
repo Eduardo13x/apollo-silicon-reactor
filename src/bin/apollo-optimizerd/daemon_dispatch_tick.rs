@@ -858,6 +858,18 @@ fn plan_action_intents_inner(
     report.temporal_authoritative_best_first = temporal_plan.authoritative_best_first;
     report.temporal_authoritative_best_second = temporal_plan.authoritative_best_second;
     report.temporal_abstention_reason = temporal_plan.abstention_reason.map(str::to_string);
+    report.causal_influences = temporal_plan
+        .action_scores
+        .iter()
+        .filter_map(|(key, score)| {
+            let evidence_id = score.evidence_id?;
+            let influence = apollo_engine::engine::decision_ledger::CausalDecisionInfluence {
+                evidence_id,
+                model_revision: score.model_revision,
+            };
+            influence.valid().then_some((key.clone(), influence))
+        })
+        .collect();
     (planned, report)
 }
 
