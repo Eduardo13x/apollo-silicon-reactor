@@ -1298,24 +1298,29 @@ mod tests {
             worker.try_submit(request(), gate),
             GpuSubmitOutcome::Unavailable
         );
-        // The cooldown is wall-clock, so under load 60 ms of sleep is not
-        // enough to guarantee the circuit has reopened — this asserted
-        // Submitted and got Unavailable inside a loaded parallel suite. Wait
-        // for the state the test is actually about.
+        // `circuit_state()` polls but does not enter HalfOpen; only
+        // `try_submit` does. A late pre-wake result shares generation 42,
+        // so the probe uses 43. Wait for the submit the test is about,
+        // not for a wall-clock guess.
+        let mut probe = request();
+        probe.generation = 43;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while worker.circuit_state() == GpuCircuitState::Open && Instant::now() < deadline {
+        let mut submitted = GpuSubmitOutcome::Unavailable;
+        while Instant::now() < deadline {
+            submitted = worker.try_submit(probe.clone(), gate);
+            if submitted == GpuSubmitOutcome::Submitted {
+                break;
+            }
             thread::sleep(Duration::from_millis(20));
         }
         assert!(worker.latest().is_none());
-        assert_eq!(
-            worker.try_submit(request(), gate),
-            GpuSubmitOutcome::Submitted
-        );
+        assert_eq!(submitted, GpuSubmitOutcome::Submitted);
         assert_eq!(worker.circuit_state(), GpuCircuitState::HalfOpen);
 
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while worker.latest().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.circuit_state() != GpuCircuitState::Closed && Instant::now() < deadline {
+            let _ = worker.latest();
+            thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(worker.circuit_state(), GpuCircuitState::Closed);
         assert_eq!(worker.quarantine_reason(), None);
@@ -1347,21 +1352,25 @@ mod tests {
             GpuSubmitOutcome::Unavailable
         );
 
-        // Same reason as the wake test above: the reopen is wall-clock, so a
-        // fixed 50 ms sleep is not a guarantee under a loaded suite. Wait for
-        // the state the assertion is about.
+        // Same reason as the wake test: HalfOpen is entered on submit, and
+        // Closed is entered when `latest()` drains a matching probe result.
+        let mut probe = request();
+        probe.generation = 43;
         let reopen_by = Instant::now() + Duration::from_secs(5);
-        while worker.circuit_state() == GpuCircuitState::Open && Instant::now() < reopen_by {
+        let mut submitted = GpuSubmitOutcome::Unavailable;
+        while Instant::now() < reopen_by {
+            submitted = worker.try_submit(probe.clone(), gate);
+            if submitted == GpuSubmitOutcome::Submitted {
+                break;
+            }
             thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(
-            worker.try_submit(request(), gate),
-            GpuSubmitOutcome::Submitted
-        );
+        assert_eq!(submitted, GpuSubmitOutcome::Submitted);
         assert_eq!(worker.circuit_state(), GpuCircuitState::HalfOpen);
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while worker.latest().is_none() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.circuit_state() != GpuCircuitState::Closed && Instant::now() < deadline {
+            let _ = worker.latest();
+            thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(worker.circuit_state(), GpuCircuitState::Closed);
     }
