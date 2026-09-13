@@ -30,6 +30,11 @@
 //! construct. Deserialisation cannot forge one either; a JSON authority of
 //! anything but `"shadow"` fails to parse. Adding a second variant is not part
 //! of this campaign, and doing so would silently retire this guarantee.
+//!
+//! ```compile_fail,E0599
+//! use apollo_engine::engine::janelia_proposal::JaneliaAuthority;
+//! let _ = JaneliaAuthority::Canary;
+//! ```
 
 use serde::{Deserialize, Serialize};
 

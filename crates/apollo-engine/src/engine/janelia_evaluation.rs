@@ -25,6 +25,49 @@
 //! control/treatment pair (causal-closed-loop campaign, C5+), which this
 //! campaign does not build. See the `compile_fail` doctest on
 //! [`EvidenceKind`] for the structural guarantee.
+//!
+//! # No manufactured baseline
+//!
+//! [`JaneliaShadowEvaluation`] cannot construct an [`ObservedOutcome`] or
+//! [`AttributedOutcome`]. Those stay sealed to `telemetry_medallion` /
+//! `credit_assignment` (C2). A struct literal from this module does not
+//! compile:
+//!
+//! ```compile_fail,E0451
+//! use apollo_engine::engine::credit_assignment::AttributedOutcome;
+//! let _ = AttributedOutcome {
+//!     action_id: 1,
+//!     effect: Default::default(),
+//!     attribution_confidence: Default::default(),
+//!     confounders: vec![],
+//!     competing_actions: vec![],
+//!     context: Default::default(),
+//! };
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use apollo_engine::engine::decision_ledger::{
+//!     DecisionId, MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
+//! };
+//! use apollo_engine::engine::telemetry_medallion::{
+//!     EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+//! };
+//! let pre = TelemetryContextSummary { cycle: 10, timestamp_unix: 10, ..Default::default() };
+//! let post = TelemetryContextSummary { cycle: 13, timestamp_unix: 13, ..Default::default() };
+//! let _ = ObservedOutcome::measured(
+//!     7,
+//!     DecisionId(7),
+//!     TelemetryOutcomeSample {
+//!         pre_state: &pre,
+//!         post_state: &post,
+//!         window: MeasurementWindow { opened_cycle: 10, closed_cycle: 13, horizon_cycles: 3 },
+//!         utility_delta: 0.97,
+//!         quality: 1.0,
+//!         provenance: EvidenceProvenance::ObservedLocal,
+//!         proposed_tier: EvidenceTier::Gold,
+//!     },
+//! );
+//! ```
 
 use serde::{Deserialize, Serialize};
 

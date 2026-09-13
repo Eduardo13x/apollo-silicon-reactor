@@ -717,6 +717,14 @@ mod tests {
             1,
             "the same rejection still counts on the J5 funnel"
         );
+        assert_eq!(
+            funnel.snapshot().predictions_evaluable
+                + funnel.snapshot().rejected_for_freshness
+                + funnel.snapshot().rejected_for_provenance
+                + funnel.snapshot().rejected_for_revision,
+            funnel.snapshot().predictions_with_outcome,
+            "named rejections plus evaluable must equal with_outcome"
+        );
     }
 
     /// Hold is born at confidence 0. When it Agrees (Apollo did not Apply —
