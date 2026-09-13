@@ -3572,8 +3572,17 @@ impl TelemetryMedallion {
             .or(self.last_admitted_live.as_ref())
             .map(|ctx| ctx.timestamp_unix)
             .unwrap_or(0);
-        self.evidence_promotions
-            .consider(&decision.candidate, &decision.verdict, now_unix)
+        let result =
+            self.evidence_promotions
+                .consider(&decision.candidate, &decision.verdict, now_unix);
+        if result.accepted_new {
+            if let Some(promotion) = result.promotion.as_ref() {
+                let _ = self
+                    .causal_dynamics
+                    .promote_interventional(promotion, now_unix);
+            }
+        }
+        result
     }
 
     pub fn evidence_promotions(&self) -> &EvidencePromotionStore {
@@ -8490,6 +8499,371 @@ mod tests {
             foreign.promoted_evidence(candidate.evidence_id()).is_none(),
             "foreign origin must not inherit promotions"
         );
+    }
+
+    /// Test E. Promoted evidence updates CausalDynamics.
+    #[test]
+    fn promoted_evidence_updates_causal_dynamics() {
+        use crate::engine::survival_evolution::{
+            SurvivalEvidenceDecision, SurvivalEvidenceVerdictKind, SurvivalVerdict,
+        };
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(
+            &mut medallion,
+            20,
+            &ExecuteOutcomes::default(),
+            &healthy_runtime(),
+        );
+
+        let candidate = lab_candidate(91);
+        let sample_id = candidate.intervention().action_id();
+        let before = TelemetryContextSummary {
+            cycle: 21,
+            timestamp_unix: 1_800_000_000,
+            workload: "idle".to_string(),
+            memory_pressure: 0.4,
+            fluidity_score: 0.8,
+            package_watts: Some(8.0),
+            cpu_max_busy: 0.4,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            p_core_count: 4,
+            e_core_count: 6,
+            ..TelemetryContextSummary::default()
+        };
+        medallion.causal_dynamics.observe_action(
+            "boost:Editor",
+            "boost",
+            "idle",
+            &before,
+            WorldStateDelta {
+                pressure: -0.02,
+                fluidity: 0.03,
+                ..WorldStateDelta::default()
+            },
+            4,
+            0.98,
+            before.timestamp_unix + 4,
+            HardwareRegime::from_context(&before),
+            LOCAL_ID,
+            sample_id,
+        );
+
+        let passive = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("passive Gold records an edge");
+        assert!(passive.passive_support > 0);
+        assert_eq!(passive.interventional_support, 0);
+        assert!(
+            !passive.trusted,
+            "an edge cannot reach trusted on passive support alone"
+        );
+
+        let decision = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: false,
+                confidence_delta: 0.10,
+                verdict: SurvivalEvidenceVerdictKind::Promote,
+            },
+        };
+        let result = medallion.consider_survival_evidence(&decision);
+        assert!(
+            result.accepted_new,
+            "Promote produces an EvidenceCandidate promotion"
+        );
+
+        let edge = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("the passive edge remains");
+        assert!(
+            edge.interventional_support > 0,
+            "Promoted evidence updates CausalDynamics"
+        );
+        assert!(
+            edge.trusted,
+            "interventional support can make a calibrated edge trusted"
+        );
+    }
+
+    #[test]
+    fn promotion_without_an_exact_action_sample_does_not_mint_an_edge() {
+        use crate::engine::survival_evolution::{
+            SurvivalEvidenceDecision, SurvivalEvidenceVerdictKind, SurvivalVerdict,
+        };
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(
+            &mut medallion,
+            20,
+            &ExecuteOutcomes::default(),
+            &healthy_runtime(),
+        );
+        let candidate = lab_candidate(91);
+        let decision = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: false,
+                confidence_delta: 0.10,
+                verdict: SurvivalEvidenceVerdictKind::Promote,
+            },
+        };
+        let result = medallion.consider_survival_evidence(&decision);
+        assert!(result.accepted_new);
+        assert!(
+            medallion
+                .causal_dynamics
+                .causal_edge("boost:Editor")
+                .is_none(),
+            "do not mint a model from a promotion"
+        );
+        assert_eq!(medallion.causal_dynamics.metrics(None).causal_edges, 0);
+        assert_eq!(
+            medallion
+                .causal_dynamics
+                .metrics(None)
+                .interventional_support,
+            0
+        );
+    }
+
+    #[test]
+    fn a_zero_clock_promote_does_not_invent_interventional_support() {
+        use crate::engine::survival_evolution::{
+            SurvivalEvidenceDecision, SurvivalEvidenceVerdictKind, SurvivalVerdict,
+        };
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let candidate = lab_candidate(91);
+        let sample_id = candidate.intervention().action_id();
+        let before = TelemetryContextSummary {
+            cycle: 21,
+            timestamp_unix: 1_800_000_000,
+            workload: "idle".to_string(),
+            memory_pressure: 0.4,
+            fluidity_score: 0.8,
+            package_watts: Some(8.0),
+            cpu_max_busy: 0.4,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            p_core_count: 4,
+            e_core_count: 6,
+            ..TelemetryContextSummary::default()
+        };
+        medallion.causal_dynamics.observe_action(
+            "boost:Editor",
+            "boost",
+            "idle",
+            &before,
+            WorldStateDelta {
+                pressure: -0.02,
+                fluidity: 0.03,
+                ..WorldStateDelta::default()
+            },
+            4,
+            0.98,
+            before.timestamp_unix + 4,
+            HardwareRegime::from_context(&before),
+            LOCAL_ID,
+            sample_id,
+        );
+        let decision = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: false,
+                confidence_delta: 0.10,
+                verdict: SurvivalEvidenceVerdictKind::Promote,
+            },
+        };
+        let result = medallion.consider_survival_evidence(&decision);
+        assert!(
+            !result.accepted_new,
+            "now_unix==0 silently drops Promote in consider()"
+        );
+        let edge = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("passive edge remains");
+        assert_eq!(
+            edge.interventional_support, 0,
+            "now_unix==0 must not invent interventional support"
+        );
+        assert!(!edge.trusted);
+    }
+
+    #[test]
+    fn contradict_last_verified_refresh_is_not_a_new_intervention() {
+        use crate::engine::survival_evolution::{
+            SurvivalEvidenceDecision, SurvivalEvidenceVerdictKind, SurvivalVerdict,
+        };
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(
+            &mut medallion,
+            20,
+            &ExecuteOutcomes::default(),
+            &healthy_runtime(),
+        );
+        let candidate = lab_candidate(91);
+        let sample_id = candidate.intervention().action_id();
+        let before = TelemetryContextSummary {
+            cycle: 21,
+            timestamp_unix: 1_800_000_000,
+            workload: "idle".to_string(),
+            memory_pressure: 0.4,
+            fluidity_score: 0.8,
+            package_watts: Some(8.0),
+            cpu_max_busy: 0.4,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            p_core_count: 4,
+            e_core_count: 6,
+            ..TelemetryContextSummary::default()
+        };
+        medallion.causal_dynamics.observe_action(
+            "boost:Editor",
+            "boost",
+            "idle",
+            &before,
+            WorldStateDelta {
+                pressure: -0.02,
+                fluidity: 0.03,
+                ..WorldStateDelta::default()
+            },
+            4,
+            0.98,
+            before.timestamp_unix + 4,
+            HardwareRegime::from_context(&before),
+            LOCAL_ID,
+            sample_id,
+        );
+        let promote = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: false,
+                confidence_delta: 0.10,
+                verdict: SurvivalEvidenceVerdictKind::Promote,
+            },
+        };
+        assert!(medallion.consider_survival_evidence(&promote).accepted_new);
+        let after_promote = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("promoted edge")
+            .interventional_support;
+
+        let contradict = SurvivalEvidenceDecision {
+            candidate: candidate.clone(),
+            verdict: SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: true,
+                survives_context_change: true,
+                repeated_success: true,
+                regression_detected: true,
+                confidence_delta: -0.25,
+                verdict: SurvivalEvidenceVerdictKind::Contradict,
+            },
+        };
+        let result = medallion.consider_survival_evidence(&contradict);
+        assert!(result.contradiction_applied);
+        assert!(!result.accepted_new);
+        let edge = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("edge remains");
+        assert_eq!(
+            edge.interventional_support, after_promote,
+            "Contradict last_verified refresh is not a new intervention"
+        );
+    }
+
+    #[test]
+    fn decayed_promotion_does_not_earn_interventional_support() {
+        use crate::engine::evidence_promotion::{EvidencePromotionStore, PROMOTION_HALF_LIFE_SECS};
+        use crate::engine::survival_evolution::{SurvivalEvidenceVerdictKind, SurvivalVerdict};
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let candidate = lab_candidate(91);
+        let sample_id = candidate.intervention().action_id();
+        let before = TelemetryContextSummary {
+            cycle: 21,
+            timestamp_unix: 1_800_000_000,
+            workload: "idle".to_string(),
+            memory_pressure: 0.4,
+            fluidity_score: 0.8,
+            package_watts: Some(8.0),
+            cpu_max_busy: 0.4,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            p_core_count: 4,
+            e_core_count: 6,
+            ..TelemetryContextSummary::default()
+        };
+        medallion.causal_dynamics.observe_action(
+            "boost:Editor",
+            "boost",
+            "idle",
+            &before,
+            WorldStateDelta {
+                pressure: -0.02,
+                fluidity: 0.03,
+                ..WorldStateDelta::default()
+            },
+            4,
+            0.98,
+            before.timestamp_unix + 4,
+            HardwareRegime::from_context(&before),
+            LOCAL_ID,
+            sample_id,
+        );
+        let now = 1_800_000_100;
+        let mut store = EvidencePromotionStore::default();
+        let promotion = store
+            .consider(
+                &candidate,
+                &SurvivalVerdict {
+                    evidence_id: candidate.evidence_id(),
+                    survives_restart: true,
+                    survives_context_change: true,
+                    repeated_success: true,
+                    regression_detected: false,
+                    confidence_delta: 0.10,
+                    verdict: SurvivalEvidenceVerdictKind::Promote,
+                },
+                now,
+            )
+            .promotion
+            .expect("Promote produces a promotion");
+        assert!(promotion.effective_confidence(now) >= 0.75);
+        let aged = now + PROMOTION_HALF_LIFE_SECS as i64 + 86_400;
+        assert!(promotion.effective_confidence(aged) < 0.75);
+        assert!(!medallion
+            .causal_dynamics
+            .promote_interventional(&promotion, aged));
+        let edge = medallion
+            .causal_dynamics
+            .causal_edge("boost:Editor")
+            .expect("passive edge remains");
+        assert_eq!(
+            edge.interventional_support, 0,
+            "decayed effective_confidence must not earn interventional support"
+        );
+        assert!(!edge.trusted);
     }
 
     #[test]

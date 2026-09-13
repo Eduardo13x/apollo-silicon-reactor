@@ -14,9 +14,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::engine::credit_assignment::AttributionConfidence;
+use crate::engine::evidence::EvidenceId;
+use crate::engine::evidence_promotion::EvidencePromotion;
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::telemetry_medallion::{
-    HardwareRegime, TelemetryContextSummary, WorldStateDelta,
+    EvidenceProvenance, HardwareRegime, TelemetryContextSummary, WorldStateDelta,
 };
 
 const SCHEMA_VERSION: u32 = 1;
@@ -45,6 +48,11 @@ const MIN_RANKING_VALIDATIONS: u32 = 4;
 const MAX_RANKING_MAE: f64 = 0.15;
 const MIN_RANKING_COVERAGE: f64 = 0.40;
 const MAX_RANKING_UNCERTAINTY: f64 = 0.25;
+const MAX_CAUSAL_EDGES: usize = 256;
+const MAX_EDGE_CONTEXTS: usize = 8;
+const MAX_EDGE_EVIDENCE_IDS: usize = 16;
+const MAX_EDGE_PASSIVE_SAMPLES: usize = 32;
+const MIN_INTERVENTIONAL_CONFIDENCE: f64 = 0.75;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DynamicsAuthorityPhase {
@@ -152,6 +160,185 @@ pub struct CausalDynamicsMetrics {
     pub validation_mae: f64,
     pub validation_coverage: f64,
     pub publication_revision: u64,
+    pub causal_edges: u64,
+    pub passive_support: u64,
+    pub interventional_support: u64,
+    pub contradiction_support: u64,
+    pub trusted_edges: u64,
+}
+
+/// Typed support for one learned transition. Passive Gold keeps the regression
+/// calibrated; only independently promoted interventional evidence can make an
+/// edge trusted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CausalEdge {
+    pub cause: String,
+    pub effect: String,
+    pub confidence: f64,
+    pub support_count: u32,
+    pub contradiction_count: u32,
+    pub passive_support: u32,
+    pub interventional_support: u32,
+    pub contexts: Vec<String>,
+    pub first_seen: i64,
+    pub last_verified: i64,
+    pub decay: f64,
+    pub trusted: bool,
+    evidence_ids: Vec<EvidenceId>,
+    passive_sample_ids: Vec<u64>,
+    installation_id: InstallationId,
+    hardware_regime: HardwareRegime,
+}
+
+impl Default for CausalEdge {
+    fn default() -> Self {
+        Self {
+            cause: String::new(),
+            effect: "world-state-delta".to_string(),
+            confidence: 0.0,
+            support_count: 0,
+            contradiction_count: 0,
+            passive_support: 0,
+            interventional_support: 0,
+            contexts: Vec::new(),
+            first_seen: 0,
+            last_verified: 0,
+            decay: 1.0,
+            trusted: false,
+            evidence_ids: Vec::new(),
+            passive_sample_ids: Vec::new(),
+            installation_id: InstallationId::UNKNOWN,
+            hardware_regime: HardwareRegime::default(),
+        }
+    }
+}
+
+impl CausalEdge {
+    #[allow(clippy::too_many_arguments)]
+    fn observe_passive(
+        &mut self,
+        key: &str,
+        workload: &str,
+        sample_id: u64,
+        quality: f64,
+        timestamp_unix: i64,
+        installation_id: InstallationId,
+        hardware_regime: HardwareRegime,
+    ) {
+        let same_epoch = self.installation_id == installation_id
+            && self.hardware_regime == hardware_regime
+            && self.last_verified <= timestamp_unix;
+        if self.installation_id.is_known() && !same_epoch {
+            *self = Self::default();
+        }
+        if self.cause.is_empty() {
+            self.cause = key.to_string();
+        }
+        if !self.contexts.iter().any(|context| context == workload) {
+            if self.contexts.len() >= MAX_EDGE_CONTEXTS {
+                self.contexts.remove(0);
+            }
+            self.contexts.push(workload.to_string());
+        }
+        if !self.passive_sample_ids.contains(&sample_id) {
+            if self.passive_sample_ids.len() >= MAX_EDGE_PASSIVE_SAMPLES {
+                self.passive_sample_ids.remove(0);
+            }
+            self.passive_sample_ids.push(sample_id);
+            self.passive_support = self.passive_support.saturating_add(1);
+            self.support_count = self.support_count.saturating_add(1);
+        }
+        self.confidence = if self.support_count == 1 {
+            quality
+        } else {
+            (0.90 * self.confidence + 0.10 * quality).clamp(0.0, 1.0)
+        };
+        if self.first_seen <= 0 {
+            self.first_seen = timestamp_unix;
+        }
+        self.last_verified = timestamp_unix;
+        self.decay = 1.0;
+        self.installation_id = installation_id;
+        self.hardware_regime = hardware_regime;
+        // Passive support never creates causal trust.
+        self.trusted = self.interventional_support > 0
+            && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
+            && self.contradiction_count < self.interventional_support;
+    }
+
+    fn promote(&mut self, promotion: &EvidencePromotion, now_unix: i64) -> bool {
+        let sample_id = promotion.candidate.intervention().action_id();
+        if !self.passive_sample_ids.contains(&sample_id)
+            || self.evidence_ids.contains(&promotion.evidence_id)
+        {
+            return false;
+        }
+        if self.evidence_ids.len() >= MAX_EDGE_EVIDENCE_IDS {
+            self.evidence_ids.remove(0);
+        }
+        self.evidence_ids.push(promotion.evidence_id);
+        self.interventional_support = self.interventional_support.saturating_add(1);
+        self.support_count = self.support_count.saturating_add(1);
+        self.contradiction_count = self
+            .contradiction_count
+            .saturating_add(promotion.contradiction_count);
+        let earned = promotion.effective_confidence(now_unix);
+        self.confidence = (0.70 * self.confidence + 0.30 * earned).clamp(0.0, 1.0);
+        self.last_verified = promotion.last_verified_unix;
+        self.decay = 1.0;
+        self.trusted = self.passive_support > 0
+            && self.interventional_support > 0
+            && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
+            && self.contradiction_count < self.interventional_support;
+        true
+    }
+
+    fn sanitize(&mut self, key: &str, installation_id: InstallationId) -> bool {
+        if key.len() > MAX_MODEL_KEY_BYTES
+            || self.cause.len() > MAX_MODEL_KEY_BYTES
+            || self.effect.len() > 128
+            || self.installation_id != installation_id
+            || !self.confidence.is_finite()
+            || !self.decay.is_finite()
+            || self.first_seen <= 0
+            || self.last_verified < self.first_seen
+        {
+            return false;
+        }
+        self.cause = key.to_string();
+        self.confidence = self.confidence.clamp(0.0, 1.0);
+        self.decay = self.decay.clamp(0.0, 1.0);
+        self.contexts
+            .retain(|context| !context.is_empty() && context.len() <= 256);
+        self.contexts.truncate(MAX_EDGE_CONTEXTS);
+        self.evidence_ids.retain(|id| id.0 != 0);
+        self.evidence_ids.dedup();
+        if self.evidence_ids.len() > MAX_EDGE_EVIDENCE_IDS {
+            let start = self.evidence_ids.len() - MAX_EDGE_EVIDENCE_IDS;
+            self.evidence_ids.drain(..start);
+        }
+        self.passive_sample_ids.retain(|id| *id != 0);
+        self.passive_sample_ids.dedup();
+        if self.passive_sample_ids.len() > MAX_EDGE_PASSIVE_SAMPLES {
+            let start = self.passive_sample_ids.len() - MAX_EDGE_PASSIVE_SAMPLES;
+            self.passive_sample_ids.drain(..start);
+        }
+        self.passive_support = self
+            .passive_support
+            .max(self.passive_sample_ids.len() as u32);
+        self.interventional_support = self
+            .interventional_support
+            .min(self.evidence_ids.len() as u32);
+        self.support_count = self
+            .passive_support
+            .saturating_add(self.interventional_support);
+        self.trusted = self.passive_support > 0
+            && self.interventional_support > 0
+            && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
+            && self.contradiction_count < self.interventional_support;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,6 +713,7 @@ pub struct CausalDynamicsModel {
     installation_id: InstallationId,
     action_models: BTreeMap<String, DynamicsRegressor>,
     baseline_models: BTreeMap<String, DynamicsRegressor>,
+    causal_edges: BTreeMap<String, CausalEdge>,
     revision: u64,
     gold_action_updates: u64,
     no_action_updates: u64,
@@ -538,6 +726,7 @@ impl Default for CausalDynamicsModel {
             installation_id: InstallationId::UNKNOWN,
             action_models: BTreeMap::new(),
             baseline_models: BTreeMap::new(),
+            causal_edges: BTreeMap::new(),
             revision: 0,
             gold_action_updates: 0,
             no_action_updates: 0,
@@ -590,7 +779,7 @@ impl CausalDynamicsModel {
         ];
         for key in keys {
             evict_if_full(&mut self.action_models, MAX_ACTION_MODELS, &key);
-            self.action_models.entry(key).or_default().observe(
+            self.action_models.entry(key.clone()).or_default().observe(
                 &features,
                 target,
                 horizon_cycles,
@@ -600,6 +789,19 @@ impl CausalDynamicsModel {
                 installation_id,
                 sample_id,
             );
+            evict_edge_if_full(&mut self.causal_edges, &key);
+            self.causal_edges
+                .entry(key.clone())
+                .or_default()
+                .observe_passive(
+                    &key,
+                    workload,
+                    sample_id,
+                    quality,
+                    timestamp_unix,
+                    installation_id,
+                    hardware_regime,
+                );
         }
         self.gold_action_updates = self.gold_action_updates.saturating_add(1);
         self.revision = self.revision.wrapping_add(1);
@@ -732,15 +934,90 @@ impl CausalDynamicsModel {
         self.revision.saturating_add(PUBLICATION_CADENCE - 1) / PUBLICATION_CADENCE
     }
 
+    /// C7: attach a Survival-promoted intervention to the exact passive sample
+    /// that trained this model. No state transition is replayed or fabricated.
+    pub fn promote_interventional(&mut self, promotion: &EvidencePromotion, now_unix: i64) -> bool {
+        let candidate = &promotion.candidate;
+        let sample_id = candidate.intervention().action_id();
+        let provenance = candidate.intervention().context().provenance;
+        if !self.installation_id.is_known()
+            || sample_id == 0
+            || now_unix <= 0
+            || provenance != EvidenceProvenance::ObservedLocal
+            || matches!(
+                candidate.intervention().attribution_confidence(),
+                AttributionConfidence::Unknown
+            )
+            || promotion.effective_confidence(now_unix) < MIN_INTERVENTIONAL_CONFIDENCE
+        {
+            return false;
+        }
+        let Some(exact_key) = self.exact_action_key_for_sample(sample_id) else {
+            return false;
+        };
+        let family = exact_key
+            .split_once(':')
+            .map_or_else(|| exact_key.clone(), |(family, _)| format!("{family}:*"));
+        let workload_keys: Vec<String> = self
+            .causal_edges
+            .get(&exact_key)
+            .map(|edge| {
+                edge.contexts
+                    .iter()
+                    .map(|workload| format!("{workload}|{exact_key}"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut keys = vec![exact_key, family];
+        keys.extend(workload_keys);
+
+        let mut updated = false;
+        for key in keys {
+            if let Some(edge) = self.causal_edges.get_mut(&key) {
+                updated |= edge.promote(promotion, now_unix);
+            }
+        }
+        if updated {
+            self.revision = self.revision.wrapping_add(1);
+        }
+        updated
+    }
+
+    fn exact_action_key_for_sample(&self, sample_id: u64) -> Option<String> {
+        self.causal_edges.iter().find_map(|(key, edge)| {
+            let exact = !key.contains('|') && !key.ends_with(":*");
+            (exact && edge.passive_sample_ids.contains(&sample_id)).then(|| key.clone())
+        })
+    }
+
+    pub fn causal_edge(&self, key: &str) -> Option<&CausalEdge> {
+        self.causal_edges.get(key)
+    }
+
     pub fn metrics(&self, context: Option<&TelemetryContextSummary>) -> CausalDynamicsMetrics {
         let mut metrics = CausalDynamicsMetrics {
             action_models: self.action_models.len() as u64,
             baseline_models: self.baseline_models.len() as u64,
+            causal_edges: self.causal_edges.len() as u64,
             gold_action_updates: self.gold_action_updates,
             no_action_updates: self.no_action_updates,
             publication_revision: self.publication_revision(),
             ..CausalDynamicsMetrics::default()
         };
+        for edge in self.causal_edges.values() {
+            metrics.passive_support = metrics
+                .passive_support
+                .saturating_add(u64::from(edge.passive_support));
+            metrics.interventional_support = metrics
+                .interventional_support
+                .saturating_add(u64::from(edge.interventional_support));
+            metrics.contradiction_support = metrics
+                .contradiction_support
+                .saturating_add(u64::from(edge.contradiction_count));
+            metrics.trusted_edges = metrics
+                .trusted_edges
+                .saturating_add(u64::from(edge.trusted));
+        }
         let Some(context) = context else {
             metrics.phase = if self.action_models.is_empty() {
                 DynamicsAuthorityPhase::Protected
@@ -824,11 +1101,19 @@ impl CausalDynamicsModel {
                 && model.installation_id == installation_id
                 && model.sanitize()
         });
+        self.causal_edges
+            .retain(|key, edge| edge.sanitize(key, installation_id));
         while self.action_models.len() > MAX_ACTION_MODELS {
             evict_weakest(&mut self.action_models);
         }
         while self.baseline_models.len() > MAX_BASELINE_MODELS {
             evict_weakest(&mut self.baseline_models);
+        }
+        while self.causal_edges.len() > MAX_CAUSAL_EDGES {
+            let Some(key) = self.causal_edges.keys().next().cloned() else {
+                break;
+            };
+            self.causal_edges.remove(&key);
         }
         self.schema_version = SCHEMA_VERSION;
         self.installation_id = installation_id;
@@ -882,6 +1167,14 @@ fn observation_valid(
         && installation_id.is_known()
         && hardware_regime.is_known()
         && hardware_regime.matches_context(before)
+}
+
+fn evict_edge_if_full(edges: &mut BTreeMap<String, CausalEdge>, incoming: &str) {
+    if !edges.contains_key(incoming) && edges.len() >= MAX_CAUSAL_EDGES {
+        if let Some(key) = edges.keys().next().cloned() {
+            edges.remove(&key);
+        }
+    }
 }
 
 fn evict_if_full(
@@ -1340,5 +1633,31 @@ mod tests {
             );
         }
         assert_eq!(model.publication_revision(), 3);
+    }
+
+    #[test]
+    fn passive_gold_cannot_make_an_edge_trusted() {
+        let mut model = CausalDynamicsModel::new(LOCAL_ID);
+        let before = context(1, 0.4, "coding");
+        model.observe_action(
+            "boost:Editor",
+            "boost",
+            "coding",
+            &before,
+            target(-0.03, 0.02),
+            4,
+            0.98,
+            before.timestamp_unix + 4,
+            HardwareRegime::from_context(&before),
+            LOCAL_ID,
+            8,
+        );
+        let edge = model
+            .causal_edge("boost:Editor")
+            .expect("passive Gold records an edge");
+        assert!(edge.passive_support > 0);
+        assert_eq!(edge.interventional_support, 0);
+        assert!(!edge.trusted);
+        assert_eq!(model.metrics(None).trusted_edges, 0);
     }
 }
