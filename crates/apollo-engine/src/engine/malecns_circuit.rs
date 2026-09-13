@@ -12,6 +12,19 @@ pub const KC_COUNT: usize = 1912;
 pub const MBON_COUNT: usize = 45;
 pub const EDGE_COUNT: usize = 33_596;
 pub const DATASET: &str = "male-cns:v1.0/right-ALPN-KC-MBON";
+
+/// SHA-256 of the generated `malecns-right-mb-v1.json`, as recorded in
+/// `assets/MALECNS-NOTICE.md`. Exposed as a const so a record of what the
+/// circuit said can name the exact bytes that said it, rather than pointing at
+/// prose no machine reads.
+///
+/// ponytail: this is the *recorded* hash, not one computed from [`DATA`] at
+/// build time — apollo-engine has no digest dependency and this campaign is not
+/// the place to add one. The ceiling is that editing the asset without editing
+/// the notice would leave this stale. Upgrade path: a `build.rs` that hashes
+/// the asset and emits this const, at the cost of a `sha2` build dependency.
+pub const CIRCUIT_SHA256: &str = "23b3a0922ebf966715988b1cd0c7f2c94aa97c0349d9edf5f2846452eed37180";
+
 const DATA: &str = include_str!("../../assets/malecns-right-mb-v1.json");
 
 #[derive(Deserialize)]

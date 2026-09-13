@@ -155,7 +155,7 @@ fn each_stage_is_callable_on_its_own_and_the_runtime_is_their_composition() {
     // Stage 4 — the readout, and nothing but the readout.
     assert_eq!(
         interpret(&response, &reference),
-        JaneliaRuntime::new()
+        JaneliaRuntime::new(0)
             .evaluate(&opportunity)
             .expect("the runtime reads the same graph"),
         "evaluate() must be exactly adapt -> excite -> interpret"
@@ -168,10 +168,10 @@ fn each_stage_is_callable_on_its_own_and_the_runtime_is_their_composition() {
 fn four_stages_compose_to_a_specific_reproducible_interpretation() {
     let opportunity = opportunity(&BASELINE, false);
 
-    let first = JaneliaRuntime::new()
+    let first = JaneliaRuntime::new(0)
         .evaluate(&opportunity)
         .expect("the measured connectome is present, so the stages produce a reading");
-    let second = JaneliaRuntime::new()
+    let second = JaneliaRuntime::new(0)
         .evaluate(&opportunity)
         .expect("a second runtime reads the same graph");
 
@@ -216,12 +216,12 @@ fn four_stages_compose_to_a_specific_reproducible_interpretation() {
 /// and nothing else.
 #[test]
 fn only_what_the_adapter_encodes_can_move_the_interpretation() {
-    let plain = JaneliaRuntime::new()
+    let plain = JaneliaRuntime::new(0)
         .evaluate(&opportunity(&BASELINE, false))
         .expect("baseline reading");
 
     // Same adapted channels, wholly different Apollo semantics around them.
-    let noisy = JaneliaRuntime::new()
+    let noisy = JaneliaRuntime::new(0)
         .evaluate(&opportunity(&BASELINE, true))
         .expect("reading with every unadapted field changed");
     assert_eq!(
@@ -231,7 +231,7 @@ fn only_what_the_adapter_encodes_can_move_the_interpretation() {
     );
 
     // One adapted channel moved, everything else held: the output must move.
-    let thrashed = JaneliaRuntime::new()
+    let thrashed = JaneliaRuntime::new(0)
         .evaluate(&opportunity(
             &Adapted {
                 thrashing_score: 45_000.0,
@@ -250,7 +250,7 @@ fn only_what_the_adapter_encodes_can_move_the_interpretation() {
     );
 
     // And it is the adaptation that moved it, deterministically — not noise.
-    let again = JaneliaRuntime::new()
+    let again = JaneliaRuntime::new(0)
         .evaluate(&opportunity(
             &Adapted {
                 thrashing_score: 45_000.0,
@@ -272,7 +272,7 @@ fn only_what_the_adapter_encodes_can_move_the_interpretation() {
 /// winning readout cells.
 #[test]
 fn the_recommendation_axis_is_not_constant() {
-    let mut runtime = JaneliaRuntime::new();
+    let mut runtime = JaneliaRuntime::new(0);
     let read = |runtime: &mut JaneliaRuntime, pressure: f64| {
         runtime
             .evaluate(&opportunity(
@@ -310,7 +310,7 @@ fn a_non_finite_semantic_value_fails_closed() {
         false,
     );
     assert!(
-        JaneliaRuntime::new().evaluate(&broken).is_none(),
+        JaneliaRuntime::new(0).evaluate(&broken).is_none(),
         "a non-finite channel must yield no interpretation"
     );
 }

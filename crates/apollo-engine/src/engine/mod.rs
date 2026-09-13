@@ -89,6 +89,7 @@ pub mod io_tiering;
 pub mod iokit_sensors;
 pub mod ioreport;
 pub mod janelia_opportunity;
+pub mod janelia_proposal;
 pub mod janelia_runtime;
 pub mod jetsam_control;
 pub mod journal;

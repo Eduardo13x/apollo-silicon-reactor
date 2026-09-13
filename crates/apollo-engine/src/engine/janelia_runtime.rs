@@ -35,8 +35,12 @@
 //! is reachable from `execute_actions` or `ActionAccumulator`, and that zero is
 //! a guardrail, not an oversight.
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::associative_survival::{self, ACTIVE};
+use crate::engine::decision_ledger::DecisionId;
 use crate::engine::janelia_opportunity::JaneliaOpportunity;
+use crate::engine::janelia_proposal::{JaneliaProvenance, JaneliaShadowProposal};
 use crate::engine::malecns_circuit::{self, MBON_COUNT};
 use crate::engine::telemetry_medallion::WorldStateDelta;
 use crate::engine::types::RootAction;
@@ -153,7 +157,8 @@ pub fn excite(stimulus: &JaneliaStimulus) -> Option<JaneliaResponse> {
 /// opportunity — that is the separation this module exists to enforce. Every
 /// opportunity in Janelia's scope is an intervention Apollo already chose, so
 /// endorse-or-withhold is the axis on which the two are comparable.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
 pub enum JaneliaRecommendation {
     /// Considering the action re-patterned the readout: the circuit expresses
     /// an association between this context and this action.
@@ -261,28 +266,34 @@ pub fn interpret(response: &JaneliaResponse, reference: &JaneliaResponse) -> Jan
 
 // ── The runtime tying the four together ─────────────────────────────────────
 
-/// Composes the four stages. One public entry point, no authority.
+/// Composes the four stages. Two public entry points and no authority: a
+/// reading ([`Self::evaluate`]), and that same reading bound to a decision and
+/// stamped with provenance ([`Self::propose`]).
 #[derive(Debug, Clone, Copy)]
 pub struct JaneliaRuntime {
     /// Whether the measured asset loaded. Checked before any work so a missing
     /// connectome costs nothing and, more importantly, can never be mistaken
     /// for a reading of zero.
     connectome_available: bool,
-}
-
-impl Default for JaneliaRuntime {
-    fn default() -> Self {
-        Self::new()
-    }
+    /// When this runtime — and so the graph behind it — was constructed, on
+    /// the caller's monotonic clock. Stamped once, into every proposal.
+    load_timestamp: u64,
 }
 
 impl JaneliaRuntime {
     /// Loading the measured graph is idempotent (a `OnceLock`). Doing it here
     /// means this runtime does not depend on an `AssociativeSurvival` having
     /// been constructed first to make the connectome available.
-    pub fn new() -> Self {
+    ///
+    /// `loaded_at_ms` is a reading of the caller's monotonic clock in
+    /// milliseconds — the same clock `AssociativeSurvival::observe` already
+    /// takes as `now`, and the same one [`Self::propose`] expects. There is
+    /// deliberately no `Default`: a runtime that defaulted its load timestamp
+    /// to zero would put a lie in the provenance of every proposal it made.
+    pub fn new(loaded_at_ms: u64) -> Self {
         Self {
             connectome_available: malecns_circuit::initialize(),
+            load_timestamp: loaded_at_ms,
         }
     }
 
@@ -291,17 +302,50 @@ impl JaneliaRuntime {
     /// `None` is a real answer and the only fail-closed one: the graph is
     /// missing, or the opportunity's semantics could not be expressed as finite
     /// channels. Nothing downstream ever receives a substituted reading.
-    ///
-    /// `&mut self` is the signature the later stages of this campaign need —
-    /// J3 stamps a monotonic event clock here and J6 accumulates calibration —
-    /// and is fixed now so the seam does not churn a commit later.
     pub fn evaluate(&mut self, opportunity: &JaneliaOpportunity) -> Option<JaneliaInterpretation> {
+        self.read(opportunity)
+            .map(|(_stimulus, interpretation)| interpretation)
+    }
+
+    /// The same reading, bound to the decision it was made about and stamped
+    /// with provenance — the record the ledger stores.
+    ///
+    /// This is where the campaign's vocabularies meet and stop: `decision_id`
+    /// comes from the ledger, `now_ms` from the caller's clock, the dataset and
+    /// hash from compiled constants, and the reading from the graph. None of
+    /// them reach [`interpret`], which still sees nothing but MBON activations.
+    ///
+    /// `None` whenever [`Self::evaluate`] is `None`. A proposal is never
+    /// manufactured around a missing reading.
+    pub fn propose(
+        &mut self,
+        opportunity: &JaneliaOpportunity,
+        decision_id: DecisionId,
+        now_ms: u64,
+    ) -> Option<JaneliaShadowProposal> {
+        let (stimulus, interpretation) = self.read(opportunity)?;
+        Some(JaneliaShadowProposal::record(
+            opportunity,
+            decision_id,
+            &stimulus,
+            &interpretation,
+            JaneliaProvenance::stamp(self.load_timestamp, now_ms),
+        ))
+    }
+
+    /// The four stages, returning what the circuit was shown alongside what it
+    /// said. Private because the pair only exists to let [`Self::propose`]
+    /// record the stimulus without adapting it twice.
+    fn read(
+        &self,
+        opportunity: &JaneliaOpportunity,
+    ) -> Option<(JaneliaStimulus, JaneliaInterpretation)> {
         if !self.connectome_available {
             return None;
         }
         let stimulus = adapt(opportunity);
         let response = excite(&stimulus)?;
         let reference = excite(&stimulus.without_action())?;
-        Some(interpret(&response, &reference))
+        Some((stimulus, interpret(&response, &reference)))
     }
 }

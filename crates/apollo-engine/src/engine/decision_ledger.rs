@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::engine::credit_assignment::{attribute, AttributedOutcome};
 use crate::engine::evidence::EvidenceId;
 use crate::engine::exploration_scheduler::ExplorationMetadata;
+use crate::engine::janelia_proposal::JaneliaShadowProposal;
 use crate::engine::survival_evolution::SafeActionClass;
 use crate::engine::telemetry_medallion::{
     quarantine_experimental_tier, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
@@ -649,6 +650,14 @@ pub struct DecisionEnvelope {
     /// `ProbeCorrelation::ledger_correlation_id` can still find this envelope.
     #[serde(default)]
     pub ledger_correlation: Option<u64>,
+    /// What the Janelia shadow specialist predicted about this decision, when
+    /// the decision was in its scope. Advisory only, and structurally so: the
+    /// record carries [`JaneliaAuthority::Shadow`], the one authority level
+    /// that exists. The ledger never consults it for lifecycle, actuator
+    /// eligibility or learning authority — it is stored so J4 can later ask
+    /// whether the prediction was right.
+    #[serde(default)]
+    pub janelia_shadow_proposal: Option<JaneliaShadowProposal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1266,6 +1275,7 @@ impl DecisionLedger {
             observed_outcome: None,
             attributed_outcome: None,
             ledger_correlation: None,
+            janelia_shadow_proposal: None,
         };
         self.pending.insert(id, envelope);
         self.pending_order.push_back(id);
@@ -1332,6 +1342,55 @@ impl DecisionLedger {
                 self.observed_outcomes_unmatched_total.saturating_add(1);
         }
         attached
+    }
+
+    /// Attach a Janelia shadow prediction to the decision it names.
+    ///
+    /// Deliberately the same shape as [`Self::attach_observed_outcome`]: both
+    /// arrive after the fact, from a party that is not the actuator, naming a
+    /// decision that may be pending or already settled — so both write every
+    /// copy of the envelope, and both report rather than assume a match.
+    ///
+    /// Two differences, each on purpose. The proposal arrives *before* the
+    /// outcome rather than after, so the pending case is the common one here
+    /// and the settled case the exception. And a miss is returned but not
+    /// counted: the `janelia_*` counters are J5's, and a counter incremented
+    /// here would be one J5 could not then define.
+    ///
+    /// This grants no authority. A proposal cannot change a lifecycle, a
+    /// receipt, an attribution or an eligibility — it is stored beside them.
+    pub fn attach_janelia_shadow_proposal(&mut self, proposal: JaneliaShadowProposal) -> bool {
+        let id = proposal.decision_id();
+        let mut attached = false;
+        if let Some(envelope) = self.pending.get_mut(&id) {
+            envelope.janelia_shadow_proposal = Some(proposal.clone());
+            attached = true;
+        }
+        for episode in self.recent.iter_mut().chain(self.episodic.iter_mut()) {
+            if episode.id == id {
+                episode.envelope.janelia_shadow_proposal = Some(proposal.clone());
+                attached = true;
+            }
+        }
+        attached
+    }
+
+    /// The shadow prediction recorded for a decision, wherever its envelope
+    /// now lives. Mirrors [`Self::attributed_outcome`]'s search order: pending
+    /// first, then the settled queues.
+    pub fn janelia_shadow_proposal(&self, id: DecisionId) -> Option<&JaneliaShadowProposal> {
+        if let Some(proposal) = self
+            .pending
+            .get(&id)
+            .and_then(|envelope| envelope.janelia_shadow_proposal.as_ref())
+        {
+            return Some(proposal);
+        }
+        self.recent
+            .iter()
+            .chain(self.episodic.iter())
+            .find(|episode| episode.id == id)
+            .and_then(|episode| episode.envelope.janelia_shadow_proposal.as_ref())
     }
 
     /// Attribute every attached measurement against the others that share a
@@ -1780,6 +1839,15 @@ impl DecisionEnvelope {
         self.receipt = self.receipt.map(ExecutionReceipt::bounded);
         self.observed_outcome = sanitized_observed_outcome(self.observed_outcome, id);
         self.attributed_outcome = None;
+        // Identity only, deliberately. A restored proposal copied onto another
+        // decision would read as a prediction about an action it never saw, so
+        // that one is dropped here. Stale or incomplete *provenance* is not
+        // dropped: J4 must be able to count `provenance-incomplete` as a
+        // fail-closed reason, and a record deleted here is a record it can
+        // never count.
+        self.janelia_shadow_proposal = self
+            .janelia_shadow_proposal
+            .filter(|proposal| proposal.decision_id() == id);
         self
     }
 }
