@@ -2617,6 +2617,42 @@ mod tests {
         line
     }
 
+    /// The regression `b598495` fixed, pinned so it cannot return quietly.
+    ///
+    /// Four tests took SurvE's content with `.pop()` or `lines[0]`, which was
+    /// correct only while SurvE was the band's sole owner. `f0d8134` appended
+    /// an unconditional Foundry line and all four retargeted onto it — red
+    /// tests, working render. Position is not an address here, and this test
+    /// says so in the one way a future owner cannot quietly invalidate:
+    /// SurvE is not last, and it is not alone.
+    #[test]
+    fn survival_evolution_band_has_owners_after_surve_so_position_is_not_an_address() {
+        let status = dashboard_status();
+        let lines = render_survival_evolution_band(&status);
+
+        let surve = lines
+            .iter()
+            .position(|line| line.starts_with("SurvE"))
+            .expect("the band always renders a SurvE line");
+
+        assert!(
+            lines.len() > surve + 1,
+            "SurvE must not be the last line, or `.pop()` would address it by accident: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Foundry")),
+            "Foundry owns a line unconditionally, same as SurvE: {lines:?}"
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("SurvE"))
+                .count(),
+            1,
+            "SurvE owns exactly one line: {lines:?}"
+        );
+    }
+
     #[test]
     fn survival_evolution_band_is_compact_and_owner_named() {
         let mut status = dashboard_status();
