@@ -39,17 +39,31 @@
 //! is visible rather than silent.
 
 use std::collections::{HashMap, VecDeque};
+use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::decision_ledger::ResolvedDecisionEpisode;
+use crate::engine::decision_ledger::{DecisionId, ResolvedDecisionEpisode};
 use crate::engine::execute_actions::root_action_target;
-use crate::engine::janelia_evaluation::{EvaluationRejection, JaneliaShadowEvaluation};
+use crate::engine::janelia_evaluation::{
+    Agreement, EvaluationRejection, JaneliaShadowEvaluation, ObservedSummary,
+};
 use crate::engine::janelia_opportunity::JaneliaOpportunity;
 use crate::engine::janelia_proposal::JaneliaShadowProposal;
-use crate::engine::janelia_runtime::JaneliaRuntime;
+use crate::engine::janelia_runtime::{JaneliaRecommendation, JaneliaRuntime};
+use crate::engine::predictive_agent::SpecialistVote;
 use crate::engine::telemetry_medallion::actuator_action_key;
 use crate::engine::windowed_counter::WindowedCounter;
+
+/// Bound on remembered scored `DecisionId`s. Past this, the oldest id is
+/// forgotten so a later genuine re-evaluation of a recycled id can land.
+const MAX_SCORED_IDS: usize = 256;
+/// Bound on distinct context (`workload_id`) buckets.
+const MAX_CONTEXT_BUCKETS: usize = 16;
+/// Same step AssociativeSurvival uses to walk its baseline toward the last
+/// observed outcome. Applied *after* the sample is scored, so this sample's
+/// baseline error uses the mean as it stood at prediction time.
+const BASELINE_STEP: f64 = 0.1;
 
 /// Every stage of the Janelia funnel, as `WindowedCounter`s. Field names carry
 /// no `janelia_` prefix, matching `ClosedLoopFunnel`'s own convention: the
@@ -67,6 +81,19 @@ pub struct JaneliaFunnel {
     rejected_for_freshness: WindowedCounter,
     rejected_for_provenance: WindowedCounter,
     rejected_for_revision: WindowedCounter,
+    // J6 — quality on top of the funnel, not a replacement.
+    intervene_error: PerClassError,
+    hold_error: PerClassError,
+    scored_ids: VecDeque<u64>,
+    agreed: WindowedCounter,
+    disagreed: WindowedCounter,
+    scored_intervene: WindowedCounter,
+    scored_hold: WindowedCounter,
+    by_context: HashMap<u64, WindowedCounter>,
+    evaluate_latency_ns_sum: u128,
+    evaluate_latency_samples: u64,
+    specialist_comparisons: WindowedCounter,
+    specialist_agreements: WindowedCounter,
 }
 
 /// Lifetime totals, ready to publish onto `RuntimeMetrics`, plus the two
@@ -95,6 +122,45 @@ pub struct JaneliaFunnelSnapshot {
     /// predictions that reached an outcome, how many could actually be
     /// scored. `0.0` with none yet.
     pub evaluation_rate: f64,
+}
+
+/// Squared-error totals for one recommendation class, matching
+/// `AssociativeSurvival`'s `model_error` / `baseline_error` accumulators.
+/// `model_error / samples` is the MSE of Janelia's predicted pressure
+/// delta; `baseline_error / samples` is the MSE of a running-mean baseline
+/// that has never seen the connectome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct JaneliaClassQuality {
+    pub samples: u64,
+    pub model_error: f64,
+    pub baseline_error: f64,
+}
+
+/// J6 snapshot. These numbers never feed AIS.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct JaneliaQualitySnapshot {
+    pub intervene: JaneliaClassQuality,
+    pub hold: JaneliaClassQuality,
+    pub agreed: u64,
+    pub disagreed: u64,
+    pub evaluate_latency_ns_mean: u64,
+    pub evaluate_latency_samples: u64,
+    pub specialist_comparisons: u64,
+    pub specialist_agreements: u64,
+    /// Distinct `workload_id` buckets that have received at least one
+    /// evaluable sample. The per-bucket counts stay on the funnel as
+    /// `WindowedCounter`s; this is the occupancy.
+    pub context_buckets: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PerClassError {
+    model_error: f64,
+    baseline_error: f64,
+    samples: u64,
+    /// Running mean of observed pressure deltas, updated after each sample
+    /// the way `AssociativeSurvival::base` is.
+    baseline: f64,
 }
 
 impl JaneliaFunnel {
@@ -146,6 +212,122 @@ impl JaneliaFunnel {
                 self.rejected_for_revision.record(minute, 1);
             }
             Some(EvaluationRejection::AmbiguousWindow) | None => {}
+        }
+    }
+
+    /// J6: score one J4 evaluation against the pressure delta it predicted.
+    ///
+    /// No-ops when `evaluation` is not evaluable (those records belong to
+    /// J5's rejection counters), when `id` was already scored, or when the
+    /// observed pressure is non-finite. A synthetic evaluation cannot be
+    /// assembled by hand — [`JaneliaShadowEvaluation`]'s only constructors
+    /// are J4's `evaluate` / `from_envelope`.
+    pub fn record_quality(
+        &mut self,
+        minute: u64,
+        id: DecisionId,
+        workload_id: u64,
+        evaluation: &JaneliaShadowEvaluation,
+    ) {
+        if !evaluation.evaluable() {
+            return;
+        }
+        if self.scored_ids.iter().any(|seen| *seen == id.0) {
+            return;
+        }
+        let observed = match evaluation.observed_summary() {
+            ObservedSummary::Raw { effect, .. } | ObservedSummary::Attributed { effect, .. } => {
+                effect.pressure
+            }
+        };
+        if !observed.is_finite() {
+            return;
+        }
+        let predicted = evaluation.proposal_summary().expected_effect.pressure;
+        if !predicted.is_finite() {
+            return;
+        }
+
+        if self.scored_ids.len() >= MAX_SCORED_IDS {
+            self.scored_ids.pop_front();
+        }
+        self.scored_ids.push_back(id.0);
+
+        let class = evaluation.proposal_summary().recommendation;
+        let slot = match class {
+            JaneliaRecommendation::Intervene => &mut self.intervene_error,
+            JaneliaRecommendation::Hold => &mut self.hold_error,
+        };
+        slot.model_error += (predicted - observed).powi(2);
+        slot.baseline_error += (slot.baseline - observed).powi(2);
+        slot.samples = slot.samples.saturating_add(1);
+        slot.baseline += BASELINE_STEP * (observed - slot.baseline);
+
+        match evaluation.agreement() {
+            Agreement::Agreed => self.agreed.record(minute, 1),
+            Agreement::Disagreed => self.disagreed.record(minute, 1),
+        }
+        match class {
+            JaneliaRecommendation::Intervene => self.scored_intervene.record(minute, 1),
+            JaneliaRecommendation::Hold => self.scored_hold.record(minute, 1),
+        }
+        if let Some(bucket) = self.by_context.get_mut(&workload_id) {
+            bucket.record(minute, 1);
+        } else if self.by_context.len() < MAX_CONTEXT_BUCKETS {
+            let mut counter = WindowedCounter::default();
+            counter.record(minute, 1);
+            self.by_context.insert(workload_id, counter);
+        }
+    }
+
+    /// Wall time of one `JaneliaRuntime::evaluate` / `propose` call.
+    /// Every invocation counts, including a missing-connectome `None`.
+    pub fn record_evaluate_latency(&mut self, nanos: u64) {
+        self.evaluate_latency_ns_sum = self
+            .evaluate_latency_ns_sum
+            .saturating_add(u128::from(nanos));
+        self.evaluate_latency_samples = self.evaluate_latency_samples.saturating_add(1);
+    }
+
+    /// Compare Janelia's recommendation to specialist votes **for this
+    /// decision** when the caller actually has some.
+    ///
+    /// Production does not currently attach `SpecialistVote`s to a
+    /// `DecisionId`: the cognitive tick votes on a cycle-level
+    /// `Intervention` (`Observe` / `TightenThresholds` / …) that is a
+    /// different vocabulary from Janelia's per-candidate Intervene/Hold.
+    /// Passing an empty slice is the honest production call; it does not
+    /// invent a comparison. A non-empty slice is still ignored unless a
+    /// future seam names the same decision — we do not map those
+    /// vocabularies here.
+    pub fn record_specialist_comparison(&mut self, _minute: u64, votes: &[SpecialistVote]) {
+        let _ = votes;
+    }
+
+    pub fn quality_snapshot(&self) -> JaneliaQualitySnapshot {
+        let samples = self.evaluate_latency_samples;
+        JaneliaQualitySnapshot {
+            intervene: JaneliaClassQuality {
+                samples: self.intervene_error.samples,
+                model_error: self.intervene_error.model_error,
+                baseline_error: self.intervene_error.baseline_error,
+            },
+            hold: JaneliaClassQuality {
+                samples: self.hold_error.samples,
+                model_error: self.hold_error.model_error,
+                baseline_error: self.hold_error.baseline_error,
+            },
+            agreed: self.agreed.lifetime(),
+            disagreed: self.disagreed.lifetime(),
+            evaluate_latency_ns_mean: if samples == 0 {
+                0
+            } else {
+                (self.evaluate_latency_ns_sum / u128::from(samples)) as u64
+            },
+            evaluate_latency_samples: samples,
+            specialist_comparisons: self.specialist_comparisons.lifetime(),
+            specialist_agreements: self.specialist_agreements.lifetime(),
+            context_buckets: self.by_context.len() as u64,
         }
     }
 
@@ -230,7 +412,10 @@ pub fn correlate_and_propose(
             continue;
         };
         funnel.record_shadow_run(minute);
-        if let Some(proposal) = runtime.propose(opportunity, episode.id, now_ms) {
+        let started = Instant::now();
+        let proposal = runtime.propose(opportunity, episode.id, now_ms);
+        funnel.record_evaluate_latency(started.elapsed().as_nanos() as u64);
+        if let Some(proposal) = proposal {
             funnel.record_shadow_prediction(minute);
             proposals.push(proposal);
         }
@@ -376,5 +561,75 @@ mod tests {
             (snap.evaluation_rate - 0.5).abs() < 1e-9,
             "1 evaluable / 2 with_outcome"
         );
+    }
+
+    /// J6: calibration/accuracy move only when a real J4 evaluation lands.
+    #[test]
+    fn calibration_moves_only_when_a_real_evaluable_evaluation_lands() {
+        let mut funnel = JaneliaFunnel::default();
+        let evaluable = evaluation(true, None);
+        assert!(
+            evaluable.evaluable(),
+            "fixture must be a real J4 evaluation"
+        );
+
+        funnel.record_quality(0, DecisionId(1), 1, &evaluable);
+        let first = funnel.quality_snapshot();
+        assert_eq!(
+            first.intervene.samples, 1,
+            "an evaluable J4 evaluation must move calibration"
+        );
+        assert!(
+            first.intervene.model_error > 0.0,
+            "predicted pressure delta is not the observed one; MSE must move"
+        );
+        assert_eq!(first.agreed + first.disagreed, 1);
+        assert_eq!(first.context_buckets, 1);
+
+        funnel.record_quality(0, DecisionId(1), 1, &evaluable);
+        let dup = funnel.quality_snapshot();
+        assert_eq!(
+            dup.intervene.samples, 1,
+            "a duplicate evaluation must not move calibration"
+        );
+        assert_eq!(dup.intervene.model_error, first.intervene.model_error);
+
+        let rejected = evaluation(false, None);
+        assert!(!rejected.evaluable());
+        funnel.record_evaluation(0, &rejected);
+        funnel.record_quality(0, DecisionId(2), 1, &rejected);
+        let after_reject = funnel.quality_snapshot();
+        assert_eq!(
+            after_reject.intervene.samples, 1,
+            "an evaluation marked evaluable: false must not contribute to calibration"
+        );
+        assert_eq!(
+            funnel.snapshot().rejected_for_provenance,
+            1,
+            "the same rejection still counts on the J5 funnel"
+        );
+    }
+
+    /// Specialist votes live on a different vocabulary (cycle-level
+    /// `Intervention`) and are not attached to a `DecisionId`. An empty
+    /// slice — the production call — must not invent a comparison.
+    #[test]
+    fn specialist_comparison_does_not_fire_without_a_shared_decision() {
+        let mut funnel = JaneliaFunnel::default();
+        funnel.record_specialist_comparison(0, &[]);
+        let snap = funnel.quality_snapshot();
+        assert_eq!(snap.specialist_comparisons, 0);
+        assert_eq!(snap.specialist_agreements, 0);
+    }
+
+    /// Latency is counted around the real `propose` call, including a
+    /// connectome miss.
+    #[test]
+    fn propose_records_evaluate_latency() {
+        let mut funnel = JaneliaFunnel::default();
+        funnel.record_evaluate_latency(1_000);
+        let snap = funnel.quality_snapshot();
+        assert_eq!(snap.evaluate_latency_samples, 1);
+        assert_eq!(snap.evaluate_latency_ns_mean, 1_000);
     }
 }

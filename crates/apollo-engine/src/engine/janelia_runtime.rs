@@ -190,9 +190,10 @@ impl JaneliaInterpretation {
     /// How much of the readout population the action moved, in `0..=1`.
     ///
     /// This is a measure of the circuit's own commitment, **not** a calibrated
-    /// probability, and nothing may treat it as one. J6 measures calibration
-    /// against real outcomes; until then this number says how strongly the
-    /// graph distinguished the case, and nothing about whether it was right.
+    /// probability, and nothing may treat it as one. J6 scores the predicted
+    /// pressure delta against the realised `ObservedOutcome` for the same
+    /// decision; this number still only says how strongly the graph
+    /// distinguished the case.
     pub fn confidence(&self) -> f64 {
         self.confidence
     }
@@ -225,8 +226,8 @@ impl JaneliaInterpretation {
 /// ponytail: the effect is a single scalar applied to `pressure` alone. The
 /// graph produces one contrast; spreading it across the other seven dimensions
 /// of [`WorldStateDelta`] would be inventing structure it never expressed.
-/// Upgrade path is J6, which measures the realised per-dimension delta against
-/// this prediction and can then justify a wider mapping — or refute it.
+/// J6 scores this pressure prediction against the realised window; a wider
+/// mapping waits on that measurement, it is not assumed here.
 pub fn interpret(response: &JaneliaResponse, reference: &JaneliaResponse) -> JaneliaInterpretation {
     let displaced = {
         let with = associative_survival::winners(&response.0);

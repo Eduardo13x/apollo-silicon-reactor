@@ -9321,6 +9321,15 @@ fn main() -> anyhow::Result<()> {
                             janelia_now_ms,
                         ) {
                             janelia_funnel.record_evaluation(janelia_minute, &evaluation);
+                            janelia_funnel.record_quality(
+                                janelia_minute,
+                                *id,
+                                world.identity.workload_id,
+                                &evaluation,
+                            );
+                            // Specialist votes are cycle-level Interventions,
+                            // not per-DecisionId. Do not invent a comparison.
+                            janelia_funnel.record_specialist_comparison(janelia_minute, &[]);
                         }
                     }
                 }
@@ -9352,6 +9361,27 @@ fn main() -> anyhow::Result<()> {
                         janelia_snapshot.rejected_for_revision;
                     metrics.metrics.janelia_coverage = janelia_snapshot.coverage;
                     metrics.metrics.janelia_evaluation_rate = janelia_snapshot.evaluation_rate;
+                    let janelia_quality = janelia_funnel.quality_snapshot();
+                    metrics.metrics.janelia_intervene_samples = janelia_quality.intervene.samples;
+                    metrics.metrics.janelia_intervene_model_error =
+                        janelia_quality.intervene.model_error;
+                    metrics.metrics.janelia_intervene_baseline_error =
+                        janelia_quality.intervene.baseline_error;
+                    metrics.metrics.janelia_hold_samples = janelia_quality.hold.samples;
+                    metrics.metrics.janelia_hold_model_error = janelia_quality.hold.model_error;
+                    metrics.metrics.janelia_hold_baseline_error =
+                        janelia_quality.hold.baseline_error;
+                    metrics.metrics.janelia_agreed = janelia_quality.agreed;
+                    metrics.metrics.janelia_disagreed = janelia_quality.disagreed;
+                    metrics.metrics.janelia_evaluate_latency_ns_mean =
+                        janelia_quality.evaluate_latency_ns_mean;
+                    metrics.metrics.janelia_evaluate_latency_samples =
+                        janelia_quality.evaluate_latency_samples;
+                    metrics.metrics.janelia_specialist_comparisons =
+                        janelia_quality.specialist_comparisons;
+                    metrics.metrics.janelia_specialist_agreements =
+                        janelia_quality.specialist_agreements;
+                    metrics.metrics.janelia_context_buckets = janelia_quality.context_buckets;
                 }
                 if let Some(world) = value_metrics.world_snapshot.as_deref() {
                     survival_evolution_runtime.attach_resolved_decisions(
