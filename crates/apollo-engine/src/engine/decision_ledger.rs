@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::engine::exploration_scheduler::ExplorationMetadata;
 use crate::engine::survival_evolution::SafeActionClass;
+use crate::engine::telemetry_medallion::{TelemetryContextSummary, WorldStateDelta};
 
 pub const MAX_PENDING_DECISIONS: usize = 192;
 pub const MAX_RECENT_DECISIONS: usize = 64;
@@ -240,6 +241,227 @@ pub struct ExecutionReceipt {
     pub detail: String,
 }
 
+/// The span an outcome was measured over, in the cycles the producer opened
+/// its window in. `closed_cycle` is when telemetry came back, not when the
+/// syscall returned — those are different events and a receipt only knows the
+/// second one.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct MeasurementWindow {
+    pub opened_cycle: u64,
+    pub closed_cycle: u64,
+    /// The horizon the producer declared when it opened the window. Kept
+    /// beside the closing cycle rather than inferred from it: a window that
+    /// closed late is still a window with the horizon it was opened for.
+    pub horizon_cycles: u64,
+}
+
+impl MeasurementWindow {
+    /// A window has to have elapsed. One instant is what an execution path can
+    /// offer, and it is not a window.
+    fn elapsed(self) -> bool {
+        self.closed_cycle > self.opened_cycle && self.horizon_cycles > 0
+    }
+}
+
+/// What the machine did over the window, in the medallion's own units.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ObservedMetrics {
+    pub state_delta: WorldStateDelta,
+    /// Raw utility change across the window. Deliberately not
+    /// counterfactual-adjusted: subtracting a modelled baseline here would mix
+    /// a measurement with a belief, and attribution is where the belief goes.
+    pub utility_delta: f64,
+    /// The weaker of the two contexts' admission quality. A measurement taken
+    /// through poor telemetry is still a measurement; how much to trust it is
+    /// a separate number rather than a reason to discard it.
+    pub quality: f64,
+}
+
+/// What else moved inside the window, as telemetry saw it.
+///
+/// Not a verdict. Nothing here decides whether the action caused the effect;
+/// it is the evidence a later attribution step needs in order to decide that,
+/// recorded at the time it was still observable.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct ExternalContext {
+    /// The machine was doing something else by the time the window closed, so
+    /// the two ends are not comparable in the way a paired arm would be.
+    pub workload_changed: bool,
+    pub thermal_shift: f64,
+    pub operation_failures_delta: u64,
+}
+
+/// Both ends of one closed telemetry window: the only thing an
+/// `ObservedOutcome` can be built from.
+///
+/// It borrows two admitted context summaries, which is exactly what an
+/// execution path does not hold. `execute_actions` knows that a syscall
+/// returned; it cannot produce a pair of measured machine states spanning a
+/// horizon, so it cannot reach `ObservedOutcome::measured` however successful
+/// its `Result` was.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetryOutcomeSample<'a> {
+    pub pre_state: &'a TelemetryContextSummary,
+    pub post_state: &'a TelemetryContextSummary,
+    pub window: MeasurementWindow,
+    pub utility_delta: f64,
+    pub quality: f64,
+}
+
+/// What the machine did after an action, as opposed to what the action
+/// reported doing.
+///
+/// `ExecutionReceipt` beside it on the envelope says the syscall returned.
+/// That is a claim about Apollo, not about the machine: the disposition is
+/// `Applied` whether the freeze relieved pressure, did nothing, or made things
+/// worse. This is the other half — two admitted telemetry contexts and the
+/// difference between them.
+///
+/// The fields are private and `measured` is the only constructor, because the
+/// whole point is that an execution result may not populate them. There is
+/// deliberately no `from_receipt` and no `from_result`: an `Ok` is not an
+/// observation. `validate` runs again after deserialisation, because a file on
+/// disk did not come through `measured`.
+///
+/// Nothing is sanitized into range on the way in. A non-finite delta becomes
+/// no outcome rather than an outcome of zero — a measurement that was not
+/// taken is not a measurement of nothing. For the same reason there is no
+/// `Default`: a zeroed outcome is an effect claim nobody measured, and
+/// `attach_observed_outcome` trusts that only `measured` and the sanitized
+/// restore path can produce one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub struct ObservedOutcome {
+    /// The actuation this followed, in the medallion's action identity. Zero is
+    /// not a valid one, so a measurement can always be traced to the action it
+    /// came after.
+    action_id: u64,
+    decision_id: DecisionId,
+    /// When the measurement closed, read off the closing context rather than a
+    /// clock: the outcome is timestamped by the telemetry that produced it.
+    timestamp_unix: i64,
+    pre_state: TelemetryContextSummary,
+    post_state: TelemetryContextSummary,
+    observed_metrics: ObservedMetrics,
+    external_context: ExternalContext,
+    measurement_window: MeasurementWindow,
+}
+
+impl ObservedOutcome {
+    /// Record what telemetry measured across one closed window.
+    ///
+    /// Takes a telemetry sample and returns `None` when that sample is not a
+    /// measurement — no elapsed window, no later closing context, or a number
+    /// that is not a number. It deliberately takes no `Result` and no receipt:
+    /// the effect fields are derived here, from the two contexts, so a
+    /// successful syscall cannot reach them.
+    pub fn measured(
+        action_id: u64,
+        decision_id: DecisionId,
+        sample: TelemetryOutcomeSample<'_>,
+    ) -> Option<Self> {
+        let TelemetryOutcomeSample {
+            pre_state,
+            post_state,
+            window,
+            utility_delta,
+            quality,
+        } = sample;
+        let outcome = Self {
+            action_id,
+            decision_id,
+            timestamp_unix: post_state.timestamp_unix,
+            pre_state: pre_state.clone(),
+            post_state: post_state.clone(),
+            observed_metrics: ObservedMetrics {
+                state_delta: WorldStateDelta::between(pre_state, post_state),
+                utility_delta,
+                quality,
+            },
+            external_context: ExternalContext {
+                workload_changed: pre_state.workload != post_state.workload,
+                thermal_shift: post_state.thermal_score - pre_state.thermal_score,
+                operation_failures_delta: post_state
+                    .operation_failures_total
+                    .saturating_sub(pre_state.operation_failures_total),
+            },
+            measurement_window: window,
+        };
+        outcome.validate().ok().map(|()| outcome)
+    }
+
+    /// The same rule applied to an outcome that arrived from disk.
+    ///
+    /// ponytail: the error is a `&'static str` naming what was missing, as
+    /// `ExperimentIntent::validate` does. Upgrade it when a caller needs to
+    /// branch on which check failed; today they only refuse the outcome.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.action_id == 0 {
+            return Err("an outcome belongs to an actuation with an identity");
+        }
+        if self.decision_id.0 == 0 {
+            return Err("an outcome belongs to a decision with an identity");
+        }
+        if !self.measurement_window.elapsed() {
+            return Err("an outcome needs a window that elapsed, not one instant");
+        }
+        if self.post_state.cycle <= self.pre_state.cycle {
+            return Err("the closing context must be later than the opening one");
+        }
+        if self.timestamp_unix <= 0 {
+            return Err("the closing context must carry the time it was admitted");
+        }
+        if !self.observed_metrics.state_delta.is_finite()
+            || !self.observed_metrics.utility_delta.is_finite()
+            || !(-1.0..=1.0).contains(&self.observed_metrics.utility_delta)
+        {
+            return Err("a measurement that is not a number is not a measurement");
+        }
+        if !(0.0..=1.0).contains(&self.observed_metrics.quality) {
+            return Err("measurement quality must sit in [0, 1]");
+        }
+        if !self.external_context.thermal_shift.is_finite() {
+            return Err("a context that is not a number explains nothing");
+        }
+        Ok(())
+    }
+
+    pub fn action_id(&self) -> u64 {
+        self.action_id
+    }
+
+    pub fn decision_id(&self) -> DecisionId {
+        self.decision_id
+    }
+
+    pub fn timestamp_unix(&self) -> i64 {
+        self.timestamp_unix
+    }
+
+    pub fn pre_state(&self) -> &TelemetryContextSummary {
+        &self.pre_state
+    }
+
+    pub fn post_state(&self) -> &TelemetryContextSummary {
+        &self.post_state
+    }
+
+    pub fn observed_metrics(&self) -> ObservedMetrics {
+        self.observed_metrics
+    }
+
+    pub fn external_context(&self) -> ExternalContext {
+        self.external_context
+    }
+
+    pub fn measurement_window(&self) -> MeasurementWindow {
+        self.measurement_window
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(default)]
 pub struct DecisionProposal {
@@ -279,6 +501,12 @@ pub struct DecisionEnvelope {
     /// receipt, including rejection, veto, and expiry.
     pub terminal_attribution: Option<ReceiptAttribution>,
     pub receipt: Option<ExecutionReceipt>,
+    /// What the machine did after the receipt above said the syscall returned.
+    /// Attached later than the receipt and by a different party: the window it
+    /// covers closes cycles after the decision settled, and only telemetry can
+    /// close it.
+    #[serde(default)]
+    pub observed_outcome: Option<ObservedOutcome>,
     /// Namespaced probe correlation from the originating event, when one was
     /// supplied. Survives settle so a later utility sample keyed by
     /// `ProbeCorrelation::ledger_correlation_id` can still find this envelope.
@@ -636,6 +864,7 @@ pub struct DecisionLedger {
     duplicate_receipts_total: u64,
     expired_total: u64,
     unattributed_applied_total: u64,
+    observed_outcomes_unmatched_total: u64,
 }
 
 #[derive(Deserialize, Default)]
@@ -650,6 +879,7 @@ struct DecisionLedgerPersisted {
     duplicate_receipts_total: u64,
     expired_total: u64,
     unattributed_applied_total: u64,
+    observed_outcomes_unmatched_total: u64,
 }
 
 impl Default for DecisionLedger {
@@ -664,6 +894,7 @@ impl Default for DecisionLedger {
             duplicate_receipts_total: 0,
             expired_total: 0,
             unattributed_applied_total: 0,
+            observed_outcomes_unmatched_total: 0,
         }
     }
 }
@@ -684,6 +915,7 @@ impl<'de> Deserialize<'de> for DecisionLedger {
             duplicate_receipts_total: persisted.duplicate_receipts_total,
             expired_total: persisted.expired_total,
             unattributed_applied_total: persisted.unattributed_applied_total,
+            observed_outcomes_unmatched_total: persisted.observed_outcomes_unmatched_total,
         };
         ledger.normalize_restored_state();
         Ok(ledger)
@@ -854,6 +1086,7 @@ impl DecisionLedger {
             terminal_attribution: None,
             terminal_reason: String::new(),
             receipt: None,
+            observed_outcome: None,
             ledger_correlation: None,
         };
         self.pending.insert(id, envelope);
@@ -889,6 +1122,38 @@ impl DecisionLedger {
         };
         envelope.receipt = Some(receipt);
         true
+    }
+
+    /// Attach what telemetry measured to the decision the measurement names.
+    ///
+    /// This is not the receipt path and deliberately does not resemble it. A
+    /// receipt arrives in the cycle the action ran; a measurement arrives after
+    /// its window closed, by which time the decision has normally settled and
+    /// the envelope lives in `recent`/`episodic`. Both copies are written:
+    /// `episodic` is the authority-eligible subset of `recent`, and a reader of
+    /// one must not see a different record from a reader of the other.
+    ///
+    /// A decision whose envelope the bounded queues already evicted counts as
+    /// unmatched. The measurement is lost either way — what matters is that the
+    /// loss is countable rather than silent.
+    pub fn attach_observed_outcome(&mut self, outcome: ObservedOutcome) -> bool {
+        let id = outcome.decision_id();
+        let mut attached = false;
+        if let Some(envelope) = self.pending.get_mut(&id) {
+            envelope.observed_outcome = Some(outcome.clone());
+            attached = true;
+        }
+        for episode in self.recent.iter_mut().chain(self.episodic.iter_mut()) {
+            if episode.id == id {
+                episode.envelope.observed_outcome = Some(outcome.clone());
+                attached = true;
+            }
+        }
+        if !attached {
+            self.observed_outcomes_unmatched_total =
+                self.observed_outcomes_unmatched_total.saturating_add(1);
+        }
+        attached
     }
 
     pub fn begin_execution(&mut self, id: DecisionId) -> bool {
@@ -1000,6 +1265,11 @@ impl DecisionLedger {
 
     pub fn unattributed_applied_total(&self) -> u64 {
         self.unattributed_applied_total
+    }
+
+    /// Measurements that arrived after their envelope was gone.
+    pub fn observed_outcomes_unmatched_total(&self) -> u64 {
+        self.observed_outcomes_unmatched_total
     }
 
     /// Expire decisions that reached their declared cycle. The pass is bounded
@@ -1245,8 +1515,22 @@ impl DecisionEnvelope {
                     attribution => Some(attribution),
                 });
         self.receipt = self.receipt.map(ExecutionReceipt::bounded);
+        self.observed_outcome = sanitized_observed_outcome(self.observed_outcome, id);
         self
     }
+}
+
+/// Keep a restored measurement only if it validates and names this envelope.
+///
+/// Deserialisation does not go through `ObservedOutcome::measured`, so this is
+/// where a hand-edited or truncated file is refused. The identity check is the
+/// one that matters: an outcome copied onto another decision would read as a
+/// measurement of an action that never produced it.
+fn sanitized_observed_outcome(
+    outcome: Option<ObservedOutcome>,
+    id: DecisionId,
+) -> Option<ObservedOutcome> {
+    outcome.filter(|outcome| outcome.decision_id() == id && outcome.validate().is_ok())
 }
 
 fn bounded_text(value: &str, max_chars: usize) -> String {
@@ -1501,17 +1785,18 @@ fn episode_authority_eligible(envelope: &DecisionEnvelope) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        coordinated_action_event, select_reconstructed_pending, ActuatorDecisionEvent,
-        ActuatorDecisionOutcome, AdviserContribution, BinaryPredictionTarget, CandidateAlternative,
-        CycleDecisionEvents, DecisionEnvelope, DecisionId, DecisionLedger, DecisionLifecycle,
-        DecisionProposal, ExecutionDisposition, ExecutionReceipt, PredictionRecord,
-        ReceiptAttribution, ResolvedDecisionEpisode, SurvivalSupportTag, MAX_ADVISER_CONTRIBUTIONS,
-        MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS, MAX_PENDING_DECISIONS,
-        MAX_PREDICTIONS,
+        coordinated_action_event, sanitized_observed_outcome, select_reconstructed_pending,
+        ActuatorDecisionEvent, ActuatorDecisionOutcome, AdviserContribution,
+        BinaryPredictionTarget, CandidateAlternative, CycleDecisionEvents, DecisionEnvelope,
+        DecisionId, DecisionLedger, DecisionLifecycle, DecisionProposal, ExecutionDisposition,
+        ExecutionReceipt, MeasurementWindow, ObservedOutcome, PredictionRecord, ReceiptAttribution,
+        ResolvedDecisionEpisode, SurvivalSupportTag, TelemetryOutcomeSample,
+        MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS,
+        MAX_PENDING_DECISIONS, MAX_PREDICTIONS,
     };
     use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
-    use crate::engine::telemetry_medallion::ActuatorFamily;
+    use crate::engine::telemetry_medallion::{ActuatorFamily, TelemetryContextSummary};
 
     fn valid_survival_support() -> SurvivalSupportTag {
         SurvivalSupportTag {
@@ -1630,6 +1915,171 @@ mod tests {
             ExecutionDisposition::Reverted
         );
         assert_eq!(ledger.duplicate_receipts_total(), 0);
+    }
+
+    // ── an outcome is measured, not declared ────────────────────────────────
+
+    /// One admitted telemetry context, as the medallion hands them over.
+    fn context(cycle: u64, memory_pressure: f64) -> TelemetryContextSummary {
+        TelemetryContextSummary {
+            cycle,
+            timestamp_unix: 1_760_000_000 + cycle as i64,
+            workload: "idle".to_string(),
+            memory_pressure,
+            fluidity_score: 1.0,
+            ..TelemetryContextSummary::default()
+        }
+    }
+
+    fn applied_episode(ledger: &mut DecisionLedger, cycle: u64) -> ResolvedDecisionEpisode {
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "freeze:background",
+            "Slack:pid:412",
+            cycle,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "sigstop returned 0",
+        ));
+        ledger.ingest_cycle_events(&mut events).remove(0)
+    }
+
+    fn measured(
+        action_id: u64,
+        decision_id: DecisionId,
+        pre: &TelemetryContextSummary,
+        post: &TelemetryContextSummary,
+        horizon_cycles: u64,
+    ) -> ObservedOutcome {
+        ObservedOutcome::measured(
+            action_id,
+            decision_id,
+            TelemetryOutcomeSample {
+                pre_state: pre,
+                post_state: post,
+                window: MeasurementWindow {
+                    opened_cycle: pre.cycle,
+                    closed_cycle: post.cycle,
+                    horizon_cycles,
+                },
+                utility_delta: 0.12,
+                quality: 0.93,
+            },
+        )
+        .expect("telemetry supplied both ends of a window")
+    }
+
+    /// The claim C2 exists for. `ExecutionReceipt` says the syscall returned,
+    /// which is a statement about Apollo rather than about the machine, and it
+    /// may not become the second kind by sitting on the same envelope.
+    #[test]
+    fn an_execution_receipt_alone_cannot_produce_an_observed_outcome() {
+        let mut ledger = DecisionLedger::new();
+        let episode = applied_episode(&mut ledger, 10);
+
+        let receipt = episode
+            .envelope
+            .receipt
+            .as_ref()
+            .expect("the syscall returned and the receipt records it");
+        assert_eq!(receipt.disposition, ExecutionDisposition::Applied);
+        assert!(
+            episode.envelope.observed_outcome.is_none(),
+            "an execution receipt alone must not produce an ObservedOutcome"
+        );
+
+        // And the only constructor refuses what an execution path could offer:
+        // one instant, twice. A receipt carries a single `observed_cycle`, so
+        // it cannot describe a span.
+        let instant = context(receipt.observed_cycle, 0.42);
+        assert!(
+            ObservedOutcome::measured(
+                7,
+                episode.id,
+                TelemetryOutcomeSample {
+                    pre_state: &instant,
+                    post_state: &instant,
+                    window: MeasurementWindow {
+                        opened_cycle: receipt.observed_cycle,
+                        closed_cycle: receipt.observed_cycle,
+                        horizon_cycles: 3,
+                    },
+                    utility_delta: 0.0,
+                    quality: 1.0,
+                },
+            )
+            .is_none(),
+            "one instant measured twice is not a measurement window"
+        );
+    }
+
+    #[test]
+    fn a_measured_outcome_attaches_to_the_settled_envelope_it_names() {
+        let mut ledger = DecisionLedger::new();
+        let episode = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+
+        let outcome = measured(9, episode.id, &pre, &post, 3);
+        assert!(ledger.attach_observed_outcome(outcome.clone()));
+
+        let attached = ledger
+            .recent()
+            .back()
+            .and_then(|episode| episode.envelope.observed_outcome.as_ref())
+            .expect("the archived envelope carries what telemetry measured");
+        assert_eq!(attached.decision_id(), episode.id);
+        assert_eq!(attached.action_id(), 9);
+        assert_eq!(attached.measurement_window().closed_cycle, 13);
+        assert!(
+            attached.observed_metrics().state_delta.pressure < 0.0,
+            "pressure fell across the window and the record says so"
+        );
+        assert_eq!(
+            ledger
+                .episodic()
+                .back()
+                .and_then(|episode| episode.envelope.observed_outcome.as_ref()),
+            Some(&outcome),
+            "the authority-eligible copy must not disagree with the recent one"
+        );
+        assert_eq!(ledger.observed_outcomes_unmatched_total(), 0);
+    }
+
+    /// A window closes cycles after its decision settled, so the envelope can
+    /// already have left the bounded queues. That measurement is lost either
+    /// way; it is counted rather than dropped in silence.
+    #[test]
+    fn a_measurement_whose_envelope_is_gone_is_counted_not_silent() {
+        let mut ledger = DecisionLedger::new();
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+
+        assert!(!ledger.attach_observed_outcome(measured(9, DecisionId(9_999), &pre, &post, 3)));
+
+        assert_eq!(ledger.observed_outcomes_unmatched_total(), 1);
+    }
+
+    /// A file on disk did not come through `measured`. An outcome naming
+    /// another decision is the one way a measurement could be read as
+    /// belonging to an action that never produced it.
+    #[test]
+    fn a_restored_outcome_naming_another_decision_is_dropped() {
+        let mut ledger = DecisionLedger::new();
+        let episode = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let outcome = measured(9, episode.id, &pre, &post, 3);
+
+        assert_eq!(
+            sanitized_observed_outcome(Some(outcome.clone()), episode.id),
+            Some(outcome.clone())
+        );
+        assert_eq!(
+            sanitized_observed_outcome(Some(outcome), DecisionId(episode.id.0 + 1)),
+            None,
+            "an outcome may only stay on the decision it measured"
+        );
     }
 
     #[test]

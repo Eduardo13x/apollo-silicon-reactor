@@ -9196,6 +9196,15 @@ fn main() -> anyhow::Result<()> {
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
                 telemetry_medallion.stage_decision_episodes(&resolved_decisions);
+                // The receipts just ingested say the syscalls returned. These
+                // say what the machine did over the windows that closed during
+                // this cycle's `observe`, which is a different claim made by a
+                // different party — the medallion is the only one holding both
+                // ends of a window. The decisions they name settled cycles ago,
+                // so they reach the archived envelopes rather than pending ones.
+                for outcome in telemetry_medallion.drain_observed_outcomes() {
+                    decision_ledger.attach_observed_outcome(outcome);
+                }
                 if let Some(world) = value_metrics.world_snapshot.as_deref() {
                     survival_evolution_runtime.attach_resolved_decisions(
                         world,

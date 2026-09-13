@@ -20,7 +20,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::collector::SystemSnapshot;
 use crate::engine::causal_dynamics::CausalDynamicsModel;
 use crate::engine::decision_ledger::{
-    DecisionId, DecisionLifecycle, ReceiptAttribution, ResolvedDecisionEpisode,
+    DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
+    ResolvedDecisionEpisode, TelemetryOutcomeSample,
 };
 use crate::engine::execute_actions::ExecuteOutcomes;
 use crate::engine::gpu_imagination::GpuImaginationResult;
@@ -1395,6 +1396,10 @@ pub struct TelemetryMedallion {
     lab_windows: VecDeque<LabUtilityWindow>,
     lab_samples: VecDeque<LabUtilitySample>,
     lab_windows_expired_total: u64,
+    /// Outcomes measured but not yet handed to the ledger. Not persisted, for
+    /// the same reason the Gold queue is not: a restart must never replay a
+    /// measurement as one that was just taken.
+    observed_outcomes: VecDeque<ObservedOutcome>,
     family_stats: BTreeMap<ActuatorFamily, ActuatorFamilyStats>,
     action_models: BTreeMap<String, ActionModelStats>,
     action_models_revision: u64,
@@ -1473,6 +1478,7 @@ impl Default for TelemetryMedallion {
             lab_windows: VecDeque::new(),
             lab_samples: VecDeque::new(),
             lab_windows_expired_total: 0,
+            observed_outcomes: VecDeque::new(),
             family_stats: BTreeMap::new(),
             action_models: BTreeMap::new(),
             action_models_revision: 0,
@@ -2588,6 +2594,42 @@ impl TelemetryMedallion {
             + 0.20 * horizon_quality
             + 0.10 * (1.0 - confounders as f64 / 6.0))
             .clamp(0.0, 1.0);
+
+        // What the machine did, recorded apart from what the receipt claimed.
+        // Both ends of the window are here and nowhere else — an execution path
+        // holds one instant and a return code — so this is the only place an
+        // `ObservedOutcome` can be produced.
+        //
+        // `telemetry_quality` rather than the blended `quality` above: the
+        // horizon and confounder terms are judgements about how much to trust
+        // the measurement, and mixing them into the measurement is how a
+        // judgement later reads as an observation.
+        //
+        // An action with no decision identity produces nothing: there would be
+        // no envelope to attach it to, and an outcome that names no decision
+        // cannot be attributed to one later.
+        if let Some(decision_id) = pending.decision_id {
+            if let Some(outcome) = ObservedOutcome::measured(
+                pending.id,
+                decision_id,
+                TelemetryOutcomeSample {
+                    pre_state: &pending.before,
+                    post_state: after,
+                    window: MeasurementWindow {
+                        opened_cycle: pending.issued_cycle,
+                        closed_cycle: cycle,
+                        horizon_cycles: pending.horizon_cycles,
+                    },
+                    utility_delta: raw_delta,
+                    quality: telemetry_quality,
+                },
+            ) {
+                if self.observed_outcomes.len() >= MAX_RECENT_EVIDENCE {
+                    self.observed_outcomes.pop_front();
+                }
+                self.observed_outcomes.push_back(outcome);
+            }
+        }
         let proposed_tier = if !finite {
             EvidenceTier::Bronze
         } else if confounders == 0 && quality >= 0.85 {
@@ -3390,6 +3432,16 @@ impl TelemetryMedallion {
         self.new_gold_evidence.drain(..).collect()
     }
 
+    /// Hand over the outcomes measured since the previous call.
+    ///
+    /// Like the Gold queue this is not persisted, so a restart cannot present a
+    /// stale measurement as a fresh one. The consumer is the decision ledger:
+    /// the envelope that already holds the receipt is where the measurement
+    /// belongs.
+    pub fn drain_observed_outcomes(&mut self) -> Vec<ObservedOutcome> {
+        self.observed_outcomes.drain(..).collect()
+    }
+
     /// Start measuring one microexperiment arm over its horizon.
     ///
     /// Returns `false` — and records nothing — when there is no admitted
@@ -3942,6 +3994,7 @@ impl TelemetryMedallion {
             self.recent_evidence.clear();
             self.episodic_evidence.clear();
             self.new_gold_evidence.clear();
+            self.observed_outcomes.clear();
             self.external_counters = ExternalActuatorCounters::default();
             self.next_action_id = 0;
             self.actuator_issued_total = 0;
@@ -5022,7 +5075,7 @@ mod tests {
     use crate::engine::decision_ledger::{
         ActuatorDecisionEvent, ActuatorDecisionOutcome, AdviserContribution,
         BinaryPredictionTarget, CandidateAlternative, CycleDecisionEvents, DecisionId,
-        DecisionLedger, HierarchyCoordinates, PredictionRecord,
+        DecisionLedger, ExecutionDisposition, HierarchyCoordinates, PredictionRecord,
     };
     use crate::engine::lotka_volterra::StabilityRegime;
     use chrono::Utc;
@@ -5626,6 +5679,107 @@ mod tests {
                 .and_then(|evidence| evidence.decision_id),
             Some(DecisionId(1))
         );
+    }
+
+    /// The seam C2 exists for, end to end: the ledger archives an envelope
+    /// whose receipt only says the syscall returned, telemetry measures the
+    /// window that followed, and the envelope ends up carrying both.
+    ///
+    /// Nothing between the two is allowed to shortcut it. The medallion is the
+    /// only party holding a pair of admitted contexts, which is why the
+    /// producer lives here and the actuator does not have one to give.
+    #[test]
+    fn a_measured_outcome_reaches_the_ledger_envelope_beside_its_receipt() {
+        let action = RootAction::BoostProcess {
+            pid: 300,
+            name: "Editor".to_string(),
+            reason: "fixture".to_string(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 12_345,
+            start_usec: 678,
+        };
+        let action_key = actuator_action_key(&action).expect("root action key");
+        let outcomes = ExecuteOutcomes {
+            audit_traces: vec![trace(action, true)],
+            ..ExecuteOutcomes::default()
+        };
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(&mut medallion, 1, &outcomes, &healthy_runtime());
+
+        // The daemon's own ledger, not a throwaway: the episode it archives is
+        // the envelope the measurement has to reach.
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            &action_key,
+            "Editor:pid:300",
+            1,
+            ActuatorDecisionOutcome::Applied,
+            "test-actuator",
+            "boost applied",
+        ));
+        let episodes = ledger.ingest_cycle_events(&mut events);
+        let decision_id = episodes[0].id;
+        medallion.stage_decision_episodes(&episodes);
+
+        assert!(
+            medallion.drain_observed_outcomes().is_empty(),
+            "the window has not closed, so there is nothing measured yet"
+        );
+        for cycle in 2..=4 {
+            observe(
+                &mut medallion,
+                cycle,
+                &ExecuteOutcomes::default(),
+                &healthy_runtime(),
+            );
+        }
+
+        let measured = medallion.drain_observed_outcomes();
+        assert_eq!(measured.len(), 1, "one action, one measured window");
+        assert!(
+            medallion.drain_observed_outcomes().is_empty(),
+            "drains once"
+        );
+        for outcome in measured {
+            assert!(ledger.attach_observed_outcome(outcome));
+        }
+
+        let envelope = &ledger
+            .recent()
+            .back()
+            .expect("the ledger archived the episode")
+            .envelope;
+        assert_eq!(
+            envelope
+                .receipt
+                .as_ref()
+                .map(|receipt| receipt.disposition)
+                .expect("the syscall returned"),
+            ExecutionDisposition::Applied
+        );
+        let outcome = envelope
+            .observed_outcome
+            .as_ref()
+            .expect("telemetry measured the window and the envelope carries it");
+        assert_eq!(outcome.decision_id(), decision_id);
+        assert!(
+            outcome.action_id() > 0,
+            "the measurement names the actuation it followed"
+        );
+        assert_eq!(outcome.pre_state().cycle, 1);
+        assert_eq!(outcome.post_state().cycle, 4);
+        assert_eq!(outcome.measurement_window().opened_cycle, 1);
+        assert_eq!(outcome.measurement_window().closed_cycle, 4);
+        assert_eq!(outcome.measurement_window().horizon_cycles, 3);
+        assert_eq!(
+            outcome.timestamp_unix(),
+            outcome.post_state().timestamp_unix
+        );
+        assert!(!outcome.external_context().workload_changed);
+        assert!(outcome.observed_metrics().state_delta.is_finite());
+        assert!(outcome.observed_metrics().quality > 0.0);
+        assert_eq!(ledger.observed_outcomes_unmatched_total(), 0);
     }
 
     #[test]
