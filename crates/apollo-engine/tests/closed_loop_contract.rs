@@ -692,8 +692,29 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
     assert_eq!(evidence.experiment_id(), assignment.id.0);
     assert_eq!(evidence.intervention().action_id(), treatment.action_id());
 
-    let publication_before = medallion.causal_dynamics().publication_revision();
+    // Flush first: WorldModel already copies the current published Gold.
+    // Promote must still move the later score via the pair comparison, not
+    // via a later cadence flush or the 0.70→0.85 trusted weight on the same
+    // passive mean_delta.
     world.attach_context(medallion.trusted_view());
+    let publication_before = medallion.causal_dynamics().publication_revision();
+    assert_eq!(
+        world.causal_dynamics_metrics().publication_revision,
+        publication_before,
+        "WorldModel has already copied current publication_revision"
+    );
+    let forecast_context = medallion
+        .latest()
+        .cloned()
+        .expect("Gold context after the pair windows");
+    let before_forecast = medallion
+        .causal_dynamics()
+        .predict_action(ACTION_KEY, WORKLOAD, &forecast_context, LOCAL_ID)
+        .expect("passive Gold already forecasts the learned action");
+    assert!(
+        before_forecast.evidence_id.is_none(),
+        "passive Gold is not a trusted C8 ranking link"
+    );
     let before = world.plan_temporal_sequence(&[ACTION_KEY.to_string()], WORKLOAD);
     let before_score = before
         .action_scores
@@ -763,6 +784,19 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
     );
 
     world.attach_context(medallion.trusted_view());
+    let after_forecast = medallion
+        .causal_dynamics()
+        .predict_action(ACTION_KEY, WORKLOAD, &forecast_context, LOCAL_ID)
+        .expect("trusted forecast still ranks the learned action");
+    assert_ne!(
+        before_forecast.mean_delta, after_forecast.mean_delta,
+        "the later decision differs"
+    );
+    assert_eq!(
+        after_forecast.mean_delta,
+        evidence.observed_effect(),
+        "the later decision differs"
+    );
     let after = world.plan_temporal_sequence(&[ACTION_KEY.to_string()], WORKLOAD);
     let after_score = after
         .action_scores

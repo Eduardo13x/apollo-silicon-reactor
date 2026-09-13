@@ -191,6 +191,10 @@ pub struct CausalEdge {
     pub trusted: bool,
     evidence_ids: Vec<EvidenceId>,
     passive_sample_ids: Vec<u64>,
+    /// Pair comparison copied on Promote. `None` on passive-only edges and
+    /// on checkpoints written before this field existed (`serde default`).
+    #[serde(default)]
+    interventional_effect: Option<WorldStateDelta>,
     installation_id: InstallationId,
     hardware_regime: HardwareRegime,
 }
@@ -212,6 +216,7 @@ impl Default for CausalEdge {
             trusted: false,
             evidence_ids: Vec::new(),
             passive_sample_ids: Vec::new(),
+            interventional_effect: None,
             installation_id: InstallationId::UNKNOWN,
             hardware_regime: HardwareRegime::default(),
         }
@@ -291,6 +296,7 @@ impl CausalEdge {
         self.confidence = (0.70 * self.confidence + 0.30 * earned).clamp(0.0, 1.0);
         self.last_verified = promotion.last_verified_unix;
         self.decay = 1.0;
+        self.interventional_effect = Some(promotion.candidate.observed_effect());
         self.trusted = self.passive_support > 0
             && self.interventional_support > 0
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
@@ -348,6 +354,13 @@ impl CausalEdge {
         self.support_count = self
             .passive_support
             .saturating_add(self.interventional_support);
+        if let Some(effect) = self.interventional_effect {
+            if effect.is_finite() {
+                self.interventional_effect = Some(effect.clamped(-1.0, 1.0));
+            } else {
+                self.interventional_effect = None;
+            }
+        }
         self.trusted = self.passive_support > 0
             && self.interventional_support > 0
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
@@ -914,13 +927,14 @@ impl CausalDynamicsModel {
                 continue;
             };
             if let Some(mut forecast) = model.forecast(&features, context, installation_id, scope) {
-                forecast.evidence_id = key.and_then(|key| {
-                    self.causal_edges
-                        .get(key)
-                        .and_then(|edge| edge.trusted_evidence_at(context.timestamp_unix))
-                });
-                if forecast.evidence_id.is_some() {
-                    forecast.model_revision = self.publication_revision();
+                if let Some(edge) = key.and_then(|key| self.causal_edges.get(key)) {
+                    if let Some(evidence_id) = edge.trusted_evidence_at(context.timestamp_unix) {
+                        forecast.evidence_id = Some(evidence_id);
+                        forecast.model_revision = self.publication_revision();
+                        if let Some(effect) = edge.interventional_effect {
+                            forecast.mean_delta = effect.clamped(-1.0, 1.0);
+                        }
+                    }
                 }
                 return Some(forecast);
             }
@@ -1709,5 +1723,108 @@ mod tests {
         assert_eq!(edge.interventional_support, 0);
         assert!(!edge.trusted);
         assert_eq!(model.metrics(None).trusted_edges, 0);
+    }
+
+    fn pair_promotion(sample_id: u64, evidence_id: u128) -> EvidencePromotion {
+        use crate::engine::credit_assignment::attribute;
+        use crate::engine::decision_ledger::{
+            DecisionId, MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
+        };
+        use crate::engine::evidence::EvidenceCandidate;
+        use crate::engine::telemetry_medallion::EvidenceTier;
+
+        let measured = |action_id, decision_id, pre: &TelemetryContextSummary, post| {
+            ObservedOutcome::measured(
+                action_id,
+                DecisionId(decision_id),
+                TelemetryOutcomeSample::for_test(
+                    pre,
+                    post,
+                    MeasurementWindow {
+                        opened_cycle: pre.cycle,
+                        closed_cycle: post.cycle,
+                        horizon_cycles: post.cycle.saturating_sub(pre.cycle),
+                    },
+                    0.12,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .expect("telemetry supplied both ends of a window")
+        };
+        let control_pre = context(10, 0.62, "coding");
+        let control_post = context(13, 0.55, "coding");
+        let treatment_pre = context(20, 0.62, "coding");
+        let treatment_post = context(23, 0.41, "coding");
+        let control = attribute(&measured(7, 11, &control_pre, &control_post), &[]);
+        let treatment = attribute(
+            &measured(sample_id, 21, &treatment_pre, &treatment_post),
+            &[],
+        );
+        let candidate = EvidenceCandidate::from_attributed_pair(evidence_id, &treatment, &control)
+            .expect("a local comparison is a candidate");
+        let now = treatment_post.timestamp_unix;
+        EvidencePromotion {
+            evidence_id: EvidenceId(evidence_id),
+            candidate,
+            confidence: 0.92,
+            repetitions: 3,
+            contradiction_count: 0,
+            first_seen_unix: now,
+            last_verified_unix: now,
+        }
+    }
+
+    #[test]
+    fn promote_copies_observed_effect_into_the_trusted_forecast() {
+        let mut model = CausalDynamicsModel::new(LOCAL_ID);
+        for sample in 1..=40 {
+            let before = context(sample, 0.40, "coding");
+            model.observe_action(
+                "boost:Editor",
+                "boost",
+                "coding",
+                &before,
+                target(-0.01, 0.06),
+                4,
+                0.98,
+                before.timestamp_unix + 4,
+                HardwareRegime::from_context(&before),
+                LOCAL_ID,
+                sample,
+            );
+        }
+        let now = context(60, 0.40, "coding");
+        let before = model
+            .predict_action("boost:Editor", "coding", &now, LOCAL_ID)
+            .expect("passive Gold already forecasts");
+        assert!(before.evidence_id.is_none());
+        assert_ne!(
+            before.mean_delta,
+            WorldStateDelta::default(),
+            "a passive-only edge must not overlay a default-zero effect"
+        );
+
+        let promotion = pair_promotion(40, 91);
+        let pair_effect = promotion.candidate.observed_effect();
+        assert_ne!(
+            pair_effect, before.mean_delta,
+            "the pair comparison is not the passive Gold mean"
+        );
+        assert!(model.promote_interventional(&promotion, promotion.last_verified_unix));
+
+        let after = model
+            .predict_action("boost:Editor", "coding", &now, LOCAL_ID)
+            .expect("trusted forecast");
+        assert_eq!(after.evidence_id, Some(EvidenceId(91)));
+        assert_eq!(
+            after.mean_delta, pair_effect,
+            "the trusted forecast must carry the pair's measured effect"
+        );
+        assert_ne!(
+            before.mean_delta, after.mean_delta,
+            "promote must copy observed_effect into the forecast"
+        );
     }
 }
