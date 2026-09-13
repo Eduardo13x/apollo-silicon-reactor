@@ -7,7 +7,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::engine::exploration_scheduler::ExplorationMetadata;
 use crate::engine::survival_evolution::SafeActionClass;
-use crate::engine::telemetry_medallion::{TelemetryContextSummary, WorldStateDelta};
+use crate::engine::telemetry_medallion::{
+    quarantine_experimental_tier, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+    WorldStateDelta,
+};
 
 pub const MAX_PENDING_DECISIONS: usize = 192;
 pub const MAX_RECENT_DECISIONS: usize = 64;
@@ -25,6 +28,10 @@ const MAX_ACTION_KEY_CHARS: usize = 320;
 const MAX_TARGET_CHARS: usize = 256;
 const MAX_SOURCE_CHARS: usize = 48;
 const MAX_REASON_CHARS: usize = 160;
+
+fn bronze_evidence_tier() -> EvidenceTier {
+    EvidenceTier::Bronze
+}
 
 /// Stable, local identity for one proposed Apollo decision.
 #[derive(
@@ -309,6 +316,12 @@ pub struct TelemetryOutcomeSample<'a> {
     pub window: MeasurementWindow,
     pub utility_delta: f64,
     pub quality: f64,
+    /// How the pending window was sourced. `measured` quarantines the stored
+    /// tier from this rather than trusting a caller-supplied Gold.
+    pub provenance: EvidenceProvenance,
+    /// Tier the medallion would propose from quality and confounders, *before*
+    /// quarantine. Never stored as-is when provenance is not local.
+    pub proposed_tier: EvidenceTier,
 }
 
 /// What the machine did after an action, as opposed to what the action
@@ -348,6 +361,17 @@ pub struct ObservedOutcome {
     observed_metrics: ObservedMetrics,
     external_context: ExternalContext,
     measurement_window: MeasurementWindow,
+    /// Copied from the pending window. C3–C7 decide whether this is an
+    /// intervention they may believe; C2 only records how the window was
+    /// sourced. A missing field deserialises as `LegacyUnknown`, never as
+    /// `ObservedLocal` — that default would reintroduce the bypass this
+    /// field exists to close.
+    #[serde(default)]
+    provenance: EvidenceProvenance,
+    /// After `quarantine_experimental_tier`. Non-local provenance cannot sit
+    /// above Bronze; `validate` refuses a restored record that claims otherwise.
+    #[serde(default = "bronze_evidence_tier")]
+    tier: EvidenceTier,
 }
 
 impl ObservedOutcome {
@@ -369,6 +393,8 @@ impl ObservedOutcome {
             window,
             utility_delta,
             quality,
+            provenance,
+            proposed_tier,
         } = sample;
         let outcome = Self {
             action_id,
@@ -389,6 +415,8 @@ impl ObservedOutcome {
                     .saturating_sub(pre_state.operation_failures_total),
             },
             measurement_window: window,
+            provenance,
+            tier: quarantine_experimental_tier(provenance, proposed_tier),
         };
         outcome.validate().ok().map(|()| outcome)
     }
@@ -426,6 +454,10 @@ impl ObservedOutcome {
         if !self.external_context.thermal_shift.is_finite() {
             return Err("a context that is not a number explains nothing");
         }
+        if self.provenance != EvidenceProvenance::ObservedLocal && self.tier != EvidenceTier::Bronze
+        {
+            return Err("non-local provenance cannot carry a tier above bronze");
+        }
         Ok(())
     }
 
@@ -459,6 +491,14 @@ impl ObservedOutcome {
 
     pub fn measurement_window(&self) -> MeasurementWindow {
         self.measurement_window
+    }
+
+    pub fn provenance(&self) -> EvidenceProvenance {
+        self.provenance
+    }
+
+    pub fn tier(&self) -> EvidenceTier {
+        self.tier
     }
 }
 
@@ -1206,6 +1246,13 @@ impl DecisionLedger {
             ^ (self.pending.len() as u64).rotate_left(29)
             ^ self.duplicate_receipts_total.rotate_left(7)
             ^ self.expired_total.rotate_left(13)
+            ^ self.observed_outcomes_unmatched_total.rotate_left(3)
+            ^ (self
+                .recent
+                .iter()
+                .filter(|episode| episode.envelope.observed_outcome.is_some())
+                .count() as u64)
+                .rotate_left(23)
     }
 
     pub fn seed_high_water(&mut self, high_water: u64) {
@@ -1796,7 +1843,9 @@ mod tests {
     };
     use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
-    use crate::engine::telemetry_medallion::{ActuatorFamily, TelemetryContextSummary};
+    use crate::engine::telemetry_medallion::{
+        ActuatorFamily, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+    };
 
     fn valid_survival_support() -> SurvivalSupportTag {
         SurvivalSupportTag {
@@ -1964,6 +2013,8 @@ mod tests {
                 },
                 utility_delta: 0.12,
                 quality: 0.93,
+                provenance: EvidenceProvenance::ObservedLocal,
+                proposed_tier: EvidenceTier::Gold,
             },
         )
         .expect("telemetry supplied both ends of a window")
@@ -2006,6 +2057,8 @@ mod tests {
                     },
                     utility_delta: 0.0,
                     quality: 1.0,
+                    provenance: EvidenceProvenance::ObservedLocal,
+                    proposed_tier: EvidenceTier::Gold,
                 },
             )
             .is_none(),
@@ -2030,6 +2083,8 @@ mod tests {
             .expect("the archived envelope carries what telemetry measured");
         assert_eq!(attached.decision_id(), episode.id);
         assert_eq!(attached.action_id(), 9);
+        assert_eq!(attached.provenance(), EvidenceProvenance::ObservedLocal);
+        assert_eq!(attached.tier(), EvidenceTier::Gold);
         assert_eq!(attached.measurement_window().closed_cycle, 13);
         assert!(
             attached.observed_metrics().state_delta.pressure < 0.0,
@@ -2079,6 +2134,75 @@ mod tests {
             sanitized_observed_outcome(Some(outcome), DecisionId(episode.id.0 + 1)),
             None,
             "an outcome may only stay on the decision it measured"
+        );
+    }
+
+    #[test]
+    fn a_synthetic_window_cannot_store_a_gold_tier() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let outcome = ObservedOutcome::measured(
+            9,
+            DecisionId(11),
+            TelemetryOutcomeSample {
+                pre_state: &pre,
+                post_state: &post,
+                window: MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                utility_delta: 0.12,
+                quality: 0.93,
+                provenance: EvidenceProvenance::SyntheticCounter,
+                proposed_tier: EvidenceTier::Gold,
+            },
+        )
+        .expect("the window elapsed");
+        assert_eq!(outcome.provenance(), EvidenceProvenance::SyntheticCounter);
+        assert_eq!(
+            outcome.tier(),
+            EvidenceTier::Bronze,
+            "quarantine belongs in the constructor, not in a later reader"
+        );
+    }
+
+    #[test]
+    fn restored_non_local_gold_is_dropped_not_believed() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let outcome = measured(9, DecisionId(11), &pre, &post, 3);
+        let mut patched = serde_json::to_value(&outcome).expect("serialise");
+        patched["provenance"] = serde_json::json!("synthetic_counter");
+        patched["tier"] = serde_json::json!("gold");
+        let restored: ObservedOutcome =
+            serde_json::from_value(patched).expect("fields are still shaped");
+        assert_eq!(
+            restored.validate(),
+            Err("non-local provenance cannot carry a tier above bronze")
+        );
+        assert!(sanitized_observed_outcome(Some(restored), DecisionId(11)).is_none());
+    }
+
+    #[test]
+    fn attaching_an_outcome_or_losing_it_changes_the_revision_token() {
+        let mut ledger = DecisionLedger::new();
+        let episode = applied_episode(&mut ledger, 10);
+        let before = ledger.revision();
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(9, episode.id, &pre, &post, 3)));
+        assert_ne!(
+            ledger.revision(),
+            before,
+            "a cache behind revision() must see the attach"
+        );
+        let after_attach = ledger.revision();
+        assert!(!ledger.attach_observed_outcome(measured(9, DecisionId(9_999), &pre, &post, 3)));
+        assert_ne!(
+            ledger.revision(),
+            after_attach,
+            "an unmatched measurement must also move the token"
         );
     }
 

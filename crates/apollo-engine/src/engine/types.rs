@@ -736,6 +736,11 @@ pub struct RuntimeMetrics {
     /// Cycle-local decision events dropped by bounded producer/merge buffers.
     #[serde(default)]
     pub decision_event_drops_total: u64,
+    /// Measurements whose envelope had already left the bounded ledger queues.
+    /// Counted rather than dropped in silence so a long horizon vs a short
+    /// `recent` window is visible in production, not only in tests.
+    #[serde(default)]
+    pub observed_outcomes_unmatched_total: u64,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.
     #[serde(default)]
     pub decision_event_overflow_summaries_total: u64,

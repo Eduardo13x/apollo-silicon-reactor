@@ -9205,6 +9205,11 @@ fn main() -> anyhow::Result<()> {
                 for outcome in telemetry_medallion.drain_observed_outcomes() {
                     decision_ledger.attach_observed_outcome(outcome);
                 }
+                {
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.observed_outcomes_unmatched_total =
+                        decision_ledger.observed_outcomes_unmatched_total();
+                }
                 if let Some(world) = value_metrics.world_snapshot.as_deref() {
                     survival_evolution_runtime.attach_resolved_decisions(
                         world,

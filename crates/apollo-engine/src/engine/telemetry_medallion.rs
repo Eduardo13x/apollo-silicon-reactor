@@ -2595,6 +2595,15 @@ impl TelemetryMedallion {
             + 0.10 * (1.0 - confounders as f64 / 6.0))
             .clamp(0.0, 1.0);
 
+        let proposed_tier = if !finite {
+            EvidenceTier::Bronze
+        } else if confounders == 0 && quality >= 0.85 {
+            EvidenceTier::Gold
+        } else {
+            EvidenceTier::Silver
+        };
+        let tier = quarantine_experimental_tier(pending.provenance, proposed_tier);
+
         // What the machine did, recorded apart from what the receipt claimed.
         // Both ends of the window are here and nowhere else — an execution path
         // holds one instant and a return code — so this is the only place an
@@ -2604,6 +2613,11 @@ impl TelemetryMedallion {
         // horizon and confounder terms are judgements about how much to trust
         // the measurement, and mixing them into the measurement is how a
         // judgement later reads as an observation.
+        //
+        // Provenance travels with the measurement so C3 can refuse to treat a
+        // synthetic pending as an intervention Apollo dispatched. The
+        // constructor quarantines the stored tier; proposing Gold here cannot
+        // raise a non-local outcome above Bronze.
         //
         // An action with no decision identity produces nothing: there would be
         // no envelope to attach it to, and an outcome that names no decision
@@ -2622,6 +2636,8 @@ impl TelemetryMedallion {
                     },
                     utility_delta: raw_delta,
                     quality: telemetry_quality,
+                    provenance: pending.provenance,
+                    proposed_tier,
                 },
             ) {
                 if self.observed_outcomes.len() >= MAX_RECENT_EVIDENCE {
@@ -2630,14 +2646,6 @@ impl TelemetryMedallion {
                 self.observed_outcomes.push_back(outcome);
             }
         }
-        let proposed_tier = if !finite {
-            EvidenceTier::Bronze
-        } else if confounders == 0 && quality >= 0.85 {
-            EvidenceTier::Gold
-        } else {
-            EvidenceTier::Silver
-        };
-        let tier = quarantine_experimental_tier(pending.provenance, proposed_tier);
         let effective = explicit_score.map_or_else(
             || {
                 net_delta > objective_effect_threshold(pending.objective)
@@ -5779,6 +5787,10 @@ mod tests {
         assert!(!outcome.external_context().workload_changed);
         assert!(outcome.observed_metrics().state_delta.is_finite());
         assert!(outcome.observed_metrics().quality > 0.0);
+        assert_eq!(
+            outcome.provenance(),
+            crate::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal
+        );
         assert_eq!(ledger.observed_outcomes_unmatched_total(), 0);
     }
 
