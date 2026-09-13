@@ -337,6 +337,8 @@ fn publish_world_model_metrics(
     metrics.world_model_actuator_effective_total = context.actuator_effective_total;
     metrics.world_model_actuator_rejected_total = context.actuator_rejected_total;
     metrics.world_model_actuator_expired_total = context.actuator_expired_total;
+    metrics.observed_outcomes_dropped_total = context.observed_outcomes_dropped.lifetime;
+    metrics.observed_outcomes_dropped_last_5m = context.observed_outcomes_dropped.last_5m;
     metrics.world_model_actuator_quality = context.actuator_mean_quality;
     metrics.world_model_actuator_mean_utility = context.actuator_mean_utility;
     metrics.world_model_apollo_utility = context.apollo_utility_ema;
@@ -1285,6 +1287,39 @@ mod tests {
         let wire = serde_json::to_string(&metrics).unwrap();
         assert!(!wire.contains("installation_id"));
         assert!(!wire.contains("0000000000001234"));
+    }
+
+    /// The seam, not the counter. A measurement lost at the telemetry -> ledger
+    /// handoff is only visible to an operator if it reaches
+    /// `runtime_metrics.json`; the medallion counting it privately is the same
+    /// silence in a different place.
+    #[test]
+    fn a_measurement_lost_at_the_telemetry_handoff_reaches_runtime_metrics() {
+        use apollo_engine::engine::installation_identity::InstallationId;
+        use apollo_engine::engine::telemetry_medallion::TelemetryMedallionPersisted;
+
+        let mut telemetry = TelemetryMedallion::new(InstallationId(0x1234));
+        // Through the file, as the daemon restores it: the loss total has to
+        // survive a restart to be worth publishing at all.
+        let mut wire = serde_json::to_value(telemetry.snapshot()).unwrap();
+        wire["observed_outcomes_dropped_total"] = serde_json::json!(5);
+        let persisted: TelemetryMedallionPersisted = serde_json::from_value(wire).unwrap();
+        telemetry.restore(persisted);
+        let mut metrics = RuntimeMetrics::default();
+
+        publish_world_model_metrics(&mut metrics, &telemetry, &WorldModel::default());
+
+        assert_eq!(
+            metrics.observed_outcomes_dropped_total, 5,
+            "producer-side measurement loss must be published, not only counted"
+        );
+        assert_eq!(
+            metrics.observed_outcomes_dropped_last_5m, 0,
+            "a restored total says loss happened, never that it is happening now"
+        );
+        assert!(serde_json::to_string(&metrics)
+            .unwrap()
+            .contains("\"observed_outcomes_dropped_total\":5"));
     }
 
     #[test]

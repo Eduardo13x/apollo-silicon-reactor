@@ -41,10 +41,19 @@ use crate::engine::telemetry_context_admission::{
     ContextReasonCounters, ContextTier,
 };
 use crate::engine::types::{CapabilityReport, RootAction, RuntimeMetrics};
+use crate::engine::windowed_counter::{WindowedCounter, WindowedSnapshot};
 use chrono::Utc;
 
 const MAX_PENDING_ACTIONS: usize = 192;
 const MAX_RECENT_EVIDENCE: usize = 64;
+/// The telemetry -> ledger handoff, drained once per daemon cycle.
+///
+/// Sized to the largest batch one cycle can legally close rather than to
+/// `MAX_RECENT_EVIDENCE`: every pending window may resolve together, and a
+/// capacity below that number guarantees loss on a burst that broke no rule.
+/// It can still overflow — the kill-switch and dry-run cycle paths return
+/// before the drain — so the overflow is counted instead of assumed away.
+const MAX_OBSERVED_OUTCOMES: usize = MAX_PENDING_ACTIONS;
 const MAX_EPISODIC_EVIDENCE: usize = 128;
 const MAX_EPISODES_PER_FAMILY: usize = 12;
 const MAX_ACTION_MODELS: usize = 256;
@@ -1246,6 +1255,10 @@ pub struct TelemetryMedallionMetrics {
     pub actuator_effective_total: u64,
     pub actuator_rejected_total: u64,
     pub actuator_expired_total: u64,
+    /// Measurements lost at the telemetry -> ledger handoff. The ledger already
+    /// counts what it could not match; this is the loss that happens before it
+    /// ever sees the record, and it must stay at zero in normal operation.
+    pub observed_outcomes_dropped: WindowedSnapshot,
     pub actuator_mean_quality: f64,
     pub actuator_mean_utility: f64,
     /// Action-model capacity accounting. `capacity` is the hard ceiling, so a
@@ -1330,6 +1343,10 @@ pub struct TelemetryMedallionPersisted {
     pub latest: Option<TelemetryContextSummary>,
     #[serde(default)]
     pending_actions: Vec<PendingActuatorEvidence>,
+    /// Lifetime only. The queue itself is not persisted, so a restored total
+    /// says this installation has lost measurements before — never when.
+    #[serde(default)]
+    pub observed_outcomes_dropped_total: u64,
     #[serde(default)]
     pub family_stats: BTreeMap<ActuatorFamily, ActuatorFamilyStats>,
     #[serde(default)]
@@ -1490,6 +1507,10 @@ pub struct TelemetryMedallion {
     /// the same reason the Gold queue is not: a restart must never replay a
     /// measurement as one that was just taken.
     observed_outcomes: VecDeque<ObservedOutcome>,
+    /// Measurements pushed out of the queue above before the ledger could take
+    /// them. The lifetime total is persisted; the windows are not, because
+    /// nothing is known about when a restored loss happened.
+    observed_outcomes_dropped: WindowedCounter,
     family_stats: BTreeMap<ActuatorFamily, ActuatorFamilyStats>,
     action_models: BTreeMap<String, ActionModelStats>,
     action_models_revision: u64,
@@ -1569,6 +1590,7 @@ impl Default for TelemetryMedallion {
             lab_samples: VecDeque::new(),
             lab_windows_expired_total: 0,
             observed_outcomes: VecDeque::new(),
+            observed_outcomes_dropped: WindowedCounter::new(),
             family_stats: BTreeMap::new(),
             action_models: BTreeMap::new(),
             action_models_revision: 0,
@@ -2730,8 +2752,13 @@ impl TelemetryMedallion {
                     proposed_tier,
                 },
             ) {
-                if self.observed_outcomes.len() >= MAX_RECENT_EVIDENCE {
+                if self.observed_outcomes.len() >= MAX_OBSERVED_OUTCOMES {
                     self.observed_outcomes.pop_front();
+                    // The closing context's admitted time, not a fresh clock
+                    // read: the counter only needs differences, and a value
+                    // already in hand keeps this deterministic under test.
+                    self.observed_outcomes_dropped
+                        .record(after.timestamp_unix.max(0) as u64 / 60, 1);
                 }
                 self.observed_outcomes.push_back(outcome);
             }
@@ -3169,6 +3196,7 @@ impl TelemetryMedallion {
             actuator_effective_total: self.actuator_effective_total,
             actuator_rejected_total: self.actuator_rejected_total,
             actuator_expired_total: self.actuator_expired_total,
+            observed_outcomes_dropped: self.observed_outcomes_dropped.snapshot(),
             actuator_mean_quality: if self.actuator_resolved_total == 0 {
                 0.0
             } else {
@@ -3656,6 +3684,7 @@ impl TelemetryMedallion {
             last_cycle: self.last_cycle,
             latest: self.latest.clone(),
             pending_actions: self.pending_actions.iter().cloned().collect(),
+            observed_outcomes_dropped_total: self.observed_outcomes_dropped.lifetime(),
             family_stats: self.family_stats.clone(),
             action_models: self.action_models.clone(),
             action_model_evictions_total: self.action_model_evictions_total,
@@ -3780,6 +3809,12 @@ impl TelemetryMedallion {
         self.consecutive_gold = 0;
         self.local_gold_total = 0;
         self.pending_actions.clear();
+        // A restart must never replay a measurement as one just taken, so the
+        // queue starts empty; the loss total survives, without inventing the
+        // recent history that would let it read as loss happening now.
+        self.observed_outcomes.clear();
+        self.observed_outcomes_dropped =
+            WindowedCounter::with_lifetime(state.observed_outcomes_dropped_total);
         self.staged_decision_episodes.clear();
         self.family_stats = state.family_stats;
         self.action_models = state
@@ -4093,6 +4128,7 @@ impl TelemetryMedallion {
             self.episodic_evidence.clear();
             self.new_gold_evidence.clear();
             self.observed_outcomes.clear();
+            self.observed_outcomes_dropped = WindowedCounter::new();
             self.external_counters = ExternalActuatorCounters::default();
             self.next_action_id = 0;
             self.actuator_issued_total = 0;
@@ -5934,6 +5970,147 @@ mod tests {
         assert_eq!(measured[0].tier(), EvidenceTier::Bronze);
         assert_eq!(measured[0].decision_id(), decision_id);
         assert!(ledger.attach_observed_outcome(measured.into_iter().next().expect("one")));
+    }
+
+    /// One closed window, ready to resolve. `id` doubles as the decision id so
+    /// each measurement in a burst names a different envelope.
+    fn pending_window(
+        id: u64,
+        decision_id: Option<DecisionId>,
+        before: &TelemetryContextSummary,
+    ) -> PendingActuatorEvidence {
+        PendingActuatorEvidence {
+            id,
+            decision_id,
+            family: ActuatorFamily::Boost,
+            objective: ActuatorObjective::Responsiveness,
+            action_key: format!("boost:handoff:{id}"),
+            target: format!("pid:{id}"),
+            target_pid: None,
+            workload: before.workload.clone(),
+            issued_cycle: before.cycle,
+            horizon_cycles: 1,
+            cohort_size: 1,
+            issued_total_at_start: 0,
+            purge_recent: false,
+            event_resolved: false,
+            gpu_prediction_generation: None,
+            attribution: DecisionAttribution::default(),
+            calibration_provenance: CalibrationProvenance::default(),
+            provenance: EvidenceProvenance::ObservedLocal,
+            before: before.clone(),
+        }
+    }
+
+    fn handoff_contexts() -> (TelemetryContextSummary, TelemetryContextSummary) {
+        let before = TelemetryContextSummary {
+            cycle: 1,
+            timestamp_unix: 1_760_000_000,
+            workload: "idle".to_string(),
+            fluidity_score: 0.95,
+            perceptual_latency_score: 0.20,
+            ..TelemetryContextSummary::default()
+        };
+        let after = TelemetryContextSummary {
+            cycle: 2,
+            timestamp_unix: 1_760_000_060,
+            fluidity_score: 0.96,
+            perceptual_latency_score: 0.18,
+            ..before.clone()
+        };
+        (before, after)
+    }
+
+    /// The daemon drains this queue once per cycle, and one cycle can close
+    /// every window `MAX_PENDING_ACTIONS` allows. A capacity below that number
+    /// is a guarantee of loss on a legal burst, not a safeguard against one.
+    #[test]
+    fn one_cycle_of_resolutions_cannot_overflow_the_handoff_the_daemon_drains() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+
+        for index in 0..MAX_PENDING_ACTIONS as u64 {
+            medallion.resolve_one(
+                pending_window(index + 1, Some(DecisionId(index + 1)), &before),
+                &after,
+                &snapshot(),
+                2,
+                None,
+            );
+        }
+
+        assert_eq!(
+            medallion.drain_observed_outcomes().len(),
+            MAX_PENDING_ACTIONS,
+            "every window one cycle may legally close must reach the ledger"
+        );
+        assert_eq!(
+            medallion.metrics().observed_outcomes_dropped.lifetime,
+            0,
+            "a batch inside capacity loses nothing"
+        );
+    }
+
+    /// Past capacity the queue still drops — the early-exit cycle paths do not
+    /// drain, so a long pause can outrun any bound. `observed_outcomes_unmatched_total`
+    /// already counts the ledger-side loss; this is the producer-side one, and
+    /// it was the only loss path in the pipeline that was silent.
+    #[test]
+    fn a_measurement_dropped_before_the_ledger_sees_it_is_counted_not_silent() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+
+        for index in 0..=MAX_OBSERVED_OUTCOMES as u64 {
+            medallion.resolve_one(
+                pending_window(index + 1, Some(DecisionId(index + 1)), &before),
+                &after,
+                &snapshot(),
+                2,
+                None,
+            );
+        }
+
+        let dropped = medallion.metrics().observed_outcomes_dropped;
+        assert_eq!(
+            dropped.lifetime, 1,
+            "one measurement was pushed out of the handoff and the counter must say so"
+        );
+        assert_eq!(
+            dropped.last_5m, 1,
+            "a lifetime total cannot say whether loss is happening now, which is the question"
+        );
+        assert_eq!(
+            medallion.drain_observed_outcomes().len(),
+            MAX_OBSERVED_OUTCOMES
+        );
+    }
+
+    /// The code comment at the production site says an action with no decision
+    /// identity produces nothing, because there would be no envelope to attach
+    /// it to. Nothing pinned that, and dropping the guard would mint outcomes
+    /// that can only ever be counted unmatched.
+    #[test]
+    fn an_action_with_no_decision_identity_produces_no_measurement() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+
+        medallion.resolve_one(
+            pending_window(1, None, &before),
+            &after,
+            &snapshot(),
+            2,
+            None,
+        );
+
+        assert_eq!(
+            medallion.metrics().actuator_bronze_total,
+            1,
+            "the window did resolve; only the measurement is withheld"
+        );
+        assert!(
+            medallion.drain_observed_outcomes().is_empty(),
+            "an outcome naming no decision could never be attributed to one"
+        );
     }
 
     #[test]

@@ -741,6 +741,16 @@ pub struct RuntimeMetrics {
     /// `recent` window is visible in production, not only in tests.
     #[serde(default)]
     pub observed_outcomes_unmatched_total: u64,
+    /// Measurements lost before the ledger ever saw them, because the daemon
+    /// did not drain the telemetry handoff for long enough to overflow it. The
+    /// other half of the loss picture above, and the half that used to be
+    /// silent. Both must sit at zero in normal operation.
+    #[serde(default)]
+    pub observed_outcomes_dropped_total: u64,
+    /// The same loss, lately. A lifetime total cannot separate "this started
+    /// happening an hour ago" from "this happened once, months ago".
+    #[serde(default)]
+    pub observed_outcomes_dropped_last_5m: u64,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.
     #[serde(default)]
     pub decision_event_overflow_summaries_total: u64,
