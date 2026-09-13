@@ -19,6 +19,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::collector::SystemSnapshot;
 use crate::engine::causal_dynamics::CausalDynamicsModel;
+use crate::engine::closed_loop_metrics::{ClosedLoopFunnel, ClosedLoopFunnelSnapshot};
 use crate::engine::decision_ledger::{
     DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
     ResolvedDecisionEpisode,
@@ -1416,6 +1417,10 @@ pub struct TelemetryMedallionPersisted {
     pub causal_dynamics: CausalDynamicsModel,
     #[serde(default)]
     pub evidence_promotions: EvidencePromotionStore,
+    /// Causal closed-loop funnel. Windowed counters persist lifetime only;
+    /// recent windows restart empty because original event times are unknown.
+    #[serde(default)]
+    pub closed_loop: ClosedLoopFunnel,
     #[serde(default)]
     pub gpu_prediction_schema_version: u32,
     #[serde(default)]
@@ -1570,6 +1575,7 @@ pub struct TelemetryMedallion {
     gpu_prediction_evicted_total: u64,
     gpu_prediction_unused_total: u64,
     gpu_prediction_bronze_rejected_total: u64,
+    closed_loop: ClosedLoopFunnel,
 }
 
 impl Default for TelemetryMedallion {
@@ -1648,6 +1654,7 @@ impl Default for TelemetryMedallion {
             gpu_prediction_evicted_total: 0,
             gpu_prediction_unused_total: 0,
             gpu_prediction_bronze_rejected_total: 0,
+            closed_loop: ClosedLoopFunnel::default(),
         }
     }
 }
@@ -3572,17 +3579,74 @@ impl TelemetryMedallion {
             .or(self.last_admitted_live.as_ref())
             .map(|ctx| ctx.timestamp_unix)
             .unwrap_or(0);
+        let minute = Self::unix_minute(now_unix);
+        self.closed_loop
+            .record_survival_verdict(minute, &decision.verdict);
         let result =
             self.evidence_promotions
                 .consider(&decision.candidate, &decision.verdict, now_unix);
-        if result.accepted_new {
-            if let Some(promotion) = result.promotion.as_ref() {
-                let _ = self
-                    .causal_dynamics
-                    .promote_interventional(promotion, now_unix);
-            }
-        }
+        let causal_edge_updated = if result.accepted_new {
+            result.promotion.as_ref().is_some_and(|promotion| {
+                self.causal_dynamics
+                    .promote_interventional(promotion, now_unix)
+            })
+        } else {
+            false
+        };
+        self.closed_loop.record_promotion(
+            minute,
+            result.accepted_new,
+            result.duplicate,
+            causal_edge_updated,
+        );
         result
+    }
+
+    fn unix_minute(timestamp_unix: i64) -> u64 {
+        timestamp_unix.max(0) as u64 / 60
+    }
+
+    fn closed_loop_minute(&self) -> u64 {
+        Self::unix_minute(
+            self.latest
+                .as_ref()
+                .or(self.last_admitted_live.as_ref())
+                .map(|ctx| ctx.timestamp_unix)
+                .unwrap_or(0),
+        )
+    }
+
+    pub fn closed_loop_snapshot(&self) -> ClosedLoopFunnelSnapshot {
+        self.closed_loop.snapshot()
+    }
+
+    pub fn observe_closed_loop_lab(
+        &mut self,
+        proposed_total: u64,
+        eligible_total: u64,
+        opened_total: u64,
+        settled_total: u64,
+    ) {
+        self.closed_loop.observe_lab_totals(
+            self.closed_loop_minute(),
+            proposed_total,
+            eligible_total,
+            opened_total,
+            settled_total,
+        );
+    }
+
+    pub fn observe_closed_loop_candidates(&mut self, count: u64) {
+        self.closed_loop
+            .record_candidates(self.closed_loop_minute(), count);
+    }
+
+    /// Count C8 usage from envelopes the ledger actually ingested. Call after
+    /// `attach_causal_influence` and `ingest_cycle_events`. Querying the model
+    /// for an edge that happens to exist is not a use.
+    pub fn observe_closed_loop_decisions(&mut self, resolved: &[ResolvedDecisionEpisode]) {
+        self.closed_loop
+            .record_ledger_decisions(self.closed_loop_minute(), resolved);
     }
 
     pub fn evidence_promotions(&self) -> &EvidencePromotionStore {
@@ -3769,6 +3833,7 @@ impl TelemetryMedallion {
             gpu_prediction_evicted_total: self.gpu_prediction_evicted_total,
             gpu_prediction_unused_total: self.gpu_prediction_unused_total,
             gpu_prediction_bronze_rejected_total: self.gpu_prediction_bronze_rejected_total,
+            closed_loop: self.closed_loop.persist(),
         }
     }
 
@@ -4057,6 +4122,11 @@ impl TelemetryMedallion {
             .causal_dynamics
             .sanitized_for_restore(self.installation_id, same_origin);
         self.evidence_promotions = state.evidence_promotions.sanitized_for_restore(same_origin);
+        self.closed_loop = if same_origin {
+            state.closed_loop
+        } else {
+            ClosedLoopFunnel::default()
+        };
         let reset_gpu_predictions =
             !same_origin || state.gpu_prediction_schema_version < GPU_PREDICTION_SCHEMA_VERSION;
         self.gpu_predictions.clear();
@@ -4198,6 +4268,7 @@ impl TelemetryMedallion {
             self.controlled_holdout_rejected_total = 0;
             self.causal_dynamics = CausalDynamicsModel::new(self.installation_id);
             self.evidence_promotions = EvidencePromotionStore::default();
+            self.closed_loop = ClosedLoopFunnel::default();
             self.gpu_predictions.clear();
             self.gpu_calibration_models.clear();
             self.gpu_same_cycle_consumed.clear();
@@ -5256,6 +5327,7 @@ mod tests {
         BinaryPredictionTarget, CandidateAlternative, CycleDecisionEvents, DecisionId,
         DecisionLedger, ExecutionDisposition, HierarchyCoordinates, PredictionRecord,
     };
+    use crate::engine::evidence::EvidenceId;
     use crate::engine::lotka_volterra::StabilityRegime;
     use chrono::Utc;
 
@@ -9010,5 +9082,83 @@ mod tests {
 
         assert!(after_utility > before_utility);
         assert!((after_utility - before_utility - 0.12).abs() < 1e-9);
+    }
+
+    #[test]
+    fn learned_edges_used_in_decision_count_ingested_ledger_links() {
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:7",
+            40,
+            ActuatorDecisionOutcome::Applied,
+            "closed-loop",
+            "c9",
+        ));
+        assert_eq!(
+            events.attach_causal_influence("boost:Editor", EvidenceId(91), 4),
+            1,
+            "production copies PlanReport lineage onto events before ingest"
+        );
+        let episodes = DecisionLedger::new().ingest_cycle_events(&mut events);
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.observe_closed_loop_decisions(&episodes);
+        assert_eq!(
+            medallion
+                .closed_loop_snapshot()
+                .learned_edges_used_in_decision
+                .lifetime,
+            1,
+            "learned_edges_used_in_decision must come from ledger links after ingest"
+        );
+
+        let mut json = serde_json::to_value(medallion.snapshot()).unwrap();
+        json.as_object_mut().unwrap().remove("closed_loop");
+        let parsed: TelemetryMedallionPersisted =
+            serde_json::from_value(json).expect("old checkpoints omit the funnel");
+        assert_eq!(
+            parsed
+                .closed_loop
+                .snapshot()
+                .learned_edges_used_in_decision
+                .lifetime,
+            0
+        );
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        let snap = restored.closed_loop_snapshot();
+        assert_eq!(snap.learned_edges_used_in_decision.lifetime, 1);
+        assert_eq!(
+            snap.learned_edges_used_in_decision.last_5m, 0,
+            "a restored total says the funnel happened, never that it is happening now"
+        );
+        assert!(snap.lifetime_reconciles);
+    }
+
+    #[test]
+    fn counting_before_attach_does_not_invent_a_ledger_link() {
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "throttle:Chrome",
+            "Chrome:pid:9",
+            41,
+            ActuatorDecisionOutcome::Applied,
+            "closed-loop",
+            "no-plan-report-link",
+        ));
+        let episodes = DecisionLedger::new().ingest_cycle_events(&mut events);
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.observe_closed_loop_decisions(&episodes);
+        assert_eq!(
+            medallion
+                .closed_loop_snapshot()
+                .learned_edges_used_in_decision
+                .lifetime,
+            0,
+            "learned_edges_used_in_decision must come from ledger links after ingest"
+        );
     }
 }

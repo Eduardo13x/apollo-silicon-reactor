@@ -751,6 +751,10 @@ pub struct RuntimeMetrics {
     /// happening an hour ago" from "this happened once, months ago".
     #[serde(default)]
     pub observed_outcomes_dropped_last_5m: u64,
+    /// Causal closed-loop funnel. Windowed so lately and ever stay separable.
+    /// These counters never feed AIS.
+    #[serde(default)]
+    pub closed_loop: crate::engine::closed_loop_metrics::ClosedLoopFunnelSnapshot,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.
     #[serde(default)]
     pub decision_event_overflow_summaries_total: u64,

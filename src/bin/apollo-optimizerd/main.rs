@@ -3744,6 +3744,10 @@ fn main() -> anyhow::Result<()> {
                         camera_active: user_audio || user_call,
                         sensitive_context: user_call,
                     });
+                let lab_proposed_total = micro_output.metrics.proposed_total;
+                let lab_eligible_total = micro_output.metrics.eligible_total;
+                let lab_opened_total = micro_output.metrics.randomized_total;
+                let lab_settled_total = micro_output.metrics.pair_gold_total;
                 let micro_metrics = micro_output.metrics;
                 for gold in &micro_output.pair_gold {
                     tracing::info!(
@@ -9211,6 +9215,13 @@ fn main() -> anyhow::Result<()> {
                 }
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
+                telemetry_medallion.observe_closed_loop_decisions(&resolved_decisions);
+                telemetry_medallion.observe_closed_loop_lab(
+                    lab_proposed_total,
+                    lab_eligible_total,
+                    lab_opened_total,
+                    lab_settled_total,
+                );
                 telemetry_medallion.stage_decision_episodes(&resolved_decisions);
                 // The receipts just ingested say the syscalls returned. These
                 // say what the machine did over the windows that closed during
@@ -9227,6 +9238,8 @@ fn main() -> anyhow::Result<()> {
                 decision_ledger.attribute_attached_outcomes();
                 microexperiment_runtime.consider_attributed_pairs(&decision_ledger);
                 let evidence_candidates = microexperiment_runtime.drain_evidence_candidates();
+                telemetry_medallion
+                    .observe_closed_loop_candidates(evidence_candidates.len() as u64);
                 {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.observed_outcomes_unmatched_total =
@@ -9975,6 +9988,36 @@ mod tests {
         assert!(
             !production[evaluate..promotion].contains("SurvivalEvidenceVerdictKind::Promote"),
             "Hold/Reject/Contradict must reach consider; only Promote may become a promotion"
+        );
+    }
+
+    #[test]
+    fn c9_counts_ledger_links_after_attach_and_ingest() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let attach = production
+            .find("cycle_decision_events.attach_causal_influence(")
+            .expect("C8 must copy PlanReport lineage onto events before ingest");
+        let after_attach = &production[attach..];
+        let ingest = after_attach
+            .find("decision_ledger.ingest_cycle_events(&mut cycle_decision_events);")
+            .expect("the ledger must ingest the attached events");
+        let count = after_attach
+            .find("telemetry_medallion.observe_closed_loop_decisions(&resolved_decisions);")
+            .expect("C9 must count ledger links after attach_causal_influence and ingest");
+        assert!(
+            ingest < count,
+            "learned_edges_used_in_decision must come from ledger links after ingest"
+        );
+        assert!(
+            !after_attach[..count].contains("causal_dynamics()"),
+            "C9 must not query CausalDynamics for an edge that happens to exist"
+        );
+        assert!(
+            !after_attach[..count].contains("trusted_causal_influence"),
+            "C9 must not query WorldModel for an edge that happens to exist"
         );
     }
 

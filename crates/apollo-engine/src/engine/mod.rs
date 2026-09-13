@@ -28,6 +28,7 @@ pub mod cg_window;
 pub mod chromium_manager;
 pub mod chromium_perceptual_adapter;
 pub mod circuit_breaker;
+pub mod closed_loop_metrics;
 pub mod coalition;
 pub mod cognitive_bus;
 pub mod cognitive_health;

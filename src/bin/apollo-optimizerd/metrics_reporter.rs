@@ -339,6 +339,11 @@ fn publish_world_model_metrics(
     metrics.world_model_actuator_expired_total = context.actuator_expired_total;
     metrics.observed_outcomes_dropped_total = context.observed_outcomes_dropped.lifetime;
     metrics.observed_outcomes_dropped_last_5m = context.observed_outcomes_dropped.last_5m;
+    metrics.closed_loop = telemetry_medallion.closed_loop_snapshot();
+    debug_assert!(
+        metrics.closed_loop.lifetime_reconciles,
+        "closed-loop funnel must reconcile wherever it is published"
+    );
     metrics.world_model_actuator_quality = context.actuator_mean_quality;
     metrics.world_model_actuator_mean_utility = context.actuator_mean_utility;
     metrics.world_model_apollo_utility = context.apollo_utility_ema;
@@ -1320,6 +1325,53 @@ mod tests {
         assert!(serde_json::to_string(&metrics)
             .unwrap()
             .contains("\"observed_outcomes_dropped_total\":5"));
+    }
+
+    #[test]
+    fn closed_loop_funnel_reaches_runtime_metrics_from_ledger_links() {
+        use apollo_engine::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionLedger,
+        };
+        use apollo_engine::engine::evidence::EvidenceId;
+        use apollo_engine::engine::installation_identity::InstallationId;
+
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:7",
+            40,
+            ActuatorDecisionOutcome::Applied,
+            "closed-loop",
+            "c9",
+        ));
+        assert_eq!(
+            events.attach_causal_influence("boost:Editor", EvidenceId(91), 4),
+            1
+        );
+        let episodes = DecisionLedger::new().ingest_cycle_events(&mut events);
+        let mut telemetry = TelemetryMedallion::new(InstallationId(0x1234));
+        telemetry.observe_closed_loop_decisions(&episodes);
+        let mut metrics = RuntimeMetrics::default();
+
+        publish_world_model_metrics(&mut metrics, &telemetry, &WorldModel::default());
+
+        assert_eq!(
+            metrics.closed_loop.learned_edges_used_in_decision.lifetime, 1,
+            "learned_edges_used_in_decision must come from ledger links after ingest"
+        );
+        assert!(
+            metrics.closed_loop.lifetime_reconciles,
+            "closed-loop funnel must reconcile wherever it is published"
+        );
+        let wire = serde_json::to_string(&metrics).unwrap();
+        assert!(wire.contains("\"learned_edges_used_in_decision\""));
+
+        let loaded: RuntimeMetrics = serde_json::from_str("{}").expect("old metrics load");
+        assert_eq!(
+            loaded.closed_loop.learned_edges_used_in_decision.lifetime,
+            0
+        );
+        assert!(loaded.closed_loop.lifetime_reconciles);
     }
 
     #[test]
