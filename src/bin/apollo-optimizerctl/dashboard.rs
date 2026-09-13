@@ -2602,6 +2602,21 @@ mod tests {
         }
     }
 
+    /// The band renders one line per owner — SurvE always, FlyMB when the
+    /// associative shadow has a blocker, Foundry always. A test that wants
+    /// SurvE's content must name it; `.pop()` silently retargets whenever a
+    /// new owner appends a line, which is how four of these went red.
+    fn survival_evolution_line(status: &DaemonStatus) -> String {
+        let lines = render_survival_evolution_band(status);
+        let mut owned = lines.iter().filter(|line| line.starts_with("SurvE"));
+        let line = owned
+            .next()
+            .expect("the band always renders a SurvE line")
+            .clone();
+        assert!(owned.next().is_none(), "SurvE must own exactly one line");
+        line
+    }
+
     #[test]
     fn survival_evolution_band_is_compact_and_owner_named() {
         let mut status = dashboard_status();
@@ -2611,12 +2626,10 @@ mod tests {
             apollo_engine::engine::survival_evolution::SurvivalBlocker::Recovering;
         status.metrics.survival_evolution.validated_components_total = 12;
         status.metrics.survival_evolution.whole_strategy_gold_total = 3;
-        let lines = render_survival_evolution_band(&status);
-        assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with("SurvE"));
-        assert!(lines[0].contains("g:12/3"));
-        assert!(display_width(&lines[0]) <= CW);
-        assert!(!lines[0].to_ascii_lowercase().contains("decision_id"));
+        let line = survival_evolution_line(&status);
+        assert!(line.contains("g:12/3"));
+        assert!(display_width(&line) <= CW);
+        assert!(!line.to_ascii_lowercase().contains("decision_id"));
     }
 
     #[test]
@@ -2628,7 +2641,7 @@ mod tests {
         survival.prearm_applied_total = 7_777_777;
         survival.prearm_rejected_total = 6_666_666;
 
-        let line = render_survival_evolution_band(&status).pop().unwrap();
+        let line = survival_evolution_line(&status);
         assert!(line.contains("p:10M/9M/8M/7M"));
         assert!(display_width(&line) <= CW);
     }
@@ -2642,7 +2655,7 @@ mod tests {
         status.metrics.survival_model_advice_attached_total = 3;
         status.metrics.survival_model_advice_rejected_total = 2;
 
-        let line = render_survival_evolution_band(&status).pop().unwrap();
+        let line = survival_evolution_line(&status);
         assert!(line.contains("m:05/01/01"));
         assert!(line.contains("at:3/2"));
         assert!(display_width(&line) <= CW);
@@ -2656,7 +2669,7 @@ mod tests {
         status.metrics.survival_evolution.health_regressions_total = 3;
         status.metrics.survival_evolution.recovery_summaries_total = 2;
 
-        let line = render_survival_evolution_band(&status).pop().unwrap();
+        let line = survival_evolution_line(&status);
         assert!(line.contains("b:health-regression"));
         assert!(line.contains("h:3/2"));
         assert!(display_width(&line) <= CW);
