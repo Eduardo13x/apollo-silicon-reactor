@@ -12,7 +12,7 @@ use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId, DecisionLifecycle,
     ExecutionDisposition, ResolvedDecisionEpisode, SurvivalSupportTag,
 };
-use apollo_engine::engine::evidence::{EvidenceCandidate, EvidenceId};
+use apollo_engine::engine::evidence::EvidenceCandidate;
 use apollo_engine::engine::exploration_scheduler::ActionClass;
 use apollo_engine::engine::gpu_imagination::GpuCandidateAdvice;
 use apollo_engine::engine::installation_identity::InstallationId;
@@ -20,9 +20,9 @@ use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::microexperiment_lab::PairGoldRecord;
 use apollo_engine::engine::survival_evolution::{
     CensorReason, DecisionDisposition, IncidentKind, IncidentSignal, SafeActionClass, StrategyStep,
-    StrategyTiming, SurvivalBlocker, SurvivalEvolutionEngine, SurvivalEvolutionStatus,
-    SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalJobKey, SurvivalLifecycle,
-    SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
+    StrategyTiming, SurvivalBlocker, SurvivalEvidenceDecision, SurvivalEvolutionEngine,
+    SurvivalEvolutionStatus, SurvivalGoldJoinOutcome, SurvivalHealthSnapshot, SurvivalJobKey,
+    SurvivalLifecycle, SurvivalModelAdvice, SurvivalPairGoldObservation, SurvivalSimulationRequest,
     SurvivalSourceAvailability, VerifiedSurvivalSimulation, SURVIVAL_CONTEXT_SCHEMA_VERSION,
     SURVIVAL_MODEL_SOURCE_CAUSAL, SURVIVAL_MODEL_SOURCE_GPU, SURVIVAL_MODEL_SOURCE_MARKOV,
     SURVIVAL_MODEL_SOURCE_MPC, SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD,
@@ -658,7 +658,6 @@ pub struct SurvivalEvolutionRuntime {
     stale_total: u64,
     model_advice_status: SurvivalModelAdviceStatus,
     pending_pair_gold: VecDeque<QueuedSurvivalPairGold>,
-    pending_evidence_candidates: VecDeque<EvidenceCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -763,7 +762,6 @@ impl SurvivalEvolutionRuntime {
             stale_total: 0,
             model_advice_status: SurvivalModelAdviceStatus::default(),
             pending_pair_gold: VecDeque::with_capacity(SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY),
-            pending_evidence_candidates: VecDeque::with_capacity(SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY),
         }
     }
 
@@ -906,22 +904,31 @@ impl SurvivalEvolutionRuntime {
 
     /// Queue a Lab comparison so C5 can later produce a verdict. The candidate
     /// is not trusted; enqueueing it is not promotion.
-    pub fn enqueue_evidence_candidates(&mut self, candidates: &[EvidenceCandidate]) {
+    pub fn enqueue_evidence_candidates(
+        &mut self,
+        world: &WorldStateSnapshot,
+        current_cycle: u64,
+        candidates: &[EvidenceCandidate],
+    ) -> u64 {
+        let mut accepted = 0_u64;
         for candidate in candidates {
-            let id: EvidenceId = candidate.evidence_id();
-            if self
-                .pending_evidence_candidates
-                .iter()
-                .any(|queued| queued.evidence_id() == id)
-            {
-                continue;
-            }
-            if self.pending_evidence_candidates.len() == SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY {
-                self.pending_evidence_candidates.pop_front();
-            }
-            self.pending_evidence_candidates
-                .push_back(candidate.clone());
+            accepted = accepted.saturating_add(u64::from(self.engine.enqueue_evidence_candidate(
+                candidate.clone(),
+                world.identity,
+                current_cycle,
+            )));
         }
+        self.checkpoint_if_dirty();
+        accepted
+    }
+
+    pub fn evaluate_pending_evidence(
+        &mut self,
+        world: &WorldStateSnapshot,
+    ) -> Vec<SurvivalEvidenceDecision> {
+        let decisions = self.engine.evaluate_pending_evidence(world);
+        self.checkpoint_if_dirty();
+        decisions
     }
 
     /// Retries bounded evidence only after terminal decisions have been

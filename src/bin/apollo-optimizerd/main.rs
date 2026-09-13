@@ -9211,7 +9211,6 @@ fn main() -> anyhow::Result<()> {
                 decision_ledger.attribute_attached_outcomes();
                 microexperiment_runtime.consider_attributed_pairs(&decision_ledger);
                 let evidence_candidates = microexperiment_runtime.drain_evidence_candidates();
-                survival_evolution_runtime.enqueue_evidence_candidates(&evidence_candidates);
                 {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.observed_outcomes_unmatched_total =
@@ -9229,6 +9228,22 @@ fn main() -> anyhow::Result<()> {
                         &micro_output.pair_gold,
                     );
                     survival_evolution_runtime.process_pending_pair_gold(world, cycle_count);
+                    let _ = survival_evolution_runtime.enqueue_evidence_candidates(
+                        world,
+                        cycle_count,
+                        &evidence_candidates,
+                    );
+                    for decision in survival_evolution_runtime.evaluate_pending_evidence(world) {
+                        // C5 produces the verdict. Only Promote moves on;
+                        // promotion itself is C6.
+                        let verdict: apollo_engine::engine::survival_evolution::SurvivalVerdict =
+                            decision.verdict;
+                        if verdict.verdict
+                            == apollo_engine::engine::survival_evolution::SurvivalEvidenceVerdictKind::Promote
+                        {
+                            let _ = verdict.evidence_id;
+                        }
+                    }
                 }
                 // Status is fully precomputed before taking the shared metrics
                 // lock, and contains no frame, process, or decision identity.
@@ -9915,6 +9930,44 @@ mod tests {
         assert!(include_str!("daemon_markov_tick.rs").contains(".natural_observation()"));
         assert!(include_str!("daemon_cycle_tail.rs").contains(".natural_observation()"));
         assert!(include_str!("daemon_dispatch_tick.rs").contains(".natural_observation()"));
+    }
+
+    #[test]
+    fn c5_survival_judges_lab_candidates_after_ledger_projection() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let attribute = production
+            .find("decision_ledger.attribute_attached_outcomes();")
+            .expect("attribution must run before Survival judges");
+        let consider = production
+            .find("microexperiment_runtime.consider_attributed_pairs(&decision_ledger);")
+            .expect("Lab comparison must run after attribution");
+        let gold = production
+            .find("survival_evolution_runtime.process_pending_pair_gold(world, cycle_count);")
+            .expect("scar/replay join must run before the verdict");
+        let enqueue = production
+            .find("survival_evolution_runtime.enqueue_evidence_candidates(")
+            .expect("candidates must enter the Survival engine");
+        let evaluate = production
+            .find("survival_evolution_runtime.evaluate_pending_evidence(world)")
+            .expect("the daemon must read and judge the queue");
+        let verdict = production
+            .find("apollo_engine::engine::survival_evolution::SurvivalVerdict")
+            .expect("the daemon must consume SurvivalVerdict");
+        assert!(
+            production.contains("SurvivalEvidenceVerdictKind::Promote"),
+            "only Promote moves on"
+        );
+        assert!(
+            attribute < consider
+                && consider < gold
+                && gold < enqueue
+                && enqueue < evaluate
+                && evaluate < verdict,
+            "C5 judges after ledger projection; a queue nobody evaluates is still a dead end"
+        );
     }
 
     #[test]

@@ -10,10 +10,12 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::credit_assignment::AttributionConfidence;
 use crate::engine::decision_ledger::{DecisionId, SurvivalSupportTag};
+use crate::engine::evidence::{EvidenceCandidate, EvidenceId};
 use crate::engine::exploration_scheduler::ActionClass;
 use crate::engine::installation_identity::InstallationId;
-use crate::engine::telemetry_medallion::ActuatorFamily;
+use crate::engine::telemetry_medallion::{ActuatorFamily, EvidenceProvenance};
 use crate::engine::world_state::{WorldIdentity, WorldStateSnapshot};
 
 pub const SURVIVAL_SCHEMA_VERSION: u16 = 3;
@@ -32,6 +34,7 @@ pub const MAX_PERSISTED_STATE_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_SURVIVAL_MODEL_ADVICE_BYTES: usize = 4 * 1024;
 pub const MAX_SURVIVAL_MODEL_ACTION_SLOTS: usize = 6;
 pub const MAX_SURVIVAL_COMPONENT_EVIDENCE: usize = 16;
+pub const MAX_PENDING_SURVIVAL_EVIDENCE: usize = 32;
 pub const SURVIVAL_CONTEXT_SCHEMA_VERSION: u16 = 1;
 pub const HEALTHY_CYCLES_REQUIRED: u64 = 500;
 pub const HEALTHY_DURATION_MS: u64 = 15 * 60_000;
@@ -314,6 +317,49 @@ pub struct SurvivalComponentEvidence {
     /// documented no-worse-than-five-percent peak guard.
     pub peak_gain_bps: i16,
     pub validated_cycle: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SurvivalEvidenceVerdictKind {
+    Promote,
+    Hold,
+    Reject,
+    Contradict,
+}
+
+/// C5's explicit answer for one Lab candidate. A verdict names the same
+/// EvidenceId that entered Survival so downstream promotion never has to infer
+/// which observation was validated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SurvivalVerdict {
+    pub evidence_id: EvidenceId,
+    pub survives_restart: bool,
+    pub survives_context_change: bool,
+    pub repeated_success: bool,
+    pub regression_detected: bool,
+    pub confidence_delta: f64,
+    pub verdict: SurvivalEvidenceVerdictKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SurvivalEvidenceDecision {
+    pub candidate: EvidenceCandidate,
+    pub verdict: SurvivalVerdict,
+}
+
+/// Durable C4 -> C5 handoff. The world identity is captured when the candidate
+/// enters Survival; restart must preserve that identity rather than rebasing an
+/// old observation onto the new world.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingSurvivalEvidence {
+    pub candidate: EvidenceCandidate,
+    pub identity: WorldIdentity,
+    pub enqueued_cycle: u64,
+    #[serde(skip)]
+    restored: bool,
 }
 
 impl Default for SurvivalComponentEvidence {
@@ -1014,7 +1060,7 @@ pub struct SurvivalObservation {
     pub prearm_intent: Option<SurvivalStrategyIntent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurvivalEvolutionPersisted {
     pub schema_version: u16,
@@ -1026,6 +1072,8 @@ pub struct SurvivalEvolutionPersisted {
     pub context_schema_version: u16,
     pub episodes: Vec<SurvivalEpisode>,
     pub strategies: Vec<SurvivalStrategy>,
+    #[serde(default)]
+    pub pending_evidence: Vec<PendingSurvivalEvidence>,
 }
 
 impl Default for SurvivalEvolutionPersisted {
@@ -1037,6 +1085,7 @@ impl Default for SurvivalEvolutionPersisted {
             context_schema_version: 0,
             episodes: Vec::new(),
             strategies: Vec::new(),
+            pending_evidence: Vec::new(),
         }
     }
 }
@@ -1057,8 +1106,15 @@ impl SurvivalEvolutionPersisted {
             && context_schema_version == SURVIVAL_CONTEXT_SCHEMA_VERSION;
         if !authoritative {
             self.strategies.clear();
+            self.pending_evidence.clear();
         } else {
             retain_contextual_component_authority(self);
+            self.pending_evidence.retain(|pending| {
+                pending.identity.capability_revision == capability_revision
+                    && !pending.identity.kill_switch
+                    && !pending.identity.sleeping
+                    && candidate_is_judgable(&pending.candidate)
+            });
         }
         authoritative
     }
@@ -1068,7 +1124,21 @@ impl SurvivalEvolutionPersisted {
             strategy.component_evidence.clear();
             strategy.whole_strategy_gold = false;
         }
+        self.pending_evidence.clear();
     }
+}
+
+fn candidate_is_judgable(candidate: &EvidenceCandidate) -> bool {
+    candidate.evidence_id().0 != 0
+        && candidate.experiment_id() != 0
+        && candidate.intervention().context().provenance == EvidenceProvenance::ObservedLocal
+        && matches!(
+            candidate.intervention().attribution_confidence(),
+            AttributionConfidence::Known(_)
+        )
+        && candidate.confidence().is_finite()
+        && (0.0..=1.0).contains(&candidate.confidence())
+        && candidate.repetitions() > 0
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1132,6 +1202,7 @@ pub fn sanitize_persisted_state(
                 episode.recovery_summary = SurvivalRecoverySummary::from_episode(episode);
             }
         }
+        state.pending_evidence.clear();
     }
     while episodes.len() > MAX_EPISODES {
         episodes.pop_front();
@@ -1147,6 +1218,21 @@ pub fn sanitize_persisted_state(
         strategies.pop_front();
     }
     dedupe_persisted_component_evidence(&mut strategies, &episodes);
+
+    let mut seen_evidence = std::collections::HashSet::new();
+    state.pending_evidence.retain(|pending| {
+        candidate_is_judgable(&pending.candidate)
+            && pending.enqueued_cycle > 0
+            && pending.identity.revision > 0
+            && seen_evidence.insert(pending.candidate.evidence_id())
+    });
+    if state.pending_evidence.len() > MAX_PENDING_SURVIVAL_EVIDENCE {
+        let keep_from = state
+            .pending_evidence
+            .len()
+            .saturating_sub(MAX_PENDING_SURVIVAL_EVIDENCE);
+        state.pending_evidence.drain(..keep_from);
+    }
 
     state.episodes = episodes.into_iter().collect();
     state.strategies = strategies.into_iter().collect();
@@ -1175,6 +1261,11 @@ fn compact_persisted_state_to_limit(
         if !state.episodes.is_empty() {
             state.episodes.remove(0);
             remove_strategies_without_retained_sources(&mut state);
+            continue;
+        }
+
+        if !state.pending_evidence.is_empty() {
+            state.pending_evidence.remove(0);
             continue;
         }
 
@@ -1788,6 +1879,7 @@ pub struct SurvivalEvolutionEngine {
     prehistory: VecDeque<SurvivalFrame>,
     episodes: VecDeque<SurvivalEpisode>,
     strategies: VecDeque<SurvivalStrategy>,
+    pending_evidence: VecDeque<PendingSurvivalEvidence>,
     next_episode_id: u64,
     next_strategy_id: u64,
     consecutive_healthy_cycles: u64,
@@ -1838,6 +1930,7 @@ impl SurvivalEvolutionEngine {
             prehistory: VecDeque::with_capacity(MAX_FRAMES),
             episodes: VecDeque::with_capacity(MAX_EPISODES),
             strategies: VecDeque::with_capacity(MAX_STRATEGIES),
+            pending_evidence: VecDeque::with_capacity(MAX_PENDING_SURVIVAL_EVIDENCE),
             next_episode_id: 1,
             next_strategy_id: 1,
             consecutive_healthy_cycles: 0,
@@ -1890,6 +1983,7 @@ impl SurvivalEvolutionEngine {
             // Preserve the incident history, but do not retain a strategy
             // whose provenance format predates the current contract.
             state.strategies.clear();
+            state.pending_evidence.clear();
             false
         };
         let mut engine = Self::from_sanitized_persisted(state);
@@ -1929,9 +2023,14 @@ impl SurvivalEvolutionEngine {
             .unwrap_or(0)
             .saturating_add(1)
             .max(1);
+        let mut pending_evidence: VecDeque<_> = state.pending_evidence.into();
+        for pending in &mut pending_evidence {
+            pending.restored = true;
+        }
         Self {
             episodes: state.episodes.into(),
             strategies: state.strategies.into(),
+            pending_evidence,
             next_episode_id,
             next_strategy_id,
             ..Self::new()
@@ -2377,6 +2476,110 @@ impl SurvivalEvolutionEngine {
         SurvivalGoldJoinOutcome::Validated
     }
 
+    /// Capture a C4 candidate against the exact world in which it entered
+    /// Survival. This queue is part of the Survival checkpoint so a restart can
+    /// prove age/origin rather than silently dropping or rebasing evidence.
+    pub fn enqueue_evidence_candidate(
+        &mut self,
+        candidate: EvidenceCandidate,
+        identity: WorldIdentity,
+        enqueued_cycle: u64,
+    ) -> bool {
+        if !candidate_is_judgable(&candidate)
+            || enqueued_cycle == 0
+            || identity.revision == 0
+            || identity.kill_switch
+            || identity.sleeping
+            || self
+                .pending_evidence
+                .iter()
+                .any(|pending| pending.candidate.evidence_id() == candidate.evidence_id())
+        {
+            return false;
+        }
+        if self.pending_evidence.len() >= MAX_PENDING_SURVIVAL_EVIDENCE {
+            self.pending_evidence.pop_front();
+        }
+        self.pending_evidence.push_back(PendingSurvivalEvidence {
+            candidate,
+            identity,
+            enqueued_cycle,
+            restored: false,
+        });
+        self.persistence_revision = self.persistence_revision.saturating_add(1);
+        true
+    }
+
+    /// Evaluate the bounded C4 queue after this cycle's ledger projection and
+    /// PairGold join. Hold remains queued; terminal verdicts are removed.
+    pub fn evaluate_pending_evidence(
+        &mut self,
+        world: &WorldStateSnapshot,
+    ) -> Vec<SurvivalEvidenceDecision> {
+        let pending_count = self.pending_evidence.len();
+        let mut terminal = Vec::new();
+        let mut changed = false;
+        for _ in 0..pending_count {
+            let Some(pending) = self.pending_evidence.pop_front() else {
+                break;
+            };
+            let candidate = &pending.candidate;
+            let same_authority = pending.identity.shares_authority_with(world.identity);
+            let matching_component = self.strategies.iter().find_map(|strategy| {
+                strategy
+                    .component_evidence
+                    .iter()
+                    .find(|evidence| evidence.pair_id == candidate.experiment_id())
+            });
+            let regression_detected =
+                self.health_regression_this_cycle || candidate.contradictions() > 0;
+            let verdict_kind = if !candidate_is_judgable(candidate) {
+                SurvivalEvidenceVerdictKind::Reject
+            } else if !same_authority {
+                SurvivalEvidenceVerdictKind::Reject
+            } else if matching_component.is_some() && regression_detected {
+                SurvivalEvidenceVerdictKind::Contradict
+            } else if matching_component.is_some() {
+                SurvivalEvidenceVerdictKind::Promote
+            } else if regression_detected {
+                SurvivalEvidenceVerdictKind::Contradict
+            } else {
+                SurvivalEvidenceVerdictKind::Hold
+            };
+            let verdict = SurvivalVerdict {
+                evidence_id: candidate.evidence_id(),
+                survives_restart: pending.restored,
+                survives_context_change: same_authority,
+                repeated_success: matching_component.is_some(),
+                regression_detected,
+                confidence_delta: match verdict_kind {
+                    SurvivalEvidenceVerdictKind::Promote => 0.10,
+                    SurvivalEvidenceVerdictKind::Contradict => -0.25,
+                    SurvivalEvidenceVerdictKind::Reject => -0.10,
+                    SurvivalEvidenceVerdictKind::Hold => 0.0,
+                },
+                verdict: verdict_kind,
+            };
+            if verdict_kind == SurvivalEvidenceVerdictKind::Hold {
+                self.pending_evidence.push_back(pending);
+            } else {
+                terminal.push(SurvivalEvidenceDecision {
+                    candidate: pending.candidate,
+                    verdict,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.persistence_revision = self.persistence_revision.saturating_add(1);
+        }
+        terminal
+    }
+
+    pub fn pending_evidence_len(&self) -> usize {
+        self.pending_evidence.len()
+    }
+
     pub fn accepts_result(&self, identity: WorldIdentity, generation: u64) -> bool {
         self.generation == generation && self.current_identity == Some(identity)
     }
@@ -2592,6 +2795,7 @@ impl SurvivalEvolutionEngine {
             context_schema_version: 0,
             episodes: self.episodes.iter().cloned().collect(),
             strategies: self.strategies.iter().cloned().collect(),
+            pending_evidence: self.pending_evidence.iter().cloned().collect(),
         }
     }
 
@@ -4151,5 +4355,299 @@ mod tests {
         assert_eq!(compacted.strategies.len(), 2);
         assert_eq!(compacted.strategies[0].source_episode_ids, vec![2]);
         assert_eq!(compacted.strategies[1].source_episode_ids, vec![2]);
+    }
+
+    fn local_lab_candidate(
+        treatment_provenance: crate::engine::telemetry_medallion::EvidenceProvenance,
+    ) -> Option<crate::engine::evidence::EvidenceCandidate> {
+        use crate::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionLedger,
+            MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
+        };
+        use crate::engine::exploration_scheduler::{
+            ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin, HardwareIdentity,
+        };
+        use crate::engine::microexperiment_lab::{
+            ArmKind, ExecutionClosure, HorizonClosure, MicroexperimentLab, PairCandidate,
+            PairEndpoint, PairGates, PairProgress, RollbackClosure,
+        };
+        use crate::engine::telemetry_medallion::{
+            EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+        };
+
+        let origin = ExplorationOrigin {
+            installation_id: 0xA110,
+            hardware: HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 6,
+                ram_gib: 16,
+            },
+        };
+        let candidate = PairCandidate {
+            sequence: 1,
+            origin,
+            family: ActuatorFamily::InteractionQos,
+            action_class: ActionClass::InteractionForeground,
+            treatment_arm: ExplorationArm::InteractionQosStandard,
+            context: ExplorationContext::Interactive,
+            action_key: "interaction_qos:foreground@standard".to_string(),
+            stratum_hash: 0x51,
+            horizon_cycles: 12,
+            washout_cycles: 3,
+            minimum_effect_micros: 500,
+        };
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "freeze:background",
+            "Slack:pid:412",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "sigstop returned 0",
+        ));
+        let control_id = ledger.ingest_cycle_events(&mut events).remove(0).id;
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "freeze:background",
+            "Slack:pid:412",
+            20,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "sigstop returned 0",
+        ));
+        let treatment_id = ledger.ingest_cycle_events(&mut events).remove(0).id;
+        let mut lab = MicroexperimentLab::cold_start(origin);
+        let assignment = lab
+            .propose(candidate.clone(), PairGates::healthy_enabled())
+            .expect("pair admitted");
+        let endpoint = |arm: ArmKind, decision_id: u64, utility: i64| PairEndpoint {
+            arm,
+            origin: candidate.origin,
+            family: candidate.family,
+            action_class: candidate.action_class,
+            context: candidate.context,
+            action_key: candidate.action_key.clone(),
+            stratum_hash: candidate.stratum_hash,
+            horizon_cycles: candidate.horizon_cycles,
+            decision_id,
+            observed_local: true,
+            synthetic: false,
+            execution: match arm {
+                ArmKind::Control => ExecutionClosure::NoOp,
+                ArmKind::Treatment => ExecutionClosure::Applied,
+            },
+            horizon: HorizonClosure::Complete,
+            rollback: RollbackClosure::Succeeded,
+            utility_micros: utility,
+        };
+        let first = match assignment.first {
+            ArmKind::Control => endpoint(ArmKind::Control, control_id.0, 1_000),
+            ArmKind::Treatment => endpoint(ArmKind::Treatment, treatment_id.0, 2_000),
+        };
+        assert_eq!(
+            lab.record_endpoint(assignment.id, first).unwrap(),
+            PairProgress::Washout
+        );
+        assert_eq!(
+            lab.advance_washout(assignment.id, candidate.washout_cycles)
+                .unwrap(),
+            PairProgress::AwaitingComplement
+        );
+        let second = match assignment.second {
+            ArmKind::Control => endpoint(ArmKind::Control, control_id.0, 1_000),
+            ArmKind::Treatment => endpoint(ArmKind::Treatment, treatment_id.0, 2_000),
+        };
+        assert_eq!(
+            lab.record_endpoint(assignment.id, second).unwrap(),
+            PairProgress::ReadyToClose
+        );
+        lab.close_pair(assignment.id).expect("gold closed");
+        let context = |cycle: u64, memory_pressure: f64| TelemetryContextSummary {
+            cycle,
+            timestamp_unix: 1_760_000_000 + cycle as i64,
+            workload: "idle".to_string(),
+            memory_pressure,
+            fluidity_score: 1.0,
+            ..TelemetryContextSummary::default()
+        };
+        let measured = |action_id,
+                        decision_id,
+                        pre: &TelemetryContextSummary,
+                        post: &TelemetryContextSummary,
+                        provenance,
+                        proposed_tier| {
+            ObservedOutcome::measured(
+                action_id,
+                decision_id,
+                TelemetryOutcomeSample::for_test(
+                    pre,
+                    post,
+                    MeasurementWindow {
+                        opened_cycle: pre.cycle,
+                        closed_cycle: post.cycle,
+                        horizon_cycles: post.cycle.saturating_sub(pre.cycle),
+                    },
+                    0.12,
+                    0.93,
+                    provenance,
+                    proposed_tier,
+                ),
+            )
+            .expect("telemetry supplied both ends of a window")
+        };
+        let control_pre = context(10, 0.62);
+        let control_post = context(13, 0.55);
+        let treatment_pre = context(20, 0.62);
+        let treatment_post = context(23, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(
+            7,
+            control_id,
+            &control_pre,
+            &control_post,
+            EvidenceProvenance::ObservedLocal,
+            EvidenceTier::Gold,
+        )));
+        assert!(ledger.attach_observed_outcome(measured(
+            8,
+            treatment_id,
+            &treatment_pre,
+            &treatment_post,
+            treatment_provenance,
+            EvidenceTier::Gold,
+        )));
+        ledger.attribute_attached_outcomes();
+        lab.consider_attributed_pairs(&ledger);
+        lab.drain_evidence_candidates().pop()
+    }
+
+    fn attach_matching_scar(
+        engine: &mut SurvivalEvolutionEngine,
+        candidate: &crate::engine::evidence::EvidenceCandidate,
+    ) {
+        let strategy = engine
+            .strategies
+            .back_mut()
+            .expect("closed engine has a strategy");
+        let strategy_id = strategy.id;
+        let source_episode_id = strategy.source_episode_ids[0];
+        strategy.component_evidence.push(SurvivalComponentEvidence {
+            strategy_id,
+            action_class: SafeActionClass::InteractionQos,
+            pair_id: candidate.experiment_id(),
+            treatment_decision_id: DecisionId(1),
+            source_episode_id,
+            recurrence_episode_id: source_episode_id,
+            effect_micros: 1_000,
+            recovery_time_gain_bps: 1_000,
+            severity_auc_gain_bps: 1_000,
+            peak_gain_bps: 0,
+            validated_cycle: 1,
+        });
+    }
+
+    /// Test C. Survival can produce Promote.
+    #[test]
+    fn survival_can_produce_promote() {
+        let candidate = local_lab_candidate(
+            crate::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal,
+        )
+        .expect("a local comparison is a candidate");
+        assert!(
+            !candidate.is_trusted(),
+            "the Lab candidate is still not knowledge"
+        );
+        let (mut engine, world) = closed_engine();
+        attach_matching_scar(&mut engine, &candidate);
+        assert!(
+            engine.enqueue_evidence_candidate(candidate.clone(), world.identity, 4),
+            "a structurally valid local candidate enters Survival"
+        );
+        let decisions = engine.evaluate_pending_evidence(&world);
+        assert_eq!(decisions.len(), 1, "Survival can produce Promote");
+        let verdict = &decisions[0].verdict;
+        assert_eq!(verdict.evidence_id, candidate.evidence_id());
+        assert_eq!(verdict.verdict, SurvivalEvidenceVerdictKind::Promote);
+        assert!(verdict.survives_context_change);
+        assert!(verdict.repeated_success);
+        assert!(!verdict.regression_detected);
+        assert_eq!(engine.pending_evidence_len(), 0);
+        assert!(
+            local_lab_candidate(
+                crate::engine::telemetry_medallion::EvidenceProvenance::SyntheticCounter,
+            )
+            .is_none(),
+            "Unknown / non-local treatment must not Promote"
+        );
+    }
+
+    /// Test L. Restarting Apollo does not delete valid pending evidence.
+    #[test]
+    fn restarting_apollo_does_not_delete_valid_pending_evidence() {
+        let candidate = local_lab_candidate(
+            crate::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal,
+        )
+        .expect("a local comparison is a candidate");
+        let (mut engine, world) = closed_engine();
+        assert!(engine.enqueue_evidence_candidate(candidate.clone(), world.identity, 4));
+        assert!(
+            engine.evaluate_pending_evidence(&world).is_empty(),
+            "Hold stays queued until a scar can corroborate the candidate"
+        );
+        assert_eq!(engine.pending_evidence_len(), 1);
+
+        let state = engine.persisted_state_for(InstallationId(44), 3);
+        assert_eq!(
+            state.pending_evidence.len(),
+            1,
+            "Restarting Apollo does not delete valid pending evidence"
+        );
+        let encoded = serde_json::to_vec_pretty(&state).expect("pending evidence is persistable");
+        let restored_state = sanitize_persisted_json(&encoded).expect("checkpoint reloads");
+        let mut restored = SurvivalEvolutionEngine::from_persisted_for_context(
+            restored_state,
+            InstallationId(44),
+            3,
+            SURVIVAL_CONTEXT_SCHEMA_VERSION,
+        )
+        .expect("same origin and capability restore the queue");
+        assert_eq!(
+            restored.pending_evidence_len(),
+            1,
+            "Restarting Apollo does not delete valid pending evidence"
+        );
+
+        attach_matching_scar(&mut restored, &candidate);
+        let decisions = restored.evaluate_pending_evidence(&world);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].verdict.verdict,
+            SurvivalEvidenceVerdictKind::Promote
+        );
+        assert!(
+            decisions[0].verdict.survives_restart,
+            "restored flag → survives_restart"
+        );
+    }
+
+    #[test]
+    fn a_context_change_rejects_pending_evidence_instead_of_promoting() {
+        let candidate = local_lab_candidate(
+            crate::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal,
+        )
+        .expect("a local comparison is a candidate");
+        let (mut engine, world) = closed_engine();
+        attach_matching_scar(&mut engine, &candidate);
+        assert!(engine.enqueue_evidence_candidate(candidate, world.identity, 4));
+        let mut foreign = world.clone();
+        foreign.identity.workload_id = world.identity.workload_id + 1;
+        let decisions = engine.evaluate_pending_evidence(&foreign);
+        assert_eq!(decisions.len(), 1);
+        assert_eq!(
+            decisions[0].verdict.verdict,
+            SurvivalEvidenceVerdictKind::Reject
+        );
+        assert!(!decisions[0].verdict.survives_context_change);
+        assert_eq!(engine.pending_evidence_len(), 0);
     }
 }
