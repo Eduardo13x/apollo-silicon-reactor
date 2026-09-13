@@ -4,12 +4,18 @@
 //! state, evidence promotion, or AIS. It turns normalized observations into a
 //! small advisory backlog and evaluates supplied replay episodes.
 
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 const MAX_CANDIDATES: usize = 32;
 const MAX_STALENESS: u8 = 2;
 const MIN_OPTIONAL_COST_MS: f64 = 4.0;
 const NEGATIVE_VALUE: f64 = -0.01;
+const FOUNDRY_SCHEMA_VERSION: u16 = 1;
+const MAX_PERSISTED_BYTES: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -78,6 +84,15 @@ pub struct FoundryStatus {
     pub rejected_observations: u64,
     pub blocked_observations: u64,
     pub applied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedFoundry {
+    schema_version: u16,
+    candidates: Vec<ImprovementCandidate>,
+    rejected_observations: u64,
+    blocked_observations: u64,
 }
 
 impl Default for FoundryStatus {
@@ -169,6 +184,71 @@ impl SelfImprovementFoundry {
 
     pub fn candidates(&self) -> &[ImprovementCandidate] {
         &self.candidates
+    }
+
+    /// Checkpoints only compact advisory metadata. The write is atomic and
+    /// private; a corrupt or incompatible checkpoint is refused, not guessed.
+    pub fn persist_atomic(&self, path: &Path) -> io::Result<()> {
+        let persisted = PersistedFoundry {
+            schema_version: FOUNDRY_SCHEMA_VERSION,
+            candidates: self.candidates.clone(),
+            rejected_observations: self.rejected_observations,
+            blocked_observations: self.blocked_observations,
+        };
+        let bytes = serde_json::to_vec(&persisted)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if bytes.len() as u64 > MAX_PERSISTED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "foundry checkpoint exceeds bound",
+            ));
+        }
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let temporary = path.with_extension("tmp");
+        let mut file = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temporary)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        fs::rename(temporary, path)
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() > MAX_PERSISTED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid foundry checkpoint",
+            ));
+        }
+        let persisted: PersistedFoundry = serde_json::from_slice(&fs::read(path)?)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if persisted.schema_version != FOUNDRY_SCHEMA_VERSION
+            || persisted.candidates.len() > MAX_CANDIDATES
+            || persisted.candidates.iter().any(|candidate| {
+                !candidate.proposed_delta.is_finite()
+                    || candidate.proposed_delta < -1.0
+                    || candidate.proposed_delta > 1.0
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsupported or malformed foundry checkpoint",
+            ));
+        }
+        Ok(Self {
+            candidates: persisted.candidates,
+            rejected_observations: persisted.rejected_observations,
+            blocked_observations: persisted.blocked_observations,
+        })
     }
 
     pub fn status(&self) -> FoundryStatus {

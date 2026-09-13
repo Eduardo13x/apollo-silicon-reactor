@@ -50,3 +50,30 @@ fn invalid_measurements_are_rejected_without_authority_change() {
     assert_eq!(status.authority, FoundryAuthority::Shadow);
     assert_eq!(status.candidates, 0);
 }
+
+#[test]
+fn advisory_candidates_survive_a_restart_without_recording_process_content() {
+    let mut foundry = SelfImprovementFoundry::default();
+    foundry.observe(eligible_observation(1));
+    let path = std::env::temp_dir().join(format!(
+        "apollo-foundry-contract-{}-{}.json",
+        std::process::id(),
+        1
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    foundry
+        .persist_atomic(&path)
+        .expect("shadow state persists");
+    let raw = std::fs::read_to_string(&path).expect("checkpoint exists");
+    assert!(!raw.contains("pid"));
+    assert!(!raw.contains("title"));
+    assert_eq!(
+        SelfImprovementFoundry::load(&path)
+            .expect("checkpoint restores")
+            .status()
+            .candidates,
+        1
+    );
+    let _ = std::fs::remove_file(path);
+}
