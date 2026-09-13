@@ -1,6 +1,7 @@
 use std::time::Instant;
 
-use apollo_engine::engine::decision_ledger::ResolvedDecisionEpisode;
+use apollo_engine::engine::decision_ledger::{DecisionLedger, ResolvedDecisionEpisode};
+use apollo_engine::engine::evidence::EvidenceCandidate;
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin,
 };
@@ -206,6 +207,17 @@ impl MicroexperimentRuntime {
     /// Feed measured outcomes for decisions already bound to an arm.
     pub fn observe_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
         self.adapter.observe_utilities(samples, cycle);
+    }
+
+    /// After the ledger has attributed attached outcomes, compare each closed
+    /// gold pair's treatment against its control. The Lab produces candidates;
+    /// it does not mark them trusted.
+    pub fn consider_attributed_pairs(&mut self, ledger: &DecisionLedger) {
+        self.lab.consider_attributed_pairs(ledger);
+    }
+
+    pub fn drain_evidence_candidates(&mut self) -> Vec<EvidenceCandidate> {
+        self.lab.drain_evidence_candidates()
     }
 
     /// Arms bound since the previous drain, so the daemon can start measuring

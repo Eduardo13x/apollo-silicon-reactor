@@ -60,6 +60,7 @@ pub mod energy_pid;
 pub mod entropy_anomaly;
 pub mod epistemic;
 pub mod event_mesh;
+pub mod evidence;
 pub mod evolved_anomaly;
 pub mod execute_actions;
 pub mod exploration_pair;

@@ -10,6 +10,8 @@ use std::collections::{BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::decision_ledger::{DecisionId, DecisionLedger};
+use crate::engine::evidence::EvidenceCandidate;
 use crate::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin,
 };
@@ -781,6 +783,13 @@ pub struct PairClosure {
     pub harmful: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AwaitingComparison {
+    pair_id: PairId,
+    control_decision_id: DecisionId,
+    treatment_decision_id: DecisionId,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairGoldRecord {
     pub id: PairId,
@@ -1124,6 +1133,11 @@ pub struct MicroexperimentLab {
     completed: VecDeque<CompletedPairSummary>,
     gold_dedup: VecDeque<PairId>,
     pending_gold: VecDeque<PairGoldRecord>,
+    /// Closed gold pairs waiting for both arms to carry an attributed
+    /// outcome on the ledger. Independent of `pending_gold`, which still
+    /// drains for compatibility.
+    awaiting_comparison: VecDeque<AwaitingComparison>,
+    pending_candidates: VecDeque<EvidenceCandidate>,
     metrics: PersistedMetrics,
     rollout: PersistedRollout,
     rollout_config: LabRolloutConfig,
@@ -1158,6 +1172,8 @@ impl MicroexperimentLab {
             completed: VecDeque::with_capacity(MAX_COMPLETED_PAIRS),
             gold_dedup: VecDeque::with_capacity(MAX_GOLD_DEDUP),
             pending_gold: VecDeque::with_capacity(MAX_GOLD_DEDUP),
+            awaiting_comparison: VecDeque::with_capacity(MAX_GOLD_DEDUP),
+            pending_candidates: VecDeque::with_capacity(MAX_GOLD_DEDUP),
             metrics: PersistedMetrics::default(),
             rollout: PersistedRollout::default(),
             rollout_config: LabRolloutConfig::default(),
@@ -1944,6 +1960,15 @@ impl MicroexperimentLab {
             };
             push_bounded(&mut self.gold_dedup, pair_id, MAX_GOLD_DEDUP);
             push_bounded(&mut self.pending_gold, gold, MAX_GOLD_DEDUP);
+            push_bounded(
+                &mut self.awaiting_comparison,
+                AwaitingComparison {
+                    pair_id,
+                    control_decision_id: DecisionId(control.decision_id),
+                    treatment_decision_id: DecisionId(treatment.decision_id),
+                },
+                MAX_GOLD_DEDUP,
+            );
             self.metrics.pair_gold_total = self.metrics.pair_gold_total.saturating_add(1);
             if effective {
                 self.metrics.effective_total = self.metrics.effective_total.saturating_add(1);
@@ -1987,6 +2012,36 @@ impl MicroexperimentLab {
 
     pub fn drain_pair_gold(&mut self) -> Vec<PairGoldRecord> {
         self.pending_gold.drain(..).collect()
+    }
+
+    /// Compare attributed treatment and control arms for closed gold pairs.
+    ///
+    /// Reads the ledger after `attribute_attached_outcomes`. Pairs whose
+    /// envelopes are not yet attributed stay queued. A pair whose treatment
+    /// (or control) arm is Unknown is dropped: that comparison is not knowledge.
+    pub fn consider_attributed_pairs(&mut self, ledger: &DecisionLedger) {
+        let waiting = std::mem::take(&mut self.awaiting_comparison);
+        for awaiting in waiting {
+            match (
+                ledger.attributed_outcome(awaiting.treatment_decision_id),
+                ledger.attributed_outcome(awaiting.control_decision_id),
+            ) {
+                (Some(treatment), Some(control)) => {
+                    if let Some(candidate) = EvidenceCandidate::from_attributed_pair(
+                        awaiting.pair_id.0,
+                        treatment,
+                        control,
+                    ) {
+                        push_bounded(&mut self.pending_candidates, candidate, MAX_GOLD_DEDUP);
+                    }
+                }
+                _ => push_bounded(&mut self.awaiting_comparison, awaiting, MAX_GOLD_DEDUP),
+            }
+        }
+    }
+
+    pub fn drain_evidence_candidates(&mut self) -> Vec<EvidenceCandidate> {
+        self.pending_candidates.drain(..).collect()
     }
 
     pub fn invalidate_pair(
@@ -2100,6 +2155,8 @@ impl MicroexperimentLab {
             completed: persisted.completed,
             gold_dedup: persisted.gold_dedup,
             pending_gold: VecDeque::with_capacity(MAX_GOLD_DEDUP),
+            awaiting_comparison: VecDeque::with_capacity(MAX_GOLD_DEDUP),
+            pending_candidates: VecDeque::with_capacity(MAX_GOLD_DEDUP),
             metrics: persisted.metrics,
             rollout: persisted.rollout,
             rollout_config: LabRolloutConfig::default(),

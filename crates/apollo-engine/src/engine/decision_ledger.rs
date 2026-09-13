@@ -1249,6 +1249,24 @@ impl DecisionLedger {
         }
     }
 
+    /// Attribution lives on the envelope after [`Self::attribute_attached_outcomes`].
+    /// Readers must not take `revision()` as proof that this already ran — the
+    /// token does not move when `attributed_outcome` is written.
+    pub fn attributed_outcome(&self, id: DecisionId) -> Option<&AttributedOutcome> {
+        if let Some(attributed) = self
+            .pending
+            .get(&id)
+            .and_then(|envelope| envelope.attributed_outcome.as_ref())
+        {
+            return Some(attributed);
+        }
+        self.recent
+            .iter()
+            .chain(self.episodic.iter())
+            .find(|episode| episode.id == id)
+            .and_then(|episode| episode.envelope.attributed_outcome.as_ref())
+    }
+
     fn attached_observed_outcomes(&self) -> Vec<ObservedOutcome> {
         let mut by_decision = BTreeMap::new();
         let mut push = |outcome: &ObservedOutcome| {

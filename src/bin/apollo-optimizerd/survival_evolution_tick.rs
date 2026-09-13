@@ -12,6 +12,7 @@ use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId, DecisionLifecycle,
     ExecutionDisposition, ResolvedDecisionEpisode, SurvivalSupportTag,
 };
+use apollo_engine::engine::evidence::{EvidenceCandidate, EvidenceId};
 use apollo_engine::engine::exploration_scheduler::ActionClass;
 use apollo_engine::engine::gpu_imagination::GpuCandidateAdvice;
 use apollo_engine::engine::installation_identity::InstallationId;
@@ -657,6 +658,7 @@ pub struct SurvivalEvolutionRuntime {
     stale_total: u64,
     model_advice_status: SurvivalModelAdviceStatus,
     pending_pair_gold: VecDeque<QueuedSurvivalPairGold>,
+    pending_evidence_candidates: VecDeque<EvidenceCandidate>,
 }
 
 #[derive(Debug, Clone)]
@@ -761,6 +763,7 @@ impl SurvivalEvolutionRuntime {
             stale_total: 0,
             model_advice_status: SurvivalModelAdviceStatus::default(),
             pending_pair_gold: VecDeque::with_capacity(SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY),
+            pending_evidence_candidates: VecDeque::with_capacity(SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY),
         }
     }
 
@@ -898,6 +901,26 @@ impl SurvivalEvolutionRuntime {
                 self.engine.generation(),
                 survival_pair_gold_observation(record, observed_cycle),
             );
+        }
+    }
+
+    /// Queue a Lab comparison so C5 can later produce a verdict. The candidate
+    /// is not trusted; enqueueing it is not promotion.
+    pub fn enqueue_evidence_candidates(&mut self, candidates: &[EvidenceCandidate]) {
+        for candidate in candidates {
+            let id: EvidenceId = candidate.evidence_id();
+            if self
+                .pending_evidence_candidates
+                .iter()
+                .any(|queued| queued.evidence_id() == id)
+            {
+                continue;
+            }
+            if self.pending_evidence_candidates.len() == SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY {
+                self.pending_evidence_candidates.pop_front();
+            }
+            self.pending_evidence_candidates
+                .push_back(candidate.clone());
         }
     }
 
