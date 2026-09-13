@@ -1856,6 +1856,8 @@ fn main() -> anyhow::Result<()> {
                     installation_id,
                     runtime_capability_graph.revision,
                 );
+            let mut self_improvement_foundry =
+                apollo_engine::engine::self_improvement_foundry::SelfImprovementFoundry::default();
             // Survival emits advice only after the current world has been
             // observed. This single-slot handoff is consumed on the next
             // cycle, then cleared whether accepted or rejected.
@@ -3517,6 +3519,33 @@ fn main() -> anyhow::Result<()> {
                     value_metrics.survival_prearm_rejected,
                 );
                 let value_scheduler_active = value_metrics.phase == "active";
+                // The Foundry is deliberately fed only one concrete weakness:
+                // optional work that was eligible but missed its value budget.
+                // A zero outcome is not treated as a positive improvement and
+                // no candidate can escape its Shadow authority here.
+                let foundry_status = self_improvement_foundry.observe(
+                    apollo_engine::engine::self_improvement_foundry::FoundryObservation {
+                        cycle: cycle_count,
+                        capability_revision: runtime_capability_graph.revision,
+                        continuity_allows_optional_work: continuity_budget.speculation_allowed
+                            && continuity_budget.persistence_allowed,
+                        optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
+                        realized_value: if value_metrics.eligible_jobs > 0
+                            && value_metrics.selected_jobs == 0
+                            && value_metrics.budget_skips_total > 0
+                        {
+                            -0.1
+                        } else {
+                            0.0
+                        },
+                        staleness: u8::from(value_metrics.world_snapshot.is_none()),
+                    },
+                );
+                state
+                    .metrics
+                    .lock_recover()
+                    .metrics
+                    .self_improvement_foundry = foundry_status;
                 let value_handoff = value_scheduler_runtime.take_handoff();
                 let hardware_prediction_permit = value_handoff.as_ref().and_then(|handoff| {
                     handoff

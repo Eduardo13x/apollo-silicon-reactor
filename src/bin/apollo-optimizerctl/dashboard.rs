@@ -2429,6 +2429,17 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
             compact_counter(associative.censored),
         )));
     }
+    let foundry = &status.metrics.self_improvement_foundry;
+    let family = foundry
+        .latest_family
+        .map(|family| format!("{family:?}"))
+        .unwrap_or_else(|| "idle".to_string());
+    lines.push(bounded_learning_line(format!(
+        "Foundry shadow c:{} b:{} r:{} {family}",
+        compact_counter(foundry.candidates as u64),
+        compact_counter(foundry.blocked_observations),
+        compact_counter(foundry.rejected_observations),
+    )));
     lines
 }
 

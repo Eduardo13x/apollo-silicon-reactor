@@ -3793,6 +3793,10 @@ pub struct RuntimeMetrics {
     /// action authority and old runtime JSON deserializes to its idle default.
     #[serde(default)]
     pub survival_evolution: SurvivalEvolutionStatus,
+    /// Shadow-only self-improvement candidates. They are advisory and never
+    /// write policy, execute an action, promote evidence, or credit AIS.
+    #[serde(default)]
+    pub self_improvement_foundry: super::self_improvement_foundry::FoundryStatus,
     /// Last model-advice masks, in available/consumed/decisive order. They are
     /// independent so a visible source is never mistaken for one that changed
     /// the selected simulation strategy.
