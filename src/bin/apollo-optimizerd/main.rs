@@ -6145,6 +6145,15 @@ fn main() -> anyhow::Result<()> {
                         companion_of_foreground_pids: companion_of_fg_pids,
                         world_model: &world_model,
                         effectiveness: &effectiveness_tracker,
+                        // The world this cycle is decided against. Same
+                        // published snapshot the survival and fabric readers
+                        // below already use; `None` when the value scheduler
+                        // rejected this cycle's world, in which case the
+                        // Janelia seam records nothing.
+                        world_identity: value_metrics
+                            .world_snapshot
+                            .as_deref()
+                            .map(|world| world.identity),
                     };
                     decision_stage
                         .run(

@@ -87,6 +87,7 @@ pub mod intelligence_score;
 pub mod io_tiering;
 pub mod iokit_sensors;
 pub mod ioreport;
+pub mod janelia_opportunity;
 pub mod jetsam_control;
 pub mod journal;
 pub mod kalman;

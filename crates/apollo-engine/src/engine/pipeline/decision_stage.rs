@@ -146,6 +146,12 @@ pub struct PolicyContext<'a> {
     /// hop-group class blend; the shadow scorer prefers it when the app
     /// has >=10 observations (2026-06-11 unification slice b).
     pub effectiveness: &'a crate::engine::effectiveness_tracker::EffectivenessTracker,
+
+    /// Identity of the world state this cycle is decided against, from the
+    /// `WorldStatePublisher` the value scheduler maintains. Gates whether the
+    /// Janelia shadow seam records an opportunity at all; it influences no
+    /// decision. `None` on a cycle that published no valid world.
+    pub world_identity: Option<crate::engine::world_state::WorldIdentity>,
 }
 
 /// The output returned by [`DecisionStage::run`].
@@ -244,6 +250,7 @@ impl DecisionStage {
             policy.companion_of_foreground_pids,
             policy.world_model,
             policy.effectiveness,
+            policy.world_identity,
         );
 
         DecisionStageOutput { decision }
@@ -332,6 +339,7 @@ mod tests {
             companion_of_foreground_pids: companions,
             world_model,
             effectiveness,
+            world_identity: None,
         }
     }
 

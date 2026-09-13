@@ -9,6 +9,7 @@ use crate::engine::action_policy::ActionContext;
 use crate::engine::amx_detector;
 use crate::engine::audit_types::DecisionReason;
 use crate::engine::blocked_action_journal::BlockerKind;
+use crate::engine::janelia_opportunity::JaneliaOpportunity;
 use crate::engine::outcome_tracker::{HopGroupWeight, PatternWeight, WorkloadHop};
 use crate::engine::overflow_guard::OverflowThresholds;
 use crate::engine::safety::ProtectionLevel;
@@ -18,6 +19,7 @@ use crate::engine::types::{
     BlockerScore, InteractiveContext, LatencyTarget, OptimizationProfile, RootAction,
 };
 use crate::engine::user_context::UserContext;
+use crate::engine::world_state::WorldIdentity;
 
 // ── Shadow-mode ActionPolicyScorer wiring ────────────────────────────────────
 //
@@ -125,6 +127,13 @@ pub struct DecisionOutput {
     pub display_boosts_emitted: usize,
     /// Which freeze gate fired this cycle: "delta" | "committed" | "none".
     pub freeze_gate: String,
+    /// Shadow observations of the in-scope candidates this cycle decided,
+    /// each paired with the context and world it was decided in. Observability
+    /// only — carried here beside `low_value_skipped` and `freeze_gate` rather
+    /// than on a second path out of the decision. Nothing in the execution
+    /// path reads this field, and that is the guardrail, not an omission.
+    /// See [`crate::engine::janelia_opportunity`].
+    pub janelia_opportunities: Vec<JaneliaOpportunity>,
 }
 
 /// Returns true if the process name contains a known interactive app pattern.
@@ -456,6 +465,12 @@ pub fn decide_actions(
     _companion_of_foreground_pids: &HashSet<u32>,
     world_model: &crate::engine::world_model::WorldModel,
     effectiveness: &crate::engine::effectiveness_tracker::EffectivenessTracker,
+    // Identity of the world this cycle is being decided against, from the
+    // `WorldStatePublisher` the value scheduler already maintains. `None` on
+    // cycles that published no valid world; Janelia then observes nothing
+    // rather than recording against an invented identity. Nothing else in
+    // this function reads it — it changes no decision.
+    world_identity: Option<WorldIdentity>,
 ) -> DecisionOutput {
     // Pre-lowercase learned patterns once (avoids per-process allocations).
     let interactive_lc: Vec<String> = learned_interactive
@@ -513,6 +528,7 @@ pub fn decide_actions(
     };
 
     let mut actions = Vec::new();
+    let mut janelia_opportunities: Vec<JaneliaOpportunity> = Vec::new();
     let mut low_value_skipped: Vec<String> = Vec::new();
     // Observability counters for enriched telemetry.
     let mut display_boosts_emitted: usize = 0;
@@ -1696,8 +1712,13 @@ pub fn decide_actions(
                     // to the shadow journal and build the N>=500 evidence the
                     // per-candidate cutover mandate requires. Bounded: <=3
                     // candidates per cycle.
+                    //
+                    // `cctx` outlives that block because the Janelia seam
+                    // below observes the emitted action against this exact
+                    // context — the same value, not a second one built from
+                    // the same inputs.
+                    let mut cctx = ctx_probe.clone();
                     {
-                        let mut cctx = ctx_probe.clone();
                         cctx.is_foreground_family =
                             crate::engine::protection_lineage::is_foreground_family(
                                 pid,
@@ -1773,6 +1794,17 @@ pub fn decide_actions(
                             decision_reason: DecisionReason::PressureContext,
                         });
                     }
+                    // Janelia shadow seam. Runs AFTER the action is chosen and
+                    // pushed, so it records what Apollo decided rather than
+                    // participating in deciding it. Reads `actions.last()` and
+                    // the `cctx` that produced it; synthesizes nothing.
+                    // [Nygard 2018 §8.5] — same "observe without authority"
+                    // shape as the shadow scorer above.
+                    if let Some(opportunity) = actions.last().and_then(|emitted| {
+                        JaneliaOpportunity::observe(emitted, &cctx, world_identity)
+                    }) {
+                        janelia_opportunities.push(opportunity);
+                    }
                 }
             }
 
@@ -1800,6 +1832,7 @@ pub fn decide_actions(
             low_value_skipped,
             display_boosts_emitted,
             freeze_gate,
+            janelia_opportunities,
         }
     }
 }
@@ -2029,6 +2062,7 @@ mod tests {
             &HashSet::new(),
             &world_model,
             &effectiveness,
+            None,
         )
     }
 
@@ -2610,6 +2644,7 @@ mod tests {
             low_value_skipped: vec![],
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
+            janelia_opportunities: vec![],
         };
         // Debug should not panic.
         let dbg = format!("{:?}", output);
@@ -2823,6 +2858,7 @@ mod tests {
             low_value_skipped: vec!["skipped".to_string()],
             display_boosts_emitted: 0,
             freeze_gate: "none".to_string(),
+            janelia_opportunities: vec![],
         };
         let cloned = output.clone();
         assert_eq!(cloned.actions.len(), 1);
