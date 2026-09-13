@@ -5794,6 +5794,58 @@ mod tests {
         assert_eq!(ledger.observed_outcomes_unmatched_total(), 0);
     }
 
+    /// The bypass ee0916f left open: `resolve_one` emitting an outcome
+    /// *before* looking at provenance, then stamping ObservedLocal by habit.
+    /// A synthetic pending must survive as SyntheticCounter on the
+    /// ObservedOutcome, not only on the actuator evidence record.
+    #[test]
+    fn a_synthetic_pending_reaches_the_outcome_still_marked_synthetic() {
+        let mut runtime = RuntimeMetrics {
+            markov_prewarm_applied: 1,
+            markov_prediction_app: "Terminal".to_string(),
+            ..healthy_runtime()
+        };
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        observe(&mut medallion, 1, &ExecuteOutcomes::default(), &runtime);
+
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "markov_prewarm:predicted_app",
+            "Terminal",
+            1,
+            ActuatorDecisionOutcome::Applied,
+            "test-actuator",
+            "markov applied",
+        ));
+        let episodes = ledger.ingest_cycle_events(&mut events);
+        let decision_id = episodes[0].id;
+        medallion.stage_decision_episodes(&episodes);
+        assert_eq!(
+            medallion.pending_actions[0].provenance,
+            EvidenceProvenance::SyntheticCounter
+        );
+        assert_eq!(medallion.pending_actions[0].decision_id, Some(decision_id));
+
+        runtime.markov_prewarm_hits = 1;
+        observe(&mut medallion, 2, &ExecuteOutcomes::default(), &runtime);
+
+        let measured = medallion.drain_observed_outcomes();
+        assert_eq!(
+            measured.len(),
+            1,
+            "the synthetic window still produces a denominator"
+        );
+        assert_eq!(
+            measured[0].provenance(),
+            EvidenceProvenance::SyntheticCounter,
+            "stamping ObservedLocal here would recreate the Bronze quarantine bypass"
+        );
+        assert_eq!(measured[0].tier(), EvidenceTier::Bronze);
+        assert_eq!(measured[0].decision_id(), decision_id);
+        assert!(ledger.attach_observed_outcome(measured.into_iter().next().expect("one")));
+    }
+
     #[test]
     fn all_predictions_survive_delayed_resolution_and_calibrate_once_at_gold_admission() {
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);

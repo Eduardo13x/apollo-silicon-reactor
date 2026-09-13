@@ -1235,7 +1235,12 @@ impl DecisionLedger {
         self.next_id
     }
 
-    /// Constant-time change token for bounded read-side projections.
+    /// Change token for bounded read-side projections.
+    ///
+    /// An attach can land on a pending envelope, a recent episode, or an
+    /// episodic copy that has already left `recent`. Counting only `recent`
+    /// would leave a cache keyed on this token stale in the other two cases.
+    /// The scan is O(pending + recent + episodic), once per cycle.
     pub fn revision(&self) -> u64 {
         let recent = self.recent.back();
         let recent_token = recent.map_or(0, |episode| {
@@ -1248,11 +1253,23 @@ impl DecisionLedger {
             ^ self.expired_total.rotate_left(13)
             ^ self.observed_outcomes_unmatched_total.rotate_left(3)
             ^ (self
+                .pending
+                .values()
+                .filter(|envelope| envelope.observed_outcome.is_some())
+                .count() as u64)
+                .rotate_left(11)
+            ^ (self
                 .recent
                 .iter()
                 .filter(|episode| episode.envelope.observed_outcome.is_some())
                 .count() as u64)
                 .rotate_left(23)
+            ^ (self
+                .episodic
+                .iter()
+                .filter(|episode| episode.envelope.observed_outcome.is_some())
+                .count() as u64)
+                .rotate_left(41)
     }
 
     pub fn seed_high_water(&mut self, high_water: u64) {
@@ -1839,7 +1856,7 @@ mod tests {
         ExecutionReceipt, MeasurementWindow, ObservedOutcome, PredictionRecord, ReceiptAttribution,
         ResolvedDecisionEpisode, SurvivalSupportTag, TelemetryOutcomeSample,
         MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS,
-        MAX_PENDING_DECISIONS, MAX_PREDICTIONS,
+        MAX_PENDING_DECISIONS, MAX_PREDICTIONS, MAX_RECENT_DECISIONS,
     };
     use crate::engine::exploration_scheduler::ProbeCorrelation;
     use crate::engine::survival_evolution::SafeActionClass;
@@ -2204,6 +2221,79 @@ mod tests {
             after_attach,
             "an unmatched measurement must also move the token"
         );
+    }
+
+    #[test]
+    fn attaching_to_a_pending_envelope_moves_the_revision_token() {
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            action_key: "freeze:background".to_string(),
+            proposed_cycle: 10,
+            ..DecisionProposal::default()
+        });
+        let before = ledger.revision();
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(9, id, &pre, &post, 3)));
+        assert_ne!(
+            ledger.revision(),
+            before,
+            "a measurement can arrive before settle; the token must still move"
+        );
+        assert!(ledger
+            .pending(id)
+            .is_some_and(|envelope| envelope.observed_outcome.is_some()));
+    }
+
+    #[test]
+    fn attaching_to_an_episodic_envelope_that_left_recent_moves_the_revision_token() {
+        let mut ledger = DecisionLedger::new();
+        let first = applied_episode(&mut ledger, 10);
+        for cycle in 11..=(10 + MAX_RECENT_DECISIONS as u64) {
+            applied_episode(&mut ledger, cycle);
+        }
+        assert!(
+            ledger.recent().iter().all(|episode| episode.id != first.id),
+            "the oldest recent slot must have rolled off"
+        );
+        assert!(
+            ledger
+                .episodic()
+                .iter()
+                .any(|episode| episode.id == first.id),
+            "episodic still holds the measurement's envelope"
+        );
+        let before = ledger.revision();
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(9, first.id, &pre, &post, 3)));
+        assert_ne!(
+            ledger.revision(),
+            before,
+            "an attach that only reaches episodic must still invalidate a cache"
+        );
+    }
+
+    #[test]
+    fn a_restored_outcome_without_provenance_is_legacy_unknown_not_local() {
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        let outcome = measured(9, DecisionId(11), &pre, &post, 3);
+        let mut patched = serde_json::to_value(&outcome).expect("serialise");
+        patched
+            .as_object_mut()
+            .expect("object")
+            .remove("provenance");
+        patched.as_object_mut().expect("object").remove("tier");
+        let restored: ObservedOutcome =
+            serde_json::from_value(patched).expect("missing fields still deserialise");
+        assert_eq!(
+            restored.provenance(),
+            EvidenceProvenance::LegacyUnknown,
+            "ObservedLocal as the serde default would recreate the Bronze bypass"
+        );
+        assert_eq!(restored.tier(), EvidenceTier::Bronze);
+        assert_eq!(restored.validate(), Ok(()));
     }
 
     #[test]
