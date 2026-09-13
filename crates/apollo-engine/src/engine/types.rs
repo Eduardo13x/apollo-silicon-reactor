@@ -818,11 +818,21 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub janelia_disagreed_last_5m: u64,
     #[serde(default)]
+    pub janelia_intervene_last_5m: u64,
+    #[serde(default)]
+    pub janelia_hold_last_5m: u64,
+    #[serde(default)]
     pub janelia_evaluate_latency_ns_mean: u64,
     #[serde(default)]
     pub janelia_evaluate_latency_samples: u64,
     #[serde(default)]
     pub janelia_context_buckets: u64,
+    /// J7 computed status. Never feeds AIS. `eligible-for-canary` is a
+    /// label, not a grant — nothing here creates an intent.
+    #[serde(default)]
+    pub janelia_eligibility: String,
+    #[serde(default)]
+    pub janelia_eligibility_blocker: String,
     /// Auditable synthetic close receipts emitted when a bounded buffer drops.
     #[serde(default)]
     pub decision_event_overflow_summaries_total: u64,

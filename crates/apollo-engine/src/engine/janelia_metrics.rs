@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::decision_ledger::{DecisionId, ResolvedDecisionEpisode};
 use crate::engine::execute_actions::root_action_target;
+use crate::engine::janelia_eligibility::EligibilityVerdict;
 use crate::engine::janelia_evaluation::{
     Agreement, EvaluationRejection, JaneliaShadowEvaluation, ObservedSummary,
 };
@@ -88,6 +89,8 @@ pub struct JaneliaFunnel {
     intervene_error: PerClassError,
     hold_error: PerClassError,
     scored_ids: VecDeque<u64>,
+    #[serde(skip)]
+    scored_evaluations: VecDeque<JaneliaShadowEvaluation>,
     agreed: WindowedCounter,
     disagreed: WindowedCounter,
     scored_intervene: WindowedCounter,
@@ -156,6 +159,8 @@ pub struct JaneliaQualitySnapshot {
     pub disagreed: u64,
     pub agreed_last_5m: u64,
     pub disagreed_last_5m: u64,
+    pub intervene_last_5m: u64,
+    pub hold_last_5m: u64,
     pub evaluate_latency_ns_mean: u64,
     pub evaluate_latency_samples: u64,
     /// Distinct `workload_id` buckets that have received at least one
@@ -307,6 +312,10 @@ impl JaneliaFunnel {
             JaneliaRecommendation::Intervene => self.scored_intervene.record(minute, 1),
             JaneliaRecommendation::Hold => self.scored_hold.record(minute, 1),
         }
+        if self.scored_evaluations.len() >= MAX_SCORED_IDS {
+            self.scored_evaluations.pop_front();
+        }
+        self.scored_evaluations.push_back(*evaluation);
         if let Some(bucket) = self.by_context.get_mut(&workload_id) {
             bucket.record(minute, 1);
         } else if self.by_context.len() < MAX_CONTEXT_BUCKETS {
@@ -325,6 +334,33 @@ impl JaneliaFunnel {
         self.evaluate_latency_samples = self.evaluate_latency_samples.saturating_add(1);
     }
 
+    /// Advance every window so `last_5m` can go quiet without a new event.
+    /// `record` already advances the counter it writes; this ticks the ones
+    /// that did not fire this minute.
+    pub fn advance_clock(&mut self, minute: u64) {
+        self.opportunities_seen.advance_to(minute);
+        self.opportunities_eligible.advance_to(minute);
+        self.shadow_runs.advance_to(minute);
+        self.shadow_predictions.advance_to(minute);
+        self.predictions_with_outcome.advance_to(minute);
+        self.predictions_evaluable.advance_to(minute);
+        self.rejected_for_freshness.advance_to(minute);
+        self.rejected_for_provenance.advance_to(minute);
+        self.rejected_for_revision.advance_to(minute);
+        self.agreed.advance_to(minute);
+        self.disagreed.advance_to(minute);
+        self.scored_intervene.advance_to(minute);
+        self.scored_hold.advance_to(minute);
+        for bucket in self.by_context.values_mut() {
+            bucket.advance_to(minute);
+        }
+    }
+
+    pub fn eligibility(&self) -> EligibilityVerdict {
+        let scored: Vec<_> = self.scored_evaluations.iter().copied().collect();
+        crate::engine::janelia_eligibility::compute(&scored)
+    }
+
     pub fn quality_snapshot(&self) -> JaneliaQualitySnapshot {
         let samples = self.evaluate_latency_samples;
         let agreed = self.agreed.snapshot();
@@ -336,6 +372,8 @@ impl JaneliaFunnel {
             disagreed: disagreed.lifetime,
             agreed_last_5m: agreed.last_5m,
             disagreed_last_5m: disagreed.last_5m,
+            intervene_last_5m: self.scored_intervene.snapshot().last_5m,
+            hold_last_5m: self.scored_hold.snapshot().last_5m,
             evaluate_latency_ns_mean: if samples == 0 {
                 0
             } else {
@@ -504,7 +542,7 @@ mod tests {
             ),
             identity(),
             100,
-            DecisionLifecycle::Proposed,
+            DecisionLifecycle::Rejected,
             &observed,
             None,
         )
@@ -681,9 +719,9 @@ mod tests {
         );
     }
 
-    /// Hold is born at confidence 0. When it Agrees, Brier is 1.0 — worse
-    /// than the uninformed 0.5 forecast. That is the measurement J2
-    /// deferred, not a number we should paper over.
+    /// Hold is born at confidence 0. When it Agrees (Apollo did not Apply —
+    /// production uses any non-Applied terminal, here `Rejected`), Brier is
+    /// 1.0 — worse than the uninformed 0.5 forecast.
     #[test]
     fn hold_confidence_zero_scores_brier_one_when_it_agrees() {
         let mut funnel = JaneliaFunnel::default();
@@ -709,6 +747,45 @@ mod tests {
         );
         assert_eq!(snap.agreed_last_5m, 1);
         assert_eq!(snap.disagreed_last_5m, 0);
+        assert_eq!(snap.hold_last_5m, 1);
+        assert_eq!(snap.intervene_last_5m, 0);
+    }
+
+    /// `last_5m` is a window, not a synonym for lifetime. A quiet hour
+    /// after one sample must read lately=0 without forgetting that it happened.
+    #[test]
+    fn class_last_5m_goes_quiet_when_the_clock_advances() {
+        let mut funnel = JaneliaFunnel::default();
+        funnel.record_quality(0, DecisionId(1), 1, &evaluation(true, None));
+        let first = funnel.quality_snapshot();
+        assert_eq!(first.intervene_last_5m, 1);
+        assert_eq!(first.intervene.samples, 1);
+
+        funnel.advance_clock(60);
+        let later = funnel.quality_snapshot();
+        assert_eq!(later.intervene_last_5m, 0);
+        assert_eq!(later.agreed_last_5m + later.disagreed_last_5m, 0);
+        assert_eq!(later.intervene.samples, 1);
+    }
+
+    /// Cycle-level `SpecialistVote` is a different vocabulary from
+    /// Intervene/Hold. Quality scoring must not pretend they share a
+    /// `DecisionId`.
+    #[test]
+    fn janelia_quality_does_not_import_specialist_vote() {
+        let src = include_str!("janelia_metrics.rs");
+        let production = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source precedes tests");
+        assert!(
+            !production.contains("predictive_agent::SpecialistVote"),
+            "do not map cycle-level votes onto a DecisionId"
+        );
+        assert!(
+            !production.contains("record_specialist"),
+            "an empty comparison is still a comparison we chose not to invent"
+        );
     }
 
     /// Latency is counted around the real `propose` call, including a

@@ -916,6 +916,27 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
         };
         lines.push(format!("AIS    pending L{learning:.0}%"));
     }
+    {
+        let verdict = if m.janelia_eligibility == "eligible-for-canary" {
+            "canary"
+        } else if m.janelia_eligibility_blocker == "no-calibration-delta" {
+            "calib"
+        } else if m.janelia_eligibility_blocker == "no-disagreement" {
+            "agree"
+        } else {
+            "few"
+        };
+        lines.push(format!(
+            "Janelia shadow seen{}",
+            compact_counter(m.janelia_opportunities_seen),
+        ));
+        lines.push(format!(
+            "       run{} ev{} {}",
+            compact_counter(m.janelia_shadow_runs),
+            compact_counter(m.janelia_predictions_evaluable),
+            verdict,
+        ));
+    }
     if m.learning_bronze_total > 0 {
         lines.push(format!(
             "Data   G {}/{} q{:.0}%",
@@ -2916,7 +2937,9 @@ mod tests {
         status.metrics.microexperiment_rollout_required = 8;
         status.metrics.temporal_prediction_authoritative = false;
 
-        let owners = ["Fabric", "Reflex", "Lab", "Pred", "WM-DYN", "Value"];
+        let owners = [
+            "Fabric", "Reflex", "Lab", "Pred", "WM-DYN", "Value", "Janelia",
+        ];
         for line in render_think_q(&status) {
             if !line.contains("shadow") {
                 continue;
@@ -2926,6 +2949,33 @@ mod tests {
                 "a bare shadow with no owner: {line:?}"
             );
         }
+    }
+
+    #[test]
+    fn janelia_shadow_line_names_the_owner_and_the_computed_status() {
+        let mut status = dashboard_status();
+        status.metrics.janelia_opportunities_seen = 12;
+        status.metrics.janelia_shadow_runs = 3;
+        status.metrics.janelia_predictions_evaluable = 3;
+        status.metrics.janelia_eligibility = "not-yet".to_string();
+        status.metrics.janelia_eligibility_blocker = "insufficient-samples".to_string();
+        let think = render_think_q(&status);
+        assert!(
+            think.iter().any(|line| line == "Janelia shadow seen12"),
+            "wiring silence must be named, not inferred: {think:?}"
+        );
+        assert!(
+            think.iter().any(|line| line == "       run3 ev3 few"),
+            "a handful of samples is few, not eligible: {think:?}"
+        );
+        assert!(think.iter().all(|line| display_width(line) <= QW));
+
+        status.metrics.janelia_eligibility = "eligible-for-canary".to_string();
+        status.metrics.janelia_eligibility_blocker.clear();
+        status.metrics.janelia_predictions_evaluable = 50;
+        status.metrics.janelia_shadow_runs = 50;
+        let think = render_think_q(&status);
+        assert!(think.iter().any(|line| line == "       run50 ev50 canary"));
     }
 
     #[test]

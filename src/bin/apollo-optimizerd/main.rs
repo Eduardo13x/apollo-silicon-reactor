@@ -6210,6 +6210,7 @@ fn main() -> anyhow::Result<()> {
                 let janelia_minute = apollo_engine::engine::janelia_metrics::minute_from_unix(
                     snapshot.timestamp.timestamp(),
                 );
+                janelia_funnel.advance_clock(janelia_minute);
                 janelia_funnel
                     .record_opportunities_seen(janelia_minute, decision.janelia_opportunities_seen);
                 janelia_funnel.record_opportunities_eligible(
@@ -9380,11 +9381,17 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.janelia_disagreed = janelia_quality.disagreed;
                     metrics.metrics.janelia_agreed_last_5m = janelia_quality.agreed_last_5m;
                     metrics.metrics.janelia_disagreed_last_5m = janelia_quality.disagreed_last_5m;
+                    metrics.metrics.janelia_intervene_last_5m = janelia_quality.intervene_last_5m;
+                    metrics.metrics.janelia_hold_last_5m = janelia_quality.hold_last_5m;
                     metrics.metrics.janelia_evaluate_latency_ns_mean =
                         janelia_quality.evaluate_latency_ns_mean;
                     metrics.metrics.janelia_evaluate_latency_samples =
                         janelia_quality.evaluate_latency_samples;
                     metrics.metrics.janelia_context_buckets = janelia_quality.context_buckets;
+                    let janelia_eligibility = janelia_funnel.eligibility();
+                    metrics.metrics.janelia_eligibility = janelia_eligibility.as_str().to_string();
+                    metrics.metrics.janelia_eligibility_blocker =
+                        janelia_eligibility.blocker_str().to_string();
                 }
                 if let Some(world) = value_metrics.world_snapshot.as_deref() {
                     survival_evolution_runtime.attach_resolved_decisions(
