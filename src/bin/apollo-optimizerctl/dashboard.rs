@@ -2376,7 +2376,7 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
     };
     // `m` is deliberately ordered available/consumed/decisive. A source in
     // the first mask alone did not influence a simulation result.
-    vec![bounded_learning_line(format!(
+    let mut lines = vec![bounded_learning_line(format!(
         "SurvE {phase}/{readiness} b:{blocker} g:{}/{} h:{}/{} p:{}/{}/{}/{} m:{:02x}/{:02x}/{:02x} at:{}/{}",
         compact_counter(survival.validated_components_total),
         compact_counter(survival.whole_strategy_gold_total),
@@ -2391,7 +2391,24 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         status.metrics.survival_model_advice_decisive_source_mask,
         compact_counter(status.metrics.survival_model_advice_attached_total),
         compact_counter(status.metrics.survival_model_advice_rejected_total),
-    ))]
+    ))];
+    let associative = &survival.associative_shadow;
+    if !associative.blocker.is_empty() {
+        let error = |value: Option<u16>| {
+            value.map_or_else(
+                || "n/a".to_string(),
+                |q| format!("{:.3}", f64::from(q) / 10_000.0),
+            )
+        };
+        lines.push(bounded_learning_line(format!(
+            "FlyMB shadow n{} Brier {}/{} cens{}",
+            compact_counter(associative.samples),
+            error(associative.model_brier_q),
+            error(associative.baseline_brier_q),
+            compact_counter(associative.censored),
+        )));
+    }
+    lines
 }
 
 // ── 📋 VERDICT band (cognitive) ──────────────────────────────────────────────

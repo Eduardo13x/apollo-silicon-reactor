@@ -928,6 +928,8 @@ impl Default for SimulationStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SurvivalEvolutionStatus {
+    #[serde(default)]
+    pub associative_shadow: super::associative_survival::AssociativeSurvivalStatus,
     pub lifecycle: SurvivalLifecycle,
     pub readiness: SurvivalReadiness,
     pub generation: u64,
@@ -976,6 +978,7 @@ pub struct SurvivalEvolutionStatus {
 impl Default for SurvivalEvolutionStatus {
     fn default() -> Self {
         Self {
+            associative_shadow: Default::default(),
             lifecycle: SurvivalLifecycle::Idle,
             readiness: SurvivalReadiness::Shadow,
             generation: 0,
@@ -1771,6 +1774,7 @@ struct PendingSimulation {
 
 #[derive(Debug, Clone)]
 pub struct SurvivalEvolutionEngine {
+    associative_shadow: super::associative_survival::AssociativeSurvival,
     lifecycle: SurvivalLifecycle,
     readiness: SurvivalReadiness,
     generation: u64,
@@ -1821,6 +1825,7 @@ impl Default for SurvivalEvolutionEngine {
 impl SurvivalEvolutionEngine {
     pub fn new() -> Self {
         Self {
+            associative_shadow: Default::default(),
             lifecycle: SurvivalLifecycle::Idle,
             readiness: SurvivalReadiness::Shadow,
             generation: 1,
@@ -2642,6 +2647,7 @@ impl SurvivalEvolutionEngine {
             .filter(|strategy| strategy.whole_strategy_gold)
             .count() as u64;
         SurvivalEvolutionStatus {
+            associative_shadow: self.associative_shadow.status(),
             lifecycle: self.lifecycle,
             readiness: self.readiness,
             generation: self.generation,
@@ -2676,6 +2682,30 @@ impl SurvivalEvolutionEngine {
 
     pub fn health_regression_this_cycle(&self) -> bool {
         self.health_regression_this_cycle
+    }
+
+    /// Shadow forecasts cannot modify readiness, strategies, or prearm intents.
+    pub fn observe_associative_shadow(
+        &mut self,
+        world: &WorldStateSnapshot,
+        monotonic_ms: u64,
+        sources: SurvivalSourceAvailability,
+        signals: &[IncidentSignal],
+    ) {
+        let mut incident = false;
+        let mut fresh = sources.memory && sources.stutter;
+        for signal in signals
+            .iter()
+            .filter(|signal| matches!(signal.kind, IncidentKind::Memory | IncidentKind::Stutter))
+        {
+            let valid = signal.validate().is_ok()
+                && signal.observed_mono_ms <= monotonic_ms
+                && monotonic_ms - signal.observed_mono_ms <= 5_000;
+            fresh &= valid;
+            incident |= valid;
+        }
+        self.associative_shadow
+            .observe(world, monotonic_ms, fresh, incident);
     }
 
     pub fn simulation_status(&self) -> SimulationStatus {
@@ -3941,6 +3971,30 @@ mod tests {
             FeatureStore::try_new(1, vec![0.25]).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn associative_shadow_is_wired_without_mutating_survival_authority() {
+        let mut engine = SurvivalEvolutionEngine::new();
+        let before = engine.persisted_state();
+        let sources = SurvivalSourceAvailability {
+            memory: true,
+            stutter: true,
+            ..Default::default()
+        };
+        for n in 0..=6 {
+            engine.observe_associative_shadow(&snapshot(n + 1), n * 5_000, sources, &[]);
+        }
+        assert_eq!(engine.status().associative_shadow.samples, 1);
+        assert_eq!(engine.persisted_state(), before);
+        assert_eq!(engine.status().prearm_intents_total, 0);
+        let stale = IncidentSignal::new(IncidentKind::Memory, 0.9, 1.0, 1, 0).unwrap();
+        engine.observe_associative_shadow(&snapshot(8), 35_000, sources, &[stale]);
+        assert_eq!(
+            engine.status().associative_shadow.blocker,
+            "source-unavailable"
+        );
+        assert_eq!(engine.status().dropped_signals, 0);
     }
 
     fn closed_engine() -> (SurvivalEvolutionEngine, WorldStateSnapshot) {

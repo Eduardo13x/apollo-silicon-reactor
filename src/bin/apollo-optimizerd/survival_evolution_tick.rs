@@ -1062,6 +1062,13 @@ impl SurvivalEvolutionRuntime {
         let mut completions = Vec::with_capacity(2);
         self.poll_prior_result(input.world, input.monotonic_ms, &mut completions);
 
+        self.engine.observe_associative_shadow(
+            input.world,
+            input.monotonic_ms,
+            input.sources,
+            input.signals,
+        );
+
         let observation = self.engine.observe_at_cycle_with_health(
             input.world,
             input.cycle,
