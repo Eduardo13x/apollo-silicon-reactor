@@ -889,13 +889,15 @@ impl AisRuntimeWorker {
             }
         }
 
-        // The one-time warm start is status telemetry, not deep reasoning: it
-        // runs off-thread even when Continuity parks optional models. Periodic
-        // refreshes still obey the continuity budget so AIS cannot compete
-        // with media, builds or recovery merely to keep its number fresh.
-        let warm_start_due = cycle_count == 1;
+        // Status telemetry stays off-thread. Parking deep models must not
+        // freeze AIS at the cycle-1 warm start: an idle host parks for
+        // tens of thousands of cycles, and a deploy then looks like an
+        // AIS crash when that first snapshot never refreshes. Cycle 5
+        // rereads after the new process has written its own metrics.
+        let _ = allow_periodic_refresh;
+        let warm_start_due = cycle_count == 1 || cycle_count == 5;
         let periodic_refresh_due = cycle_count.is_multiple_of(AIS_COMPUTE_EVERY_N_CYCLES);
-        let should_schedule = warm_start_due || (allow_periodic_refresh && periodic_refresh_due);
+        let should_schedule = warm_start_due || periodic_refresh_due;
         if should_schedule && !self.request_in_flight {
             match self.request_tx.try_send(()) {
                 Ok(()) | Err(TrySendError::Full(())) => self.request_in_flight = true,
@@ -1423,6 +1425,19 @@ mod tests {
         started_rx
             .recv_timeout(Duration::from_secs(1))
             .expect("AIS warm start must not depend on the deep-model budget");
+    }
+
+    #[test]
+    fn ais_worker_refreshes_on_the_periodic_cadence_even_when_parked() {
+        let (started_tx, started_rx) = mpsc::channel();
+        let mut worker = AisRuntimeWorker::spawn_with(move || {
+            started_tx.send(()).unwrap();
+            Some(compute_ais(&AisInput::default()))
+        });
+        assert!(worker.poll_and_schedule(120, false).is_none());
+        started_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("parked Continuity must not freeze AIS after the warm start");
     }
 
     #[test]

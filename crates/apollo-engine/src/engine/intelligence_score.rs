@@ -409,8 +409,16 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
     let rm_u = |key: &str| rm[key].as_u64().unwrap_or(0);
     let rm_f = |key: &str| rm[key].as_f64().unwrap_or(0.0);
 
-    // D1
+    // D1: live actuation only. Outcome-tracker Bayesian weights stay in D3
+    // (causal edges). Mapping historical effective_count/throttle_count onto
+    // noise_total treats "no live throttle opportunity" as failed throttles
+    // and freezes AIS around 74 on an idle host.
     let boosts = rm_u("boosts_applied");
+    let (noise_throttled, noise_total) = live_noise_counts(
+        rm_u("throttles_applied"),
+        rm_u("throttle_reverted"),
+        rm_u("unfreezes_applied"),
+    );
 
     // D2: Kalman RMSE + Riccati floor (IPC-modulated).
     let kf_p00 = ls["signal_intelligence"]["kf_pressure"]["p00"]
@@ -516,21 +524,18 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
     }
     .recommended_rl_max_ticks();
 
-    // Causal edges with Bernardo&Smith 3/4 ambiguous credit.
-    let (causal_solid, causal_weak, causal_total, resolved_effective, resolved_total) = {
+    // Causal edges with Bernardo&Smith 3/4 ambiguous credit. These counts
+    // feed D3 only — they are not live throttle precision.
+    let (causal_solid, causal_weak, causal_total) = {
         let weights = &ls["outcome_tracker"]["weights"];
         if let Some(obj) = weights.as_object() {
             let mut solid = 0u32;
             let mut weak = 0u32;
             let mut ambiguous = 0u32;
             let mut total = 0u32;
-            let mut effective_outcomes = 0u64;
-            let mut resolved_outcomes = 0u64;
             for v in obj.values() {
                 let tc = v["throttle_count"].as_u64().unwrap_or(0);
                 let ec = v["effective_count"].as_u64().unwrap_or(0);
-                resolved_outcomes = resolved_outcomes.saturating_add(tc);
-                effective_outcomes = effective_outcomes.saturating_add(ec.min(tc));
                 if tc > 0 {
                     total += 1;
                     let ratio = ec as f64 / tc as f64;
@@ -543,15 +548,9 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
                     }
                 }
             }
-            (
-                solid + 3 * ambiguous / 4,
-                weak,
-                total,
-                effective_outcomes,
-                resolved_outcomes,
-            )
+            (solid + 3 * ambiguous / 4, weak, total)
         } else {
-            (0, 0, 0, 0, 0)
+            (0, 0, 0)
         }
     };
 
@@ -677,14 +676,14 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
     let verified_adaptations_total = pair_evidence.verified_adaptations_total;
 
     let input = AisInput {
-        total_decisions: resolved_total + boosts + preservation_events,
-        correct_decisions: resolved_effective
+        total_decisions: noise_total + boosts + preservation_events,
+        correct_decisions: noise_throttled
             .saturating_add(boosts.saturating_sub(boost_reverts))
             .saturating_add(preservation_events),
         protected_preserved: preservation_events,
         protected_total: preservation_events,
-        noise_throttled: resolved_effective,
-        noise_total: resolved_total,
+        noise_throttled,
+        noise_total,
         interactive_boosted: boosts
             .saturating_sub(boost_reverts)
             .saturating_add(interaction_reverts),
@@ -1462,6 +1461,22 @@ fn throttle_reverts_only(
         .min(throttles_applied)
 }
 
+/// Live D1/D5 noise stream: applied throttles minus throttle-only reverts.
+/// Returns `(noise_throttled, noise_total)`. `noise_total == 0` means no
+/// throttle opportunity this process — `decision_precision` then drops that
+/// stream from the weighted observed set instead of scoring a failure.
+fn live_noise_counts(
+    throttles_applied: u64,
+    throttle_reverted: u64,
+    unfreezes_applied: u64,
+) -> (u64, u64) {
+    let reverted = throttle_reverts_only(throttle_reverted, unfreezes_applied, throttles_applied);
+    (
+        throttles_applied.saturating_sub(reverted),
+        throttles_applied,
+    )
+}
+
 // ── Display ──────────────────────────────────────────────────────────────────
 impl std::fmt::Display for AisScore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1504,6 +1519,42 @@ mod tests {
         assert_eq!(throttle_reverts_only(9, 9, 1), 0);
         assert_eq!(throttle_reverts_only(12, 9, 5), 3);
         assert_eq!(throttle_reverts_only(20, 0, 5), 5);
+    }
+
+    #[test]
+    fn idle_live_throttles_do_not_inherit_outcome_tracker_failures() {
+        // Production 74: historical tracker ~37.5% effective was copied into
+        // noise_total while throttles_applied stayed 0. Idle preservation must
+        // score D1=1.0; missing throttle opportunity lowers evidence_coverage.
+        assert_eq!(live_noise_counts(0, 0, 0), (0, 0));
+        let idle = AisInput {
+            protected_preserved: 18,
+            protected_total: 18,
+            noise_throttled: 0,
+            noise_total: 0,
+            ..Default::default()
+        };
+        assert_eq!(decision_precision(&idle), 1.0);
+        assert!(ais_evidence_coverage(&idle) < 1.0);
+
+        // The 74 reading was D1=0.375 with only the tracker noise stream
+        // observed (preservation counters still 0 at the cycle-1 snapshot).
+        let tracker_only = AisInput {
+            noise_throttled: 3,
+            noise_total: 8,
+            ..Default::default()
+        };
+        assert!(
+            (decision_precision(&tracker_only) - 0.375).abs() < 1e-9,
+            "tracker-as-noise is the 74-AIS D1 mapping, got {}",
+            decision_precision(&tracker_only)
+        );
+    }
+
+    #[test]
+    fn live_noise_counts_use_applied_throttles_not_unfreeze_mix() {
+        assert_eq!(live_noise_counts(10, 2, 0), (8, 10));
+        assert_eq!(live_noise_counts(1, 9, 9), (1, 1));
     }
 
     #[test]
