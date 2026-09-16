@@ -1,6 +1,6 @@
 //! ARM NEON vectorized EMA — batch update 4 f32 values in one instruction.
 //!
-//! On Apple Silicon (aarch64), Rust with `-C target-cpu=native` enables NEON.
+//! On Apple Silicon (aarch64), `-C target-cpu=apple-a14` enables NEON.
 //! This module provides a NEON-accelerated EMA updater that processes 4 values
 //! simultaneously using `vfmaq_f32` (fused multiply-add on 4-lane f32 vector).
 //!

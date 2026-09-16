@@ -89,6 +89,10 @@ else
     CLIPPY_OUT=$("$CARGO_BIN" clippy --workspace --all-targets --message-format=short ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} 2>&1) \
       || CLIPPY_STATUS=$?
     CLIPPY_WARNS=$(printf '%s\n' "$CLIPPY_OUT" | grep -c 'warning:' || true)
+    if grep -q 'target-cpu=native' .cargo/config.toml; then
+        fail "portable builds must not use target-cpu=native"
+        exit 2
+    fi
     if [ "$CLIPPY_STATUS" -ne 0 ]; then
         printf '%s\n' "$CLIPPY_OUT" | tail -40
         fail "clippy failed (exit=$CLIPPY_STATUS)"

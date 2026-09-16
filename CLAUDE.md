@@ -104,7 +104,7 @@ cargo test --bin apollo-optimizerd            # Specific binary
 ```
 
 **Notes:**
-- `.cargo/config.toml` enables `-C target-cpu=native` and LTO for release builds
+- `.cargo/config.toml` enables `-C target-cpu=apple-a14` (portable M1/M4) and LTO for release builds
 - Avoid running multiple `cargo` commands concurrently (shared `target/` directory)
 - Release builds use `panic=abort`
 

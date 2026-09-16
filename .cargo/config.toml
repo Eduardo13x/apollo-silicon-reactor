@@ -2,12 +2,11 @@
 # M1 MacBook Air 8GB: limitar a 4 jobs para no reventar la RAM compilando.
 # Rust+LTO puede usar 1-2GB por job; con 4 quedamos en ~5-6GB máximo.
 jobs = 4
-# NOTE: target-cpu=native applies to ALL profiles (dev, test, release).
-# It gives ~5-10% perf on release but costs ~2-3min extra on every test build.
-# Tradeoff accepted: we compensate with codegen-units=256 + debug=false below.
-# To truly isolate it to release only, a per-profile rustflags override would
-# require a workspace split (see .plan/WORKSPACE_SPLIT.md). For now, keep here.
-rustflags = ["-C", "target-cpu=native"]
+# Portable Apple Silicon baseline (A14 / M1). `native` on an M4 host can emit
+# SME/later ISA that an M1 cannot run, so deploy artifacts would not be
+# M1/M4-portable. hardware-build-profile.sh pins the same apple-a14 flag.
+# NEON and ARMv8.1 LSE remain available on this baseline.
+rustflags = ["-C", "target-cpu=apple-a14"]
 
 [profile.dev]
 # Faster iteration: no optimisation, max parallel codegen units, incremental on.

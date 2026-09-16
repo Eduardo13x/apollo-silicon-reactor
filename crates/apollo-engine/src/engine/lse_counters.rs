@@ -1,7 +1,7 @@
 //! Lock-free metrics counters using ARMv8.1 LSE atomics.
 //!
 //! Replaces `Mutex<RuntimeMetrics>` for hot-path counters that update every cycle.
-//! On Apple Silicon with `-C target-cpu=native`, Rust's AtomicU64 already emits
+//! On Apple Silicon with `-C target-cpu=apple-a14`, Rust's AtomicU64 already emits
 //! LSE `ldadd` instructions. This module provides:
 //!
 //! 1. A structured lock-free metrics buffer (no mutex on the hot path)

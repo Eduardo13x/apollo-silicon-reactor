@@ -98,6 +98,8 @@ assert_eq() {
         "web bridge manifest name"
     assert_eq apple-m1 "$(apollo_manifest_value "$APOLLO_BUILD_MANIFEST" cpu_baseline)" \
         "portable CPU baseline"
+    assert_eq apple-a14 "$(apollo_manifest_value "$APOLLO_BUILD_MANIFEST" rust_target_cpu)" \
+        "Rust target CPU"
     assert_eq portable "$(apollo_manifest_value "$APOLLO_BUILD_MANIFEST" deployment_mode)" \
         "deployment mode"
     assert_eq source "$(apollo_manifest_value "$APOLLO_BUILD_MANIFEST" metal_source_mode)" \
@@ -133,5 +135,40 @@ grep -q 'apollo_verify_build_manifest.*risky_fail' "$ACCEPT_GATE" \
     || fail "risky acceptance gate must reject an invalid build manifest"
 grep -q 'scripts/build-release.sh' "$PIPELINE" \
     || fail "pipeline must use the portable release builder"
+grep -q 'target-cpu=apple-a14' "$REPO_ROOT/.cargo/config.toml" \
+    || fail ".cargo/config.toml must pin apple-a14"
+grep -q 'target-cpu=native' "$REPO_ROOT/.cargo/config.toml" \
+    && fail ".cargo/config.toml must not use target-cpu=native"
+
+(
+    export APOLLO_REPO_ROOT="$TEST_ROOT"
+    export APOLLO_UNAME_OVERRIDE=Darwin
+    export APOLLO_HW_CORES_OVERRIDE=10
+    export APOLLO_P_CORES_OVERRIDE=4
+    export APOLLO_E_CORES_OVERRIDE=6
+    unset RUSTFLAGS
+    source "$PROFILE_SCRIPT"
+    case "$RUSTFLAGS" in
+        *target-cpu=apple-a14*) ;;
+        *) fail "sourced profile must export apple-a14 RUSTFLAGS, got '$RUSTFLAGS'" ;;
+    esac
+    case "$RUSTFLAGS" in
+        *target-cpu=native*) fail "sourced profile leaked native CPU: $RUSTFLAGS" ;;
+    esac
+)
+
+(
+    export APOLLO_REPO_ROOT="$TEST_ROOT"
+    export APOLLO_UNAME_OVERRIDE=Darwin
+    export APOLLO_HW_CORES_OVERRIDE=10
+    export APOLLO_P_CORES_OVERRIDE=4
+    export APOLLO_E_CORES_OVERRIDE=6
+    export RUSTFLAGS="-C target-cpu=native"
+    source "$PROFILE_SCRIPT"
+    case "$RUSTFLAGS" in
+        *target-cpu=apple-a14) ;;
+        *) fail "apple-a14 must win over leftover native, got '$RUSTFLAGS'" ;;
+    esac
+)
 
 printf 'ok - hardware build profiles and manifest verification\n'

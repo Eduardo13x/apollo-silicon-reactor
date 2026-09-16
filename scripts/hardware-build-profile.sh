@@ -67,10 +67,18 @@ fi
 CARGO_TARGET_DIR="$APOLLO_REPO_ROOT/target/apollo-$APOLLO_BUILD_PROFILE"
 APOLLO_RELEASE_DIR="$CARGO_TARGET_DIR/release"
 APOLLO_BUILD_MANIFEST="$CARGO_TARGET_DIR/apollo-build-manifest-v2"
+# Incremental rustc writes under *-working/. This repo lives in ~/Documents;
+# iCloud/FSEvents can unlink that directory mid-compile and clippy then dies
+# with ENOENT on dep-graph.part.bin. Keep incremental off unless the caller
+# already set it.
+export CARGO_INCREMENTAL="${CARGO_INCREMENTAL:-0}"
 export CARGO_TARGET_DIR APOLLO_RELEASE_DIR APOLLO_BUILD_MANIFEST
 export APOLLO_BUILD_PROFILE APOLLO_ADAPTIVE_FEATURE
 export APOLLO_CPU_BASELINE APOLLO_RUST_TARGET_CPU APOLLO_DEPLOYMENT_MODE
 export APOLLO_MINIMUM_MACOS
+# Last -C target-cpu wins at rustc. Append the portable baseline so a leftover
+# `native` in the caller's RUSTFLAGS cannot produce an M4-only binary.
+export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=$APOLLO_RUST_TARGET_CPU"
 
 apollo_sha256_file() {
     /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'

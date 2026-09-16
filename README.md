@@ -106,7 +106,7 @@ El contexto sistémico tiene una frontera adicional: una identidad aleatoria pri
 ## Quick start
 
 ```bash
-# Build (release: target-cpu=native, LTO, panic=abort)
+# Build (release: target-cpu=apple-a14 portable M1/M4, LTO, panic=abort)
 cargo build --release
 
 # Instalar como daemon root (cp codesign-preserving a /usr/local/libexec, bootstrap de launchd)
@@ -150,7 +150,7 @@ crates/apollo-engine/        # Librería del engine cognitivo
   src/engine/                # Lógica de decisión, NARS, grafo causal, scorer
   tests/                     # Tests de integración (level3_*)
 scripts/                     # install/uninstall/deploy-gate
-.cargo/config.toml           # target-cpu=native, LTO
+.cargo/config.toml           # target-cpu=apple-a14 (portable M1/M4), LTO
 CLAUDE.md                    # Doctrina del proyecto (modo supervisión, anti-patrones)
 ```
 
