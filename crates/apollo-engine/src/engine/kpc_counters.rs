@@ -121,6 +121,12 @@ pub struct KpcReader {
 // that are safe to send across threads (library is process-global).
 unsafe impl Send for KpcReader {}
 
+impl Default for KpcReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl KpcReader {
     /// Load libkpc.dylib and initialize fixed counters.
     /// Safe to call without root — sets `available = false` on failure.

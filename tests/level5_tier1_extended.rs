@@ -250,7 +250,7 @@ fn test_recovery_manager_targets_sorted_by_memory() {
 fn test_recovery_manager_max_3_targets() {
     let mut manager = ProcessRecoveryManager::new();
     for i in 0..10 {
-        manager.register_leak(1000 + i, format!("proc_{}", i), 0.8, 100 * 1024 * 1024);
+        manager.register_leak(1000 + i, format!("proc_{i}"), 0.8, 100 * 1024 * 1024);
     }
 
     let targets = manager.get_recovery_targets();

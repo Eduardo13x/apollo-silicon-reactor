@@ -131,17 +131,17 @@ impl LlmInferenceDetector {
 
             // Python heuristic: sustained high CPU.
             let is_python = name == "python" || name == "python3" || name.starts_with("python3.");
-            if is_python && cpu >= PYTHON_ML_QOS_CPU_THRESHOLD {
-                if hottest_python
+            if is_python
+                && cpu >= PYTHON_ML_QOS_CPU_THRESHOLD
+                && hottest_python
                     .as_ref()
                     .is_none_or(|current| cpu > current.cpu_usage)
-                {
-                    hottest_python = Some(LlmProcess {
-                        pid,
-                        name: name.to_string(),
-                        cpu_usage: cpu,
-                    });
-                }
+            {
+                hottest_python = Some(LlmProcess {
+                    pid,
+                    name: name.to_string(),
+                    cpu_usage: cpu,
+                });
             }
 
             if is_llm {

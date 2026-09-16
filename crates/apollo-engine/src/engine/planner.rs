@@ -529,7 +529,7 @@ impl Planner {
             .create(true)
             .append(true)
             .open(path)?;
-        writeln!(f, "{}", line)?;
+        writeln!(f, "{line}")?;
         Ok(())
     }
 

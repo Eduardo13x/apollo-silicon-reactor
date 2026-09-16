@@ -1235,7 +1235,7 @@ impl CausalGraph {
     /// [Pearl 2009 Ch.3] — mediation analysis: identify the causal pathway
     /// [Nygard 2018] — bulkhead: least-invasive intervention first
     pub fn prefer_qos_over_sigstop(&self, process_name: &str) -> bool {
-        let action_key = format!("throttle:{}", process_name);
+        let action_key = format!("throttle:{process_name}");
         match self.mechanism(&action_key) {
             Some(("cpu", _, cpu_pct, _)) => {
                 // Only prefer QoS if CPU reduction is the dominant effect
@@ -1365,8 +1365,8 @@ impl CausalGraph {
             if *count < 5 {
                 continue;
             }
-            let key_a = format!("throttle:{}", a);
-            let key_b = format!("throttle:{}", b);
+            let key_a = format!("throttle:{a}");
+            let key_b = format!("throttle:{b}");
 
             let a_is_solid = solid_keys.contains(key_a.as_str());
             let b_is_solid = solid_keys.contains(key_b.as_str());

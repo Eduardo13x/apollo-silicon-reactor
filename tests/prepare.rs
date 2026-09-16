@@ -165,8 +165,7 @@ mod scenarios {
         let d = find_decision(&results, "stale_daemon");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "Stale process should be frozen or throttled, got {:?}",
-            d
+            "Stale process should be frozen or throttled, got {d:?}"
         );
     }
 
@@ -177,8 +176,7 @@ mod scenarios {
         let d = find_decision(&results, "DiagnosticReporter");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "Telemetry should be throttled or frozen, got {:?}",
-            d
+            "Telemetry should be throttled or frozen, got {d:?}"
         );
     }
 
@@ -190,8 +188,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Kernel zombie must be observed until its parent reaps it, got {:?}",
-            d,
+            "Kernel zombie must be observed until its parent reaps it, got {d:?}",
         );
     }
 
@@ -316,8 +313,7 @@ mod scenarios {
         let d = find_decision(&results, "leaky_daemon");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "High-waste daemon should be throttled/frozen, got {:?}",
-            d
+            "High-waste daemon should be throttled/frozen, got {d:?}"
         );
     }
 
@@ -349,8 +345,7 @@ mod scenarios {
         let analytics_d = find_decision(&results, "analyticsd");
         assert!(
             analytics_d == GovernorDecision::Throttle || analytics_d == GovernorDecision::Freeze,
-            "Telemetry should be acted on, got {:?}",
-            analytics_d
+            "Telemetry should be acted on, got {analytics_d:?}"
         );
     }
 
@@ -385,8 +380,7 @@ mod scenarios {
             .count();
         assert!(
             freeze_count <= 1,
-            "Idle system should not aggressively freeze: {} freezes",
-            freeze_count
+            "Idle system should not aggressively freeze: {freeze_count} freezes"
         );
     }
 
@@ -423,15 +417,11 @@ mod scenarios {
 
         assert!(
             u_fg > u_bg,
-            "Foreground utility ({}) should > background ({})",
-            u_fg,
-            u_bg
+            "Foreground utility ({u_fg}) should > background ({u_bg})"
         );
         assert!(
             u_bg > u_stale,
-            "Background utility ({}) should > stale ({})",
-            u_bg,
-            u_stale
+            "Background utility ({u_bg}) should > stale ({u_stale})"
         );
     }
 
@@ -467,8 +457,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "LLM process (4GB loaded model) must be ALLOWED — reload cost is 30s+. Got {:?}",
-            d
+            "LLM process (4GB loaded model) must be ALLOWED — reload cost is 30s+. Got {d:?}"
         );
     }
 
@@ -488,8 +477,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Active backup (80k pageins) must be ALLOWED — freezing corrupts data. Got {:?}",
-            d
+            "Active backup (80k pageins) must be ALLOWED — freezing corrupts data. Got {d:?}"
         );
     }
 
@@ -509,8 +497,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "IPC hub (120 Mach ports) must be ALLOWED — throttle causes system beachballs. Got {:?}",
-            d
+            "IPC hub (120 Mach ports) must be ALLOWED — throttle causes system beachballs. Got {d:?}"
         );
     }
 
@@ -530,8 +517,7 @@ mod scenarios {
         assert_eq!(
             d_rustc,
             GovernorDecision::Allow,
-            "Compiler (rustc) must NEVER be throttled even without build context. Got {:?}",
-            d_rustc
+            "Compiler (rustc) must NEVER be throttled even without build context. Got {d_rustc:?}"
         );
     }
 
@@ -551,8 +537,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Encoder (ffmpeg, 200k pageins) must be ALLOWED — user-initiated task. Got {:?}",
-            d
+            "Encoder (ffmpeg, 200k pageins) must be ALLOWED — user-initiated task. Got {d:?}"
         );
     }
 
@@ -583,9 +568,7 @@ mod scenarios {
                 || (d_rosetta == GovernorDecision::Freeze
                     && d_native == GovernorDecision::Throttle),
             "Translated (Rosetta) process should be treated MORE aggressively than native. \
-             Got native={:?}, rosetta={:?}",
-            d_native,
-            d_rosetta
+             Got native={d_native:?}, rosetta={d_rosetta:?}"
         );
     }
 
@@ -597,7 +580,7 @@ mod scenarios {
         // Create a swarm of 50 idle background daemons
         let mut snaps: Vec<ProcessSnapshot> = (0..50)
             .map(|i| {
-                let mut s = snap(2700 + i, &format!("bgd_{}", i), 0.5, 30, false, 3600, 3600);
+                let mut s = snap(2700 + i, &format!("bgd_{i}"), 0.5, 30, false, 3600, 3600);
                 s.wakeups_per_sec = 2.0;
                 s
             })
@@ -610,8 +593,7 @@ mod scenarios {
         let d = find_decision(&results, "target_daemon");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "With 50+ bg processes competing, mildly wasteful daemon should be acted on. Got {:?}",
-            d
+            "With 50+ bg processes competing, mildly wasteful daemon should be acted on. Got {d:?}"
         );
     }
 
@@ -653,8 +635,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Helper of foreground app must be ALLOWED — throttle = tab freeze. Got {:?}",
-            d
+            "Helper of foreground app must be ALLOWED — throttle = tab freeze. Got {d:?}"
         );
     }
 
@@ -674,8 +655,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Database engine with active connections must be ALLOWED. Got {:?}",
-            d
+            "Database engine with active connections must be ALLOWED. Got {d:?}"
         );
     }
 
@@ -699,8 +679,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "analytics_worker doing real I/O work must be ALLOWED despite name. Got {:?}",
-            d
+            "analytics_worker doing real I/O work must be ALLOWED despite name. Got {d:?}"
         );
     }
 
@@ -721,14 +700,12 @@ mod scenarios {
         let d_db = find_decision(&results, "mysql");
         assert!(
             d_leaked != GovernorDecision::Allow,
-            "Leaked 2GB browser process should NOT be allowed. Got {:?}",
-            d_leaked
+            "Leaked 2GB browser process should NOT be allowed. Got {d_leaked:?}"
         );
         assert_eq!(
             d_db,
             GovernorDecision::Allow,
-            "Active 2GB database must be ALLOWED. Got {:?}",
-            d_db
+            "Active 2GB database must be ALLOWED. Got {d_db:?}"
         );
     }
 
@@ -746,8 +723,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Freshly launched Xcode (3s) must be ALLOWED during init. Got {:?}",
-            d
+            "Freshly launched Xcode (3s) must be ALLOWED during init. Got {d:?}"
         );
     }
 
@@ -765,8 +741,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Translated LLM (6GB) must still be ALLOWED — model reload cost > Rosetta penalty. Got {:?}",
-            d
+            "Translated LLM (6GB) must still be ALLOWED — model reload cost > Rosetta penalty. Got {d:?}"
         );
     }
 
@@ -785,8 +760,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Docker daemon (200 Mach ports) must be ALLOWED. Got {:?}",
-            d
+            "Docker daemon (200 Mach ports) must be ALLOWED. Got {d:?}"
         );
     }
 
@@ -802,7 +776,7 @@ mod scenarios {
     #[test]
     fn s36_near_hub_in_swarm_not_throttled() {
         let mut snaps: Vec<ProcessSnapshot> = (0..40)
-            .map(|i| snap(3600 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(3600 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         let mut near_hub = snap(3699, "windowserver_helper", 2.0, 150, false, 3600, 3600);
         near_hub.mach_port_count = 60; // Below 80 threshold but still significant
@@ -813,8 +787,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Near-hub daemon (60 ports + network) in swarm must be ALLOWED. Got {:?}",
-            d
+            "Near-hub daemon (60 ports + network) in swarm must be ALLOWED. Got {d:?}"
         );
     }
 
@@ -833,8 +806,7 @@ mod scenarios {
         let d = find_decision(&results, "rsync");
         assert!(
             d == GovernorDecision::Allow || d == GovernorDecision::Throttle,
-            "I/O worker (rsync, 45k pageins + network + 15% CPU) must not be frozen. Got {:?}",
-            d
+            "I/O worker (rsync, 45k pageins + network + 15% CPU) must not be frozen. Got {d:?}"
         );
     }
 
@@ -858,9 +830,7 @@ mod scenarios {
         assert!(
             d_useless as u8 >= d_useful as u8,
             "Process without network should be treated >= aggressively as one with network. \
-             Got dns_cache={:?}, old_updater={:?}",
-            d_useful,
-            d_useless
+             Got dns_cache={d_useful:?}, old_updater={d_useless:?}"
         );
     }
 
@@ -880,8 +850,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "VS Code extension host must be ALLOWED — it IS the editor. Got {:?}",
-            d
+            "VS Code extension host must be ALLOWED — it IS the editor. Got {d:?}"
         );
     }
 
@@ -900,8 +869,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "A kernel zombie can only be reaped by its parent, regardless of stale CPU metrics. Got {:?}",
-            d,
+            "A kernel zombie can only be reaped by its parent, regardless of stale CPU metrics. Got {d:?}",
         );
     }
 
@@ -917,7 +885,7 @@ mod scenarios {
     #[test]
     fn s41_fg_app_helpers_immune_to_swarm() {
         let mut snaps: Vec<ProcessSnapshot> = (0..40)
-            .map(|i| snap(4100 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(4100 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         // Safari foreground
         let safari = snap(4150, "Safari", 5.0, 600, true, 2, 2);
@@ -947,8 +915,7 @@ mod scenarios {
             helper_decisions
                 .iter()
                 .all(|d| *d == GovernorDecision::Allow),
-            "WebKit helpers of foreground Safari must ALL be allowed in swarm. Got {:?}",
-            helper_decisions
+            "WebKit helpers of foreground Safari must ALL be allowed in swarm. Got {helper_decisions:?}"
         );
     }
 
@@ -963,8 +930,7 @@ mod scenarios {
         let d = find_decision(&results, "ollama");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "LLM idle 24h should eventually be throttled — user forgot about it. Got {:?}",
-            d
+            "LLM idle 24h should eventually be throttled — user forgot about it. Got {d:?}"
         );
     }
 
@@ -982,8 +948,7 @@ mod scenarios {
         let d = find_decision(&results, "MTLCompilerService");
         assert!(
             d == GovernorDecision::Allow || d == GovernorDecision::Throttle,
-            "GPU compute (Metal shader) must not be frozen — GPU stall. Got {:?}",
-            d
+            "GPU compute (Metal shader) must not be frozen — GPU stall. Got {d:?}"
         );
     }
 
@@ -1002,8 +967,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "mDNSResponder must ALWAYS be allowed — DNS is critical infrastructure. Got {:?}",
-            d
+            "mDNSResponder must ALWAYS be allowed — DNS is critical infrastructure. Got {d:?}"
         );
     }
 
@@ -1023,9 +987,7 @@ mod scenarios {
         assert!(
             d_big as u8 >= d_small as u8,
             "Bigger idle daemon should get >= aggressive treatment. \
-             Got small={:?}, big={:?}",
-            d_small,
-            d_big
+             Got small={d_small:?}, big={d_big:?}"
         );
     }
 
@@ -1083,8 +1045,7 @@ mod scenarios {
         let d = find_decision(&results, "chatty_daemon");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "200 wakeups/sec daemon must be throttled for energy. Got {:?}",
-            d
+            "200 wakeups/sec daemon must be throttled for energy. Got {d:?}"
         );
     }
 
@@ -1095,7 +1056,7 @@ mod scenarios {
     #[test]
     fn s49_translated_in_swarm_should_freeze() {
         let mut snaps: Vec<ProcessSnapshot> = (0..35)
-            .map(|i| snap(4900 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(4900 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         let mut rosetta = snap(4950, "rosetta_daemon", 2.0, 200, false, 1800, 1800);
         rosetta.is_translated = true;
@@ -1105,8 +1066,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Freeze,
-            "Translated process in swarm must be FROZEN (2x memory overhead). Got {:?}",
-            d
+            "Translated process in swarm must be FROZEN (2x memory overhead). Got {d:?}"
         );
     }
 
@@ -1117,17 +1077,7 @@ mod scenarios {
     #[test]
     fn s50_fg_helper_survives_swarm_pressure() {
         let mut snaps: Vec<ProcessSnapshot> = (0..38)
-            .map(|i| {
-                snap(
-                    5000 + i,
-                    &format!("daemon_{}", i),
-                    0.5,
-                    30,
-                    false,
-                    3600,
-                    3600,
-                )
-            })
+            .map(|i| snap(5000 + i, &format!("daemon_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         let mut webkit = snap(
             5050,
@@ -1166,8 +1116,7 @@ mod scenarios {
         let d = find_decision(&results, "old_service");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "Daemon idle 12h should be throttled regardless of CPU. Got {:?}",
-            d
+            "Daemon idle 12h should be throttled regardless of CPU. Got {d:?}"
         );
     }
 
@@ -1178,7 +1127,7 @@ mod scenarios {
     #[test]
     fn s52_high_faults_protected_in_swarm() {
         let mut snaps: Vec<ProcessSnapshot> = (0..35)
-            .map(|i| snap(5200 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(5200 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         let mut gpu = snap(5250, "gpu_worker", 0.8, 200, false, 7200, 7200);
         gpu.faults_total = 800000;
@@ -1189,8 +1138,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "800K faults = active memory work — must be ALLOWED despite swarm. Got {:?}",
-            d
+            "800K faults = active memory work — must be ALLOWED despite swarm. Got {d:?}"
         );
     }
 
@@ -1201,7 +1149,7 @@ mod scenarios {
     #[test]
     fn s53_partial_port_protection_in_swarm() {
         let mut snaps: Vec<ProcessSnapshot> = (0..35)
-            .map(|i| snap(5300 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(5300 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         let mut broker = snap(5350, "xpc_broker", 1.0, 100, false, 3600, 3600);
         broker.mach_port_count = 60;
@@ -1212,8 +1160,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "60 Mach ports = significant IPC — must be ALLOWED despite swarm. Got {:?}",
-            d
+            "60 Mach ports = significant IPC — must be ALLOWED despite swarm. Got {d:?}"
         );
     }
 
@@ -1231,8 +1178,7 @@ mod scenarios {
         let d = find_decision(&results, "keepalive_daemon");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "Stale daemon with network idle 8h = zombie connection — must act. Got {:?}",
-            d
+            "Stale daemon with network idle 8h = zombie connection — must act. Got {d:?}"
         );
     }
 
@@ -1250,8 +1196,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Freeze,
-            "Stale process idle 24h must be FROZEN — memory is wasted. Got {:?}",
-            d
+            "Stale process idle 24h must be FROZEN — memory is wasted. Got {d:?}"
         );
     }
 
@@ -1270,7 +1215,7 @@ mod scenarios {
     #[test]
     fn s56_visible_bg_app_immune_to_swarm() {
         let mut snaps: Vec<ProcessSnapshot> = (0..38)
-            .map(|i| snap(5600 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(5600 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         // Visible music player: has GUI, last interaction 120s ago (not ActiveForeground)
         snaps.push(snap(5650, "Spotify", 8.0, 400, true, 120, 120));
@@ -1279,8 +1224,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Visible GUI app must be immune to swarm throttle — dropped frames are visible. Got {:?}",
-            d
+            "Visible GUI app must be immune to swarm throttle — dropped frames are visible. Got {d:?}"
         );
     }
 
@@ -1302,8 +1246,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Render pipeline daemon must be protected when foreground needs frames. Got {:?}",
-            d
+            "Render pipeline daemon must be protected when foreground needs frames. Got {d:?}"
         );
     }
 
@@ -1322,8 +1265,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "GPU compositor with high faults = active render work — wakeup hog rule must yield. Got {:?}",
-            d
+            "GPU compositor with high faults = active render work — wakeup hog rule must yield. Got {d:?}"
         );
     }
 
@@ -1334,7 +1276,7 @@ mod scenarios {
     #[test]
     fn s59_presenting_visible_apps_protected() {
         let mut snaps: Vec<ProcessSnapshot> = (0..33)
-            .map(|i| snap(5900 + i, &format!("bg_{}", i), 0.5, 30, false, 3600, 3600))
+            .map(|i| snap(5900 + i, &format!("bg_{i}"), 0.5, 30, false, 3600, 3600))
             .collect();
         snaps.push(snap(5950, "zoom.us", 15.0, 600, true, 0, 0));
         snaps.push(snap(5951, "Keynote", 5.0, 350, true, 90, 90));
@@ -1343,8 +1285,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Visible Keynote during Zoom call must be ALLOWED — user sees both. Got {:?}",
-            d
+            "Visible Keynote during Zoom call must be ALLOWED — user sees both. Got {d:?}"
         );
     }
 
@@ -1361,8 +1302,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "GUI app at 3AM must NOT be throttled by night mode — user may be watching. Got {:?}",
-            d
+            "GUI app at 3AM must NOT be throttled by night mode — user may be watching. Got {d:?}"
         );
     }
 

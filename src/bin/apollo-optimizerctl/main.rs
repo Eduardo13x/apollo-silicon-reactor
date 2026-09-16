@@ -169,7 +169,7 @@ fn send_raw(req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
     let payload = serde_json::to_string(&req)?;
-    writeln!(stream, "{}", payload)?;
+    writeln!(stream, "{payload}")?;
 
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
@@ -284,13 +284,12 @@ fn main() -> anyhow::Result<()> {
                 if std::path::Path::new(path).exists() {
                     match std::fs::remove_file(path) {
                         Ok(_) => {
-                            println!("Removed kill switch: {}", path);
+                            println!("Removed kill switch: {path}");
                             removed = true;
                         }
                         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
                             eprintln!(
-                                "Error: cannot remove {} — permission denied. Try: sudo apollo-optimizerctl resume",
-                                path
+                                "Error: cannot remove {path} — permission denied. Try: sudo apollo-optimizerctl resume"
                             );
                             std::process::exit(1);
                         }
@@ -310,7 +309,7 @@ fn main() -> anyhow::Result<()> {
             let mut paused = false;
             for path in &kill_paths {
                 if std::path::Path::new(path).exists() {
-                    println!("PAUSED — kill switch active: {}", path);
+                    println!("PAUSED — kill switch active: {path}");
                     paused = true;
                 }
             }
@@ -382,7 +381,7 @@ fn main() -> anyhow::Result<()> {
         }
         DaemonResponse::Doctor { checks } => {
             for c in checks {
-                println!("{}", c);
+                println!("{c}");
             }
             let _ = fs::metadata("/var/run/apollo-optimizer.sock");
             let _ = fs::metadata("/tmp/apollo-optimizer.sock");

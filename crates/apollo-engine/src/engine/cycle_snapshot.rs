@@ -133,7 +133,7 @@ impl<T> SourceObservation<T> {
     pub fn fresh_value(&self) -> Option<&T> {
         self.status
             .is_fresh()
-            .then(|| self.value.as_ref())
+            .then_some(self.value.as_ref())
             .flatten()
     }
 
@@ -201,6 +201,7 @@ impl<T> Default for SourceObservation<T> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct CycleContextSnapshot {
     pub id: SnapshotId,
     pub cycle: u64,
@@ -216,27 +217,6 @@ pub struct CycleContextSnapshot {
     pressure: SourceObservation<u16>,
     thermal: SourceObservation<u16>,
     interaction: SourceObservation<u16>,
-}
-
-impl Default for CycleContextSnapshot {
-    fn default() -> Self {
-        Self {
-            id: SnapshotId::default(),
-            cycle: 0,
-            cut_started_mono_us: 0,
-            cut_completed_mono_us: 0,
-            workload_id: 0,
-            capability_revision: 0,
-            thermal_power_revision: 0,
-            process_identity_revision: 0,
-            low_power: false,
-            kill_switch: false,
-            sleeping: false,
-            pressure: SourceObservation::default(),
-            thermal: SourceObservation::default(),
-            interaction: SourceObservation::default(),
-        }
-    }
 }
 
 impl CycleContextSnapshot {

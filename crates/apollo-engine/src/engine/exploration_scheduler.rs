@@ -452,22 +452,12 @@ pub enum CommitResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 struct PersistedCooldown {
     key: ExplorationKey,
     expires_wall_unix_secs: i64,
     committed_monotonic_secs: u64,
     boot_id: u64,
-}
-
-impl Default for PersistedCooldown {
-    fn default() -> Self {
-        Self {
-            key: ExplorationKey::default(),
-            expires_wall_unix_secs: 0,
-            committed_monotonic_secs: 0,
-            boot_id: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]

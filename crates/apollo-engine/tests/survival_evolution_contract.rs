@@ -1033,7 +1033,7 @@ fn persisted_state_is_private_and_rejects_oversized_payloads() {
     assert!(serde_json::to_vec(&persisted).unwrap().len() <= MAX_PERSISTED_STATE_BYTES);
 
     let mut oversized = serde_json::to_vec(&persisted).unwrap();
-    oversized.extend(std::iter::repeat(b' ').take(MAX_PERSISTED_STATE_BYTES));
+    oversized.extend(std::iter::repeat_n(b' ', MAX_PERSISTED_STATE_BYTES));
     assert!(sanitize_persisted_json(&oversized).is_err());
 }
 

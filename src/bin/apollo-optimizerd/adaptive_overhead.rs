@@ -156,7 +156,7 @@ impl OverheadBudget {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct AdaptiveOverheadGovernor {
     hard: LevelHold,
     adaptive: LevelHold,
@@ -207,15 +207,6 @@ impl LevelHold {
         } else {
             self.recovery_streak = 0;
             self.recovery_started_at = None;
-        }
-    }
-}
-
-impl Default for AdaptiveOverheadGovernor {
-    fn default() -> Self {
-        Self {
-            hard: LevelHold::default(),
-            adaptive: LevelHold::default(),
         }
     }
 }

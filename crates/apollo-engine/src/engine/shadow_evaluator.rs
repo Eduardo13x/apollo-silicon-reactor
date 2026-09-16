@@ -273,7 +273,7 @@ fn target_name(a: &RootAction) -> String {
         | RootAction::UnfreezeProcess { name, .. }
         | RootAction::SetThreadQoS { name, .. } => name.clone(),
         RootAction::SetSysctl(s) => s.key().to_string(),
-        RootAction::SetMemorystatus { pid, .. } => format!("pid:{}", pid),
+        RootAction::SetMemorystatus { pid, .. } => format!("pid:{pid}"),
         RootAction::ToggleSpotlight { .. } => "spotlight".to_string(),
         RootAction::QuarantineDaemon { daemon, .. } => daemon.clone(),
     }

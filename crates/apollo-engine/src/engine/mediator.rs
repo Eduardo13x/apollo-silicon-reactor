@@ -279,7 +279,7 @@ impl Effector for SignalEffector {
             let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             return Err(BlockReason::OsError {
                 errno,
-                context: format!("kill({}, {})", pid, sig),
+                context: format!("kill({pid}, {sig})"),
             });
         }
         let after = ReceiptSnapshot {
@@ -358,7 +358,7 @@ impl Effector for SysctlEffector {
         if let Some(live) = &live_before {
             if !live.equals(expected_before) {
                 return Err(BlockReason::PreconditionViolated {
-                    which: format!("sysctl {} live != expected_before", key),
+                    which: format!("sysctl {key} live != expected_before"),
                 });
             }
         }
@@ -378,7 +378,7 @@ impl Effector for SysctlEffector {
         if !ok {
             return Err(BlockReason::OsError {
                 errno: 0,
-                context: format!("sysctl write {} failed", key),
+                context: format!("sysctl write {key} failed"),
             });
         }
         let live_after = Self::read(key, value);
@@ -452,7 +452,7 @@ impl Effector for JetsamEffector {
         if let Err(msg) = result {
             return Err(BlockReason::OsError {
                 errno: 0,
-                context: format!("jetsam priority {} -> {}: {}", pid, priority, msg),
+                context: format!("jetsam priority {pid} -> {priority}: {msg}"),
             });
         }
         let after_priority = crate::engine::jetsam_control::get_priority(pid);
@@ -606,8 +606,7 @@ impl Effector for MachPolicyEffector {
                     drop(mgr);
                     return Err(BlockReason::PreconditionViolated {
                         which: format!(
-                            "PortHubProtection: pid {} holds {} mach-port rights (> {}); refusing demote to {:?}",
-                            pid, n, PORT_HUB_THRESHOLD, sched_tier
+                            "PortHubProtection: pid {pid} holds {n} mach-port rights (> {PORT_HUB_THRESHOLD}); refusing demote to {sched_tier:?}"
                         ),
                     });
                 }

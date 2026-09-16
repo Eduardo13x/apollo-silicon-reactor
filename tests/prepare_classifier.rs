@@ -74,8 +74,7 @@ mod scenarios {
         // should protect it via utility scoring, not the classifier.
         assert!(
             tier == ProcessTier::Stale || tier == ProcessTier::SilentDaemon,
-            "Low-activity daemon should be Stale or SilentDaemon, got {:?}",
-            tier
+            "Low-activity daemon should be Stale or SilentDaemon, got {tier:?}"
         );
     }
 
@@ -176,8 +175,7 @@ mod scenarios {
         let u = score_utility(&s);
         assert!(
             u > 0.90,
-            "Active GUI app should have utility > 0.90, got {}",
-            u
+            "Active GUI app should have utility > 0.90, got {u}"
         );
     }
 
@@ -189,8 +187,7 @@ mod scenarios {
         let u = score_utility(&s);
         assert!(
             u > 0.50,
-            "Network daemon should have utility > 0.50, got {}",
-            u
+            "Network daemon should have utility > 0.50, got {u}"
         );
     }
 
@@ -202,8 +199,7 @@ mod scenarios {
         let u = score_utility(&s);
         assert!(
             u < 0.40,
-            "Chatty daemon (100 wakeups/s) should have low utility, got {}",
-            u
+            "Chatty daemon (100 wakeups/s) should have low utility, got {u}"
         );
     }
 
@@ -219,14 +215,11 @@ mod scenarios {
         let u_rosetta = score_utility(&rosetta);
         assert!(
             u_native > u_rosetta,
-            "Native ({}) should have higher utility than Rosetta ({})",
-            u_native,
-            u_rosetta
+            "Native ({u_native}) should have higher utility than Rosetta ({u_rosetta})"
         );
         assert!(
             u_rosetta > 0.40,
-            "Rosetta penalty should be small — still usable. Got {}",
-            u_rosetta
+            "Rosetta penalty should be small — still usable. Got {u_rosetta}"
         );
     }
 
@@ -253,8 +246,7 @@ mod scenarios {
         let w = waste_score(&s, ProcessTier::BackgroundVisible);
         assert!(
             w <= 0.15,
-            "BackgroundVisible waste should be <= 0.15, got {}",
-            w
+            "BackgroundVisible waste should be <= 0.15, got {w}"
         );
     }
 
@@ -267,8 +259,7 @@ mod scenarios {
         let w = waste_score(&s, ProcessTier::SilentDaemon);
         assert!(
             w > 0.55,
-            "Bloated chatty daemon waste should be > 0.55, got {}",
-            w
+            "Bloated chatty daemon waste should be > 0.55, got {w}"
         );
     }
 }

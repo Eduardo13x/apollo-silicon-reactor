@@ -480,15 +480,13 @@ impl LearningPipeline {
             let skill_key = obs.registry_key();
             let skill_apply_count = skill_registry.apply_count(&skill_key).unwrap_or_else(|| {
                 eprintln!(
-                    "[learning_pipeline] cross-feed C: no apply_count for {:?}, defaulting to 0",
-                    skill_key
+                    "[learning_pipeline] cross-feed C: no apply_count for {skill_key:?}, defaulting to 0"
                 );
                 0
             });
             let skill_rate = skill_registry.success_rate(&skill_key).unwrap_or_else(|| {
                 eprintln!(
-                    "[learning_pipeline] cross-feed C: no success_rate for {:?}, defaulting to 0.0",
-                    skill_key
+                    "[learning_pipeline] cross-feed C: no success_rate for {skill_key:?}, defaulting to 0.0"
                 );
                 0.0
             });
@@ -540,8 +538,7 @@ impl LearningPipeline {
             if let Some(rate) = skill_registry.success_rate(&skill_key) {
                 let apps = skill_registry.apply_count(&skill_key).unwrap_or_else(|| {
                     eprintln!(
-                        "[learning_pipeline] F3 blend: no apply_count for {:?}, defaulting to 0",
-                        skill_key
+                        "[learning_pipeline] F3 blend: no apply_count for {skill_key:?}, defaulting to 0"
                     );
                     0
                 });

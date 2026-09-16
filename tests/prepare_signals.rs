@@ -240,13 +240,11 @@ mod scenarios {
         // Default zones unaffected.
         assert!(
             (mid - 0.30).abs() < 0.01,
-            "mid_entry should be default: {}",
-            mid
+            "mid_entry should be default: {mid}"
         );
         assert!(
             (high - 0.50).abs() < 0.01,
-            "high_entry should be default: {}",
-            high
+            "high_entry should be default: {high}"
         );
     }
 
@@ -266,15 +264,11 @@ mod scenarios {
         let (mid_after, high_after) = si.learned_zones();
         assert!(
             mid_after < mid_before,
-            "mid_entry must decrease: {} < {}",
-            mid_after,
-            mid_before
+            "mid_entry must decrease: {mid_after} < {mid_before}"
         );
         assert!(
             high_after < high_before,
-            "high_entry must decrease: {} < {}",
-            high_after,
-            high_before
+            "high_entry must decrease: {high_after} < {high_before}"
         );
     }
 
@@ -290,9 +284,7 @@ mod scenarios {
         let (mid_after, _) = si.learned_zones();
         assert!(
             mid_after > mid_before,
-            "mid_entry must increase: {} > {}",
-            mid_after,
-            mid_before
+            "mid_entry must increase: {mid_after} > {mid_before}"
         );
     }
 
@@ -305,8 +297,8 @@ mod scenarios {
             si.zone_feedback(0.25, true); // extreme push down
         }
         let (mid, high) = si.learned_zones();
-        assert!(mid >= 0.20, "mid_entry clamped at 0.20: {}", mid);
-        assert!(high >= 0.35, "high_entry clamped at 0.35: {}", high);
+        assert!(mid >= 0.20, "mid_entry clamped at 0.20: {mid}");
+        assert!(high >= 0.35, "high_entry clamped at 0.35: {high}");
     }
 
     /// I14: Hazard utility decays toward 0 when p_oom stays near 0 (no overflows).
@@ -315,7 +307,7 @@ mod scenarios {
     fn i14_budget_utility_decays_without_signal() {
         let mut si = SignalIntelligence::new();
         let initial = si.subsystem_utilities()[1]; // hazard
-        assert!((initial - 0.5).abs() < 0.01, "start at 0.5: {}", initial);
+        assert!((initial - 0.5).abs() < 0.01, "start at 0.5: {initial}");
 
         // 200 ticks in high zone, no overflow events.
         for _ in 0..200 {
@@ -336,8 +328,7 @@ mod scenarios {
         let after = si.subsystem_utilities()[1];
         assert!(
             after < 0.10,
-            "hazard utility must decay without OOM events: {}",
-            after
+            "hazard utility must decay without OOM events: {after}"
         );
     }
 

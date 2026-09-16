@@ -105,8 +105,7 @@ mod scenarios {
         let d = find_decision(&results, "stuck_timer_daemon");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "1000 wakeups/sec daemon must be acted on (throttle or freeze). Got {:?}",
-            d
+            "1000 wakeups/sec daemon must be acted on (throttle or freeze). Got {d:?}"
         );
     }
 
@@ -124,8 +123,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Freeze,
-            "Linker 'ld' at 60% CPU during build must NOT be frozen. Got {:?}",
-            d
+            "Linker 'ld' at 60% CPU during build must NOT be frozen. Got {d:?}"
         );
     }
 
@@ -136,7 +134,7 @@ mod scenarios {
     #[test]
     fn s63_cargo_at_3am_in_swarm_allowed() {
         let mut snaps: Vec<ProcessSnapshot> = (0..28)
-            .map(|i| snap(6300 + i, &format!("bg_{}", i), 0.3, 25, false, 7200, 7200))
+            .map(|i| snap(6300 + i, &format!("bg_{i}"), 0.3, 25, false, 7200, 7200))
             .collect();
         let cargo = snap(6399, "cargo", 85.0, 600, false, 45, 45); // active build
         snaps.push(cargo);
@@ -145,8 +143,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Freeze,
-            "Active cargo build at 3AM must NOT be frozen. Got {:?}",
-            d
+            "Active cargo build at 3AM must NOT be frozen. Got {d:?}"
         );
     }
 
@@ -164,8 +161,7 @@ mod scenarios {
         let d = find_decision(&results, "stale_xpc_pool");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "8h-idle IPC pool with 75 ports (below hub threshold) must be acted on. Got {:?}",
-            d
+            "8h-idle IPC pool with 75 ports (below hub threshold) must be acted on. Got {d:?}"
         );
     }
 
@@ -175,7 +171,7 @@ mod scenarios {
     #[test]
     fn s65_system_essential_immune_to_extreme_swarm() {
         let mut snaps: Vec<ProcessSnapshot> = (0..78)
-            .map(|i| snap(6500 + i, &format!("bg_{}", i), 0.4, 30, false, 3600, 3600))
+            .map(|i| snap(6500 + i, &format!("bg_{i}"), 0.4, 30, false, 3600, 3600))
             .collect();
         let mds = snap(6580, "mds", 20.0, 300, false, 600, 600); // Spotlight indexing
         snaps.push(mds);
@@ -184,8 +180,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "mds (Spotlight) must be ALLOWED even in 80-process swarm. Got {:?}",
-            d
+            "mds (Spotlight) must be ALLOWED even in 80-process swarm. Got {d:?}"
         );
     }
 
@@ -202,8 +197,7 @@ mod scenarios {
         let d = find_decision(&results, "stale_sync_daemon");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "10h-idle network daemon must be acted on (network bonus expires). Got {:?}",
-            d
+            "10h-idle network daemon must be acted on (network bonus expires). Got {d:?}"
         );
     }
 
@@ -221,8 +215,7 @@ mod scenarios {
         let d = find_decision(&results, "Chrome Renderer");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "Orphaned Chrome Renderer must be acted on (no parent alive). Got {:?}",
-            d
+            "Orphaned Chrome Renderer must be acted on (no parent alive). Got {d:?}"
         );
     }
 
@@ -238,8 +231,7 @@ mod scenarios {
         let d = find_decision(&results, "clang_diag_agent");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "Analytics daemon 'clang_diag_agent' must be throttled — telemetry > name pattern. Got {:?}",
-            d
+            "Analytics daemon 'clang_diag_agent' must be throttled — telemetry > name pattern. Got {d:?}"
         );
     }
 
@@ -258,8 +250,7 @@ mod scenarios {
         let d = find_decision(&results, "Slack");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "GUI app idle 48h must be frozen/throttled — abandoned window wastes 500MB. Got {:?}",
-            d
+            "GUI app idle 48h must be frozen/throttled — abandoned window wastes 500MB. Got {d:?}"
         );
     }
 
@@ -282,8 +273,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Backblaze with 200K pageins is doing real backup work — must be ALLOWED. Got {:?}",
-            d
+            "Backblaze with 200K pageins is doing real backup work — must be ALLOWED. Got {d:?}"
         );
     }
 
@@ -315,8 +305,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "GPU shader cache with 2M faults must be ALLOWED — GPU memory reclaim takes time. Got {:?}",
-            d
+            "GPU shader cache with 2M faults must be ALLOWED — GPU memory reclaim takes time. Got {d:?}"
         );
     }
 
@@ -341,8 +330,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "ML inference python3 with 4GB model + 2M faults must be ALLOWED (reload = minutes). Got {:?}",
-            d
+            "ML inference python3 with 4GB model + 2M faults must be ALLOWED (reload = minutes). Got {d:?}"
         );
     }
 
@@ -377,9 +365,7 @@ mod scenarios {
             assert_ne!(
                 d,
                 GovernorDecision::Freeze,
-                "Video call helper '{}' must NOT be frozen during active Zoom call. Got {:?}",
-                name,
-                d
+                "Video call helper '{name}' must NOT be frozen during active Zoom call. Got {d:?}"
             );
         }
     }
@@ -408,8 +394,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Freeze,
-            "XPC init burst (10s uptime, 300 wakeups) must NOT be frozen. Got {:?}",
-            d
+            "XPC init burst (10s uptime, 300 wakeups) must NOT be frozen. Got {d:?}"
         );
     }
 
@@ -430,8 +415,7 @@ mod scenarios {
         let d = find_decision(&results, "Slack");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "Translated GUI app idle 36h must be frozen/throttled (Rosetta 2x overhead). Got {:?}",
-            d
+            "Translated GUI app idle 36h must be frozen/throttled (Rosetta 2x overhead). Got {d:?}"
         );
     }
 
@@ -453,8 +437,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "ollama at 12h-1s boundary with 4GB model must still be ALLOWED. Got {:?}",
-            d
+            "ollama at 12h-1s boundary with 4GB model must still be ALLOWED. Got {d:?}"
         );
     }
 
@@ -473,8 +456,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Freeze,
-            "Safari WebKit renderer must NOT be frozen when Safari is fg. Got {:?}",
-            d
+            "Safari WebKit renderer must NOT be frozen when Safari is fg. Got {d:?}"
         );
     }
 
@@ -490,8 +472,7 @@ mod scenarios {
         let d = find_decision(&results, "com.apple.analyticsagg");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "1.2GB idle analytics daemon must be acted on (RSS penalty). Got {:?}",
-            d
+            "1.2GB idle analytics daemon must be acted on (RSS penalty). Got {d:?}"
         );
     }
 
@@ -517,8 +498,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "True zombie must remain observation-only. Got {:?}",
-            d
+            "True zombie must remain observation-only. Got {d:?}"
         );
     }
 
@@ -537,8 +517,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "XPC with uptime < 8s must be ALLOWED regardless of wakeup rate. Got {:?}",
-            d
+            "XPC with uptime < 8s must be ALLOWED regardless of wakeup rate. Got {d:?}"
         );
     }
 
@@ -566,8 +545,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Kill,
-            "Non-zombie daemon at 6h boundary must never be Killed. Got {:?}",
-            d
+            "Non-zombie daemon at 6h boundary must never be Killed. Got {d:?}"
         );
     }
 
@@ -590,8 +568,7 @@ mod scenarios {
         assert_ne!(
             d,
             GovernorDecision::Freeze,
-            "Network daemon at 3AM with network utility must not be frozen. Got {:?}",
-            d
+            "Network daemon at 3AM with network utility must not be frozen. Got {d:?}"
         );
     }
 
@@ -617,8 +594,7 @@ mod scenarios {
         let d = find_decision(&results, "com.apple.appkit.xpc.agent");
         assert!(
             d == GovernorDecision::Throttle || d == GovernorDecision::Freeze,
-            "Process with exactly 80 Mach ports (not > 80) should be acted on. Got {:?}",
-            d
+            "Process with exactly 80 Mach ports (not > 80) should be acted on. Got {d:?}"
         );
     }
 
@@ -638,8 +614,7 @@ mod scenarios {
         let d = find_decision(&results, "com.apple.quicklookd");
         assert!(
             d == GovernorDecision::Freeze || d == GovernorDecision::Throttle,
-            "Non-GUI daemon idle 12h+ must be acted on by graduated idle rule. Got {:?}",
-            d
+            "Non-GUI daemon idle 12h+ must be acted on by graduated idle rule. Got {d:?}"
         );
     }
 
@@ -666,8 +641,7 @@ mod scenarios {
         assert_eq!(
             d,
             GovernorDecision::Allow,
-            "Chrome Helper with active network must be ALLOWED (AppHelper + network). Got {:?}",
-            d
+            "Chrome Helper with active network must be ALLOWED (AppHelper + network). Got {d:?}"
         );
     }
 }

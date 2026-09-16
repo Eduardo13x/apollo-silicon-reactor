@@ -86,7 +86,7 @@ fn concurrent_budget_enforcement_no_overflow() {
                     .into_iter()
                     .map(|pid| RootAction::BoostProcess {
                         pid,
-                        name: format!("app-{}-{}", t, pid),
+                        name: format!("app-{t}-{pid}"),
                         reason: "stress".into(),
                         decision_reason: DecisionReason::PressureContext,
                         start_sec: 0,
@@ -166,7 +166,7 @@ fn three_phase_cycles_all_complete_with_correct_totals() {
                         .into_iter()
                         .map(|pid| RootAction::BoostProcess {
                             pid,
-                            name: format!("fake-{}-{}", t, pid),
+                            name: format!("fake-{t}-{pid}"),
                             reason: "concurrent".into(),
                             decision_reason: DecisionReason::PressureContext,
                             start_sec: 0,
@@ -215,8 +215,7 @@ fn three_phase_cycles_all_complete_with_correct_totals() {
     let m = metrics.lock().unwrap();
     assert_eq!(
         m.cycles, n_threads as u64,
-        "all {} cycles must complete",
-        n_threads
+        "all {n_threads} cycles must complete"
     );
     assert_eq!(m.failures, 0, "no failures expected for dead PIDs");
     // Dead PIDs → PID validation fires → nothing applied.
@@ -351,7 +350,7 @@ fn shared_budget_invariant_holds_under_max_contention() {
                 let actions: Vec<RootAction> = (0..10)
                     .map(|i| RootAction::BoostProcess {
                         pid: (t as u32) * 100 + i,
-                        name: format!("stress-{}-{}", t, i),
+                        name: format!("stress-{t}-{i}"),
                         reason: "stress".into(),
                         decision_reason: DecisionReason::PressureContext,
                         start_sec: 0,
@@ -401,7 +400,7 @@ fn concurrent_freeze_unfreeze_frozen_set_is_consistent() {
                 let actions: Vec<RootAction> = (0..pids_per_thread)
                     .map(|i| RootAction::FreezeProcess {
                         pid: base + i,
-                        name: format!("bg-{}", t),
+                        name: format!("bg-{t}"),
                         reason: "test freeze".into(),
                         start_sec: 0,
                         start_usec: 0,

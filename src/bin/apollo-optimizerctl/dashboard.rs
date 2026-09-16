@@ -104,7 +104,7 @@ fn render_bar(ratio: f64, width: usize) -> String {
     } else {
         green(&fill_str)
     };
-    format!("[{}{}]", colored_fill, empty_str)
+    format!("[{colored_fill}{empty_str}]")
 }
 
 /// Classify swap status for display. Pure function — testable in isolation.
@@ -301,14 +301,14 @@ fn render_pair(left: &[String], right: &[String]) -> Vec<String> {
         let r = right.get(i).cloned().unwrap_or_default();
         let lp = pad_right(&l, QW);
         let rp = pad_right(&r, QW);
-        out.push(format!("{} {}", lp, rp));
+        out.push(format!("{lp} {rp}"));
     }
     out
 }
 
 /// Quadrant header bar like "─ 🔍 SENSE ──────────────────────".
 fn q_header(emoji: &str, title: &str) -> String {
-    let prefix = format!("─ {} {} ", emoji, title);
+    let prefix = format!("─ {emoji} {title} ");
     let dw = display_width(&prefix);
     let pad = QW.saturating_sub(dw);
     format!("{}{}", prefix, "─".repeat(pad))
@@ -337,7 +337,7 @@ fn render_sense_q(status: &DaemonStatus) -> Vec<String> {
         render_bar(swap_visual_ratio, 8),
         swap_gb
     ));
-    lines.push(format!("       {}", swap_label));
+    lines.push(format!("       {swap_label}"));
 
     let thermal_sensor_available = m.smc_cpu_temp_celsius.is_some()
         || m.smc_gpu_temp_celsius.is_some()
@@ -398,7 +398,7 @@ fn render_sense_q(status: &DaemonStatus) -> Vec<String> {
     if let Some(top) = m.wakeup_vampires.first() {
         // wakeup_vampires entries are pre-formatted "name(rate/s)" strings
         let truncated: String = top.chars().take(24).collect();
-        lines.push(format!("Wake   {}", truncated));
+        lines.push(format!("Wake   {truncated}"));
     }
 
     lines
@@ -1928,7 +1928,7 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
     if let Some(fg) = &m.foreground_app {
         let name: String = fg.name.chars().take(20).collect();
         let active = if m.foreground_idle { "💤" } else { "🟢" };
-        lines.push(format!("FG     {} {}", active, name));
+        lines.push(format!("FG     {active} {name}"));
     }
 
     // Profile: distinguish the configured baseline from the profile currently
@@ -1952,11 +1952,11 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
     // Red when guard >= 0.70 (epistemic likely in HIGH mode).
     let guard_pct = (m.guard_overprotection * 100.0) as i32;
     let guard_label = if m.guard_overprotection >= 0.70 {
-        red(&format!("{}%", guard_pct))
+        red(&format!("{guard_pct}%"))
     } else if m.guard_overprotection >= 0.40 {
-        yellow(&format!("{}%", guard_pct))
+        yellow(&format!("{guard_pct}%"))
     } else {
-        dim(&format!("{}%", guard_pct))
+        dim(&format!("{guard_pct}%"))
     };
     lines.push(format!(
         "Guard  {} · Coalitions {}",
@@ -2016,13 +2016,13 @@ fn render_act_q(status: &DaemonStatus) -> Vec<String> {
     let frozen_n = status.frozen_processes.len();
     let frozen_mb = m.frozen_ram_mb;
     if frozen_n > 0 {
-        lines.push(format!("Frozen {} ({:.0}MB)", frozen_n, frozen_mb));
+        lines.push(format!("Frozen {frozen_n} ({frozen_mb:.0}MB)"));
     } else {
         lines.push("Frozen 0".to_string());
     }
 
     let pkg_w = m.energy_package_watts.unwrap_or(0.0);
-    lines.push(format!("Energy {:.2}W", pkg_w));
+    lines.push(format!("Energy {pkg_w:.2}W"));
     lines.push(format!(
         "Used   {:.2}Wh {:.2}gCO₂",
         m.energy_package_wh.unwrap_or(0.0),
@@ -2106,8 +2106,7 @@ fn render_gates_band(status: &DaemonStatus) -> Vec<String> {
 
     // Single compact row: 4 gates side-by-side
     lines.push(format!(
-        "survival {} · purge {} · freeze 🟢 · wake {}",
-        surv, purge, post_wake
+        "survival {surv} · purge {purge} · freeze 🟢 · wake {post_wake}"
     ));
     if !m.coreaudio_probe_state.is_empty() && m.coreaudio_probe_state != "direct" {
         if m.coreaudio_probe_state == "session-fallback" {
@@ -2118,8 +2117,7 @@ fn render_gates_band(status: &DaemonStatus) -> Vec<String> {
                     "unknown-safe"
                 };
             lines.push(dim(&format!(
-                "audio session-fallback · HAL n/a · guard {}",
-                guard
+                "audio session-fallback · HAL n/a · guard {guard}"
             )));
         } else {
             lines.push(dim(&format!(
@@ -2211,7 +2209,7 @@ fn render_chromium_band(status: &DaemonStatus) -> Vec<String> {
     if !m.chromium_browsers_managed.is_empty() {
         let apps = m.chromium_browsers_managed.join(", ");
         let truncated: String = apps.chars().take(60).collect();
-        lines.push(dim(&format!("apps: {}", truncated)));
+        lines.push(dim(&format!("apps: {truncated}")));
     }
     lines
 }

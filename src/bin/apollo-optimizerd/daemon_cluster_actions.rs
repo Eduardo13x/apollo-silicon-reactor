@@ -97,10 +97,7 @@ pub fn run_cluster_actions(
                     pid,
                     proc_name.to_owned(),
                     false,
-                    format!(
-                        "coordinated-cluster: co-occurs with {} (n={})",
-                        partner, count
-                    ),
+                    format!("coordinated-cluster: co-occurs with {partner} (n={count})"),
                     DecisionReason::PressureContext,
                 ));
             }

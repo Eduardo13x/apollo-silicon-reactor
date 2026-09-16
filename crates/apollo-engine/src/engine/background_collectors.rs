@@ -189,7 +189,7 @@ impl PressureCollector {
                 }
             })
         {
-            eprintln!("warning: failed to spawn pressure-collector: {}", e);
+            eprintln!("warning: failed to spawn pressure-collector: {e}");
         }
 
         Self { cache, heartbeat }

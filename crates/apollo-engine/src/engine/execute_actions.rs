@@ -67,7 +67,7 @@ fn set_nice(pid: u32, nice: i32) -> anyhow::Result<Option<i32>> {
     // zombie returns ESRCH which was previously silenced but still wasted a
     // syscall and polluted the error log path.
     if proc_taskinfo::is_zombie_pid(pid) {
-        anyhow::bail!("setpriority({}, {}) skipped: zombie", pid, nice);
+        anyhow::bail!("setpriority({pid}, {nice}) skipped: zombie");
     }
     let current;
     unsafe {
@@ -117,7 +117,7 @@ fn killall_by_name(daemon: &str, signal: i32) -> anyhow::Result<()> {
         }
     }
     if matched == 0 {
-        anyhow::bail!("no process found matching '{}'", daemon);
+        anyhow::bail!("no process found matching '{daemon}'");
     }
     Ok(())
 }
@@ -761,7 +761,7 @@ pub fn execute_actions(
                         return Ok(());
                     }
                     if !crate::engine::safety::acceleration_permitted(name) {
-                        out.push_skip(format!("boost-forbidden:{}", name));
+                        out.push_skip(format!("boost-forbidden:{name}"));
                         block_reason = Some(BlockReason::ProtectedProcess);
                         return Ok(());
                     }
@@ -968,7 +968,7 @@ pub fn execute_actions(
                         false,
                     ) {
                         ProtectionLevel::Unconditional => {
-                            out.push_skip(format!("protected:{}", name));
+                            out.push_skip(format!("protected:{name}"));
                             block_reason = Some(BlockReason::ProtectedProcess);
                             return Ok(());
                         }
@@ -976,19 +976,19 @@ pub fn execute_actions(
                     }
                     // ML/AMX protection: never throttle inference workloads.
                     if ml_pids.contains(pid) {
-                        out.push_skip(format!("ml-protected:{}", name));
+                        out.push_skip(format!("ml-protected:{name}"));
                         block_reason = Some(BlockReason::MlProtected);
                         return Ok(());
                     }
                     // Validate PID identity with start-time (prevents A-B-A recycling).
                     if !ProcessIdentity::verify(*pid, Some(name), *start_sec, *start_usec) {
-                        out.push_skip(format!("pid-recycled:{}", name));
+                        out.push_skip(format!("pid-recycled:{name}"));
                         block_reason = Some(BlockReason::PidRecycled);
                         return Ok(());
                     }
                     // PID-level Apple platform check: csops CS_PLATFORM_BINARY + path prefix.
                     if process_identity::is_apple_platform_process(*pid) {
-                        out.push_skip(format!("apple-platform:{}", name));
+                        out.push_skip(format!("apple-platform:{name}"));
                         block_reason = Some(BlockReason::ApplePlatform);
                         return Ok(());
                     }
@@ -996,7 +996,7 @@ pub fn execute_actions(
                     let aggressive = if is_critical_bg { false } else { *aggressive };
                     if is_critical_bg {
                         out.critical_background_skips += 1;
-                        out.push_skip(format!("critical-bg:{}", name));
+                        out.push_skip(format!("critical-bg:{name}"));
                         block_reason = Some(BlockReason::CriticalBackground);
                     }
                     let plan = crate::engine::io_tiering::throttle_plan(aggressive);
@@ -1083,7 +1083,7 @@ pub fn execute_actions(
                         .map(|g| g.is_protected(*pid))
                         .unwrap_or(false)
                     {
-                        out.push_skip(format!("active-coalition:{}", name));
+                        out.push_skip(format!("active-coalition:{name}"));
                         block_reason = Some(BlockReason::ActiveCoalition);
                         return Ok(());
                     }
@@ -1095,7 +1095,7 @@ pub fn execute_actions(
                     // on resume, and the user perceives "system feels slow
                     // during CPU-heavy task". Skip with CpuSaturated.
                     if cpu_pegged_fraction >= 0.80 && memory_pressure < 0.75 {
-                        out.push_skip(format!("cpu-saturated:{}", name));
+                        out.push_skip(format!("cpu-saturated:{name}"));
                         block_reason = Some(BlockReason::CpuSaturated);
                         return Ok(());
                     }
@@ -1114,19 +1114,19 @@ pub fn execute_actions(
                             if critical_bg.iter().any(|p| name.contains(p)) {
                                 out.critical_background_skips += 1;
                             }
-                            out.push_skip(format!("protected:{}", name));
+                            out.push_skip(format!("protected:{name}"));
                             block_reason = Some(BlockReason::ProtectedProcess);
                             return Ok(());
                         }
                         Err(crate::engine::safety::FreezeBlock::CapabilityForbidden) => {
-                            out.push_skip(format!("freeze-forbidden:{}", name));
+                            out.push_skip(format!("freeze-forbidden:{name}"));
                             block_reason = Some(BlockReason::ProtectedProcess);
                             return Ok(());
                         }
                     }
                     // ML/AMX protection: never freeze inference workloads.
                     if ml_pids.contains(pid) {
-                        out.push_skip(format!("ml-protected:{}", name));
+                        out.push_skip(format!("ml-protected:{name}"));
                         block_reason = Some(BlockReason::MlProtected);
                         return Ok(());
                     }
@@ -1137,7 +1137,7 @@ pub fn execute_actions(
                     }
                     // PID-level Apple platform check: csops CS_PLATFORM_BINARY + path prefix.
                     if process_identity::is_apple_platform_process(*pid) {
-                        out.push_skip(format!("apple-platform:{}", name));
+                        out.push_skip(format!("apple-platform:{name}"));
                         block_reason = Some(BlockReason::ApplePlatform);
                         return Ok(());
                     }
@@ -1160,7 +1160,7 @@ pub fn execute_actions(
                     if memory_pressure < 0.70 && thrashing_score < 10_000.0 && p_oom_30s < 0.40 {
                         let busy = assertion_pids.get_or_insert_with(pids_with_assertions);
                         if busy.contains(pid) {
-                            out.push_skip(format!("assertion-active:{}", name));
+                            out.push_skip(format!("assertion-active:{name}"));
                             block_reason = Some(BlockReason::AssertionActive);
                             return Ok(());
                         }
@@ -1175,7 +1175,7 @@ pub fn execute_actions(
                         // A2/A4 fix (round-3): skip zombies before SIGSTOP. SIGSTOP on
                         // a zombie is a kernel no-op that still burns a syscall.
                         if proc_taskinfo::is_zombie_pid(*pid) {
-                            out.push_skip(format!("zombie:{}", name));
+                            out.push_skip(format!("zombie:{name}"));
                             block_reason = Some(BlockReason::Zombie);
                             return Ok(());
                         }
@@ -1239,10 +1239,10 @@ pub fn execute_actions(
                                 ) {
                                     Ok(receipt) if receipt.applied_count > 0 => Ok(()),
                                     Ok(_) => {
-                                        Err(format!("SIGSTOP produced no mutation for pid {}", pid))
+                                        Err(format!("SIGSTOP produced no mutation for pid {pid}"))
                                     }
                                     Err(error) => {
-                                        Err(format!("SIGSTOP failed for pid {}: {:?}", pid, error))
+                                        Err(format!("SIGSTOP failed for pid {pid}: {error:?}"))
                                     }
                                 }
                             },
@@ -1267,8 +1267,7 @@ pub fn execute_actions(
                                     .map(|_| ())
                                     .map_err(|error| {
                                         format!(
-                                            "restore jetsam priority {} for pid {} failed: {:?}",
-                                            priority, pid, error
+                                            "restore jetsam priority {priority} for pid {pid} failed: {error:?}"
                                         )
                                     })
                                 } else {
@@ -1362,14 +1361,10 @@ pub fn execute_actions(
                                 return Ok(());
                             }
                             Some(FastUnfreezeResult::Failed(error)) => {
-                                anyhow::bail!(
-                                    "verified SIGCONT failed for pid {}: {:?}",
-                                    pid,
-                                    error
-                                )
+                                anyhow::bail!("verified SIGCONT failed for pid {pid}: {error:?}")
                             }
                             None => {
-                                anyhow::bail!("missing fast-unfreeze receipt for pid {}", pid)
+                                anyhow::bail!("missing fast-unfreeze receipt for pid {pid}")
                             }
                         }
 
@@ -1413,7 +1408,7 @@ pub fn execute_actions(
                         Ok(value) => value,
                         Err(_) => {
                             out.invalid_sysctl_denied += 1;
-                            out.push_skip(format!("sysctl-nonnumeric:{}={}", key, value));
+                            out.push_skip(format!("sysctl-nonnumeric:{key}={value}"));
                             block_reason = Some(BlockReason::InvalidSysctl);
                             return Ok(());
                         }
@@ -1442,7 +1437,7 @@ pub fn execute_actions(
                         if let Ok(numeric_val) = value.parse::<i64>() {
                             if numeric_val < range.min || numeric_val > range.max {
                                 out.invalid_sysctl_denied += 1;
-                                out.push_skip(format!("sysctl-out-of-range:{}={}", key, value));
+                                out.push_skip(format!("sysctl-out-of-range:{key}={value}"));
                                 block_reason = Some(BlockReason::SysctlOutOfRange);
                                 return Ok(());
                             }
@@ -1462,7 +1457,7 @@ pub fn execute_actions(
                             // 146 phantom entries observed in 7h prod soak
                             // (fix 2026-05-07).
                             out.invalid_sysctl_denied += 1;
-                            out.push_skip(format!("sysctl-read-failed:{}", key));
+                            out.push_skip(format!("sysctl-read-failed:{key}"));
                             block_reason = Some(BlockReason::InvalidSysctl);
                             return Ok(());
                         }
@@ -1474,7 +1469,7 @@ pub fn execute_actions(
                     // when sysctl already reads 3), inflating the journal
                     // with success-but-unchanged entries (fix 2026-05-07).
                     if observed_before.value == requested {
-                        out.push_skip(format!("sysctl-noop:{}={}", key, value));
+                        out.push_skip(format!("sysctl-noop:{key}={value}"));
                         return Ok(());
                     }
                     if !dry_run {
@@ -1486,7 +1481,7 @@ pub fn execute_actions(
                         let observed = match transaction {
                             Some(NumericSysctlTransaction::Applied(observed)) => observed,
                             Some(NumericSysctlTransaction::NoOp) => {
-                                out.push_skip(format!("sysctl-noop:{}={}", key, value));
+                                out.push_skip(format!("sysctl-noop:{key}={value}"));
                                 return Ok(());
                             }
                             Some(NumericSysctlTransaction::ReadFailed) => {
@@ -1503,7 +1498,7 @@ pub fn execute_actions(
                                 return Ok(());
                             }
                             Some(NumericSysctlTransaction::WriteFailed) => {
-                                anyhow::bail!("sysctl write failed: {}={}", key, value);
+                                anyhow::bail!("sysctl write failed: {key}={value}");
                             }
                             Some(NumericSysctlTransaction::Uncertain(observed)) => {
                                 crate::engine::lse_counters::LSE_COUNTERS
@@ -1519,9 +1514,7 @@ pub fn execute_actions(
                             }
                             None => {
                                 anyhow::bail!(
-                                    "sysctl transaction timed out; worker owns compensation: {}={}",
-                                    key,
-                                    value
+                                    "sysctl transaction timed out; worker owns compensation: {key}={value}"
                                 );
                             }
                         };
@@ -1685,7 +1678,7 @@ pub fn execute_actions(
                         )
                         .is_err()
                     {
-                        out.push_skip(format!("protected:{}", daemon));
+                        out.push_skip(format!("protected:{daemon}"));
                         block_reason = Some(BlockReason::ProtectedProcess);
                         return Ok(());
                     }

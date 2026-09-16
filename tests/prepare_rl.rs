@@ -68,9 +68,7 @@ mod scenarios {
         let effective = (0.78 + agent.current_adjustment - 0.08).max(RL_ABSOLUTE_FLOOR);
         assert!(
             effective >= RL_ABSOLUTE_FLOOR,
-            "effective threshold must be >= {}: {}",
-            RL_ABSOLUTE_FLOOR,
-            effective
+            "effective threshold must be >= {RL_ABSOLUTE_FLOOR}: {effective}"
         );
     }
 
@@ -90,8 +88,7 @@ mod scenarios {
         let last_q = agent.last_q_value();
         assert!(
             last_q > 0.0,
-            "after 50 stable ticks, last Q must be positive: {}",
-            last_q
+            "after 50 stable ticks, last Q must be positive: {last_q}"
         );
     }
 
@@ -144,7 +141,7 @@ mod scenarios {
                         overflow_last_hour: oh,
                     };
                     let idx = s.index();
-                    assert!(idx < 36, "index {} out of range for {:?}", idx, s);
+                    assert!(idx < 36, "index {idx} out of range for {s:?}");
                     seen.insert(idx);
                 }
             }
@@ -204,8 +201,7 @@ mod scenarios {
         let alpha_0 = agent.alpha();
         assert!(
             (alpha_0 - 0.20).abs() < 1e-6,
-            "initial alpha must be 0.20: {}",
-            alpha_0
+            "initial alpha must be 0.20: {alpha_0}"
         );
 
         let state = RlState::from_metrics(0.50, 0.30, 0);
@@ -215,14 +211,11 @@ mod scenarios {
         let alpha_400 = agent.alpha();
         assert!(
             alpha_400 < alpha_0,
-            "alpha must decay: {} < {}",
-            alpha_400,
-            alpha_0
+            "alpha must decay: {alpha_400} < {alpha_0}"
         );
         assert!(
             alpha_400 >= 0.02,
-            "alpha must not go below floor: {}",
-            alpha_400
+            "alpha must not go below floor: {alpha_400}"
         );
     }
 
@@ -259,9 +252,7 @@ mod scenarios {
         let q_after = agent.last_q_value();
         assert!(
             q_after < q_before,
-            "negative external reward must decrease Q: {} < {}",
-            q_after,
-            q_before
+            "negative external reward must decrease Q: {q_after} < {q_before}"
         );
     }
 
@@ -276,9 +267,7 @@ mod scenarios {
         let q_after = agent.last_q_value();
         assert!(
             q_after > q_before,
-            "positive external reward must increase Q: {} > {}",
-            q_after,
-            q_before
+            "positive external reward must increase Q: {q_after} > {q_before}"
         );
     }
 
@@ -294,8 +283,7 @@ mod scenarios {
         let last_q = agent.last_q_value();
         assert!(
             last_q > 2.0,
-            "EMA agent must learn fast from early data: last_q={}",
-            last_q
+            "EMA agent must learn fast from early data: last_q={last_q}"
         );
     }
 

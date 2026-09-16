@@ -80,13 +80,11 @@ fn workload_compilation_spike() {
     // Invariants
     assert!(
         gate_closures == 0,
-        "gate should never close during compilation spike (signal quality=0.8), closures={}",
-        gate_closures
+        "gate should never close during compilation spike (signal quality=0.8), closures={gate_closures}"
     );
     assert!(
         max_aggregate > 0.20,
-        "l1_aggregate should reflect spike phase effectiveness, got max={}",
-        max_aggregate
+        "l1_aggregate should reflect spike phase effectiveness, got max={max_aggregate}"
     );
     assert!(
         nl.l2_total >= 2,
@@ -185,8 +183,7 @@ fn workload_llm_steady() {
     // Invariants
     assert!(
         gate_closures <= 3, // allow very occasional dips from noise
-        "LLM steady workload should have gate open nearly always, closures={}",
-        gate_closures
+        "LLM steady workload should have gate open nearly always, closures={gate_closures}"
     );
     assert!(
         nl.l2_meta_velocity < 0.15,
@@ -197,8 +194,7 @@ fn workload_llm_steady() {
     let gate_threshold = nl.dynamic_l1_gate();
     assert!(
         gate_threshold < 0.30,
-        "gate should remain near baseline 0.25 under steady workload, got {}",
-        gate_threshold
+        "gate should remain near baseline 0.25 under steady workload, got {gate_threshold}"
     );
 }
 
@@ -247,9 +243,7 @@ fn workload_mixed_adversarial_raises_gate() {
     );
     assert!(
         final_gate >= baseline_gate,
-        "gate should not drop below baseline after adversarial regimes: baseline={}, final={}",
-        baseline_gate,
-        final_gate
+        "gate should not drop below baseline after adversarial regimes: baseline={baseline_gate}, final={final_gate}"
     );
 
     // Ideally gate has risen — but only assert if velocity is substantial

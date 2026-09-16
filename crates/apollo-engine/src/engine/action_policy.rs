@@ -678,8 +678,7 @@ fn build_reason(
     }
     let _ = write!(
         s,
-        " net={:.3} (b={:.3} c={:.3} u={:.3} thr={:.3})",
-        net, total_benefit, total_cost, total_uncertainty, threshold
+        " net={net:.3} (b={total_benefit:.3} c={total_cost:.3} u={total_uncertainty:.3} thr={threshold:.3})"
     );
     // Always list every feature (even zero contributors) so the reason string
     // deterministically mentions the full registered feature set — callers can

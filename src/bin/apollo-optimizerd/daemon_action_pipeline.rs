@@ -109,7 +109,7 @@ fn upgrade_causal_qos_actions(
                     pid,
                     name,
                     aggressive: true,
-                    reason: format!("{} [causal:qos]", reason),
+                    reason: format!("{reason} [causal:qos]"),
                     start_sec,
                     start_usec,
                     decision_reason,

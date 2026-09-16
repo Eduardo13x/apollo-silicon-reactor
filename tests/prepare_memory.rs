@@ -180,8 +180,7 @@ mod scenarios {
         let eff = compressor_efficiency_score(&p);
         assert!(
             eff > 0.7,
-            "4:1 ratio should have efficiency > 0.7, got {}",
-            eff
+            "4:1 ratio should have efficiency > 0.7, got {eff}"
         );
     }
 

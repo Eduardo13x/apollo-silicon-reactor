@@ -280,7 +280,7 @@ fn set_worker_qos(backend: ComputeBackendId) -> bool {
             ComputeBackendId::CpuUtility | ComputeBackendId::CoreMl => 0x11,
             ComputeBackendId::Metal => 0x09,
         };
-        return pthread_set_qos_class_self_np(qos_class, 0) == 0;
+        pthread_set_qos_class_self_np(qos_class, 0) == 0
     }
     #[cfg(not(target_os = "macos"))]
     {

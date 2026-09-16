@@ -283,7 +283,7 @@ impl SelfDiagnosis {
         };
         for alert in alerts {
             if let Ok(line) = serde_json::to_string(alert) {
-                let _ = writeln!(f, "{}", line);
+                let _ = writeln!(f, "{line}");
             }
         }
     }

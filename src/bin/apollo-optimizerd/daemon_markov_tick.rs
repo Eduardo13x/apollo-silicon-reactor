@@ -1946,9 +1946,11 @@ fn acquire_coalition_prewarm(
             ));
         }
 
-        let prior_jetsam = jetsam_available
-            .then(|| jetsam_control::get_priority(pid).unwrap_or(-1))
-            .unwrap_or(-1);
+        let prior_jetsam = if jetsam_available {
+            jetsam_control::get_priority(pid).unwrap_or(-1)
+        } else {
+            -1
+        };
         let jetsam_applied = if jetsam_available {
             match jetsam_control::set_priority(pid, jetsam_control::priority::FOREGROUND) {
                 Ok(()) => {

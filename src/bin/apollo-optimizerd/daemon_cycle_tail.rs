@@ -1847,51 +1847,49 @@ fn acquire_acceleration_lease(
                 ActuatorDecisionOutcome::Blocked,
                 "effect ownership conflict",
             ));
-        } else {
-            if let Some(lease) = qos.acquire_task_policy_lease(candidate.pid) {
-                let outcome = qos.set_latency_and_throughput_with_lease(
-                    &lease,
-                    LatencyTier::Interactive,
-                    ThroughputTier::High,
-                );
-                task_qos_mutated = outcome.mutated;
-                decision_events.push(acceleration_member_event(
-                    candidate.pid,
-                    &candidate.name,
-                    AccelerationMemberEffect::TaskQos,
-                    cycle,
-                    if outcome.mutated {
-                        ActuatorDecisionOutcome::Applied
-                    } else if outcome.success {
-                        ActuatorDecisionOutcome::NoOp
-                    } else {
-                        ActuatorDecisionOutcome::Failed
-                    },
-                    outcome.error.as_deref().unwrap_or("task QoS evaluated"),
-                ));
-                if task_qos_mutated {
-                    policy_lease = Some(lease);
+        } else if let Some(lease) = qos.acquire_task_policy_lease(candidate.pid) {
+            let outcome = qos.set_latency_and_throughput_with_lease(
+                &lease,
+                LatencyTier::Interactive,
+                ThroughputTier::High,
+            );
+            task_qos_mutated = outcome.mutated;
+            decision_events.push(acceleration_member_event(
+                candidate.pid,
+                &candidate.name,
+                AccelerationMemberEffect::TaskQos,
+                cycle,
+                if outcome.mutated {
+                    ActuatorDecisionOutcome::Applied
+                } else if outcome.success {
+                    ActuatorDecisionOutcome::NoOp
                 } else {
-                    capability_skips = capability_skips.saturating_add(1);
-                    qos_write_rejected = qos_write_rejected.saturating_add(1);
-                    // Keep the kern_return visible. Diagnosing this from the
-                    // counter alone cost two wrong root causes.
-                    if let Some(error) = outcome.error.as_deref() {
-                        qos_write_error = Some(error.to_string());
-                    }
-                }
+                    ActuatorDecisionOutcome::Failed
+                },
+                outcome.error.as_deref().unwrap_or("task QoS evaluated"),
+            ));
+            if task_qos_mutated {
+                policy_lease = Some(lease);
             } else {
                 capability_skips = capability_skips.saturating_add(1);
-                task_port_denied = task_port_denied.saturating_add(1);
-                decision_events.push(acceleration_member_event(
-                    candidate.pid,
-                    &candidate.name,
-                    AccelerationMemberEffect::TaskQos,
-                    cycle,
-                    ActuatorDecisionOutcome::Blocked,
-                    "task policy lease unavailable",
-                ));
+                qos_write_rejected = qos_write_rejected.saturating_add(1);
+                // Keep the kern_return visible. Diagnosing this from the
+                // counter alone cost two wrong root causes.
+                if let Some(error) = outcome.error.as_deref() {
+                    qos_write_error = Some(error.to_string());
+                }
             }
+        } else {
+            capability_skips = capability_skips.saturating_add(1);
+            task_port_denied = task_port_denied.saturating_add(1);
+            decision_events.push(acceleration_member_event(
+                candidate.pid,
+                &candidate.name,
+                AccelerationMemberEffect::TaskQos,
+                cycle,
+                ActuatorDecisionOutcome::Blocked,
+                "task policy lease unavailable",
+            ));
         }
         let prior_nice = if task_qos_mutated {
             None
@@ -1988,7 +1986,7 @@ fn acquire_acceleration_lease(
         .iter()
         .filter(|member| member.task_qos_mutated)
         .count() as u64;
-    if member_count > 0 {}
+    member_count > 0;
     {
         let mut metrics = state.metrics.lock_recover();
         metrics.metrics.acceleration_lease_identity_skips_total = metrics
@@ -3893,7 +3891,7 @@ impl StallContext {
 pub fn compute_frozen_ram_mb(state: &SharedState, collector: &SystemCollector) -> f64 {
     let frozen_pids = state.frozen_state.lock_recover().clone();
     let sys = collector.system();
-    sum_frozen_ram_mb(&frozen_pids, &sys)
+    sum_frozen_ram_mb(&frozen_pids, sys)
 }
 
 /// Pure, testable sum of frozen-process RSS in MiB.

@@ -1231,7 +1231,7 @@ mod tests {
             "NaN wakeups must yield finite, got {}",
             p_nan_w
         );
-        assert!(p_nan_w >= 0.0 && p_nan_w <= 0.20);
+        assert!((0.0..=0.20).contains(&p_nan_w));
 
         let p_inf_c = battery_aware_cost_penalty(true, 100.0, f64::INFINITY, 0.10);
         assert!(
@@ -1239,7 +1239,7 @@ mod tests {
             "Inf ctx must yield finite, got {}",
             p_inf_c
         );
-        assert!(p_inf_c >= 0.0 && p_inf_c <= 0.20);
+        assert!((0.0..=0.20).contains(&p_inf_c));
 
         let p_neg = battery_aware_cost_penalty(true, -50.0, -500.0, 0.10);
         assert_eq!(p_neg, 0.0, "negative rates ⇒ 0.0, got {}", p_neg);

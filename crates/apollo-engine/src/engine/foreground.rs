@@ -539,7 +539,7 @@ fn parse_lsappinfo_info(text: &str) -> Option<ForegroundApp> {
     let pid = pid?;
     let display_name = name
         .or_else(|| bundle_id.clone())
-        .unwrap_or_else(|| format!("pid-{}", pid));
+        .unwrap_or_else(|| format!("pid-{pid}"));
 
     Some(ForegroundApp {
         pid,

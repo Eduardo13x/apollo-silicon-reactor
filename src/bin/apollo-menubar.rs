@@ -23,7 +23,7 @@ fn send_request(req: DaemonRequest) -> Option<DaemonResponse> {
     ] {
         if let Ok(mut stream) = UnixStream::connect(path) {
             let payload = serde_json::to_string(&req).ok()?;
-            writeln!(stream, "{}", payload).ok()?;
+            writeln!(stream, "{payload}").ok()?;
             let mut reader = BufReader::new(stream);
             let mut line = String::new();
             use std::io::Read;
@@ -61,7 +61,7 @@ fn subscribe_loop(on_push: impl Fn(DaemonStatus)) -> bool {
         let mut write_stream = stream;
 
         let payload = serde_json::to_string(&DaemonRequest::Subscribe).unwrap_or_default();
-        if writeln!(write_stream, "{}", payload).is_err() {
+        if writeln!(write_stream, "{payload}").is_err() {
             continue;
         }
 
@@ -127,7 +127,7 @@ fn bar(ratio: f64) -> String {
 
 fn time_ago(secs: u64) -> String {
     if secs < 60 {
-        format!("hace {}s", secs)
+        format!("hace {secs}s")
     } else {
         format!("hace {}m", secs / 60)
     }
@@ -149,7 +149,7 @@ fn bar_title(status: &Option<DaemonStatus>) -> String {
     } else {
         ""
     };
-    format!("\u{1F680} Apollo{}", alert)
+    format!("\u{1F680} Apollo{alert}")
 }
 
 // ── Menu ──
@@ -227,7 +227,7 @@ fn build_menu(status: &Option<DaemonStatus>, updated_secs_ago: u64) -> tray_icon
             .energy_package_watts
             .unwrap_or_else(|| m.iokit_package_watts.map(|w| w as f64).unwrap_or(0.0));
         let watts_str = if pkg_w > 0.0 {
-            format!("  {:.1}W", pkg_w)
+            format!("  {pkg_w:.1}W")
         } else {
             String::new()
         };
@@ -398,10 +398,7 @@ fn build_menu(status: &Option<DaemonStatus>, updated_secs_ago: u64) -> tray_icon
     let fallback_wh = m.throttles_applied as f64 * 0.003 + m.freezes_applied as f64 * 0.005;
     let wh = m.energy_savings_wh.unwrap_or(fallback_wh);
     let co2 = m.energy_co2_avoided_g.unwrap_or(wh * 0.075);
-    let _ = detail.append(&di(&format!(
-        "   🌱 Ahorrado: {:.2} Wh  CO2: {:.2}g",
-        wh, co2
-    )));
+    let _ = detail.append(&di(&format!("   🌱 Ahorrado: {wh:.2} Wh  CO2: {co2:.2}g")));
     let _ = detail.append(&PredefinedMenuItem::separator());
 
     let _ = detail.append(&di("📈  Sesion total"));

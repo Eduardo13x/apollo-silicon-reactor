@@ -290,7 +290,7 @@ pub fn run_thermal_freeze(
             drop(frozen_guard);
             let n = outcome.applied_count();
             state.metrics.lock_recover().metrics.unfreezes_applied += n;
-            println!("[thermal] Cooled: unfroze {} pre-throttled processes", n);
+            println!("[thermal] Cooled: unfroze {n} pre-throttled processes");
         }
     }
     output

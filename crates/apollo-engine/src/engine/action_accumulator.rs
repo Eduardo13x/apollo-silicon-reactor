@@ -561,17 +561,17 @@ fn action_variant_name(a: &RootAction) -> &'static str {
 #[deny(unreachable_patterns)]
 pub fn outcome_name(a: &RootAction) -> Option<String> {
     match a {
-        RootAction::ThrottleProcess { name, .. } => Some(format!("throttle:{}", name)),
-        RootAction::FreezeProcess { name, .. } => Some(format!("freeze:{}", name)),
-        RootAction::UnfreezeProcess { name, .. } => Some(format!("unfreeze:{}", name)),
-        RootAction::BoostProcess { name, .. } => Some(format!("boost:{}", name)),
-        RootAction::SetMemorystatus { pid, .. } => Some(format!("memstatus:pid:{}", pid)),
+        RootAction::ThrottleProcess { name, .. } => Some(format!("throttle:{name}")),
+        RootAction::FreezeProcess { name, .. } => Some(format!("freeze:{name}")),
+        RootAction::UnfreezeProcess { name, .. } => Some(format!("unfreeze:{name}")),
+        RootAction::BoostProcess { name, .. } => Some(format!("boost:{name}")),
+        RootAction::SetMemorystatus { pid, .. } => Some(format!("memstatus:pid:{pid}")),
         RootAction::SetThreadQoS { name, tier, .. } => {
-            Some(format!("thread_qos:{}:tier{}", name, tier))
+            Some(format!("thread_qos:{name}:tier{tier}"))
         }
         RootAction::SetSysctl(action) => Some(format!("sysctl:{}", action.key())),
-        RootAction::ToggleSpotlight { enabled, .. } => Some(format!("spotlight:{}", enabled)),
-        RootAction::QuarantineDaemon { daemon, .. } => Some(format!("quarantine:{}", daemon)),
+        RootAction::ToggleSpotlight { enabled, .. } => Some(format!("spotlight:{enabled}")),
+        RootAction::QuarantineDaemon { daemon, .. } => Some(format!("quarantine:{daemon}")),
     }
 }
 

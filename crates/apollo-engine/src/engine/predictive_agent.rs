@@ -890,10 +890,7 @@ impl PredictiveAgent {
                 }
             }
             _ => {
-                eprintln!(
-                    "predictive-agent: cold start — {} warmup cycles",
-                    WARMUP_CYCLES
-                );
+                eprintln!("predictive-agent: cold start — {WARMUP_CYCLES} warmup cycles");
                 default()
             }
         }
@@ -1159,8 +1156,7 @@ impl PredictiveAgent {
 
         self.warmup_remaining = SEEDED_WARMUP_CYCLES;
         eprintln!(
-            "predictive-agent: ZeroTune seeded (ram={:.0}GB, cores={}) — warmup reduced to {}",
-            ram_gb, cores, SEEDED_WARMUP_CYCLES
+            "predictive-agent: ZeroTune seeded (ram={ram_gb:.0}GB, cores={cores}) — warmup reduced to {SEEDED_WARMUP_CYCLES}"
         );
     }
 }
@@ -2216,7 +2212,7 @@ mod tests {
         let ctx = dummy_context(0.5);
         let (_, confidence) = agent.select_action_with_confidence(&ctx);
         assert!(
-            confidence >= 0.0 && confidence <= 1.0,
+            (0.0..=1.0).contains(&confidence),
             "confidence must be in [0, 1], got {confidence}"
         );
     }

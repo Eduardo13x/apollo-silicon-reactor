@@ -439,16 +439,14 @@ impl SysctlGovernor {
         for key in &self.unavailable_keys {
             if let Some(current) = read_sysctl(key) {
                 eprintln!(
-                    "sysctl-governor: key '{}' had no captured default; \
-                     using current value '{}' as fallback for revert",
-                    key, current
+                    "sysctl-governor: key '{key}' had no captured default; \
+                     using current value '{current}' as fallback for revert"
                 );
                 actions.push(RootAction::set_sysctl(
                     key.clone(),
                     current,
                     format!(
-                        "sysctl-governor: reverting '{}' using fallback (no default captured)",
-                        key
+                        "sysctl-governor: reverting '{key}' using fallback (no default captured)"
                     ),
                     DecisionReason::PressureContext,
                 ));
@@ -569,7 +567,7 @@ impl SysctlGovernor {
                 RootAction::set_sysctl(
                     key.to_string(),
                     value.to_string(),
-                    format!("sysctl-governor: initial tuning — {}", reason),
+                    format!("sysctl-governor: initial tuning — {reason}"),
                     DecisionReason::PressureContext,
                 )
             })
@@ -1300,16 +1298,14 @@ fn load_persisted_defaults(path: &str) -> Option<HashMap<String, String>> {
             Ok(map) => Some(map),
             Err(e) => {
                 eprintln!(
-                    "sysctl-governor: WARNING: failed to parse persisted defaults from '{}': {}",
-                    path, e
+                    "sysctl-governor: WARNING: failed to parse persisted defaults from '{path}': {e}"
                 );
                 None
             }
         },
         Err(e) => {
             eprintln!(
-                "sysctl-governor: WARNING: failed to read persisted defaults from '{}': {}",
-                path, e
+                "sysctl-governor: WARNING: failed to read persisted defaults from '{path}': {e}"
             );
             None
         }
@@ -1323,8 +1319,7 @@ fn clear_persisted_defaults(path: &str) {
     if Path::new(path).exists() {
         if let Err(e) = std::fs::remove_file(path) {
             eprintln!(
-                "sysctl-governor: WARNING: failed to remove persisted defaults '{}': {}",
-                path, e
+                "sysctl-governor: WARNING: failed to remove persisted defaults '{path}': {e}"
             );
         }
     }

@@ -107,7 +107,7 @@ fn send_request_timeout(socket: &str, json: &str, timeout: Duration) -> String {
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    writeln!(stream, "{}", json).expect("write request");
+    writeln!(stream, "{json}").expect("write request");
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).expect("read response");
@@ -123,7 +123,7 @@ fn try_send_request(socket: &str, json: &str) -> Option<String> {
     stream
         .set_write_timeout(Some(Duration::from_secs(2)))
         .ok()?;
-    writeln!(stream, "{}", json).ok()?;
+    writeln!(stream, "{json}").ok()?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -476,7 +476,7 @@ fn e2e_malformed_json_doesnt_crash() {
         // Use a raw write — may or may not get a response, we don't care.
         if let Ok(mut stream) = UnixStream::connect(&guard.socket) {
             stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            let _ = writeln!(stream, "{}", payload);
+            let _ = writeln!(stream, "{payload}");
             // Drain any response (ignore result).
             let mut buf = String::new();
             let _ = BufReader::new(stream).read_line(&mut buf);
@@ -503,7 +503,7 @@ fn e2e_oversized_request_rejected() {
 
     if let Ok(mut stream) = UnixStream::connect(&guard.socket) {
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let _ = writeln!(stream, "{}", oversized);
+        let _ = writeln!(stream, "{oversized}");
         let mut buf = String::new();
         let _ = BufReader::new(stream).read_line(&mut buf);
         // If we got a response, it should be an Error, not a crash.
@@ -810,8 +810,7 @@ fn e2e_score() {
 
     // Write score to a temp file so it can be read by the evolve loop.
     let score_line = format!(
-        "e2e_score: {} (cycles_in_10s={} socket_flood_ok={}/32 profile_verified={} health_clean={})\n",
-        score, cycles_in_10s, socket_flood_ok, profile_change_verified, health_clean
+        "e2e_score: {score} (cycles_in_10s={cycles_in_10s} socket_flood_ok={socket_flood_ok}/32 profile_verified={profile_change_verified} health_clean={health_clean})\n"
     );
     eprintln!("{}", score_line.trim());
     let _ = std::fs::write("/tmp/apollo_e2e_score.txt", &score_line);

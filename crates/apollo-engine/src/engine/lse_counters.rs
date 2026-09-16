@@ -751,10 +751,10 @@ pub struct LockFreeMetrics {
     /// WarmBand pre-stage observability (commit 5346513 + audit F-03):
     /// `warm_band_fires` counts cycles where compute_warm_boost() returned
     /// > 0.0 (i.e. the trend or absolute-temp trigger fired). `warm_boost_sum_x1000`
-    /// accumulates the boost values (×1000 so we can publish f32 in an integer
-    /// counter without float atomics) — divide by 1000 at the consumer to
-    /// recover the f32 average. If these stay 0 over thousands of cycles
-    /// under load, F-06 is confirmed — WarmBand is dead in practice.
+    /// > accumulates the boost values (×1000 so we can publish f32 in an integer
+    /// > counter without float atomics) — divide by 1000 at the consumer to
+    /// > recover the f32 average. If these stay 0 over thousands of cycles
+    /// > under load, F-06 is confirmed — WarmBand is dead in practice.
     pub warm_band_fires: AtomicU64,
     pub warm_boost_sum_x1000: AtomicU64,
 }
@@ -1160,10 +1160,7 @@ impl LockFreeMetrics {
     }
 
     #[inline(always)]
-    #[inline(always)]
-    #[inline(always)]
-    #[inline(always)]
-    #[inline(always)]
+
     pub fn inc_hw_warning(&self) {
         self.hw_warnings.fetch_add(1, Ordering::Relaxed);
     }

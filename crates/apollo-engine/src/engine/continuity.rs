@@ -376,7 +376,7 @@ struct PendingPurgeOutcome {
     samples_emitted: u8,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ContinuityCounters {
     pub blocked_actions: u64,
     pub stacked_actions_prevented: u64,
@@ -384,19 +384,6 @@ pub struct ContinuityCounters {
     pub purge_improvements: u64,
     pub purge_regressions: u64,
     pub quiescent_entries: u64,
-}
-
-impl Default for ContinuityCounters {
-    fn default() -> Self {
-        Self {
-            blocked_actions: 0,
-            stacked_actions_prevented: 0,
-            purge_blocked: 0,
-            purge_improvements: 0,
-            purge_regressions: 0,
-            quiescent_entries: 0,
-        }
-    }
 }
 
 pub struct ContinuityGuardian {

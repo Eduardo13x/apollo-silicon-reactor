@@ -521,11 +521,11 @@ fn interaction_quality() -> f64 {
 fn screen_capture_permission() -> PermissionState {
     #[cfg(target_os = "macos")]
     {
-        return if unsafe { CGPreflightScreenCaptureAccess() } {
+        if unsafe { CGPreflightScreenCaptureAccess() } {
             PermissionState::Granted
         } else {
             PermissionState::Denied
-        };
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -536,11 +536,11 @@ fn screen_capture_permission() -> PermissionState {
 fn accessibility_permission() -> PermissionState {
     #[cfg(target_os = "macos")]
     {
-        return if unsafe { AXIsProcessTrusted() } {
+        if unsafe { AXIsProcessTrusted() } {
             PermissionState::Granted
         } else {
             PermissionState::Denied
-        };
+        }
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -567,7 +567,7 @@ fn monotonic_now_ns() -> u64 {
 pub fn send_once(collector: &mut ContextCollector) -> io::Result<()> {
     let summary = collector
         .collect()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "context sequence exhausted"))?;
+        .ok_or_else(|| io::Error::other("context sequence exhausted"))?;
     let bytes = summary
         .bounded_request_bytes()
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -593,7 +593,7 @@ fn send_daemon_request(bytes: &[u8]) -> io::Result<()> {
     let mut stream = UnixStream::connect(socket_path())?;
     stream.set_write_timeout(Some(Duration::from_secs(1)))?;
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    stream.write_all(&bytes)?;
+    stream.write_all(bytes)?;
     stream.write_all(b"\n")?;
     let _ = stream.flush();
     let mut response = [0u8; 512];

@@ -600,7 +600,7 @@ impl DriftDetector {
 
         // Update contextual belief (keyed by "action@bucket")
         let bucket = ContextBucket::from_pressure(pressure);
-        let ctx_key = format!("{}@{:?}", key, bucket);
+        let ctx_key = format!("{key}@{bucket:?}");
         if let Some(entry) = self.contextual_beliefs.get_mut(&ctx_key) {
             entry.observe_salient(success, salience);
         } else {
@@ -638,7 +638,7 @@ impl DriftDetector {
     /// Returns contextual belief if available, otherwise falls back to global.
     pub fn contextual_belief(&self, key: &str, pressure: f64) -> Option<TruthValue> {
         let bucket = ContextBucket::from_pressure(pressure);
-        let ctx_key = format!("{}@{:?}", key, bucket);
+        let ctx_key = format!("{key}@{bucket:?}");
         // Try contextual first
         if let Some(entry) = self.contextual_beliefs.get(&ctx_key) {
             if entry.tv.confidence >= 0.10 {

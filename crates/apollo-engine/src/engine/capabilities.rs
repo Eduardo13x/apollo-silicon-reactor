@@ -66,7 +66,7 @@ fn detect_capabilities_inner(run_write_probes: bool) -> CapabilityReport {
     let memorystatus_probe = if is_root && run_write_probes {
         match crate::engine::jetsam_control::probe_write() {
             Ok(()) => Some("ok".to_string()),
-            Err(e) => Some(format!("fail: {}", e)),
+            Err(e) => Some(format!("fail: {e}")),
         }
     } else {
         None
@@ -75,7 +75,7 @@ fn detect_capabilities_inner(run_write_probes: bool) -> CapabilityReport {
     let task_for_pid_probe = if run_write_probes {
         match probe_task_for_pid() {
             Ok(()) => Some("ok".to_string()),
-            Err(e) => Some(format!("fail: {}", e)),
+            Err(e) => Some(format!("fail: {e}")),
         }
     } else {
         None
@@ -112,7 +112,7 @@ fn probe_task_for_pid() -> Result<(), String> {
     let mut task_port: MachPortT = 0;
     let kr = unsafe { task_for_pid(mach_task_self(), pid, &mut task_port) };
     if kr != KERN_SUCCESS {
-        return Err(format!("kern_return={}", kr));
+        return Err(format!("kern_return={kr}"));
     }
     unsafe {
         mach_port_deallocate(mach_task_self(), task_port);

@@ -288,12 +288,12 @@ pub(super) fn configure_parallel_runtime() -> ParallelRuntimeConfig {
         let (intent, status) = parallel_worker_qos_report(built, build.worker_qos_failures);
         build.worker_qos_intent = intent.to_string();
         build.worker_qos_status = status.to_string();
-        return ParallelRuntimeConfig {
+        ParallelRuntimeConfig {
             enabled: pool.enabled,
             worker_threads: pool.effective_workers,
             capability_revision: capability_graph.revision,
             build,
-        };
+        }
     }
 
     #[cfg(not(feature = "adaptive-multicore"))]

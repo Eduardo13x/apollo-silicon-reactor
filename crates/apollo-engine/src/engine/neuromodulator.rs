@@ -412,10 +412,10 @@ mod tests {
             nm.tick(&s);
         }
         let (da, na, se, ach) = nm.levels();
-        assert!(da >= 0.0 && da <= 1.0);
-        assert!(na >= 0.0 && na <= 1.0);
-        assert!(se >= 0.0 && se <= 1.0);
-        assert!(ach >= 0.0 && ach <= 1.0);
+        assert!((0.0..=1.0).contains(&da));
+        assert!((0.0..=1.0).contains(&na));
+        assert!((0.0..=1.0).contains(&se));
+        assert!((0.0..=1.0).contains(&ach));
     }
 
     #[test]

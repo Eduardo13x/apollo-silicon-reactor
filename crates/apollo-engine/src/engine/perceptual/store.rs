@@ -8,9 +8,7 @@ use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
 
-use super::types::{
-    CorrelationState, MeasurementMode, PerceptualObservation, PerceptualSourceKind, QUALITY_SCALE,
-};
+use super::types::{MeasurementMode, PerceptualObservation, PerceptualSourceKind, QUALITY_SCALE};
 
 pub const MAX_OBSERVATIONS: usize = 512;
 pub const OBSERVATION_TTL_MS: u64 = 15 * 60 * 1000;

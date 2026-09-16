@@ -121,11 +121,9 @@ fn check_needle(needle: &str, allowlist: &[&str], roots: &[&str]) {
     }
     assert!(
         violations.is_empty(),
-        "RAM Phase G — disallowed-methods regression: new {} call site(s) not on allowlist: {:?}. \
+        "RAM Phase G — disallowed-methods regression: new {needle} call site(s) not on allowlist: {violations:?}. \
          Either migrate the new code through engine::mediator::{{SignalEffector|SysctlEffector}}, \
          or add the file to the allowlist constant in this test if a switch-over is in flight.",
-        needle,
-        violations,
     );
 }
 

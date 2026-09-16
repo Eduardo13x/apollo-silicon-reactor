@@ -426,7 +426,7 @@ fn golden_network_optimizer_emit_path_equivalent() {
             legacy_actions.push(RootAction::set_sysctl(
                 key,
                 clamped,
-                format!("network-optimizer: {:?} profile", profile),
+                format!("network-optimizer: {profile:?} profile"),
                 DecisionReason::PressureContext,
             ));
         }
@@ -439,7 +439,7 @@ fn golden_network_optimizer_emit_path_equivalent() {
             acc.push_set_sysctl_clamped(
                 key,
                 value,
-                format!("network-optimizer: {:?} profile", profile),
+                format!("network-optimizer: {profile:?} profile"),
                 DecisionReason::PressureContext,
                 EmitContext::new(
                     ActionPhase::NetworkOptimizer,
@@ -454,24 +454,22 @@ fn golden_network_optimizer_emit_path_equivalent() {
         assert_eq!(
             legacy_actions.len(),
             new_actions.len(),
-            "len mismatch for profile {:?}",
-            profile
+            "len mismatch for profile {profile:?}"
         );
         for (a, b) in legacy_actions.iter().zip(new_actions.iter()) {
             // Both should be RootAction::SetSysctl(SetSysctlAction).
             let (lk, lv) = match a {
                 RootAction::SetSysctl(s) => (s.key(), s.value()),
-                _ => panic!("expected SetSysctl in legacy for profile {:?}", profile),
+                _ => panic!("expected SetSysctl in legacy for profile {profile:?}"),
             };
             let (nk, nv) = match b {
                 RootAction::SetSysctl(s) => (s.key(), s.value()),
-                _ => panic!("expected SetSysctl in new for profile {:?}", profile),
+                _ => panic!("expected SetSysctl in new for profile {profile:?}"),
             };
-            assert_eq!(lk, nk, "key mismatch for profile {:?}", profile);
+            assert_eq!(lk, nk, "key mismatch for profile {profile:?}");
             assert_eq!(
                 lv, nv,
-                "clamped value mismatch — Bug 6 redux (profile {:?}, key {})",
-                profile, lk
+                "clamped value mismatch — Bug 6 redux (profile {profile:?}, key {lk})"
             );
         }
     }

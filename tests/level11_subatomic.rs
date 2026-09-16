@@ -103,8 +103,7 @@ fn kqueue_timer_accuracy() {
     let too_early = deltas.iter().filter(|&&d| d < 10).count();
     assert!(
         too_early <= deltas.len() / 2,
-        "timer fired early, which no amount of load explains: {:?}",
-        deltas,
+        "timer fired early, which no amount of load explains: {deltas:?}",
     );
 }
 
@@ -224,8 +223,7 @@ fn vm_resident_ratio_api() {
     let ratio = vm_surgeon::resident_ratio(ptr, len);
     assert!(
         (0.0..=1.0).contains(&ratio),
-        "ratio must be in [0,1]: {}",
-        ratio,
+        "ratio must be in [0,1]: {ratio}",
     );
 
     unsafe { vm_surgeon::free_aligned(ptr, len) };
@@ -253,8 +251,7 @@ fn vm_pin_then_verify_resident() {
     let resident = vm_surgeon::check_resident(ptr, len).unwrap();
     assert!(
         resident.iter().all(|&r| r),
-        "mlocked pages MUST be resident: {:?}",
-        resident,
+        "mlocked pages MUST be resident: {resident:?}",
     );
 
     vm_surgeon::unpin_memory(ptr, len).expect("munlock");
@@ -308,8 +305,7 @@ fn proc_path_known_processes() {
     if let Some(path) = proc_taskinfo::get_proc_path(1) {
         assert!(
             path.contains("launchd"),
-            "PID 1 should be launchd, got: {}",
-            path,
+            "PID 1 should be launchd, got: {path}",
         );
     }
 
@@ -348,8 +344,7 @@ fn proc_bulk_scan_performance() {
     // added to the bulk path, which shows up an order of magnitude away.
     assert!(
         elapsed < Duration::from_secs(2),
-        "bulk scan too slow: {:?}",
-        elapsed,
+        "bulk scan too slow: {elapsed:?}",
     );
 }
 
@@ -489,7 +484,7 @@ fn lse_snapshot_never_decreases() {
 
     writer.join().unwrap();
     let total_reads: u64 = readers.into_iter().map(|h| h.join().unwrap()).sum();
-    println!("monotonicity verified over {} total reads", total_reads);
+    println!("monotonicity verified over {total_reads} total reads");
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -541,7 +536,7 @@ fn integration_kqueue_detects_child_and_proc_reads_it() {
 
     let path = proc_taskinfo::get_proc_path(pid);
     if let Some(p) = &path {
-        assert!(p.contains("sleep"), "should be sleep: {}", p);
+        assert!(p.contains("sleep"), "should be sleep: {p}");
     }
 
     // 3. Watch it with kqueue
@@ -556,8 +551,7 @@ fn integration_kqueue_detects_child_and_proc_reads_it() {
     let events = reactor.wait_events(2000);
     assert!(
         events.contains(&PressureEvent::ProcessExited(pid)),
-        "should detect killed child exit: {:?}",
-        events,
+        "should detect killed child exit: {events:?}",
     );
 
     // 6. proc info should now fail

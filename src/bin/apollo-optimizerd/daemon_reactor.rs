@@ -74,8 +74,7 @@ pub fn run_reactor(state: SharedState, stop_requested: &AtomicBool) -> anyhow::R
         );
         if thermal_reg != 0 {
             state.metrics.lock_recover().reactor_status.last_error = Some(format!(
-                "thermal notify_register_file_descriptor failed: {}",
-                thermal_reg
+                "thermal notify_register_file_descriptor failed: {thermal_reg}"
             ));
         }
         if thermal_fd > 0 {
@@ -116,8 +115,7 @@ pub fn run_reactor(state: SharedState, stop_requested: &AtomicBool) -> anyhow::R
         if fork_rc < 0 {
             let errno = *libc::__error();
             state.metrics.lock_recover().reactor_status.last_error = Some(format!(
-                "EVFILT_PROC NOTE_FORK on launchd failed errno={}",
-                errno
+                "EVFILT_PROC NOTE_FORK on launchd failed errno={errno}"
             ));
         }
 
@@ -134,8 +132,7 @@ pub fn run_reactor(state: SharedState, stop_requested: &AtomicBool) -> anyhow::R
         );
         if power_reg != 0 {
             state.metrics.lock_recover().reactor_status.last_error = Some(format!(
-                "power notify_register_file_descriptor failed: {}",
-                power_reg
+                "power notify_register_file_descriptor failed: {power_reg}"
             ));
         }
         if power_fd > 0 {
@@ -192,7 +189,7 @@ pub fn run_reactor(state: SharedState, stop_requested: &AtomicBool) -> anyhow::R
                 let errno = *libc::__error();
                 if errno != libc::EINTR {
                     state.metrics.lock_recover().reactor_status.last_error =
-                        Some(format!("kevent error errno={}", errno));
+                        Some(format!("kevent error errno={errno}"));
                 }
                 continue;
             }

@@ -2334,15 +2334,14 @@ impl SurvivalEvolutionEngine {
             // projected the exact terminal receipt into this pure core. Keep
             // it retryable only while the current recurrence is still open;
             // once closed, an unknown DecisionId is permanently invalid.
-            return self
-                .active
-                .as_ref()
-                .is_some_and(|active| {
-                    active.episode.closure.is_none()
-                        && episode_contains_cycle(&active.episode, observation.observed_cycle)
-                })
-                .then_some(SurvivalGoldJoinOutcome::Pending)
-                .unwrap_or(SurvivalGoldJoinOutcome::Rejected);
+            return if self.active.as_ref().is_some_and(|active| {
+                active.episode.closure.is_none()
+                    && episode_contains_cycle(&active.episode, observation.observed_cycle)
+            }) {
+                SurvivalGoldJoinOutcome::Pending
+            } else {
+                SurvivalGoldJoinOutcome::Rejected
+            };
         };
         let Some(tag) = treatment.survival_support else {
             return SurvivalGoldJoinOutcome::Rejected;
@@ -4034,7 +4033,7 @@ fn model_evaluation(
             let contribution = if slot.world_veto && high_nars_drift {
                 -12
             } else {
-                i16::from(slot.world_utility_q / 834).clamp(-12, 12)
+                (slot.world_utility_q / 834).clamp(-12, 12)
             };
             world_delta = world_delta.saturating_add(contribution);
         }

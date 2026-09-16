@@ -768,18 +768,15 @@ impl WebVitalsSnapshot {
 }
 
 fn cumulative_delta(current: Option<u32>, previous: Option<u32>) -> Option<u64> {
-    match current {
-        Some(current) => Some(match previous {
-            // Individual browser timing components can move between buckets
-            // when a longer entry replaces the prior representative. The
-            // aggregate decides whether the producer reset; a component that
-            // moved downward contributes zero before deterministic
-            // reconciliation to that aggregate delta.
-            Some(previous) => u64::from(current.saturating_sub(previous)),
-            None => u64::from(current),
-        }),
-        None => None,
-    }
+    current.map(|current| match previous {
+        // Individual browser timing components can move between buckets
+        // when a longer entry replaces the prior representative. The
+        // aggregate decides whether the producer reset; a component that
+        // moved downward contributes zero before deterministic
+        // reconciliation to that aggregate delta.
+        Some(previous) => u64::from(current.saturating_sub(previous)),
+        None => u64::from(current),
+    })
 }
 
 /// Reconcile component increments to the aggregate increment using integer

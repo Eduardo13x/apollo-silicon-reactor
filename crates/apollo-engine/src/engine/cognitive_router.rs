@@ -52,7 +52,7 @@ impl HorizonBand {
     pub fn from_k(horizon: u8) -> Self {
         match horizon {
             0 | 1 => Self::Immediate,
-            2 | 3 | 4 => Self::Short,
+            2..=4 => Self::Short,
             _ => Self::Trajectory,
         }
     }

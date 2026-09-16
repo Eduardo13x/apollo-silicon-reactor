@@ -239,7 +239,7 @@ pub fn run_neurocognitive_tick(
         outcome_effectiveness: lctx.outcome_tracker.overall_effectiveness(),
         causal_confidence: top_causal,
         causal_confidence_map,
-        latest_action: action_names_for_outcome.first().map(|n| n.clone()),
+        latest_action: action_names_for_outcome.first().cloned(),
         predicted_score: {
             let max_reward = lctx
                 .predictive_agent

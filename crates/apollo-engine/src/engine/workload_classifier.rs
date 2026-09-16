@@ -122,10 +122,10 @@ impl WorkloadClassification {
             .map(|s| match s {
                 ClassifierSource::ForegroundApp => "foreground-app".to_string(),
                 ClassifierSource::HourPrior => "hour-prior".to_string(),
-                ClassifierSource::AppRecency(app) => format!("recency:{}", app),
-                ClassifierSource::ProcessMix(n) => format!("process-mix:{}", n),
+                ClassifierSource::AppRecency(app) => format!("recency:{app}"),
+                ClassifierSource::ProcessMix(n) => format!("process-mix:{n}"),
                 ClassifierSource::LocalPolicy => "local-policy".to_string(),
-                ClassifierSource::MemoryLayout(hint) => format!("memory-layout:{:?}", hint),
+                ClassifierSource::MemoryLayout(hint) => format!("memory-layout:{hint:?}"),
             })
             .collect()
     }

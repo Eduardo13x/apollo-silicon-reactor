@@ -63,35 +63,30 @@ fn fase5_counters_reach_runtime_metrics_json() {
             let end = (idx + field.len() + 16).min(json.len());
             println!("[smoke] {}: ...{}...", field, &json[idx..end]);
         } else {
-            println!("[smoke] {}: NOT FOUND", field);
+            println!("[smoke] {field}: NOT FOUND");
         }
     }
 
     // Each Fase 5 counter must round-trip into the JSON dashboard payload.
     assert!(
         json.contains("\"actions_pushed_throttle_total\":7"),
-        "actions_pushed_throttle_total absent or wrong: {}",
-        json
+        "actions_pushed_throttle_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"actions_rejected_shape_total\":2"),
-        "actions_rejected_shape_total absent or wrong: {}",
-        json
+        "actions_rejected_shape_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"actions_pushed_freeze_total\":3"),
-        "actions_pushed_freeze_total absent or wrong: {}",
-        json
+        "actions_pushed_freeze_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"actions_pushed_set_sysctl_total\":11"),
-        "actions_pushed_set_sysctl_total absent or wrong: {}",
-        json
+        "actions_pushed_set_sysctl_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"actions_pushed_raw_total\":5"),
-        "actions_pushed_raw_total absent or wrong: {}",
-        json
+        "actions_pushed_raw_total absent or wrong: {json}"
     );
 }
 
@@ -157,13 +152,10 @@ fn fase5_all_eleven_action_counters_reach_runtime_metrics() {
         ("actions_pushed_raw_total", 10),
         ("actions_rejected_shape_total", 11),
     ] {
-        let needle = format!("\"{}\":{}", field, expected);
+        let needle = format!("\"{field}\":{expected}");
         assert!(
             json.contains(&needle),
-            "field '{}' missing or wrong value (expected {}): {}",
-            field,
-            expected,
-            json
+            "field '{field}' missing or wrong value (expected {expected}): {json}"
         );
     }
 }
@@ -271,7 +263,7 @@ fn batch1_phases_32_42_43_52_counters_reach_runtime_metrics_json() {
         ("policy_rollback_executions_total", 2),
         ("battery_aware_penalty_emissions_total", 6),
     ] {
-        let needle = format!("\"{}\":{}", field, expected);
+        let needle = format!("\"{field}\":{expected}");
         assert!(
             json.contains(&needle),
             "Batch 1 counter '{}' missing or wrong value (expected {}): {}",
@@ -301,8 +293,7 @@ fn phase33_companion_cross_group_inferences_reach_runtime_metrics_json() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"companion_cross_group_inferences_total\":37"),
-        "field absent or wrong value in JSON: {}",
-        json
+        "field absent or wrong value in JSON: {json}"
     );
 }
 
@@ -325,8 +316,7 @@ fn phase41_adaptive_drift_threshold_raises_reach_runtime_metrics_json() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"adaptive_drift_threshold_raises_total\":23"),
-        "field absent or wrong value in JSON: {}",
-        json
+        "field absent or wrong value in JSON: {json}"
     );
 }
 
@@ -392,8 +382,7 @@ fn phase_2_habituation_skips_round_trip() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"habituation_skips\":17"),
-        "habituation_skips absent or wrong in JSON: {}",
-        json
+        "habituation_skips absent or wrong in JSON: {json}"
     );
 }
 
@@ -428,8 +417,7 @@ fn phase4_3_1_specialist_accuracy_purge_inhibitions_round_trip() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"specialist_accuracy_purge_inhibitions_total\":3"),
-        "specialist_accuracy_purge_inhibitions_total absent or wrong in JSON: {}",
-        json
+        "specialist_accuracy_purge_inhibitions_total absent or wrong in JSON: {json}"
     );
 }
 
@@ -479,13 +467,11 @@ fn phase_c_scorer_override_counters_reach_runtime_metrics_json() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"scorer_override_rejects_total\":7"),
-        "scorer_override_rejects_total absent/wrong in JSON: {}",
-        json
+        "scorer_override_rejects_total absent/wrong in JSON: {json}"
     );
     assert!(
         json.contains("\"scorer_disagreement_strong_accepts_total\":13"),
-        "scorer_disagreement_strong_accepts_total absent/wrong in JSON: {}",
-        json
+        "scorer_disagreement_strong_accepts_total absent/wrong in JSON: {json}"
     );
 }
 
@@ -596,7 +582,6 @@ fn companion_observe_pressure_gated() {
     let json = serde_json::to_string(&state.metrics).expect("serialize RuntimeMetrics");
     assert!(
         json.contains("\"companion_observe_router_skips_total\":150"),
-        "companion_observe_router_skips_total absent/wrong in JSON: {}",
-        json
+        "companion_observe_router_skips_total absent/wrong in JSON: {json}"
     );
 }

@@ -823,7 +823,7 @@ pub fn audit_log_batch(entries: &[serde_json::Value]) {
     // roll off SSD pages sooner.
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() > 2 * 1024 * 1024 {
-            let rotated = format!("{}.1", path);
+            let rotated = format!("{path}.1");
             let _ = fs::remove_file(&rotated);
             let _ = fs::rename(path, &rotated);
         }
@@ -831,7 +831,7 @@ pub fn audit_log_batch(entries: &[serde_json::Value]) {
     if let Ok(f) = OpenOptions::new().create(true).append(true).open(path) {
         let mut writer = std::io::BufWriter::new(f);
         for entry in entries {
-            let _ = writeln!(writer, "{}", entry);
+            let _ = writeln!(writer, "{entry}");
         }
     }
 }

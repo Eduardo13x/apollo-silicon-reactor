@@ -401,9 +401,9 @@ mod tests {
             safety_score: -5.0,
         };
         chs.update(&inputs);
-        assert!(chs.composite >= 0.0 && chs.composite <= 1.0);
+        assert!((0.0..=1.0).contains(&chs.composite));
         for (_, val) in chs.breakdown() {
-            assert!(val >= 0.0 && val <= 1.0, "Dimension out of range: {val}");
+            assert!((0.0..=1.0).contains(&val), "Dimension out of range: {val}");
         }
     }
 }

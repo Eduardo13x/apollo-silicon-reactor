@@ -703,7 +703,7 @@ pub fn decide_actions(
             // routes them to the next decision arm without a Boost.
             if !crate::engine::safety::acceleration_permitted(name) {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
-                low_value_skipped.push(format!("hard-protected-boost-skip:{}", name));
+                low_value_skipped.push(format!("hard-protected-boost-skip:{name}"));
                 continue;
             }
             actions.push(RootAction::BoostProcess {
@@ -720,7 +720,7 @@ pub fn decide_actions(
         if is_background_noise(name, &name_lc) {
             // User active at low pressure: defer background throttling — jank isn't worth it.
             if skip_bg_throttle_user_active {
-                low_value_skipped.push(format!("user-active-skip:{}", name));
+                low_value_skipped.push(format!("user-active-skip:{name}"));
                 continue;
             }
             // Outcome-tracker feedback: skip processes whose effectiveness is
@@ -757,7 +757,7 @@ pub fn decide_actions(
                             && group.effectiveness() < 0.12
                             && !matches!(context, InteractiveContext::ThermalConstrained)
                         {
-                            low_value_skipped.push(format!("hrpo-skip:{}", name));
+                            low_value_skipped.push(format!("hrpo-skip:{name}"));
                             continue;
                         }
                         // Graded skip via deterministic name hash, fractional
@@ -787,7 +787,7 @@ pub fn decide_actions(
                                     .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
                                 let admit_threshold = (mult * 1024.0) as u32;
                                 if (hash % 1024) >= admit_threshold {
-                                    low_value_skipped.push(format!("hrpo-graded:{}", name));
+                                    low_value_skipped.push(format!("hrpo-graded:{name}"));
                                     continue;
                                 }
                             }
@@ -804,7 +804,7 @@ pub fn decide_actions(
                 let causal_key = format!("throttle:{name}");
                 if let Some(&conf) = causal_confidence.get(&causal_key) {
                     if conf < 0.20 {
-                        low_value_skipped.push(format!("causal-skip:{}", name));
+                        low_value_skipped.push(format!("causal-skip:{name}"));
                         continue;
                     }
                 }
@@ -817,7 +817,7 @@ pub fn decide_actions(
                     world_model.imagine(&causal_key)
                 {
                     crate::engine::lse_counters::LSE_COUNTERS.inc_world_model_dominance_skip();
-                    low_value_skipped.push(format!("world-model-skip:{}", name));
+                    low_value_skipped.push(format!("world-model-skip:{name}"));
                     continue;
                 }
             }
@@ -840,13 +840,13 @@ pub fn decide_actions(
                 && !matches!(effective_context, InteractiveContext::ThermalConstrained)
                 && !system_memory_stressed
             {
-                low_value_skipped.push(format!("ipc-protected:{}", name));
+                low_value_skipped.push(format!("ipc-protected:{name}"));
                 continue;
             }
 
             // B.6 Chromium non-invasive containment: never hard-throttle Chromium family.
             if !crate::engine::safety::can_hard_throttle(name) {
-                low_value_skipped.push(format!("chromium-no-throttle:{}", name));
+                low_value_skipped.push(format!("chromium-no-throttle:{name}"));
                 continue;
             }
 
@@ -859,7 +859,7 @@ pub fn decide_actions(
                 0,
             );
             if macos_coop.should_step_back() {
-                low_value_skipped.push(format!("macos-handling-skip:{}", name));
+                low_value_skipped.push(format!("macos-handling-skip:{name}"));
                 continue;
             }
 
@@ -899,26 +899,17 @@ pub fn decide_actions(
             let ipc = ipc_hints.get(&pid).copied().unwrap_or(0.0);
             let (reason, decision_reason) = if is_anomalous {
                 (
-                    format!(
-                        "anomaly throttle (score={:.1}x baseline, ipc={:.2})",
-                        anomaly_score, ipc
-                    ),
+                    format!("anomaly throttle (score={anomaly_score:.1}x baseline, ipc={ipc:.2})"),
                     DecisionReason::AnomalyDetected,
                 )
             } else if is_io_burst {
                 (
-                    format!(
-                        "io-burst throttle ({:.1} MB/s writes, ipc={:.2})",
-                        disk_mbps, ipc
-                    ),
+                    format!("io-burst throttle ({disk_mbps:.1} MB/s writes, ipc={ipc:.2})"),
                     DecisionReason::IoBurst,
                 )
             } else if is_wakeup_vampire {
                 (
-                    format!(
-                        "wakeup-vampire throttle ({:.0}/s wakeups, ipc={:.2})",
-                        wakeup_rate, ipc
-                    ),
+                    format!("wakeup-vampire throttle ({wakeup_rate:.0}/s wakeups, ipc={ipc:.2})"),
                     DecisionReason::WakeupVampire,
                 )
             } else if bandwidth_priority {
@@ -933,7 +924,7 @@ pub fn decide_actions(
                 )
             } else {
                 (
-                    format!("ipc-aware throttle ({:?}, ipc={:.2})", context, ipc),
+                    format!("ipc-aware throttle ({context:?}, ipc={ipc:.2})"),
                     DecisionReason::PressureContext,
                 )
             };
@@ -961,7 +952,7 @@ pub fn decide_actions(
             // cooperative path, not gain P-core priority via Boost.
             if !crate::engine::safety::acceleration_permitted(name) {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
-                low_value_skipped.push(format!("hard-protected-boost-skip:{}", name));
+                low_value_skipped.push(format!("hard-protected-boost-skip:{name}"));
                 continue;
             }
             actions.push(RootAction::BoostProcess {
@@ -997,7 +988,7 @@ pub fn decide_actions(
                     display_boosts.push(RootAction::BoostProcess {
                         pid: pid.as_u32(),
                         name,
-                        reason: format!("display pipeline — swap +{:.1} MB/s", swap_delta_mb),
+                        reason: format!("display pipeline — swap +{swap_delta_mb:.1} MB/s"),
                         decision_reason: DecisionReason::DisplayPipeline,
                         start_sec: process.start_time(),
                         start_usec: 0,
@@ -1185,10 +1176,7 @@ pub fn decide_actions(
                                 name: name.clone(),
                                 thread_index: idx,
                                 tier: "interactive".to_string(),
-                                reason: format!(
-                                    "hot thread #{} in {} (cpu={:.1}%)",
-                                    idx, name, cpu
-                                ),
+                                reason: format!("hot thread #{idx} in {name} (cpu={cpu:.1}%)"),
                                 decision_reason: DecisionReason::ThreadQoSRouting,
                                 // Interactive QoS communicates latency intent to
                                 // the heterogeneous scheduler directly.
@@ -1207,7 +1195,7 @@ pub fn decide_actions(
                                 name: name.clone(),
                                 thread_index: idx,
                                 tier: "background".to_string(),
-                                reason: format!("cold thread #{} in {} (waiting)", idx, name),
+                                reason: format!("cold thread #{idx} in {name} (waiting)"),
                                 decision_reason: DecisionReason::ThreadQoSRouting,
                                 affinity_tag: None,
                                 start_sec,
@@ -1631,7 +1619,7 @@ pub fn decide_actions(
                             let hop = WorkloadHop::from_process_name(&name);
                             if let Some(group) = hop_groups.get(&hop) {
                                 if !group.yield_admits(&name) {
-                                    low_value_skipped.push(format!("hrpo-freeze-skip:{}", name));
+                                    low_value_skipped.push(format!("hrpo-freeze-skip:{name}"));
                                     return None;
                                 }
                             }
@@ -1647,11 +1635,11 @@ pub fn decide_actions(
                             // Sutton Dyna 1991; Rubin 1974]
                             if let crate::engine::world_model::Imagined::DoNothingDominates {
                                 ..
-                            } = world_model.imagine(&format!("freeze:{}", name))
+                            } = world_model.imagine(&format!("freeze:{name}"))
                             {
                                 crate::engine::lse_counters::LSE_COUNTERS
                                     .inc_world_model_dominance_skip();
-                                low_value_skipped.push(format!("world-model-skip:{}", name));
+                                low_value_skipped.push(format!("world-model-skip:{name}"));
                                 return None;
                             }
                         }
@@ -1736,17 +1724,17 @@ pub fn decide_actions(
                             );
                         cctx.learned_yield =
                             learned_yield_for_candidate(&name, effectiveness, hop_groups);
-                        cctx.imagined_margin =
-                            match world_model.imagine(&format!("freeze:{}", name)) {
-                                crate::engine::world_model::Imagined::ActWins { margin } => {
-                                    Some(margin)
-                                }
-                                crate::engine::world_model::Imagined::DoNothingDominates {
-                                    predicted_drop,
-                                    natural_drift,
-                                } => Some(predicted_drop - natural_drift),
-                                crate::engine::world_model::Imagined::Unknown => None,
-                            };
+                        cctx.imagined_margin = match world_model.imagine(&format!("freeze:{name}"))
+                        {
+                            crate::engine::world_model::Imagined::ActWins { margin } => {
+                                Some(margin)
+                            }
+                            crate::engine::world_model::Imagined::DoNothingDominates {
+                                predicted_drop,
+                                natural_drift,
+                            } => Some(predicted_drop - natural_drift),
+                            crate::engine::world_model::Imagined::Unknown => None,
+                        };
                         let probe = RootAction::freeze_full(
                             pid,
                             &name,
@@ -1778,8 +1766,7 @@ pub fn decide_actions(
                             name,
                             aggressive: true,
                             reason: format!(
-                                "extreme pressure RSS-rank cpu-active ({:.0}%) — throttle",
-                                cpu
+                                "extreme pressure RSS-rank cpu-active ({cpu:.0}%) — throttle"
                             ),
                             start_sec,
                             start_usec: 0,
@@ -1788,11 +1775,10 @@ pub fn decide_actions(
                     } else {
                         let reason = if gate_c && cpu > 10.0 {
                             format!(
-                                "thrashing-flow freeze (cpu-active {:.0}%) under {:?}",
-                                cpu, context
+                                "thrashing-flow freeze (cpu-active {cpu:.0}%) under {context:?}"
                             )
                         } else {
-                            format!("extreme pressure RSS-rank under {:?}", context)
+                            format!("extreme pressure RSS-rank under {context:?}")
                         };
                         actions.push(RootAction::FreezeProcess {
                             pid,

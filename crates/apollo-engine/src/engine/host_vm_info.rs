@@ -332,7 +332,7 @@ mod tests {
     fn pressure_in_valid_range() {
         let stats = read_vm_stats().unwrap();
         let p = stats.pressure();
-        assert!(p >= 0.0 && p <= 1.0, "pressure out of range: {}", p);
+        assert!((0.0..=1.0).contains(&p), "pressure out of range: {p}");
     }
 
     #[cfg(target_os = "macos")]

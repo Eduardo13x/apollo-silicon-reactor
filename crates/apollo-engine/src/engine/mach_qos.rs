@@ -748,7 +748,7 @@ impl MachQoSManager {
                     error: None,
                 };
             }
-            return QoSOutcome {
+            QoSOutcome {
                 pid: lease.pid,
                 tier: SchedulingTier::Normal,
                 success: false,
@@ -756,7 +756,7 @@ impl MachQoSManager {
                 error: Some(format!(
                     "task_policy_set(QOS) via lease failed: kern_return={kr}"
                 )),
-            };
+            }
         }
 
         #[cfg(not(target_os = "macos"))]
@@ -1497,7 +1497,7 @@ impl MachQoSManager {
                     tier: SchedulingTier::Normal,
                     success: false,
                     mutated: false,
-                    error: Some(format!("task_policy_set(QOS) failed: kern_return={}", kr2)),
+                    error: Some(format!("task_policy_set(QOS) failed: kern_return={kr2}")),
                 };
             }
         }
@@ -1875,7 +1875,7 @@ impl MachQoSManager {
                         tier,
                         success: false,
                         mutated: false,
-                        error: Some(format!("task_for_pid failed: kern_return={}", kr)),
+                        error: Some(format!("task_for_pid failed: kern_return={kr}")),
                     },
                     false,
                 );
@@ -1911,7 +1911,7 @@ impl MachQoSManager {
                         tier,
                         success: false,
                         mutated: false,
-                        error: Some(format!("task_policy_set failed: kern_return={}", kr2)),
+                        error: Some(format!("task_policy_set failed: kern_return={kr2}")),
                     },
                     false,
                 );

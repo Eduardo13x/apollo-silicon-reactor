@@ -167,8 +167,7 @@ fn test_classifier_sources_summary_returns_strings() {
         summary
             .iter()
             .any(|s| s == "foreground-app" || s.contains("prior") || s.contains("mix")),
-        "unexpected summary: {:?}",
-        summary
+        "unexpected summary: {summary:?}"
     );
 }
 

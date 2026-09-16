@@ -113,7 +113,7 @@ pub fn emit(path: &Path, event: &BlockedActionEvent) -> io::Result<()> {
     let line =
         serde_json::to_string(event).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    writeln!(f, "{}", line)
+    writeln!(f, "{line}")
 }
 
 /// Max shadow journal size before rotation. Tightened to 2 MB on 2026-05-08
@@ -162,7 +162,7 @@ fn writer_tx() -> &'static Sender<(PathBuf, String)> {
                     // never stall. Callers monitor liveness via the exposed
                     // succeeded/failed counters.
                     match OpenOptions::new().create(true).append(true).open(&path) {
-                        Ok(mut f) => match writeln!(f, "{}", line) {
+                        Ok(mut f) => match writeln!(f, "{line}") {
                             Ok(()) => {
                                 SHADOW_WRITES_OK.fetch_add(1, Ordering::Relaxed);
                             }

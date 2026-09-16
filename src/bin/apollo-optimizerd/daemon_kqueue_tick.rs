@@ -67,7 +67,7 @@ pub fn run_kqueue_tick(
                         *reactor_weight = 1.0;
                         state.metrics.lock_recover().fast_tick_until =
                             Some(Instant::now() + Duration::from_secs(30));
-                        println!("kqueue: VM pressure {:?} — fast-tick engaged", level);
+                        println!("kqueue: VM pressure {level:?} — fast-tick engaged");
 
                         // Registrar overflow: ajustar thresholds para prevenir próxima vez.
                         // Excluir el propio daemon — aparece en top_processes durante
@@ -84,7 +84,7 @@ pub fn run_kqueue_tick(
                             snapshot.pressure.memory_pressure,
                             snapshot.pressure.swap_delta_bytes_per_sec,
                             &heavy,
-                            &format!("kqueue-{:?}", level),
+                            &format!("kqueue-{level:?}"),
                             snapshot.pressure.compressor_pressure,
                             &learnable_params.rl_pressure_bands,
                             &learnable_params.rl_compressor_bands,

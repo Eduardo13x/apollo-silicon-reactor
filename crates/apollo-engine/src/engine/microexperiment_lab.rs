@@ -361,7 +361,7 @@ impl PairGateBlocker {
 /// Fixed-width and derived from real evaluations: no new allocation, no
 /// unbounded cardinality, and nothing here is a number Apollo can raise by
 /// deciding to feel better about itself.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct OpportunityAudit {
     pub observed: u64,
     pub allowed: u64,
@@ -371,19 +371,6 @@ pub struct OpportunityAudit {
     /// Indexed by [`PairGateBlocker::index`].
     #[serde(default)]
     pub by_cause: [u64; 11],
-}
-
-impl Default for OpportunityAudit {
-    fn default() -> Self {
-        Self {
-            observed: 0,
-            allowed: 0,
-            vetoed: 0,
-            deferred: 0,
-            shadow_only: 0,
-            by_cause: [0; 11],
-        }
-    }
 }
 
 impl OpportunityAudit {
@@ -457,7 +444,7 @@ impl PairGateStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PairGates {
     /// Legacy source name for the operator's explicit experiment opt-in.
     pub experiments_enabled: bool,
@@ -537,24 +524,6 @@ impl PairGates {
 
     pub fn allows_pair(self) -> bool {
         self.status().allows_pair()
-    }
-}
-
-impl Default for PairGates {
-    fn default() -> Self {
-        Self {
-            experiments_enabled: false,
-            privacy_known: false,
-            secure_input_known: false,
-            secure_input: false,
-            screen_capture: false,
-            camera_active: false,
-            sensitive_context: false,
-            inherited_safe: false,
-            continuity_safe: false,
-            budget_available: false,
-            profile_matches: false,
-        }
     }
 }
 

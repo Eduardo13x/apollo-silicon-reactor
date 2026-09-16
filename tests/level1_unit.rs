@@ -19,7 +19,7 @@ fn make_boosts(n: usize) -> Vec<RootAction> {
     (0..n)
         .map(|i| RootAction::BoostProcess {
             pid: (1000 + i) as u32,
-            name: format!("app-{}", i),
+            name: format!("app-{i}"),
             reason: "test boost".into(),
             decision_reason: DecisionReason::PressureContext,
             start_sec: 0,
@@ -32,7 +32,7 @@ fn make_throttles(n: usize) -> Vec<RootAction> {
     (0..n)
         .map(|i| RootAction::ThrottleProcess {
             pid: (2000 + i) as u32,
-            name: format!("bg-{}", i),
+            name: format!("bg-{i}"),
             aggressive: false,
             reason: "test throttle".into(),
             start_sec: 0,
@@ -46,7 +46,7 @@ fn make_freezes(n: usize) -> Vec<RootAction> {
     (0..n)
         .map(|i| RootAction::FreezeProcess {
             pid: (3000 + i) as u32,
-            name: format!("slack-{}", i),
+            name: format!("slack-{i}"),
             reason: "test freeze".into(),
             start_sec: 0,
             start_usec: 0,
@@ -62,7 +62,7 @@ fn make_freezes(n: usize) -> Vec<RootAction> {
 #[test]
 fn tick_rate_gt_15_maps_to_300s() {
     for v in [16u64, 30, 60, 300] {
-        assert!(v > 15, "value {} should trigger the 300s branch", v);
+        assert!(v > 15, "value {v} should trigger the 300s branch");
     }
 }
 
@@ -162,7 +162,7 @@ fn enforce_limits_caps_sysctl_at_policy_max() {
     let actions: Vec<RootAction> = (0..30)
         .map(|i| {
             RootAction::set_sysctl(
-                format!("vm.key_{}", i),
+                format!("vm.key_{i}"),
                 "1",
                 "test",
                 DecisionReason::PressureContext,
@@ -287,7 +287,7 @@ fn allowlist_contains_required_vm_and_net_keys() {
         "kern.maxvnodes",
         "kern.maxfiles",
     ] {
-        assert!(allowed.contains(*key), "'{}' must be in allowlist", key);
+        assert!(allowed.contains(*key), "'{key}' must be in allowlist");
     }
 }
 
@@ -299,11 +299,7 @@ fn allowlist_excludes_dangerous_sysctls() {
         "vm.swapfileprefix",
         "security.mac.sandbox.enable",
     ] {
-        assert!(
-            !allowed.contains(*key),
-            "'{}' must NOT be in allowlist",
-            key
-        );
+        assert!(!allowed.contains(*key), "'{key}' must NOT be in allowlist");
     }
 }
 
@@ -321,8 +317,7 @@ fn protected_always_contains_kernel_essentials() {
     ] {
         assert!(
             protected.contains(*name),
-            "'{}' must be in protected_processes",
-            name
+            "'{name}' must be in protected_processes"
         );
     }
 }
@@ -333,8 +328,7 @@ fn protected_contains_spotlight_stack() {
     for name in &["mds", "mds_stores", "mdworker"] {
         assert!(
             protected.contains(*name),
-            "Spotlight process '{}' must be protected",
-            name
+            "Spotlight process '{name}' must be protected"
         );
     }
 }
@@ -354,8 +348,7 @@ fn critical_bg_contains_dev_workloads() {
     ] {
         assert!(
             critical.contains(*name),
-            "'{}' must be in critical_background_processes",
-            name
+            "'{name}' must be in critical_background_processes"
         );
     }
 }
@@ -377,9 +370,7 @@ fn ema_converges_to_target_after_200_iterations() {
 
     assert!(
         (ema - target).abs() < 0.1,
-        "EMA {} did not converge to {} after 200 iterations",
-        ema,
-        target
+        "EMA {ema} did not converge to {target} after 200 iterations"
     );
 }
 
@@ -396,9 +387,7 @@ fn ema_is_slower_than_buggy_50_50_average() {
 
     assert!(
         ema_correct < ema_buggy,
-        "correct EMA ({:.2}) should react more slowly than 50/50 average ({:.2})",
-        ema_correct,
-        ema_buggy
+        "correct EMA ({ema_correct:.2}) should react more slowly than 50/50 average ({ema_buggy:.2})"
     );
 }
 
@@ -412,7 +401,6 @@ fn ema_single_step_is_numerically_correct() {
     // expected: 50 * 0.9 + 100 * 0.1 = 45 + 10 = 55
     assert!(
         (result - 55.0).abs() < 0.001,
-        "EMA single step: expected 55.0, got {}",
-        result
+        "EMA single step: expected 55.0, got {result}"
     );
 }

@@ -497,10 +497,7 @@ impl AdaptiveGovernor {
             return pd(
                 decision,
                 utility,
-                format!(
-                    "AppHelper inactivo — throttle-only (utility={:.2})",
-                    utility
-                ),
+                format!("AppHelper inactivo — throttle-only (utility={utility:.2})"),
             );
         }
 
@@ -683,7 +680,7 @@ impl AdaptiveGovernor {
                 return pd(
                     GovernorDecision::Allow,
                     utility,
-                    format!("Helper of foreground app ({})", fg),
+                    format!("Helper of foreground app ({fg})"),
                 );
             }
         }
@@ -723,7 +720,7 @@ impl AdaptiveGovernor {
             return pd(
                 GovernorDecision::Freeze,
                 adjusted_utility,
-                format!("Stale process (utility={:.2}) — frozen", adjusted_utility),
+                format!("Stale process (utility={adjusted_utility:.2}) — frozen"),
             );
         }
 
@@ -750,10 +747,7 @@ impl AdaptiveGovernor {
             return pd(
                 GovernorDecision::Throttle,
                 adjusted_utility,
-                format!(
-                    "Waste override (waste={:.2}, utility={:.2})",
-                    waste, adjusted_utility
-                ),
+                format!("Waste override (waste={waste:.2}, utility={adjusted_utility:.2})"),
             );
         }
 
@@ -782,8 +776,7 @@ impl AdaptiveGovernor {
                 swarm_decision,
                 adjusted_utility,
                 format!(
-                    "Swarm throttle ({} procs, waste={:.2}, util={:.2})",
-                    process_count, waste, adjusted_utility
+                    "Swarm throttle ({process_count} procs, waste={waste:.2}, util={adjusted_utility:.2})"
                 ),
             );
         }
@@ -810,10 +803,8 @@ impl AdaptiveGovernor {
         let throttle_thresh = self.config.throttle_utility_threshold;
 
         // Normal utility-based decision.
-        let base_reason = format!(
-            "utility={:.2} waste={:.2} workload={:?}",
-            adjusted_utility, waste, workload
-        );
+        let base_reason =
+            format!("utility={adjusted_utility:.2} waste={waste:.2} workload={workload:?}");
         let decision = if adjusted_utility < self.config.freeze_utility_threshold {
             GovernorDecision::Freeze
         } else if adjusted_utility < throttle_thresh {

@@ -496,7 +496,7 @@ pub fn update_learning_metrics<'a>(
     m.metrics.predictive_agent_cycles = lctx.predictive_agent.total_cycles();
     m.metrics.predictive_agent_arm_pulls = lctx.predictive_agent.arm_pulls();
     m.metrics.predictive_agent_arm_avg_rewards = lctx.predictive_agent.arm_avg_rewards();
-    m.metrics.predictive_agent_last_intervention = format!("{:?}", agent_intervention);
+    m.metrics.predictive_agent_last_intervention = format!("{agent_intervention:?}");
     m.metrics.predictive_agent_pending_outcomes = lctx.predictive_agent.pending_outcome_count();
     m.metrics.predictive_agent_resolved_outcomes = lctx.predictive_agent.resolved_outcomes();
     let medallion = learning_pipeline.medallion_metrics();
@@ -525,7 +525,7 @@ pub fn update_learning_metrics<'a>(
         .outcome_tracker
         .top_causal_pairs(5)
         .iter()
-        .map(|(a, b, c)| format!("{} + {} ({})", a, b, c))
+        .map(|(a, b, c)| format!("{a} + {b} ({c})"))
         .collect();
     m.metrics.natural_drift = lctx.outcome_tracker.natural_drift();
     m.metrics.short_drift_velocity = lctx.outcome_tracker.pressure_velocity_short();
@@ -590,7 +590,7 @@ pub fn update_learning_metrics<'a>(
         .outcome_tracker
         .exploration_needed()
         .iter()
-        .map(|(hop, err)| format!("{:?}(err={:.2})", hop, err))
+        .map(|(hop, err)| format!("{hop:?}(err={err:.2})"))
         .collect();
 }
 
@@ -847,10 +847,9 @@ impl AisRuntimeWorker {
             .name("apollo-ais".to_string())
             .spawn(move || {
                 while request_rx.recv().is_ok() {
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compute()))
-                            .ok()
-                            .flatten();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&compute))
+                        .ok()
+                        .flatten();
                     if result_tx.send(result).is_err() {
                         break;
                     }

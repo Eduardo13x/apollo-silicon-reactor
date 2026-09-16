@@ -96,8 +96,7 @@ fn journal_path_is_nonempty_and_deterministic() {
     // Verify it ends with the expected filename.
     assert!(
         p1.ends_with("journal.jsonl"),
-        "journal_path must end with journal.jsonl, got: {}",
-        p1
+        "journal_path must end with journal.jsonl, got: {p1}"
     );
 
     // Other startup paths must also be non-empty and consistent.
@@ -108,8 +107,7 @@ fn journal_path_is_nonempty_and_deterministic() {
     assert!(!lsp.is_empty(), "learned_state_path must not be empty");
     assert!(
         lsp.ends_with("learned_state.json"),
-        "learned_state_path must end with learned_state.json, got: {}",
-        lsp
+        "learned_state_path must end with learned_state.json, got: {lsp}"
     );
 }
 

@@ -355,7 +355,7 @@ fn full_pipeline_respects_all_caps() {
         .map(|i| match i % 3 {
             0 => RootAction::BoostProcess {
                 pid: (1000 + i) as u32,
-                name: format!("app-{}", i),
+                name: format!("app-{i}"),
                 reason: "focus".into(),
                 decision_reason: DecisionReason::PressureContext,
                 start_sec: 0,
@@ -363,7 +363,7 @@ fn full_pipeline_respects_all_caps() {
             },
             1 => RootAction::ThrottleProcess {
                 pid: (2000 + i) as u32,
-                name: format!("bg-{}", i),
+                name: format!("bg-{i}"),
                 aggressive: true,
                 reason: "noise".into(),
                 start_sec: 0,
@@ -372,7 +372,7 @@ fn full_pipeline_respects_all_caps() {
             },
             _ => RootAction::FreezeProcess {
                 pid: (3000 + i) as u32,
-                name: format!("idle-{}", i),
+                name: format!("idle-{i}"),
                 reason: "pressure".into(),
                 start_sec: 0,
                 start_usec: 0,
@@ -426,13 +426,11 @@ fn kernel_processes_not_in_critical_bg() {
     for p in &["kernel_task", "launchd", "WindowServer", "securityd"] {
         assert!(
             protected.contains(*p),
-            "'{}' must be in protected_processes",
-            p
+            "'{p}' must be in protected_processes"
         );
         assert!(
             !critical.contains(*p),
-            "'{}' must NOT be in critical_background_processes",
-            p
+            "'{p}' must NOT be in critical_background_processes"
         );
     }
 }
@@ -448,13 +446,11 @@ fn dev_workloads_in_critical_bg_not_protected() {
     for p in &["docker", "postgres", "redis-server"] {
         assert!(
             critical.contains(*p),
-            "'{}' must be in critical_background_processes",
-            p
+            "'{p}' must be in critical_background_processes"
         );
         assert!(
             !protected.contains(*p),
-            "'{}' must NOT be in protected_processes",
-            p
+            "'{p}' must NOT be in protected_processes"
         );
     }
 }
@@ -472,7 +468,7 @@ fn budget_cycle_counters_reset_but_minute_counter_persists() {
     let actions1: Vec<RootAction> = (0..3)
         .map(|i| RootAction::BoostProcess {
             pid: (1000 + i) as u32,
-            name: format!("app-{}", i),
+            name: format!("app-{i}"),
             reason: "test".into(),
             decision_reason: DecisionReason::PressureContext,
             start_sec: 0,
@@ -493,7 +489,7 @@ fn budget_cycle_counters_reset_but_minute_counter_persists() {
     let actions2: Vec<RootAction> = (0..2)
         .map(|i| RootAction::ThrottleProcess {
             pid: (2000 + i) as u32,
-            name: format!("bg-{}", i),
+            name: format!("bg-{i}"),
             aggressive: false,
             reason: "test".into(),
             start_sec: 0,

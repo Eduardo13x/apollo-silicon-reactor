@@ -566,7 +566,7 @@ impl ReflexMatcher {
 }
 
 pub fn kind_on_menu(action: ReflexActionKind) -> bool {
-    SHADOW_MENU.iter().any(|kind| *kind == Some(action))
+    SHADOW_MENU.contains(&Some(action))
 }
 
 pub fn kind_from_name(name: &str) -> Option<ReflexActionKind> {

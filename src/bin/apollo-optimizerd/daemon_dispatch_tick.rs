@@ -1620,7 +1620,7 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     outcomes
         .decision_events
         .attach_predictions(&decision_time_forecasts);
-    if let Some(broker) = reflex_broker.as_deref_mut() {
+    if let Some(broker) = reflex_broker {
         broker.record_outcomes_for_prefix(&outcomes.decision_events, "boost:");
     }
 

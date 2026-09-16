@@ -1501,6 +1501,12 @@ const MIN_RESOLVED: u32 = 30;
 /// An absolute threshold of 0.35 would flag *any* healthy system as stale.
 const STALE_RATIO: f64 = 0.5;
 
+impl Default for RestoreQualityMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RestoreQualityMonitor {
     /// Create a new monitor. Call right after `LearnedState::apply()`.
     pub fn new() -> Self {

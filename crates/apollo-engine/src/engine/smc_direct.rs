@@ -147,6 +147,12 @@ pub struct SmcDirectReader {
     pub available: bool,
 }
 
+impl Default for SmcDirectReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SmcDirectReader {
     /// Open a connection to the SMC. Safe to call without root (returns unavailable).
     pub fn new() -> Self {

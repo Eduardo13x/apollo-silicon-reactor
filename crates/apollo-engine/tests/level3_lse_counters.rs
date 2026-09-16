@@ -182,14 +182,8 @@ fn stage_avg_never_exceeds_stage_max_in_window() {
 
         assert!(
             avg_ms <= max_ms + 1e-9,
-            "stage {:?}: windowed avg {:.6} ms exceeds drained max {:.6} ms \
-             (total_window_ns={} max_window_ns={} sc_window={})",
-            s,
-            avg_ms,
-            max_ms,
-            total_window_ns,
-            max_window_ns,
-            sc_window,
+            "stage {s:?}: windowed avg {avg_ms:.6} ms exceeds drained max {max_ms:.6} ms \
+             (total_window_ns={total_window_ns} max_window_ns={max_window_ns} sc_window={sc_window})",
         );
     }
 }

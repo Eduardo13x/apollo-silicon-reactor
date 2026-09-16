@@ -84,7 +84,7 @@ fn boost_blocks_on_mismatched_start_sec_and_bumps_counter() {
         .pid_recycle_blocks_total
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    assert!(after >= before + 1, "pid_recycle_blocks_total must bump");
+    assert!(after > before, "pid_recycle_blocks_total must bump");
     assert_eq!(
         outcomes.boosts_applied, 0,
         "boost must NOT apply on identity mismatch"
@@ -140,7 +140,7 @@ fn set_thread_qos_blocks_on_mismatched_start_sec_and_bumps_counter() {
         .pid_recycle_blocks_total
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    assert!(after >= before + 1, "pid_recycle_blocks_total must bump");
+    assert!(after > before, "pid_recycle_blocks_total must bump");
     assert_eq!(outcomes.thread_qos_applied, 0, "thread QoS must NOT apply");
     assert!(
         outcomes.audit_traces.iter().any(|t| matches!(

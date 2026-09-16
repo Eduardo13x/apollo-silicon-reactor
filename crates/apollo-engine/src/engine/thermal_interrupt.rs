@@ -756,7 +756,7 @@ fn spawn_resource_sentinel_inner(
         }) {
         Ok(worker) => Some(worker),
         Err(e) => {
-            eprintln!("warning: failed to spawn resource-sentinel: {}", e);
+            eprintln!("warning: failed to spawn resource-sentinel: {e}");
             None
         }
     };

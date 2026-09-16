@@ -29,6 +29,12 @@ pub struct RosettaMonitor {
     pub available: bool,
 }
 
+impl Default for RosettaMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl RosettaMonitor {
     /// Create a new monitor. Safe to call even if Rosetta is not installed.
     pub fn new() -> Self {

@@ -66,8 +66,7 @@ mod scenarios {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::InteractiveFocus),
-            "CPU 30% + mem 0.40 = normal → InteractiveFocus. Got {:?}",
-            ctx
+            "CPU 30% + mem 0.40 = normal → InteractiveFocus. Got {ctx:?}"
         );
     }
 
@@ -79,8 +78,7 @@ mod scenarios {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "CPU 75% > 72% → BackgroundPressure. Got {:?}",
-            ctx
+            "CPU 75% > 72% → BackgroundPressure. Got {ctx:?}"
         );
     }
 
@@ -96,16 +94,14 @@ mod scenarios {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "CPU 90% without heat → BackgroundPressure. Got {:?}",
-            ctx
+            "CPU 90% without heat → BackgroundPressure. Got {ctx:?}"
         );
         apollo_engine::engine::shadow_signals::set_thermal_emergency(true);
         let ctx2 = context_from_pressure(&snap, &OverflowThresholds::default());
         apollo_engine::engine::shadow_signals::set_thermal_emergency(false);
         assert!(
             matches!(ctx2, InteractiveContext::ThermalConstrained),
-            "CPU 90% WITH thermal emergency → ThermalConstrained. Got {:?}",
-            ctx2
+            "CPU 90% WITH thermal emergency → ThermalConstrained. Got {ctx2:?}"
         );
     }
 
@@ -117,8 +113,7 @@ mod scenarios {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::ThermalConstrained),
-            "Mem pressure 0.92 > critical → ThermalConstrained. Got {:?}",
-            ctx
+            "Mem pressure 0.92 > critical → ThermalConstrained. Got {ctx:?}"
         );
     }
 
@@ -131,8 +126,7 @@ mod scenarios {
         // 72.0 is NOT > 72.0, so should remain InteractiveFocus
         assert!(
             matches!(ctx, InteractiveContext::InteractiveFocus),
-            "CPU at exactly 72% should be InteractiveFocus (> not >=). Got {:?}",
-            ctx
+            "CPU at exactly 72% should be InteractiveFocus (> not >=). Got {ctx:?}"
         );
     }
 
@@ -150,8 +144,7 @@ mod scenarios {
         let score = blocker_score_formula(1.0, 0.1, false, 0.0, 0.0);
         assert!(
             score > 0.30,
-            "High interactive wait should score > threshold. Got {}",
-            score
+            "High interactive wait should score > threshold. Got {score}"
         );
     }
 
@@ -162,8 +155,7 @@ mod scenarios {
         let score = blocker_score_formula(0.0, 0.8, true, 0.5, 0.0);
         assert!(
             score > 0.30,
-            "80% CPU spike from blocker should score > threshold. Got {}",
-            score
+            "80% CPU spike from blocker should score > threshold. Got {score}"
         );
     }
 
@@ -173,8 +165,7 @@ mod scenarios {
         let score = blocker_score_formula(0.0, 0.05, false, 0.0, 0.0);
         assert!(
             score < 0.30,
-            "Quiet system → no blocker action. Got {}",
-            score
+            "Quiet system → no blocker action. Got {score}"
         );
     }
 
@@ -186,9 +177,7 @@ mod scenarios {
         let cpu_heavy = blocker_score_formula(0.1, 0.8, false, 0.0, 0.0);
         assert!(
             wait_heavy > cpu_heavy,
-            "Interactive wait ({}) should score higher than CPU spike ({})",
-            wait_heavy,
-            cpu_heavy
+            "Interactive wait ({wait_heavy}) should score higher than CPU spike ({cpu_heavy})"
         );
     }
 
@@ -199,9 +188,7 @@ mod scenarios {
         let with_reactor = blocker_score_formula(0.3, 0.3, false, 0.8, 0.0);
         assert!(
             with_reactor > without_reactor,
-            "Reactor events should increase score: {} vs {}",
-            with_reactor,
-            without_reactor
+            "Reactor events should increase score: {with_reactor} vs {without_reactor}"
         );
     }
 }

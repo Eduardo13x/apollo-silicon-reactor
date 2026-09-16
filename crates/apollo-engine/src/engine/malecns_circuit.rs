@@ -66,7 +66,7 @@ fn load() -> Result<Circuit, &'static str> {
         return Err("unexpected connectome identity or dimensions");
     }
     for ids in [&data.pn, &data.kc, &data.mbon] {
-        if ids.iter().any(|id| *id == 0) || ids.windows(2).any(|p| p[0] >= p[1]) {
+        if ids.contains(&0) || ids.windows(2).any(|p| p[0] >= p[1]) {
             return Err("invalid neuron identities");
         }
     }

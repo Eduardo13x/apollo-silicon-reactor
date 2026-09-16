@@ -118,7 +118,7 @@ impl HoltWinters {
     ///   - forecast: predicted pressure [0.0, 1.0]
     ///   - confidence: [0.0, 1.0] based on observations (needs ~48h for full confidence)
     pub fn forecast(&self, current_hour: u8, hours_ahead: u8) -> (f64, f64) {
-        let target_hour = ((current_hour as usize + hours_ahead as usize) % PERIOD);
+        let target_hour = (current_hour as usize + hours_ahead as usize) % PERIOD;
         let seasonal = self.state.seasonal[target_hour];
 
         let forecast = (self.state.level + self.state.trend * hours_ahead as f64) * seasonal;
@@ -295,10 +295,8 @@ mod tests {
         for h in 0..24u8 {
             let s = hw.seasonal_factor(h);
             assert!(
-                s >= 0.5 && s <= 2.0,
-                "seasonal[{}]={} must be in [0.5, 2.0]",
-                h,
-                s
+                (0.5..=2.0).contains(&s),
+                "seasonal[{h}]={s} must be in [0.5, 2.0]"
             );
         }
     }
@@ -315,10 +313,8 @@ mod tests {
         for hours_ahead in 0..24u8 {
             let (f, _) = hw.forecast(12, hours_ahead);
             assert!(
-                f >= 0.0 && f <= 1.0,
-                "forecast({})={} out of [0,1]",
-                hours_ahead,
-                f
+                (0.0..=1.0).contains(&f),
+                "forecast({hours_ahead})={f} out of [0,1]"
             );
         }
     }

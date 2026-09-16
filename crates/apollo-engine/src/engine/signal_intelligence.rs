@@ -2320,7 +2320,7 @@ mod tests {
             entropy_anomaly: 5.0,
             lyapunov: 2.0,
         });
-        assert!(u >= 0.0 && u <= 1.0, "urgency {} out of bounds", u);
+        assert!((0.0..=1.0).contains(&u), "urgency {u} out of bounds");
         let u_zero = compute_urgency(UrgencyInputs {
             pressure: 0.0,
             velocity: 0.0,
@@ -2331,7 +2331,7 @@ mod tests {
             entropy_anomaly: 0.0,
             lyapunov: 0.0,
         });
-        assert!(u_zero >= 0.0 && u_zero <= 1.0);
+        assert!((0.0..=1.0).contains(&u_zero));
     }
 
     /// Constructing [`UrgencyInputs`] explicitly and passing it must yield the

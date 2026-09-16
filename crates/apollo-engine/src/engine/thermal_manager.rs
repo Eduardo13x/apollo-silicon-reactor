@@ -235,8 +235,7 @@ impl ThermalManager {
 
         if state > self.throttle_threshold {
             recommendations.push(format!(
-                "⚠️  Temperature at {:.1}°C (throttling active)",
-                state
+                "⚠️  Temperature at {state:.1}°C (throttling active)"
             ));
         }
 

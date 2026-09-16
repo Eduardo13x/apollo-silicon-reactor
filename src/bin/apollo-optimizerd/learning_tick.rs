@@ -314,7 +314,7 @@ pub fn run_learning_tick<'a>(
                 })
                 .unwrap_or_default();
             lctx.causal_graph.record_action_with_resources(
-                &format!("throttle:{}", name),
+                &format!("throttle:{name}"),
                 pressure_now,
                 cycle_count,
                 res,
@@ -350,7 +350,7 @@ pub fn run_learning_tick<'a>(
                 })
                 .unwrap_or_default();
             lctx.causal_graph.record_action_with_resources(
-                &format!("freeze:{}", name),
+                &format!("freeze:{name}"),
                 pressure_now,
                 cycle_count,
                 res,
@@ -634,7 +634,7 @@ pub fn run_learning_tick<'a>(
                     && w.is_high_value()
                 {
                     let pressure = snapshot.pressure.memory_pressure;
-                    let workload = format!("{:?}", workload_mode).to_lowercase();
+                    let workload = format!("{workload_mode:?}").to_lowercase();
                     let entry = format!(
                         "{{\"process\":{:?},\"effectiveness\":{:.3},\"pressure\":{:.3},\"workload\":{:?},\"cycle\":{}}}\n",
                         name, w.effectiveness(), pressure, workload, cycle_count
@@ -656,7 +656,7 @@ pub fn run_learning_tick<'a>(
             let novel_path = apollo_engine::engine::daemon_helpers::novel_patterns_path();
             if let Ok(meta) = std::fs::metadata(novel_path) {
                 if meta.len() > 64 * 1024 {
-                    let old_path = format!("{}.old", novel_path);
+                    let old_path = format!("{novel_path}.old");
                     let _ = std::fs::rename(novel_path, &old_path);
                 }
             }
@@ -707,7 +707,7 @@ pub fn run_learning_tick<'a>(
                 ActionKind::Memorystatus => "memorystatus",
                 ActionKind::Boost => "boost",
             };
-            let skill_name = format!("{}:{}", prefix, name);
+            let skill_name = format!("{prefix}:{name}");
 
             let obs = LearningObservation {
                 process_name: name,
@@ -840,7 +840,7 @@ pub fn run_learning_tick<'a>(
                         valence: -1.0,
                     };
                     lctx.outcome_tracker.drift_detector.observe_contextual(
-                        &format!("oom:{}", process_name),
+                        &format!("oom:{process_name}"),
                         false, // OOM = negative outcome
                         salience,
                         mem_pressure,
@@ -853,7 +853,7 @@ pub fn run_learning_tick<'a>(
                         valence: -1.0,
                     };
                     lctx.outcome_tracker.drift_detector.observe_contextual(
-                        &format!("crash:{}", process_name),
+                        &format!("crash:{process_name}"),
                         false,
                         salience,
                         snapshot.pressure.memory_pressure,

@@ -346,9 +346,8 @@ mod tests {
         }
         let predicted_share = cs.simulate_forward(30.0);
         assert!(
-            predicted_share >= 0.0 && predicted_share <= 1.0,
-            "predicted share must be in [0,1], got {}",
-            predicted_share
+            (0.0..=1.0).contains(&predicted_share),
+            "predicted share must be in [0,1], got {predicted_share}"
         );
     }
 

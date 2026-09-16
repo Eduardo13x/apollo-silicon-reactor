@@ -140,8 +140,7 @@ fn test_utility_score_active() {
     let score = score_utility(&snap);
     assert!(
         score > 0.7,
-        "Active process should have high utility: {}",
-        score
+        "Active process should have high utility: {score}"
     );
 }
 
@@ -151,8 +150,7 @@ fn test_utility_score_stale() {
     let score = score_utility(&snap);
     assert!(
         score < 0.2,
-        "Stale process should have low utility: {}",
-        score
+        "Stale process should have low utility: {score}"
     );
 }
 
@@ -164,8 +162,7 @@ fn test_waste_score_high_cpu() {
     let waste = score_waste(&snap);
     assert!(
         waste > 0.7,
-        "High-CPU process should have high waste: {}",
-        waste
+        "High-CPU process should have high waste: {waste}"
     );
 }
 
@@ -177,8 +174,7 @@ fn test_waste_score_idle_process() {
     // Long idle (7200s > 3600) with cpu < 1.0 adds +0.10 → exactly 0.10.
     assert!(
         waste <= 0.10,
-        "Idle process should have near-zero waste: {}",
-        waste
+        "Idle process should have near-zero waste: {waste}"
     );
 }
 
@@ -410,8 +406,7 @@ fn test_user_profile_process_relevance_known_workload() {
     let relevance = profile.process_relevance("cargo");
     assert!(
         relevance > 0.5,
-        "cargo should be relevant during Coding: {}",
-        relevance
+        "cargo should be relevant during Coding: {relevance}"
     );
 }
 
@@ -424,8 +419,7 @@ fn test_user_profile_process_relevance_irrelevant() {
     let relevance = profile.process_relevance("zoom.us");
     assert!(
         relevance < 0.5,
-        "zoom.us should not be relevant during Coding: {}",
-        relevance
+        "zoom.us should not be relevant during Coding: {relevance}"
     );
 }
 

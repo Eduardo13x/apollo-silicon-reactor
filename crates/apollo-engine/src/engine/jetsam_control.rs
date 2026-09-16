@@ -269,9 +269,9 @@ pub enum JetsamClass {
 /// process (including daemons with jetsam priority >21).
 pub fn probe_write() -> Result<(), String> {
     let pid = std::process::id();
-    let current = get_memlimit(pid).map_err(|e| format!("get_memlimit: {}", e))?;
+    let current = get_memlimit(pid).map_err(|e| format!("get_memlimit: {e}"))?;
     set_memlimit(pid, current.memlimit_active, current.memlimit_inactive)
-        .map_err(|e| format!("set_memlimit: {}", e))?;
+        .map_err(|e| format!("set_memlimit: {e}"))?;
     Ok(())
 }
 

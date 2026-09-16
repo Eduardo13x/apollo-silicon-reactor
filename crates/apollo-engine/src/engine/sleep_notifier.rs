@@ -31,6 +31,12 @@ pub struct SleepNotifier {
     pub available: bool,
 }
 
+impl Default for SleepNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SleepNotifier {
     /// Create and register the IOKit power notification listener.
     /// Spawns a background thread running a CFRunLoop to receive callbacks.

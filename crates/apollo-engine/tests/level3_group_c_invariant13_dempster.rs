@@ -126,18 +126,15 @@ fn invariant_13_port_hub_counters_round_trip_through_runtime_metrics() {
 
     assert!(
         json.contains("\"mediator_port_hub_blocks_total\":3"),
-        "mediator_port_hub_blocks_total absent or wrong: {}",
-        json
+        "mediator_port_hub_blocks_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"mediator_port_hub_probe_unavailable_total\":7"),
-        "mediator_port_hub_probe_unavailable_total absent or wrong: {}",
-        json
+        "mediator_port_hub_probe_unavailable_total absent or wrong: {json}"
     );
     assert!(
         json.contains("\"policy_scorer_ds_high_conflict_fallback_total\":5"),
-        "policy_scorer_ds_high_conflict_fallback_total absent or wrong: {}",
-        json
+        "policy_scorer_ds_high_conflict_fallback_total absent or wrong: {json}"
     );
 }
 

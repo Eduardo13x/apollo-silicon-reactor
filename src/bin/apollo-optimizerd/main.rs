@@ -1844,10 +1844,8 @@ fn main() -> anyhow::Result<()> {
                 if keys.is_empty() {
                     println!("[smc-direct] SMC connection open but 0 keys readable");
                 } else {
-                    let summary: Vec<String> = keys
-                        .iter()
-                        .map(|(k, v)| format!("{}={:.1}", k, v))
-                        .collect();
+                    let summary: Vec<String> =
+                        keys.iter().map(|(k, v)| format!("{k}={v:.1}")).collect();
                     println!(
                         "[smc-direct] {} keys found: {}",
                         keys.len(),
@@ -2057,7 +2055,7 @@ fn main() -> anyhow::Result<()> {
             let mut perceptual_associations: Vec<
                 apollo_engine::engine::perceptual_regime::ObservationalAssociation,
             > = Vec::new();
-            let mut perceptual_last_contention =
+            let perceptual_last_contention =
                 apollo_engine::engine::perceptual_regime::ContentionSnapshot::default();
             let mut webflow_runtime = webflow_tick::WebFlowRuntime::new(
                 apollo_engine::engine::webflow_controller::WebFlowRolloutPhase::Shadow,
@@ -3717,16 +3715,15 @@ fn main() -> anyhow::Result<()> {
                 let rsi_before = rsi_runtime.checkpoint_token();
                 let rsi_enabled = state.rsi_enabled.load(Ordering::Acquire);
                 rsi_runtime.set_enabled(rsi_enabled);
-                if state.rsi_rollback_requested.swap(false, Ordering::AcqRel) {
-                    if rsi_runtime
+                if state.rsi_rollback_requested.swap(false, Ordering::AcqRel)
+                    && rsi_runtime
                         .rollback(
                             apollo_engine::engine::rsi::RollbackReason::Operator,
                             rsi_clock,
                         )
                         .is_ok()
-                    {
-                        let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
-                    }
+                {
+                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
                 }
                 let competing_actuation = !state.frozen_state.lock_recover().is_empty()
                     || state.micro_canary.lock_recover().open_len() > 0;
@@ -7916,7 +7913,7 @@ fn main() -> anyhow::Result<()> {
                                 })
                                 .unwrap_or_default();
                             lctx.causal_graph.record_action_with_resources(
-                                &format!("purge_purgeable:{}", name),
+                                &format!("purge_purgeable:{name}"),
                                 pressure_now,
                                 cycle_count,
                                 res,
@@ -8241,12 +8238,11 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.unfreezes_applied += outcome.applied_count();
                     }
 
-                    let filtered = process_enrichment::filter_boost_cooldown(
+                    process_enrichment::filter_boost_cooldown(
                         confirmed_actions,
                         &policy,
                         &mut thrash,
-                    );
-                    filtered
+                    )
                     // metrics lock released here
                 };
 
@@ -8422,7 +8418,7 @@ fn main() -> anyhow::Result<()> {
                             markov: markov_survival_evidence,
                             mpc_recommendation: signal_digest.mpc_recommendation.min(4) as u8,
                             mpc_urgency: signal_digest.urgency,
-                            nars_available: lctx.outcome_tracker.drift_detector.len() > 0,
+                            nars_available: !lctx.outcome_tracker.drift_detector.is_empty(),
                             nars_drift: lctx.outcome_tracker.nars_drift_score(),
                         };
                         let advice =
@@ -9580,7 +9576,7 @@ fn main() -> anyhow::Result<()> {
                                 (
                                     apollo_engine::engine::protocol::DaemonResponse::PurgeResult {
                                         fired: false,
-                                        reason: format!("rate_limited — wait {}s", wait),
+                                        reason: format!("rate_limited — wait {wait}s"),
                                     },
                                     cli_event(
                                         apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,

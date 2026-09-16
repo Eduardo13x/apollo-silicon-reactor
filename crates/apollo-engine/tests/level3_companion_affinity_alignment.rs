@@ -47,8 +47,7 @@ fn companion_affinity_alignment_field_round_trips_through_runtime_metrics_json()
     let s = serde_json::to_string(&m).expect("serialize");
     assert!(
         s.contains("\"companion_affinity_alignments_total\":42"),
-        "field must surface in runtime_metrics.json: {}",
-        s
+        "field must surface in runtime_metrics.json: {s}"
     );
     let back: RuntimeMetrics = serde_json::from_str(&s).expect("deserialize");
     assert_eq!(

@@ -398,7 +398,7 @@ impl CoreMlPredictor {
     pub fn new() -> Self {
         #[cfg(target_os = "macos")]
         {
-            return Self::try_coreml();
+            Self::try_coreml()
         }
         #[cfg(not(target_os = "macos"))]
         {

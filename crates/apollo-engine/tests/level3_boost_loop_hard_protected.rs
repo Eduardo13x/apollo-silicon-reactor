@@ -269,9 +269,8 @@ fn test_brave_never_boosted_under_high_pressure() {
             LSE_COUNTERS.inc_hard_protected_boost_skipped();
         } else {
             panic!(
-                "production-faithful chokepoint missed {:?} — the boost \
-                 guard would emit a BoostProcess and feed the Brave loop",
-                candidate
+                "production-faithful chokepoint missed {candidate:?} — the boost \
+                 guard would emit a BoostProcess and feed the Brave loop"
             );
         }
     }
@@ -281,9 +280,7 @@ fn test_brave_never_boosted_under_high_pressure() {
         post - pre,
         3,
         "LSE counter must increment once per forbidden Boost candidate \
-         (wait-graph + interactive + ML/AMX call sites): pre={} post={}",
-        pre,
-        post
+         (wait-graph + interactive + ML/AMX call sites): pre={pre} post={post}"
     );
 
     // 6) Regression guard: Unconditional names (the round-1 path) MUST
@@ -342,8 +339,7 @@ fn test_effectiveness_excludes_hard_protected_from_reclassify() {
     let eff = w.effectiveness();
     assert!(
         eff < 0.02,
-        "Laplace-smoothed effectiveness must be < 2% on this data: got {}",
-        eff
+        "Laplace-smoothed effectiveness must be < 2% on this data: got {eff}"
     );
 
     // is_low_value_vs_baseline returns true at any plausible baseline:
@@ -356,8 +352,7 @@ fn test_effectiveness_excludes_hard_protected_from_reclassify() {
     assert!(
         w.is_low_value_vs_baseline(typical_baseline),
         "100 throttles × 0 effective must trigger is_low_value_vs_baseline at \
-         baseline {} (would historically reclassify to interactive)",
-        typical_baseline
+         baseline {typical_baseline} (would historically reclassify to interactive)"
     );
 
     // The structural guard: the process is, and remains, a FamilyRoot.
@@ -420,8 +415,7 @@ fn test_effect_decay_triggers_rollback_for_hard_protected() {
     let pre_zone_alpha = lp.zone_alpha;
     assert!(
         pre_zone_alpha > 0.0,
-        "default zone_alpha must be positive; got {}",
-        pre_zone_alpha
+        "default zone_alpha must be positive; got {pre_zone_alpha}"
     );
 
     // Simulate the meta-learning aggression path: five consecutive
@@ -747,10 +741,8 @@ fn test_mach_policy_hp_forwards_as_disagreement_no_actual() {
     let pids = watchdog.hard_protected_decay_pids(Instant::now());
     assert!(
         pids.contains(&pid),
-        "HP decay PID ring must include the MachPolicy target PID ({}), \
-         got {:?}",
-        pid,
-        pids
+        "HP decay PID ring must include the MachPolicy target PID ({pid}), \
+         got {pids:?}"
     );
 
     // 4) Round-3 negative: a NON-hard-protected MachPolicy observation
@@ -895,7 +887,7 @@ fn test_boost_enrollment_skipped_when_caps_missing() {
         outcomes
             .audit_traces
             .iter()
-            .map(|t| t.block_reason.clone())
+            .map(|t| t.block_reason)
             .collect::<Vec<_>>()
     );
 
@@ -905,8 +897,7 @@ fn test_boost_enrollment_skipped_when_caps_missing() {
     assert_eq!(
         post_detected, pre_detected,
         "effect_decay_detected_total must NOT change — record_global was \
-         correctly suppressed (pre={} post={})",
-        pre_detected, post_detected
+         correctly suppressed (pre={pre_detected} post={post_detected})"
     );
 
     // 3) No effector mutated state: taskpolicy is unavailable and an
@@ -921,7 +912,7 @@ fn test_boost_enrollment_skipped_when_caps_missing() {
         outcomes
             .audit_traces
             .iter()
-            .map(|t| t.block_reason.clone())
+            .map(|t| t.block_reason)
             .collect::<Vec<_>>()
     );
     assert!(

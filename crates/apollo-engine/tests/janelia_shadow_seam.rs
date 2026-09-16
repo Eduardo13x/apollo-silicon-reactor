@@ -48,7 +48,7 @@ fn snapshot_at(pressure: f64, used_ram: u64, used_swap: u64) -> SystemSnapshot {
             used_ram,
             free_ram: TOTAL_RAM.saturating_sub(used_ram),
             total_swap: SWAP_TOTAL,
-            used_swap: used_swap,
+            used_swap,
         },
         pressure: PressureStats {
             memory_pressure: pressure,

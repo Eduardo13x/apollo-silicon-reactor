@@ -112,7 +112,7 @@ pub fn run_skill_tick(
                 // teacher loop needs their outcomes), and the model must
                 // never block exploration.
                 if let apollo_engine::engine::world_model::Imagined::DoNothingDominates { .. } =
-                    world_model.imagine(&format!("throttle:{}", name))
+                    world_model.imagine(&format!("throttle:{name}"))
                 {
                     apollo_engine::engine::lse_counters::LSE_COUNTERS
                         .inc_world_model_dominance_skip();
@@ -128,7 +128,7 @@ pub fn run_skill_tick(
                     pid_u32,
                     name.to_string(),
                     false,
-                    format!("skill:{}", skill_name),
+                    format!("skill:{skill_name}"),
                     DecisionReason::MLWorkload,
                 ));
             }
@@ -204,7 +204,7 @@ pub fn run_skill_tick(
                                 pid_u32,
                                 target.clone(),
                                 false,
-                                format!("trial:{}", skill_name),
+                                format!("trial:{skill_name}"),
                                 DecisionReason::MLWorkload,
                             ));
                         }

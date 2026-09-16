@@ -212,7 +212,7 @@ impl SmcReader {
                 }
             })
         {
-            eprintln!("warning: failed to spawn smc-reader: {}", e);
+            eprintln!("warning: failed to spawn smc-reader: {e}");
         }
 
         Self {

@@ -956,7 +956,7 @@ impl OutcomeTracker {
     /// causes user-visible jank → journal still says good → loop tightens)
     /// is too high. Per NotebookLM peer review 2026-05-03.
     pub fn record_blocked(&mut self, action_class: &str, gate: &str, pressure_at_block: f64) {
-        let key = format!("{}:{}", action_class, gate);
+        let key = format!("{action_class}:{gate}");
         let entry = self.blocked_patterns.entry(key.clone()).or_default();
         entry.blocked_count = entry.blocked_count.saturating_add(1);
 

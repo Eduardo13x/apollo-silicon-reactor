@@ -610,25 +610,13 @@ enum PendingRelease {
     ClaimExpired,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 struct JobState {
     generation: u64,
     ewma_us: u64,
     last_observed_us: u64,
     last_success_sequence: u64,
     active: Option<PermitIdentity>,
-}
-
-impl Default for JobState {
-    fn default() -> Self {
-        Self {
-            generation: 0,
-            ewma_us: 0,
-            last_observed_us: 0,
-            last_success_sequence: 0,
-            active: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

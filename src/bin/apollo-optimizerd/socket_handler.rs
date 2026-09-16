@@ -64,7 +64,7 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
         let mut euid: libc::uid_t = 0;
         let mut egid: libc::gid_t = 0;
         let result = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) };
-        return (result == 0).then_some(euid);
+        (result == 0).then_some(euid)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -195,7 +195,7 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
         Ok(request) => request,
         Err(msg) => {
             if let Ok(text) = serde_json::to_string(&DaemonResponse::Error { message: msg }) {
-                let _ = writeln!(stream, "{}", text);
+                let _ = writeln!(stream, "{text}");
             }
             return;
         }
@@ -228,7 +228,7 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
             }
         };
         if let Ok(text) = serde_json::to_string(&response) {
-            let _ = writeln!(stream, "{}", text);
+            let _ = writeln!(stream, "{text}");
         }
         return;
     }
@@ -259,7 +259,7 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
             }
         };
         if let Ok(text) = serde_json::to_string(&response) {
-            let _ = writeln!(stream, "{}", text);
+            let _ = writeln!(stream, "{text}");
         }
         return;
     }
@@ -267,7 +267,7 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
     // Suscripcion push: conexion persistente, el daemon enviara StatusPush cada ciclo
     if let DaemonRequest::Subscribe = req {
         if let Ok(text) = serde_json::to_string(&DaemonResponse::Ok) {
-            let _ = writeln!(stream, "{}", text);
+            let _ = writeln!(stream, "{text}");
         }
         if let Ok(write_clone) = stream.try_clone() {
             state.subscribers.lock_recover().push(write_clone);
@@ -288,14 +288,14 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
         if let Ok(text) = serde_json::to_string(&DaemonResponse::Error {
             message: "privileged command requires root/sudo".to_string(),
         }) {
-            let _ = writeln!(stream, "{}", text);
+            let _ = writeln!(stream, "{text}");
         }
         return;
     }
 
     let response = process_request(req, state);
     if let Ok(text) = serde_json::to_string(&response) {
-        let _ = writeln!(stream, "{}", text);
+        let _ = writeln!(stream, "{text}");
     }
 }
 
@@ -314,7 +314,7 @@ pub fn broadcast_current_status(state: &SharedState) {
     let Ok(text) = serde_json::to_string(&DaemonResponse::StatusPush(status)) else {
         return;
     };
-    subs.retain_mut(|stream| writeln!(stream, "{}", text).is_ok());
+    subs.retain_mut(|stream| writeln!(stream, "{text}").is_ok());
 }
 
 // ── Request Dispatcher ─────────────────────────────────────────────────────
@@ -935,18 +935,18 @@ pub fn run_socket_server_with_notify(
 
 pub fn run_socket_server(state: SharedState) -> anyhow::Result<()> {
     let socket_path = Path::new(socket_path());
-    println!("Socket server starting for path: {:?}", socket_path);
+    println!("Socket server starting for path: {socket_path:?}");
     if let Some(parent) = socket_path.parent() {
         HardPath::secure_create_dir_all(parent)?;
     }
     HardPath::verify_no_symlink(socket_path)?;
     if socket_path.exists() {
-        println!("Stale socket found, removing: {:?}", socket_path);
+        println!("Stale socket found, removing: {socket_path:?}");
         fs::remove_file(socket_path)?;
     }
 
     let listener = UnixListener::bind(socket_path).context("bind socket")?;
-    println!("Socket server listening on: {:?}", socket_path);
+    println!("Socket server listening on: {socket_path:?}");
     // Socket permissions: 0o660 root:staff — all human users (staff group, GID 20)
     // can connect for read-only queries (status, metrics, subscribe).
     // Mutating commands (SetProfile, Feedback, etc.) require root via getpeereid.

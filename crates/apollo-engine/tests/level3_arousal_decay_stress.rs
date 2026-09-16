@@ -59,7 +59,7 @@ fn populated_drift_detector(n_beliefs: usize, obs_per_belief: u32) -> DriftDetec
     );
     let mut dd = DriftDetector::new();
     for i in 0..n_beliefs {
-        let key = format!("synthetic_action_{}", i);
+        let key = format!("synthetic_action_{i}");
         for k in 0..obs_per_belief {
             // 80% success — keeps frequency well above 0.5 and confidence
             // climbing monotonically. Concrete numbers don't matter; we
@@ -161,7 +161,7 @@ fn arousal_decay_crisis_flushes_beliefs_faster() {
     let crisis_dd = populated_drift_detector(5, 8);
     let calm_dd = populated_drift_detector(5, 8);
 
-    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{}", i)).collect();
+    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{i}")).collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
 
     // Pre-decay confidence — same for both detectors (deterministic seeding).
@@ -170,9 +170,7 @@ fn arousal_decay_crisis_flushes_beliefs_faster() {
     assert!(crisis_pre > 0.0, "fixture must seed non-zero confidence");
     assert!(
         (crisis_pre - calm_pre).abs() < 1e-9,
-        "A/B detectors must start identical (got crisis={:.6}, calm={:.6})",
-        crisis_pre,
-        calm_pre
+        "A/B detectors must start identical (got crisis={crisis_pre:.6}, calm={calm_pre:.6})"
     );
 
     // ── Crisis run ──────────────────────────────────────────────────────────
@@ -187,8 +185,7 @@ fn arousal_decay_crisis_flushes_beliefs_faster() {
     let after = LSE_COUNTERS.snapshot().arousal_decay_accelerations_total;
     let delta = after - before;
     println!(
-        "[crisis] arousal_decay_accelerations_total: before={} after={} delta={}",
-        before, after, delta
+        "[crisis] arousal_decay_accelerations_total: before={before} after={after} delta={delta}"
     );
     assert_eq!(
         delta, 1,
@@ -229,15 +226,12 @@ fn arousal_decay_crisis_flushes_beliefs_faster() {
         &key_refs,
     );
     println!(
-        "[decay] crisis_post_confidence_sum={:.6} calm_post_confidence_sum={:.6} (pre={:.6})",
-        crisis_post, calm_post, crisis_pre
+        "[decay] crisis_post_confidence_sum={crisis_post:.6} calm_post_confidence_sum={calm_post:.6} (pre={crisis_pre:.6})"
     );
     assert!(
         crisis_post < calm_post,
         "Crisis decay (factor=base-0.10) must shrink confidence MORE than \
-         Calm decay (factor=base): crisis_post={:.6} calm_post={:.6}",
-        crisis_post,
-        calm_post
+         Calm decay (factor=base): crisis_post={crisis_post:.6} calm_post={calm_post:.6}"
     );
     // Both runs decayed, so both totals should be < pre. Defensive check that
     // the calm path isn't silently a no-op (which would make the comparison
@@ -245,9 +239,7 @@ fn arousal_decay_crisis_flushes_beliefs_faster() {
     assert!(
         calm_post < crisis_pre,
         "Calm decay should still reduce confidence \
-         (factor 0.95 < 1.0): calm_post={:.6} pre={:.6}",
-        calm_post,
-        crisis_pre
+         (factor 0.95 < 1.0): calm_post={calm_post:.6} pre={crisis_pre:.6}"
     );
 }
 
@@ -256,7 +248,7 @@ fn arousal_decay_neutral_when_calm() {
     let _g = COUNTER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
 
     let dd = populated_drift_detector(5, 8);
-    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{}", i)).collect();
+    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{i}")).collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let pre = confidence_total(&dd, &key_refs);
     assert!(pre > 0.0, "fixture must seed non-zero confidence");
@@ -294,9 +286,7 @@ fn arousal_decay_neutral_when_calm() {
     );
     assert!(
         post < pre,
-        "base-rate decay should still shrink confidence: pre={:.6} post={:.6}",
-        pre,
-        post
+        "base-rate decay should still shrink confidence: pre={pre:.6} post={post:.6}"
     );
 }
 
@@ -305,7 +295,7 @@ fn arousal_decay_idempotent_no_arousal_state() {
     let _g = COUNTER_GUARD.lock().unwrap_or_else(|e| e.into_inner());
 
     let dd = populated_drift_detector(5, 8);
-    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{}", i)).collect();
+    let keys: Vec<String> = (0..5).map(|i| format!("synthetic_action_{i}")).collect();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let pre = confidence_total(&dd, &key_refs);
 
@@ -340,8 +330,6 @@ fn arousal_decay_idempotent_no_arousal_state() {
     assert!(
         post < pre,
         "base-rate decay still applies even without arousal_state: \
-         pre={:.6} post={:.6}",
-        pre,
-        post
+         pre={pre:.6} post={post:.6}"
     );
 }

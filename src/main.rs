@@ -61,22 +61,22 @@ fn main() {
             let json = match serde_json::to_string_pretty(&snapshot) {
                 Ok(v) => v,
                 Err(e) => {
-                    eprintln!("Failed to serialize snapshot: {}", e);
+                    eprintln!("Failed to serialize snapshot: {e}");
                     std::process::exit(1);
                 }
             };
             let mut file = match File::create(output) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("Failed to create output file '{}': {}", output, e);
+                    eprintln!("Failed to create output file '{output}': {e}");
                     std::process::exit(1);
                 }
             };
             if let Err(e) = file.write_all(json.as_bytes()) {
-                eprintln!("Failed to write snapshot file '{}': {}", output, e);
+                eprintln!("Failed to write snapshot file '{output}': {e}");
                 std::process::exit(1);
             }
-            println!("Snapshot saved to {}", output);
+            println!("Snapshot saved to {output}");
         }
         Some(Commands::Turbo) => {
             eprintln!("apollo-optimizer turbo esta deprecado.");

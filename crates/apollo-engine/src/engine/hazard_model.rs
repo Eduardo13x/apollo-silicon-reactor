@@ -378,7 +378,7 @@ mod tests {
         }
         let features = HazardModel::risk_features(1.0, 0.1, 1.0, 1.0, 0.0);
         let p = model.probability_oom(&features, 300.0);
-        assert!(p >= 0.0 && p <= 1.0, "P should be in [0,1], got {}", p);
+        assert!((0.0..=1.0).contains(&p), "P should be in [0,1], got {p}");
     }
 
     /// Hazard must be monotonically increasing with pressure (all else equal).
@@ -425,7 +425,7 @@ mod tests {
             model.record_event(&feat, 0.1);
         }
         for &b in &model.beta_weights() {
-            assert!(b >= 0.0 && b <= 5.0, "beta {} out of bounds [0,5]", b);
+            assert!((0.0..=5.0).contains(&b), "beta {b} out of bounds [0,5]");
         }
     }
 

@@ -145,7 +145,7 @@ pub fn induce(
         }
 
         let (first, second) = if a <= b { (a, b) } else { (b, a) };
-        let skill_name = format!("{}{}+{}", GROUP_PREFIX, first, second);
+        let skill_name = format!("{GROUP_PREFIX}{first}+{second}");
         if existing_names.contains(&skill_name) {
             continue;
         }
@@ -222,8 +222,8 @@ pub fn induce(
         if *count < BATCH_MIN_EVENTS {
             continue;
         }
-        let skill_name = format!("{}{}+{}", BATCH_PREFIX, a, b);
-        let group_name = format!("{}{}+{}", GROUP_PREFIX, a, b);
+        let skill_name = format!("{BATCH_PREFIX}{a}+{b}");
+        let group_name = format!("{GROUP_PREFIX}{a}+{b}");
         if existing_names.contains(&skill_name)
             || existing_names.contains(&group_name)
             || result.iter().any(|s| s.name == group_name)
