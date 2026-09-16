@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 const MAX_CANDIDATES: usize = 32;
 const MAX_STALENESS: u8 = 2;
 const MIN_OPTIONAL_COST_MS: f64 = 4.0;
+const MAX_OPTIONAL_COST_FLOOR_MS: f64 = 8.0;
 const NEGATIVE_VALUE: f64 = -0.01;
 const FOUNDRY_SCHEMA_VERSION: u16 = 1;
 const MAX_PERSISTED_BYTES: u64 = 64 * 1024;
@@ -38,6 +39,17 @@ pub enum ImprovementFamily {
     ReasoningBudget,
 }
 
+impl ImprovementFamily {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OptionalCadence => "optional-cadence",
+            Self::ComputeRouting => "compute-routing",
+            Self::ExplorationRate => "exploration-rate",
+            Self::ReasoningBudget => "reasoning-budget",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct FoundryObservation {
     pub cycle: u64,
@@ -46,6 +58,8 @@ pub struct FoundryObservation {
     pub optional_cost_ms: f64,
     pub realized_value: f64,
     pub staleness: u8,
+    /// L5 CandidateGeneration may raise this floor; it cannot lower it.
+    pub min_optional_cost_ms: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,6 +72,19 @@ pub struct ImprovementCandidate {
     pub capability_revision: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReplayKind {
+    #[default]
+    Normal,
+    Stutter,
+    Memory,
+    Pressure,
+    Thermal,
+    Failure,
+    Adversarial,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ReplayEpisode {
     pub cycle: u64,
@@ -65,6 +92,8 @@ pub struct ReplayEpisode {
     pub user_latency_ms: f64,
     pub optional_cost_ms: f64,
     pub realized_value: f64,
+    #[serde(default)]
+    pub kind: ReplayKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,9 +155,16 @@ impl SelfImprovementFoundry {
             self.blocked_observations = self.blocked_observations.saturating_add(1);
             return self.status();
         }
-        if observation.optional_cost_ms < MIN_OPTIONAL_COST_MS
+        if observation.optional_cost_ms < self.cost_floor(observation.min_optional_cost_ms)
             || observation.realized_value > NEGATIVE_VALUE
         {
+            return self.status();
+        }
+        if self.candidates.iter().any(|existing| {
+            existing.family == ImprovementFamily::OptionalCadence
+                && existing.capability_revision == observation.capability_revision
+                && existing.proposed_delta == -0.10
+        }) {
             return self.status();
         }
         let candidate = ImprovementCandidate {
@@ -151,7 +187,13 @@ impl SelfImprovementFoundry {
         self.status()
     }
 
-    /// Pure replay comparison: safety first, then latency and optional cost.
+    fn cost_floor(&self, requested: f64) -> f64 {
+        if !requested.is_finite() {
+            MIN_OPTIONAL_COST_MS
+        } else {
+            requested.clamp(MIN_OPTIONAL_COST_MS, MAX_OPTIONAL_COST_FLOOR_MS)
+        }
+    }
     pub fn evaluate_replay(
         &self,
         candidate: &ImprovementCandidate,
@@ -170,10 +212,12 @@ impl SelfImprovementFoundry {
             {
                 return ReplayVerdict::Rejected;
             }
-            baseline += episode.realized_value - episode.user_latency_ms * 0.001;
-            proposal += episode.realized_value
-                - episode.optional_cost_ms * (1.0 + candidate.proposed_delta) * 0.01
-                - episode.user_latency_ms * 0.001;
+            let latency = episode.user_latency_ms * 0.001;
+            let baseline_optional = episode.optional_cost_ms * 0.01;
+            let proposal_optional =
+                episode.optional_cost_ms * (1.0 + candidate.proposed_delta) * 0.01;
+            baseline += episode.realized_value - baseline_optional - latency;
+            proposal += episode.realized_value - proposal_optional - latency;
         }
         if proposal > baseline + 0.001 {
             ReplayVerdict::AdvisoryValidated
@@ -184,6 +228,36 @@ impl SelfImprovementFoundry {
 
     pub fn candidates(&self) -> &[ImprovementCandidate] {
         &self.candidates
+    }
+
+    /// Materialize an advisory candidate from an RSI proposal. Still Shadow:
+    /// this never writes policy or actuators.
+    pub fn submit_advisory(
+        &mut self,
+        id: u64,
+        family: ImprovementFamily,
+        proposed_delta: f64,
+        cycle: u64,
+        capability_revision: u64,
+    ) -> Result<ImprovementCandidate, &'static str> {
+        if !proposed_delta.is_finite() || !(-1.0..0.0).contains(&proposed_delta) {
+            return Err("advisory-delta");
+        }
+        if let Some(existing) = self.candidates.iter().find(|existing| existing.id == id) {
+            return Ok(existing.clone());
+        }
+        let candidate = ImprovementCandidate {
+            id,
+            family,
+            proposed_delta,
+            created_cycle: cycle,
+            capability_revision,
+        };
+        if self.candidates.len() == MAX_CANDIDATES {
+            self.candidates.remove(0);
+        }
+        self.candidates.push(candidate.clone());
+        Ok(candidate)
     }
 
     /// Checkpoints only compact advisory metadata. The write is atomic and

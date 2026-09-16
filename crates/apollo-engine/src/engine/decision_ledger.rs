@@ -346,6 +346,21 @@ impl ExternalContext {
                 .saturating_sub(pre_state.operation_failures_total),
         }
     }
+
+    pub(crate) fn roundtrip_equivalent(self, other: Self) -> bool {
+        self.workload_changed == other.workload_changed
+            && self.operation_failures_delta == other.operation_failures_delta
+            && self.thermal_shift.is_finite()
+            && other.thermal_shift.is_finite()
+            && (self.thermal_shift - other.thermal_shift).abs()
+                <= f64::EPSILON
+                    * 16.0
+                    * self
+                        .thermal_shift
+                        .abs()
+                        .max(other.thermal_shift.abs())
+                        .max(1.0)
+    }
 }
 
 /// Both ends of one closed telemetry window: the only thing an
@@ -537,12 +552,17 @@ impl ObservedOutcome {
         // which is the one way a file on disk can carry a zeroed effect or an
         // erased confounder beside the telemetry that contradicts it. Recompute
         // rather than trust: the inputs are stored right here.
-        if self.observed_metrics.state_delta
-            != WorldStateDelta::between(&self.pre_state, &self.post_state)
+        if !self
+            .observed_metrics
+            .state_delta
+            .roundtrip_equivalent(WorldStateDelta::between(&self.pre_state, &self.post_state))
         {
             return Err("a measured effect must be derived from the contexts it names");
         }
-        if self.external_context != ExternalContext::between(&self.pre_state, &self.post_state) {
+        if !self
+            .external_context
+            .roundtrip_equivalent(ExternalContext::between(&self.pre_state, &self.post_state))
+        {
             return Err("external context must be derived from the contexts it names");
         }
         if self.provenance != EvidenceProvenance::ObservedLocal && self.tier != EvidenceTier::Bronze
@@ -643,9 +663,10 @@ pub struct DecisionEnvelope {
     #[serde(default)]
     pub observed_outcome: Option<ObservedOutcome>,
     /// Whether the measurement above can be believed as caused by this action.
-    /// Recomputed from the attached cohort after attach; skipped on disk
-    /// because competitors only exist as a set once the windows are together.
-    #[serde(skip)]
+    /// Frozen with its original cohort so restart cannot make attribution more
+    /// confident just because a bounded rival has aged out. Restore retains it
+    /// only when it still validates against `observed_outcome`.
+    #[serde(default)]
     pub attributed_outcome: Option<AttributedOutcome>,
     /// Namespaced probe correlation from the originating event, when one was
     /// supplied. Survives settle so a later utility sample keyed by
@@ -1449,6 +1470,9 @@ impl DecisionLedger {
     /// cohort that existed at that moment, and forgetting a rival afterward
     /// cannot touch it.
     pub fn attribute_attached_outcomes(&mut self) {
+        if !self.has_unattributed_attached_outcome() {
+            return;
+        }
         let outcomes = self.attached_observed_outcomes();
         if outcomes.is_empty() {
             return;
@@ -1467,6 +1491,19 @@ impl DecisionLedger {
         for episode in self.recent.iter_mut().chain(self.episodic.iter_mut()) {
             assign(&mut episode.envelope);
         }
+    }
+
+    /// Avoid cloning the bounded cohort on steady cycles. The scan is bounded
+    /// and allocation-free; a clone is needed only when an outcome still needs
+    /// first-time attribution.
+    fn has_unattributed_attached_outcome(&self) -> bool {
+        self.pending
+            .values()
+            .chain(self.recent.iter().map(|episode| &episode.envelope))
+            .chain(self.episodic.iter().map(|episode| &episode.envelope))
+            .any(|envelope| {
+                envelope.observed_outcome.is_some() && envelope.attributed_outcome.is_none()
+            })
     }
 
     /// Attribution lives on the envelope after [`Self::attribute_attached_outcomes`].
@@ -1901,7 +1938,11 @@ impl DecisionEnvelope {
                 });
         self.receipt = self.receipt.map(ExecutionReceipt::bounded);
         self.observed_outcome = sanitized_observed_outcome(self.observed_outcome, id);
-        self.attributed_outcome = None;
+        self.attributed_outcome = self.attributed_outcome.filter(|attributed| {
+            self.observed_outcome
+                .as_ref()
+                .is_some_and(|observed| attributed.matches_observed(observed))
+        });
         // Identity only, deliberately. A restored proposal copied onto another
         // decision would read as a prediction about an action it never saw, so
         // that one is dropped here. Stale or incomplete *provenance* is not
@@ -1922,10 +1963,18 @@ impl DecisionEnvelope {
 /// one that matters: an outcome copied onto another decision would read as a
 /// measurement of an action that never produced it.
 fn sanitized_observed_outcome(
-    outcome: Option<ObservedOutcome>,
+    mut outcome: Option<ObservedOutcome>,
     id: DecisionId,
 ) -> Option<ObservedOutcome> {
-    outcome.filter(|outcome| outcome.decision_id() == id && outcome.validate().is_ok())
+    let outcome = outcome.as_mut()?;
+    if outcome.decision_id() != id || outcome.validate().is_err() {
+        return None;
+    }
+    outcome.timestamp_unix = outcome.post_state.timestamp_unix;
+    outcome.observed_metrics.state_delta =
+        WorldStateDelta::between(&outcome.pre_state, &outcome.post_state);
+    outcome.external_context = ExternalContext::between(&outcome.pre_state, &outcome.post_state);
+    outcome.validate().is_ok().then(|| outcome.clone())
 }
 
 fn bounded_text(value: &str, max_chars: usize) -> String {
@@ -2847,6 +2896,61 @@ mod tests {
             after_forgetting <= discounted,
             "a's confidence rose from {discounted} to {after_forgetting} purely because \
              the rival aged out of the bounded cohort — no new evidence justified that"
+        );
+
+        let persisted = serde_json::to_string(&ledger).expect("serialize frozen attribution");
+        assert!(
+            persisted.contains("attributed_outcome"),
+            "the frozen attribution must reach the persisted ledger"
+        );
+        let persisted_value: serde_json::Value =
+            serde_json::from_str(&persisted).expect("decode persisted ledger");
+        let restored_envelope: DecisionEnvelope = serde_json::from_value(
+            persisted_value["recent"]
+                .as_array()
+                .expect("recent decisions persist")
+                .iter()
+                .find(|episode| episode["id"] == serde_json::json!(a.id))
+                .expect("a persists in recent")["envelope"]
+                .clone(),
+        )
+        .expect("decode persisted envelope");
+        assert!(
+            restored_envelope
+                .attributed_outcome
+                .as_ref()
+                .zip(restored_envelope.observed_outcome.as_ref())
+                .is_some_and(|(attributed, observed)| attributed.matches_observed(observed)),
+            "the persisted attribution must remain consistent with its observation"
+        );
+        assert_eq!(
+            restored_envelope
+                .observed_outcome
+                .as_ref()
+                .expect("a persists its observation")
+                .validate(),
+            Ok(()),
+            "a JSON-round-tripped observation must validate before restore canonicalizes it"
+        );
+        assert!(
+            restored_envelope.bounded(a.id).attributed_outcome.is_some(),
+            "normalizing a consistent persisted envelope must retain attribution"
+        );
+        let mut restored: DecisionLedger =
+            serde_json::from_str(&persisted).expect("restore frozen attribution");
+        restored.attribute_attached_outcomes();
+        let after_restart = match restored
+            .attributed_outcome(a.id)
+            .expect("a's attribution survives restart")
+            .attribution_confidence()
+        {
+            AttributionConfidence::Known(value) => value,
+            AttributionConfidence::Unknown => panic!("a's window is still attributable"),
+        };
+        assert!(
+            after_restart <= discounted,
+            "a's confidence rose from {discounted} to {after_restart} after restart because \
+             a rival had already aged out of the bounded cohort"
         );
     }
 

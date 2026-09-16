@@ -86,8 +86,10 @@ impl PolicyFeature for PredictiveBenefitFeature {
             }
         }
 
+        let discount =
+            (1.0 - crate::engine::shadow_signals::rsi_prediction_discount()).clamp(0.0, 1.0);
         Contribution {
-            benefit: benefit * kind_mult,
+            benefit: benefit * kind_mult * discount,
             cost: 0.0,
             uncertainty,
             hard_veto: false,

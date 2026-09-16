@@ -628,6 +628,10 @@ pub struct SharedState {
     /// Set by socket handler when a `RevertSysctls` RPC is received.
     /// Main loop checks this flag each cycle, executes the revert, then clears it.
     pub revert_sysctls_requested: Arc<AtomicBool>,
+    /// RSI learning switch. Off stops proposals and promotion; overlay of the
+    /// last promoted generation remains until `rsi_rollback_requested`.
+    pub rsi_enabled: Arc<AtomicBool>,
+    pub rsi_rollback_requested: Arc<AtomicBool>,
     pub cycle_condvar: Arc<(Mutex<bool>, Condvar)>,
     pub resource_interrupt: Arc<ResourceInterruptState>,
     pub subscribers: Arc<Mutex<Vec<UnixStream>>>,

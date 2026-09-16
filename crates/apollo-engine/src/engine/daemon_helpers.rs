@@ -157,6 +157,32 @@ pub fn metrics_path() -> &'static str {
 
 /// Dedicated checkpoint path for bounded Survival Evolution history. The
 /// runtime owns all asynchronous writes; callers never persist from a cycle.
+pub fn rsi_state_path() -> &'static str {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        std::env::var("APOLLO_RSI_STATE_PATH").unwrap_or_else(|_| {
+            if is_root() {
+                "/var/lib/apollo/rsi_state.json".to_string()
+            } else {
+                "/tmp/apollo-rsi_state.json".to_string()
+            }
+        })
+    })
+}
+
+pub fn jepa_state_path() -> &'static str {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        std::env::var("APOLLO_JEPA_STATE_PATH").unwrap_or_else(|_| {
+            if is_root() {
+                "/var/lib/apollo/jepa_state.json".to_string()
+            } else {
+                "/tmp/apollo-jepa_state.json".to_string()
+            }
+        })
+    })
+}
+
 pub fn survival_evolution_path() -> &'static str {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED.get_or_init(|| {

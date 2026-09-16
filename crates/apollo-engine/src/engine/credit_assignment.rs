@@ -74,6 +74,56 @@ impl AttributedOutcome {
     pub fn context(&self) -> &AttributionContext {
         &self.context
     }
+
+    /// A persisted attribution is a frozen record of the cohort that existed
+    /// when an outcome closed. Keep it only when it still describes the
+    /// measured outcome exactly; recomputing from a later, bounded cohort can
+    /// otherwise turn forgotten competitors into artificial confidence.
+    pub(crate) fn matches_observed(&self, outcome: &ObservedOutcome) -> bool {
+        if self.action_id != outcome.action_id()
+            || !self
+                .effect
+                .roundtrip_equivalent(outcome.observed_metrics().state_delta)
+            || !self
+                .context
+                .external
+                .roundtrip_equivalent(outcome.external_context())
+            || self.context.provenance != outcome.provenance()
+            || self.context.tier != outcome.tier()
+            || self.confounders != confounders_from_external(outcome.external_context())
+            || !self
+                .competing_actions
+                .iter()
+                .all(|id| *id > 0 && *id != self.action_id)
+            || self
+                .competing_actions
+                .windows(2)
+                .any(|pair| pair[0] >= pair[1])
+        {
+            return false;
+        }
+
+        let expected = if outcome.provenance() != EvidenceProvenance::ObservedLocal
+            || outcome.external_context().workload_changed
+        {
+            AttributionConfidence::Unknown
+        } else {
+            let mut confidence = outcome.observed_metrics().quality;
+            confidence = discount_for_confounders(confidence, &self.confounders);
+            if !self.competing_actions.is_empty() {
+                confidence *= 1.0 - f64::from(EXTERNAL_BLAME_PENALTY);
+            }
+            AttributionConfidence::Known(confidence)
+        };
+
+        match (self.attribution_confidence, expected) {
+            (AttributionConfidence::Unknown, AttributionConfidence::Unknown) => true,
+            (AttributionConfidence::Known(actual), AttributionConfidence::Known(expected)) => {
+                actual.is_finite() && (actual - expected).abs() <= f64::EPSILON
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Attribute one measured window against the other windows that closed with it.

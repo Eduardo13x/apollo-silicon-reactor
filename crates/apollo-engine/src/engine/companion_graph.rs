@@ -50,7 +50,7 @@
 //! (Lift score).
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Minimum foreground-cycles for an app before its companion edges are
 /// trusted. ~15 minutes of *qualified* fg time at 5s/cycle (cf. NotebookLM
@@ -264,10 +264,11 @@ impl CompanionGraph {
     ///
     /// # Algorithm
     ///
-    /// For every ordered pair `(A, B)` of mature anchors in `per_app`:
-    /// 1. Find a process `P` such that both `conf(P|A)` and `conf(P|B)`
-    ///    pass [`MIN_CONFIDENCE`].
-    /// 2. Emit an inferred edge `(A, B, sqrt(conf_AP × conf_BP) × 0.5)`.
+    /// 1. Restrict the graph to mature anchors present in `group_keys`.
+    /// 2. Build an inverted index from each confident pivot `P` to its
+    ///    live anchors.
+    /// 3. Emit ordered edges `(A, B, sqrt(conf_AP × conf_BP) × 0.5)`
+    ///    from anchors sharing a pivot.
     ///    - Geometric mean preserves NARS-style inheritance: the smaller
     ///      confidence dominates [Pei Wang 2013] §3.3.1.
     ///    - `× 0.5` is the Granovetter "weak tie" discount: cross-group
@@ -276,7 +277,7 @@ impl CompanionGraph {
     ///
     /// # Guards
     ///
-    /// - Empty result if `group_keys.len() < 2` (nothing to cross between).
+    /// - Empty result if fewer than two distinct, mature live groups remain.
     /// - Hard cap at **100** returned entries to keep blast radius bounded
     ///   (caller can wire this every cycle without unbounded work).
     /// - **Does NOT mutate the graph.** This is a decider API — callers
@@ -285,9 +286,9 @@ impl CompanionGraph {
     ///
     /// # Complexity
     ///
-    /// O(V² · E) over anchors and edges. With `MAX_APPS=64` the inner
-    /// pair-loop is at most 64×63=4032 iterations; the cap-at-100 short-
-    /// circuit prevents pathological emission. Safe to call per-cycle.
+    /// O(E_live + Pairs_emitted) in the common case. Pair generation is
+    /// output-sensitive and stops at 100; historical anchors outside the
+    /// live set are never scanned beyond their O(1) lookup.
     ///
     /// # Wiring (WIRED — Sprint 9, 2026-05-16)
     ///
@@ -302,7 +303,6 @@ impl CompanionGraph {
         &self,
         group_keys: &[String],
     ) -> Vec<(String, String, f32)> {
-        // Cross-group inference requires at least two groups to bridge.
         if group_keys.len() < 2 {
             return Vec::new();
         }
@@ -310,60 +310,40 @@ impl CompanionGraph {
         const CAP: usize = 100;
         let mut out: Vec<(String, String, f32)> = Vec::new();
 
-        // Collect mature anchors (`cycles_fg ≥ MIN_OBSERVATIONS`).
-        let mature: Vec<&String> = self
-            .per_app
-            .iter()
-            .filter(|(_, app)| app.cycles_fg >= MIN_OBSERVATIONS)
-            .map(|(name, _)| name)
-            .collect();
-
-        // For every ordered pair of distinct mature anchors find ONE shared
-        // pivot whose conf passes MIN_CONFIDENCE on both sides. We stop at
-        // the first qualifying pivot per pair — more would inflate the
-        // result and the cap is the only knob the caller controls.
-        'outer: for a in &mature {
-            let app_a = match self.per_app.get(a.as_str()) {
-                Some(x) => x,
-                None => continue,
+        let mut seen_live = HashSet::with_capacity(group_keys.len());
+        let mut by_pivot: HashMap<&str, Vec<(&str, f32)>> = HashMap::new();
+        for name in group_keys {
+            if !seen_live.insert(name.as_str()) {
+                continue;
+            }
+            let Some(app) = self.per_app.get(name) else {
+                continue;
             };
-            for b in &mature {
-                if a == b {
-                    continue;
+            if app.cycles_fg < MIN_OBSERVATIONS {
+                continue;
+            }
+            for (pivot, (count, _)) in &app.edges {
+                let confidence = (*count as f32 + 1.0) / (app.cycles_fg as f32 + 2.0);
+                if confidence >= MIN_CONFIDENCE {
+                    by_pivot
+                        .entry(pivot.as_str())
+                        .or_default()
+                        .push((name.as_str(), confidence));
                 }
-                let app_b = match self.per_app.get(b.as_str()) {
-                    Some(x) => x,
-                    None => continue,
-                };
-                // Find a shared pivot. Iterate the smaller edge set.
-                let (small, large) = if app_a.edges.len() <= app_b.edges.len() {
-                    (app_a, app_b)
-                } else {
-                    (app_b, app_a)
-                };
-                for pivot in small.edges.keys() {
-                    if !large.edges.contains_key(pivot) {
+            }
+        }
+
+        let mut emitted: HashSet<(&str, &str)> = HashSet::with_capacity(CAP);
+        'pivots: for anchors in by_pivot.values() {
+            for &(a, conf_a) in anchors {
+                for &(b, conf_b) in anchors {
+                    if a == b || !emitted.insert((a, b)) {
                         continue;
                     }
-                    let Some(conf_a) = self.confidence(a, pivot) else {
-                        continue;
-                    };
-                    if conf_a < MIN_CONFIDENCE {
-                        continue;
-                    }
-                    let Some(conf_b) = self.confidence(b, pivot) else {
-                        continue;
-                    };
-                    if conf_b < MIN_CONFIDENCE {
-                        continue;
-                    }
-                    // sqrt(conf_a × conf_b) × 0.5
-                    let score = (conf_a * conf_b).sqrt() * 0.5;
-                    out.push(((*a).clone(), (*b).clone(), score));
+                    out.push((a.to_string(), b.to_string(), (conf_a * conf_b).sqrt() * 0.5));
                     if out.len() >= CAP {
-                        break 'outer;
+                        break 'pivots;
                     }
-                    break; // one inference per (A, B) pair
                 }
             }
         }
@@ -538,11 +518,24 @@ mod tests {
             g.observe_cycle(Some("AnchorB"), &["Y".into()], c);
         }
         // Two distinct group_keys — anchors are NOT in the same group.
-        let groups = vec!["group-a".to_string(), "group-b".to_string()];
+        let groups = vec!["AnchorA".to_string(), "AnchorB".to_string()];
         let inferred = g.propagate_attention_across_groups(&groups);
         assert!(
             inferred.is_empty(),
             "no shared pivot ⇒ no cross-group edges, got {inferred:?}"
+        );
+    }
+
+    #[test]
+    fn cross_group_ignores_mature_anchors_that_are_not_live() {
+        let g = build_two_anchor_session("Pivot");
+        let live_groups = vec!["LiveA".to_string(), "LiveB".to_string()];
+
+        let inferred = g.propagate_attention_across_groups(&live_groups);
+
+        assert!(
+            inferred.is_empty(),
+            "historical anchors outside the live group set must not produce work: {inferred:?}"
         );
     }
 
@@ -553,7 +546,7 @@ mod tests {
         //   conf_AP ≈ 1.0, conf_BP ≈ 1.0
         //   score = sqrt(1.0 × 1.0) × 0.5 = 0.5
         let g = build_two_anchor_session("Pivot");
-        let groups = vec!["g1".to_string(), "g2".to_string()];
+        let groups = vec!["AnchorA".to_string(), "AnchorB".to_string()];
         let inferred = g.propagate_attention_across_groups(&groups);
 
         // Expect both directions: (A,B) and (B,A).
@@ -602,7 +595,7 @@ mod tests {
             }
         }
         // 20 distinct group_keys — every anchor is in its own group.
-        let groups: Vec<String> = (0..20).map(|i| format!("g{i}")).collect();
+        let groups: Vec<String> = (0..20).map(|i| format!("A{i}")).collect();
         let inferred = g.propagate_attention_across_groups(&groups);
         assert!(
             inferred.len() <= 100,
@@ -621,7 +614,7 @@ mod tests {
             serde_json::to_string(&g_before).expect("serialize pre-propagation graph");
 
         let g_after = g_before.clone();
-        let groups = vec!["g1".to_string(), "g2".to_string()];
+        let groups = vec!["AnchorA".to_string(), "AnchorB".to_string()];
         let _ = g_after.propagate_attention_across_groups(&groups);
 
         let snap_after = serde_json::to_string(&g_after).expect("serialize post-propagation graph");
@@ -639,7 +632,7 @@ mod tests {
         // asserts the count the daemon would feed the counter is > 0 — i.e.
         // the telemetry is NOT perma-0 once the graph has matured.
         let g = build_two_anchor_session("Pivot");
-        let groups = vec!["g1".to_string(), "g2".to_string()];
+        let groups = vec!["AnchorA".to_string(), "AnchorB".to_string()];
         let triples = g.propagate_attention_across_groups(&groups);
         let bumped = triples.len() as u64;
         assert!(

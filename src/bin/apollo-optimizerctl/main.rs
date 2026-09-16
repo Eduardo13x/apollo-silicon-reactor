@@ -92,6 +92,12 @@ enum Commands {
         #[arg(value_parser = clap::value_parser!(u32).range(1..=24))]
         draws: u32,
     },
+    /// Pause RSI learning (`off`), resume it (`on`), or roll the active
+    /// generation back (`rollback`) without pausing Apollo.
+    Rsi {
+        #[arg(value_parser = ["on", "off", "rollback"])]
+        action: String,
+    },
     Feedback {
         #[arg(value_parser = ["good", "bad"])]
         rating: String,
@@ -334,6 +340,12 @@ fn main() -> anyhow::Result<()> {
             enabled: state == "on",
         }),
         Commands::CanaryBurst { draws } => send_request(DaemonRequest::ArmCanaryBurst { draws }),
+        Commands::Rsi { action } => match action.as_str() {
+            "rollback" => send_request(DaemonRequest::RsiRollback),
+            other => send_request(DaemonRequest::SetRsiEnabled {
+                enabled: other == "on",
+            }),
+        },
         Commands::Feedback { rating, note } => {
             send_request(DaemonRequest::Feedback { rating, note })
         }
@@ -376,6 +388,7 @@ fn main() -> anyhow::Result<()> {
             let _ = fs::metadata("/tmp/apollo-optimizer.sock");
         }
         DaemonResponse::Health(h) => println!("{}", serde_json::to_string_pretty(&h)?),
+        DaemonResponse::Cognitive(reply) => println!("{}", serde_json::to_string_pretty(&reply)?),
         DaemonResponse::PurgeResult { fired, reason } => {
             println!(
                 "{}",

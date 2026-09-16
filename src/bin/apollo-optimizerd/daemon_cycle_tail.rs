@@ -42,7 +42,8 @@ use apollo_engine::engine::continuity::{
 };
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
-    ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, PredictionRecord,
+    ActuatorDecisionEvent, ActuatorDecisionOutcome, AdviserContribution, CycleDecisionEvents,
+    PredictionRecord, MAX_ADVISER_CONTRIBUTIONS,
 };
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, CommitEvidence, ExplorationArm, ExplorationCandidate, ExplorationContext,
@@ -179,6 +180,48 @@ const TASK_QOS_OWNER: &str = "acceleration lease: interactive task QoS";
 const NICE_OWNER: &str = "acceleration lease: nice fallback";
 const LEASE_NICE: i32 = -2;
 const REFLEX_REASONING_CADENCE_CYCLES: u64 = 2;
+const COMPANION_ATTENTION_MIN_SCORE: f32 = 0.35;
+
+/// Cycle-local support derived from live CompanionGraph anchors. It carries no
+/// target PID and cannot create a reflex; the acceleration path must still
+/// supply and revalidate its own process identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompanionAttentionAdvice {
+    anchor: String,
+    cycle: u64,
+    score: f32,
+    live_pairs: u16,
+}
+
+pub fn companion_attention_advice(
+    foreground_anchor: Option<&str>,
+    cycle: u64,
+    triples: &[(String, String, f32)],
+) -> Option<CompanionAttentionAdvice> {
+    let anchor = foreground_anchor?.trim();
+    if anchor.is_empty() {
+        return None;
+    }
+    let mut score = 0.0f32;
+    let mut live_pairs = 0u16;
+    for (left, right, candidate_score) in triples {
+        if left == right
+            || (left != anchor && right != anchor)
+            || !candidate_score.is_finite()
+            || *candidate_score < COMPANION_ATTENTION_MIN_SCORE
+        {
+            continue;
+        }
+        score = score.max(*candidate_score);
+        live_pairs = live_pairs.saturating_add(1);
+    }
+    (live_pairs > 0).then(|| CompanionAttentionAdvice {
+        anchor: anchor.to_string(),
+        cycle,
+        score,
+        live_pairs,
+    })
+}
 
 #[derive(Debug, Clone)]
 struct ReflexReasoningPayload {
@@ -610,6 +653,82 @@ fn hinted_ttl(
 struct LeaseTtlDecision {
     band: LeaseTtlBand,
     exploratory: bool,
+    companion_influenced: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct CompanionAttentionAttachment {
+    attached: usize,
+    applied: bool,
+}
+
+fn companion_attention_matches(
+    advice: &CompanionAttentionAdvice,
+    target_anchor: &str,
+    cycle: u64,
+) -> bool {
+    advice.cycle == cycle
+        && advice.anchor == target_anchor
+        && advice.live_pairs > 0
+        && advice.score.is_finite()
+        && advice.score >= COMPANION_ATTENTION_MIN_SCORE
+}
+
+/// CompanionGraph may relax a heuristic short lease to Standard. It cannot
+/// overturn a learned Short, select a target, or override an exploratory TTL
+/// decision.
+fn apply_companion_attention(
+    mut decision: LeaseTtlDecision,
+    learned_ttl_band: Option<LeaseTtlBand>,
+    advice: Option<&CompanionAttentionAdvice>,
+    target_anchor: &str,
+    cycle: u64,
+) -> LeaseTtlDecision {
+    let eligible = advice.is_some_and(|advice| {
+        companion_attention_matches(advice, target_anchor, cycle)
+            && !decision.exploratory
+            && decision.band == LeaseTtlBand::Short
+            && learned_ttl_band != Some(LeaseTtlBand::Short)
+    });
+    if eligible {
+        decision.band = LeaseTtlBand::Standard;
+        decision.companion_influenced = true;
+    }
+    decision
+}
+
+fn attach_companion_attention(
+    events: &mut CycleDecisionEvents,
+    advice: &CompanionAttentionAdvice,
+) -> CompanionAttentionAttachment {
+    let contribution = AdviserContribution {
+        adviser: "companion-graph".to_string(),
+        support: f64::from(advice.score.clamp(0.0, 1.0)),
+        uncertainty: 1.0 - f64::from((advice.score * 2.0).clamp(0.0, 1.0)),
+    };
+    let mut attachment = CompanionAttentionAttachment::default();
+    events.for_each_event_mut(|event| {
+        let action_key = event.proposal.action_key.as_str();
+        if !(action_key.starts_with("interaction_qos:")
+            || action_key == "io_shaping:interactive_release")
+            || event.proposal.proposed_cycle != advice.cycle
+            || event
+                .proposal
+                .adviser_contributions
+                .iter()
+                .any(|existing| existing.adviser == contribution.adviser)
+            || event.proposal.adviser_contributions.len() >= MAX_ADVISER_CONTRIBUTIONS
+        {
+            return;
+        }
+        event
+            .proposal
+            .adviser_contributions
+            .push(contribution.clone());
+        attachment.attached += 1;
+        attachment.applied |= event.outcome == ActuatorDecisionOutcome::Applied;
+    });
+    attachment
 }
 
 fn learned_lease_ttl_band(world_model: &WorldModel, workload: &str) -> Option<LeaseTtlBand> {
@@ -968,6 +1087,17 @@ impl AccelerationLeaseBroker {
         self.admission.decide(intent, safety)
     }
 
+    /// Same gates as [`Self::decide_external`] on a clone, so a matcher hop
+    /// cannot occupy the live duplicate table or starve InteractionQos/Boost.
+    pub fn observe_external(
+        &self,
+        intent: &ReflexIntent,
+        safety: ReflexSafetyContext,
+    ) -> ReflexDecision {
+        let mut snapshot = self.admission.clone();
+        snapshot.decide(intent, safety)
+    }
+
     pub fn allows_current_actuation(&self, decision: ReflexDecision) -> bool {
         reflex_decision_allows_actuation(decision, self.admission.rollout().phase)
     }
@@ -1079,6 +1209,7 @@ impl AccelerationLeaseBroker {
                 learned.unwrap_or_else(|| LeaseTtlBand::from_bias(contextual_bias))
             }),
             exploratory: band.is_some(),
+            companion_influenced: false,
         }
     }
 
@@ -2017,6 +2148,7 @@ fn update_acceleration_lease_inner(
     world_model: &WorldModel,
     workload: &str,
     model_signals: ReflexModelSignals,
+    companion_attention: Option<&CompanionAttentionAdvice>,
     cycle: u64,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
@@ -2230,13 +2362,55 @@ fn update_acceleration_lease_inner(
                     );
                 }
             }
-            let ttl_decision = controller.preview_ttl_band(
+            let target_anchor = process_tree
+                .resolve_app_name(selection.root_pid)
+                .or_else(|| {
+                    snapshots
+                        .iter()
+                        .find(|snapshot| snapshot.pid == selection.root_pid)
+                        .map(|snapshot| snapshot.name.as_str())
+                })
+                .unwrap_or("");
+            let mut ttl_decision = controller.preview_ttl_band(
                 interaction_bias,
                 learned_ttl_band,
                 exploration_approval
                     .as_ref()
                     .map(|approval| approval.metadata.arm),
             );
+            let presented_companion_support = companion_attention.is_some();
+            let companion_matches = companion_attention
+                .is_some_and(|advice| companion_attention_matches(advice, target_anchor, cycle));
+            ttl_decision = apply_companion_attention(
+                ttl_decision,
+                learned_ttl_band,
+                companion_attention,
+                target_anchor,
+                cycle,
+            );
+            if ttl_decision.companion_influenced
+                && !reasoning_advice
+                    .sources
+                    .contains(&ReflexSource::CompanionGraph)
+            {
+                reasoning_advice.sources.push(ReflexSource::CompanionGraph);
+            }
+            if presented_companion_support {
+                let mut metrics = state.metrics.lock_recover();
+                metrics.metrics.companion_attention_support_total = metrics
+                    .metrics
+                    .companion_attention_support_total
+                    .saturating_add(1);
+                if let Some(advice) = companion_attention {
+                    metrics.metrics.companion_attention_last_score = f64::from(advice.score);
+                }
+                if !companion_matches {
+                    metrics.metrics.companion_attention_rejected_total = metrics
+                        .metrics
+                        .companion_attention_rejected_total
+                        .saturating_add(1);
+                }
+            }
             let lane_admission = decide_acceleration_lanes(
                 controller,
                 identity.as_ref(),
@@ -2464,6 +2638,17 @@ fn update_acceleration_lease_inner(
                     );
                 }
             }
+            if ttl_decision.companion_influenced {
+                if let Some(advice) = companion_attention {
+                    if attach_companion_attention(&mut decision_events, advice).applied {
+                        let mut metrics = state.metrics.lock_recover();
+                        metrics.metrics.companion_attention_influenced_total = metrics
+                            .metrics
+                            .companion_attention_influenced_total
+                            .saturating_add(1);
+                    }
+                }
+            }
         }
     }
     (decision_events, canary_utility_windows)
@@ -2487,6 +2672,7 @@ pub fn update_acceleration_lease(
     world_model: &WorldModel,
     workload: &str,
     model_signals: ReflexModelSignals,
+    companion_attention: Option<&CompanionAttentionAdvice>,
     cycle: u64,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
@@ -2512,6 +2698,7 @@ pub fn update_acceleration_lease(
         world_model,
         workload,
         model_signals,
+        companion_attention,
         cycle,
         exploration_scheduler,
         exploration_environment,
@@ -3095,6 +3282,7 @@ mod interaction_qos_tests {
                 LeaseTtlDecision {
                     band: LeaseTtlBand::Standard,
                     exploratory: false,
+                    companion_influenced: false,
                 }
             );
         }
@@ -3117,6 +3305,7 @@ mod interaction_qos_tests {
                 LeaseTtlDecision {
                     band,
                     exploratory: true,
+                    companion_influenced: false,
                 }
             );
             let ttl = band.ttl(InteractionReason::AppLaunch);
@@ -3141,6 +3330,7 @@ mod interaction_qos_tests {
             LeaseTtlDecision {
                 band: LeaseTtlBand::Standard,
                 exploratory: false,
+                companion_influenced: false,
             }
         );
     }
@@ -4140,11 +4330,16 @@ pub fn drain_effect_decay(
 #[cfg(test)]
 mod tests {
     use super::{
-        decide_acceleration_lanes, evaluate_reflex_reasoning, ns_to_ceil_us,
-        read_effect_observation, reflex_advice_from_bias, reflex_decision_allows_actuation,
-        select_acceleration_reason, sum_frozen_ram_mb, AccelerationHint, AccelerationHintKind,
-        AccelerationLeaseBroker, Duration, InteractionReason, LeaseTtlBand, ReflexModelSignals,
+        acceleration_event, apply_companion_attention, attach_companion_attention,
+        companion_attention_advice, decide_acceleration_lanes, evaluate_reflex_reasoning,
+        ns_to_ceil_us, read_effect_observation, reflex_advice_from_bias,
+        reflex_decision_allows_actuation, select_acceleration_reason, sum_frozen_ram_mb,
+        AccelerationHint, AccelerationHintKind, AccelerationLeaseBroker, CompanionAttentionAdvice,
+        Duration, InteractionReason, LeaseTtlBand, LeaseTtlDecision, ReflexModelSignals,
         ReflexReasoningAdvice, ReflexReasoningPayload, StallContext, STALL_WARN_HELD_US,
+    };
+    use apollo_engine::engine::decision_ledger::{
+        ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
     };
     use apollo_engine::engine::process_identity::ProcessIdentity;
     use apollo_engine::engine::reflex::{ReflexRolloutPhase, ReflexSafetyContext, ReflexSource};
@@ -4389,6 +4584,155 @@ mod tests {
         assert_eq!(advice.learned_ttl_band, Some(LeaseTtlBand::Long));
         let bounded = reflex_advice_from_bias(advice.interaction_bias, &advice.sources);
         assert!(!bounded.authoritative);
+    }
+
+    #[test]
+    fn companion_attention_requires_a_live_pair_for_the_foreground_anchor() {
+        let triples = vec![
+            ("Editor".to_string(), "Terminal".to_string(), 0.42),
+            ("Mail".to_string(), "Calendar".to_string(), 0.49),
+        ];
+
+        let advice = companion_attention_advice(Some("Editor"), 17, &triples)
+            .expect("the foreground anchor has qualified live support");
+
+        assert_eq!(advice.anchor, "Editor");
+        assert_eq!(advice.cycle, 17);
+        assert_eq!(advice.live_pairs, 1);
+        assert!((advice.score - 0.42).abs() < f32::EPSILON);
+        assert!(companion_attention_advice(Some("Browser"), 17, &triples).is_none());
+    }
+
+    #[test]
+    fn companion_attention_only_promotes_short_to_standard_when_fresh_and_matching() {
+        let advice = CompanionAttentionAdvice {
+            anchor: "Editor".to_string(),
+            cycle: 21,
+            score: 0.42,
+            live_pairs: 2,
+        };
+        let short = LeaseTtlDecision {
+            band: LeaseTtlBand::Short,
+            exploratory: false,
+            companion_influenced: false,
+        };
+
+        let promoted = apply_companion_attention(short, None, Some(&advice), "Editor", 21);
+        assert_eq!(promoted.band, LeaseTtlBand::Standard);
+        assert!(promoted.companion_influenced);
+
+        let stale = apply_companion_attention(short, None, Some(&advice), "Editor", 23);
+        assert_eq!(stale.band, LeaseTtlBand::Short);
+        assert!(!stale.companion_influenced);
+
+        let wrong_target = apply_companion_attention(short, None, Some(&advice), "Terminal", 21);
+        assert_eq!(wrong_target.band, LeaseTtlBand::Short);
+        assert!(!wrong_target.companion_influenced);
+
+        let exploratory = apply_companion_attention(
+            LeaseTtlDecision {
+                band: LeaseTtlBand::Short,
+                exploratory: true,
+                companion_influenced: false,
+            },
+            None,
+            Some(&advice),
+            "Editor",
+            21,
+        );
+        assert_eq!(exploratory.band, LeaseTtlBand::Short);
+        assert!(!exploratory.companion_influenced);
+
+        let long = apply_companion_attention(
+            LeaseTtlDecision {
+                band: LeaseTtlBand::Long,
+                exploratory: false,
+                companion_influenced: false,
+            },
+            None,
+            Some(&advice),
+            "Editor",
+            21,
+        );
+        assert_eq!(long.band, LeaseTtlBand::Long);
+        assert!(!long.companion_influenced);
+
+        let evidence_backed_short = apply_companion_attention(
+            short,
+            Some(LeaseTtlBand::Short),
+            Some(&advice),
+            "Editor",
+            21,
+        );
+        assert_eq!(evidence_backed_short.band, LeaseTtlBand::Short);
+        assert!(
+            !evidence_backed_short.companion_influenced,
+            "CompanionGraph must never overturn a mature short-TTL conclusion"
+        );
+    }
+
+    #[test]
+    fn companion_attention_is_attached_only_to_existing_acceleration_events() {
+        let advice = CompanionAttentionAdvice {
+            anchor: "Editor".to_string(),
+            cycle: 31,
+            score: 0.44,
+            live_pairs: 1,
+        };
+        let mut events = CycleDecisionEvents::default();
+        events.push(acceleration_event(
+            "interaction_qos:foreground",
+            42,
+            31,
+            ActuatorDecisionOutcome::Applied,
+            "existing action",
+        ));
+        events.push(ActuatorDecisionEvent::local(
+            "freeze:background",
+            "pid:77",
+            31,
+            ActuatorDecisionOutcome::Applied,
+            "test",
+            "unrelated action",
+        ));
+        events.push(acceleration_event(
+            "interaction_qos:foreground",
+            42,
+            30,
+            ActuatorDecisionOutcome::Applied,
+            "stale action",
+        ));
+        events.push(acceleration_event(
+            "io_shaping:interactive_release",
+            42,
+            31,
+            ActuatorDecisionOutcome::NoOp,
+            "no kernel change",
+        ));
+
+        let attachment = attach_companion_attention(&mut events, &advice);
+
+        assert_eq!(attachment.attached, 2);
+        assert!(attachment.applied);
+        assert_eq!(
+            events.len(),
+            4,
+            "the adviser must never manufacture an action"
+        );
+        assert_eq!(events.as_slice()[0].proposal.adviser_contributions.len(), 1);
+        assert_eq!(
+            events.as_slice()[0].proposal.adviser_contributions[0].adviser,
+            "companion-graph"
+        );
+        assert!(events.as_slice()[1]
+            .proposal
+            .adviser_contributions
+            .is_empty());
+        assert!(events.as_slice()[2]
+            .proposal
+            .adviser_contributions
+            .is_empty());
+        assert_eq!(events.as_slice()[3].proposal.adviser_contributions.len(), 1);
     }
 
     #[test]

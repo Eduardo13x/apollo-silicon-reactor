@@ -11,6 +11,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::cycle_snapshot::{CycleContextSnapshot, SnapshotId, SnapshotIdentity};
+use super::self_improvement_foundry::ImprovementFamily;
 
 pub const MAX_JOBS: usize = 64;
 pub const MAX_SELECTED_PER_CYCLE: usize = 16;
@@ -247,6 +248,11 @@ pub struct SchedulerInputs {
     pub in_flight: usize,
     pub kill_switch: bool,
     pub sleeping: bool,
+    /// Scale in (0.5, 1.0] applied after a promoted generation or a live
+    /// canary treatment arm. OptionalCadence shrinks the global budget;
+    /// other Foundry families inflate only their jobs' costs.
+    pub rsi_optional_budget_scale: f64,
+    pub rsi_family: ImprovementFamily,
 }
 
 impl Default for SchedulerInputs {
@@ -261,6 +267,8 @@ impl Default for SchedulerInputs {
             in_flight: 0,
             kill_switch: false,
             sleeping: false,
+            rsi_optional_budget_scale: 1.0,
+            rsi_family: ImprovementFamily::OptionalCadence,
         }
     }
 }
@@ -689,7 +697,13 @@ impl ValueScheduler {
         inputs: SchedulerInputs,
     ) -> SchedulerPlan {
         let started = Instant::now();
-        let budget_us = inputs.level.budget_us();
+        let scale = if inputs.rsi_optional_budget_scale.is_finite() {
+            inputs.rsi_optional_budget_scale.clamp(0.50, 1.0)
+        } else {
+            1.0
+        };
+        let budget_scale = rsi_budget_scale(inputs.rsi_family, scale);
+        let budget_us = ((inputs.level.budget_us() as f64) * budget_scale).round() as u64;
         if let Some(current) = self.current_snapshot {
             if snapshot.id.daemon_epoch != current.snapshot_id.daemon_epoch {
                 self.metrics.foreign_snapshot_total =
@@ -738,6 +752,7 @@ impl ValueScheduler {
                     self.metrics.invalid_cost_total =
                         self.metrics.invalid_cost_total.saturating_add(1);
                 }
+                let cost_us = rsi_inflated_cost_us(inputs.rsi_family, job, scale, cost_us);
                 let score_q = value_q.saturating_mul(SCORE_SCALE) / cost_us.max(1);
                 candidates.push(Candidate {
                     job,
@@ -1181,6 +1196,48 @@ fn sanitize_elapsed(elapsed_us: u32) -> u64 {
     }
 }
 
+fn rsi_budget_scale(family: ImprovementFamily, scale: f64) -> f64 {
+    if family == ImprovementFamily::OptionalCadence {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn rsi_inflates_job(family: ImprovementFamily, job: JobId) -> bool {
+    match family {
+        ImprovementFamily::OptionalCadence => false,
+        ImprovementFamily::ExplorationRate => {
+            matches!(
+                job,
+                JobId::GpuImagination | JobId::PeriodicLearningMaintenance
+            )
+        }
+        ImprovementFamily::ComputeRouting => {
+            matches!(job, JobId::HardwarePrediction | JobId::GpuImagination)
+        }
+        ImprovementFamily::ReasoningBudget => matches!(
+            job,
+            JobId::SurvivalSimulation
+                | JobId::ReflexReasoningRefresh
+                | JobId::WorldModelRefresh
+                | JobId::PlannerAdviceRefresh
+        ),
+    }
+}
+
+fn rsi_inflated_cost_us(family: ImprovementFamily, job: JobId, scale: f64, cost_us: u64) -> u64 {
+    if scale >= 0.999 || !rsi_inflates_job(family, job) {
+        return cost_us;
+    }
+    let scale_q = ((scale * 10_000.0).round() as u64).clamp(5_000, 10_000);
+    cost_us
+        .saturating_mul(10_000)
+        .checked_div(scale_q)
+        .unwrap_or(cost_us)
+        .clamp(MIN_COST_ESTIMATE_US, MAX_JOB_SLICE_US)
+}
+
 const fn checked_next_generation(current: u64) -> Option<u64> {
     current.checked_add(1)
 }
@@ -1273,5 +1330,68 @@ mod tests {
         assert_eq!(scheduler.metrics().in_flight_jobs, 0);
         assert_eq!(scheduler.metrics().timed_out_total, 1);
         assert_eq!(scheduler.metrics().completed_total, 0);
+    }
+
+    fn predicted(plan: &SchedulerPlan, job: JobId) -> Option<u64> {
+        plan.permits
+            .iter()
+            .find(|permit| permit.job == job)
+            .map(|permit| permit.predicted_us)
+    }
+
+    #[test]
+    fn optional_cadence_shrinks_the_global_budget() {
+        let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+        let mut inputs = SchedulerInputs::with_due_jobs(
+            SchedulerLevel::Nominal,
+            &[JobId::GpuImagination, JobId::TelemetryFlush],
+        );
+        inputs.rsi_optional_budget_scale = 0.50;
+        inputs.rsi_family = ImprovementFamily::OptionalCadence;
+        let plan = scheduler.plan(&fixture_snapshot(1), inputs);
+        assert_eq!(plan.budget_us, NOMINAL_BUDGET_US / 2);
+    }
+
+    #[test]
+    fn exploration_overlay_inflates_gpu_cost_without_shrinking_budget() {
+        let mut baseline = ValueScheduler::new(SchedulerPhase::Active);
+        let jobs = [JobId::GpuImagination, JobId::TelemetryFlush];
+        let plan_base = baseline.plan(
+            &fixture_snapshot(1),
+            SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &jobs),
+        );
+        let mut overlay = ValueScheduler::new(SchedulerPhase::Active);
+        let mut inputs = SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &jobs);
+        inputs.rsi_optional_budget_scale = 0.50;
+        inputs.rsi_family = ImprovementFamily::ExplorationRate;
+        let plan_overlay = overlay.plan(&fixture_snapshot(1), inputs);
+
+        assert_eq!(plan_overlay.budget_us, NOMINAL_BUDGET_US);
+        let gpu_base = predicted(&plan_base, JobId::GpuImagination).expect("gpu selected");
+        let gpu_overlay = predicted(&plan_overlay, JobId::GpuImagination).expect("gpu selected");
+        let telemetry_base = predicted(&plan_base, JobId::TelemetryFlush).expect("telemetry");
+        let telemetry_overlay = predicted(&plan_overlay, JobId::TelemetryFlush).expect("telemetry");
+        assert_eq!(gpu_overlay, gpu_base.saturating_mul(2));
+        assert_eq!(telemetry_overlay, telemetry_base);
+    }
+
+    #[test]
+    fn reasoning_overlay_does_not_inflate_telemetry() {
+        assert!(!rsi_inflates_job(
+            ImprovementFamily::ReasoningBudget,
+            JobId::TelemetryFlush
+        ));
+        assert!(!rsi_inflates_job(
+            ImprovementFamily::ReasoningBudget,
+            JobId::PageReclaimRefresh
+        ));
+        assert!(rsi_inflates_job(
+            ImprovementFamily::ReasoningBudget,
+            JobId::SurvivalSimulation
+        ));
+        assert!(rsi_inflates_job(
+            ImprovementFamily::ComputeRouting,
+            JobId::HardwarePrediction
+        ));
     }
 }

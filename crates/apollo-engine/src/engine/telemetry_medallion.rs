@@ -560,6 +560,31 @@ impl WorldStateDelta {
         .all(f64::is_finite)
     }
 
+    /// JSON may spell a derived binary float with fewer decimal digits than
+    /// its in-memory subtraction produced. This accepts only that tiny
+    /// round-trip error; restore still replaces the accepted value with the
+    /// canonical calculation from its source contexts.
+    pub(crate) fn roundtrip_equivalent(self, other: Self) -> bool {
+        let equivalent = |left: f64, right: f64| {
+            left.is_finite()
+                && right.is_finite()
+                && (left - right).abs()
+                    <= f64::EPSILON * 16.0 * left.abs().max(right.abs()).max(1.0)
+        };
+        [
+            (self.pressure, other.pressure),
+            (self.fluidity, other.fluidity),
+            (self.latency, other.latency),
+            (self.energy, other.energy),
+            (self.cpu, other.cpu),
+            (self.thermal, other.thermal),
+            (self.thrashing, other.thrashing),
+            (self.stall, other.stall),
+        ]
+        .into_iter()
+        .all(|(left, right)| equivalent(left, right))
+    }
+
     pub fn clamped(self, min: f64, max: f64) -> Self {
         Self {
             pressure: self.pressure.clamp(min, max),

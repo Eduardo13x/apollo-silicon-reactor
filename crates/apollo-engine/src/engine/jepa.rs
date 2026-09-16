@@ -1,0 +1,989 @@
+//! Joint-Embedding Predictive Architecture for Apollo system state.
+//!
+//! Representation + multi-horizon prediction in latent space. Not an
+//! actuator, not causal evidence, not a promoter. World Model
+//! consumes the latents for observational vs interventional imagination;
+//! RSI may observe residuals as a proposal signal only.
+//!
+//! `z_t = encode(state_t)`
+//! `ẑ_{t+k} = predict(z_t, context, candidate)`
+//! later: `ẑ_{t+k} ↔ z_{t+k}`
+//!
+//! Training is a bounded EMA target encoder (LeCun JEPA / BYOL) plus one
+//! SGD step per admitted tick. No autodiff crate. Weights stay finite or
+//! the runtime abstains.
+//!
+//! Platform-neutral: [`JepaObservation`] is filled by the daemon from
+//! telemetry + [`CapabilityGraph`] summaries. This module never calls
+//! macOS sysctls.
+
+use serde::{Deserialize, Serialize};
+
+pub const LATENT_DIM: usize = 16;
+pub const FEATURE_DIM: usize = 16;
+pub const ACTION_DIM: usize = 2;
+pub const HORIZON_DIM: usize = 2;
+pub const PREDICTOR_IN: usize = LATENT_DIM + ACTION_DIM + HORIZON_DIM;
+pub const HORIZONS: [u8; 4] = [1, 2, 4, 8];
+pub const DEFAULT_HORIZON: u8 = 2;
+const EMA_TAU: f64 = 0.99;
+const LEARN_RATE: f64 = 0.02;
+const WEIGHT_CLAMP: f64 = 4.0;
+const MAX_STALE_CYCLES: u64 = 8;
+const JEPA_SCHEMA: u16 = 2;
+const MAX_PERSISTED_BYTES: usize = 64 * 1024;
+const INFERENCE_BUDGET_US: u128 = 2_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PredictionKind {
+    Observational,
+    Interventional,
+}
+
+impl PredictionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Observational => "observational",
+            Self::Interventional => "interventional",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum JepaVerdict {
+    Ready,
+    Abstain,
+    Unknown,
+    Stale,
+    Ood,
+}
+
+impl JepaVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Abstain => "abstain",
+            Self::Unknown => "unknown",
+            Self::Stale => "stale",
+            Self::Ood => "ood",
+        }
+    }
+
+    pub fn is_usable(self) -> bool {
+        self == Self::Ready
+    }
+}
+
+/// Platform-neutral observation. Values are expected in `[0, 1]` except
+/// `cycle` / `unix_ms` / `capability_revision`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct JepaObservation {
+    pub cycle: u64,
+    pub unix_ms: u64,
+    pub cpu: f64,
+    pub gpu: f64,
+    pub memory: f64,
+    pub swap: f64,
+    pub pressure: f64,
+    pub thermal: f64,
+    pub latency: f64,
+    pub p95: f64,
+    pub qos: f64,
+    pub stutter: f64,
+    pub regime: f64,
+    pub foreground: f64,
+    pub capability: f64,
+    pub last_intervention: f64,
+    pub scars: f64,
+    pub temporal: f64,
+}
+
+impl Default for JepaObservation {
+    fn default() -> Self {
+        Self {
+            cycle: 0,
+            unix_ms: 0,
+            cpu: 0.0,
+            gpu: 0.0,
+            memory: 0.0,
+            swap: 0.0,
+            pressure: 0.0,
+            thermal: 0.0,
+            latency: 0.0,
+            p95: 0.0,
+            qos: 1.0,
+            stutter: 0.0,
+            regime: 0.0,
+            foreground: 0.0,
+            capability: 0.0,
+            last_intervention: 0.0,
+            scars: 0.0,
+            temporal: 0.0,
+        }
+    }
+}
+
+impl JepaObservation {
+    pub fn features(self) -> [f64; FEATURE_DIM] {
+        [
+            self.cpu,
+            self.gpu,
+            self.memory,
+            self.swap,
+            self.pressure,
+            self.thermal,
+            self.latency,
+            self.p95,
+            self.qos,
+            self.stutter,
+            self.regime,
+            self.foreground,
+            self.capability,
+            self.last_intervention,
+            self.scars,
+            self.temporal,
+        ]
+        .map(unit)
+    }
+
+    pub fn is_finite(self) -> bool {
+        [
+            self.cpu,
+            self.gpu,
+            self.memory,
+            self.swap,
+            self.pressure,
+            self.thermal,
+            self.latency,
+            self.p95,
+            self.qos,
+            self.stutter,
+            self.regime,
+            self.foreground,
+            self.capability,
+            self.last_intervention,
+            self.scars,
+            self.temporal,
+        ]
+        .iter()
+        .all(|value| value.is_finite())
+            && self.unix_ms > 0
+            && self.cycle > 0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LatentState {
+    pub cycle: u64,
+    pub unix_ms: u64,
+    pub z: [f64; LATENT_DIM],
+    pub hash: u64,
+}
+
+impl LatentState {
+    pub fn from_vector(cycle: u64, unix_ms: u64, z: [f64; LATENT_DIM]) -> Option<Self> {
+        if !z.iter().all(|value| value.is_finite()) {
+            return None;
+        }
+        Some(Self {
+            cycle,
+            unix_ms,
+            z,
+            hash: latent_hash(&z),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JepaPrediction {
+    pub kind: PredictionKind,
+    pub horizon: u8,
+    pub candidate: String,
+    pub z_hat: [f64; LATENT_DIM],
+    pub confidence: f64,
+    pub uncertainty: f64,
+    pub residual: f64,
+    pub novelty: f64,
+    pub drift: f64,
+    pub temporal_consistency: f64,
+    pub verdict: JepaVerdict,
+    pub cycle: u64,
+    pub latent_hash: u64,
+}
+
+impl JepaPrediction {
+    pub fn abstain(kind: PredictionKind, horizon: u8, cycle: u64, reason: JepaVerdict) -> Self {
+        Self {
+            kind,
+            horizon,
+            candidate: "noop".to_string(),
+            z_hat: [0.0; LATENT_DIM],
+            confidence: 0.0,
+            uncertainty: 1.0,
+            residual: 0.0,
+            novelty: 0.0,
+            drift: 0.0,
+            temporal_consistency: 0.0,
+            verdict: reason,
+            cycle,
+            latent_hash: 0,
+        }
+    }
+}
+
+/// Ranking-only forecast for the World Model. Never changes a Gold veto.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JepaWorldForecast {
+    pub cycle: u64,
+    pub observational: JepaPrediction,
+    pub interventional: Vec<(String, JepaPrediction)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct JepaStatus {
+    pub verdict: String,
+    pub horizon: u8,
+    pub residual_ema: f64,
+    pub novelty: f64,
+    pub drift: f64,
+    pub temporal_consistency: f64,
+    pub ood: bool,
+    pub disagreement: f64,
+    pub predictions_open: u64,
+    pub encoder_hash: u64,
+    pub generation: u64,
+    pub parent_generation: Option<u64>,
+    pub inference_us: u64,
+    pub preferred_compute: String,
+    pub last_insight: String,
+    pub intent_class: String,
+    pub intent_abstain: bool,
+}
+
+impl Default for JepaStatus {
+    fn default() -> Self {
+        Self {
+            verdict: JepaVerdict::Unknown.as_str().to_string(),
+            horizon: DEFAULT_HORIZON,
+            residual_ema: 0.0,
+            novelty: 0.0,
+            drift: 0.0,
+            temporal_consistency: 0.0,
+            ood: false,
+            disagreement: 0.0,
+            predictions_open: 0,
+            encoder_hash: 0,
+            generation: 0,
+            parent_generation: None,
+            inference_us: 0,
+            preferred_compute: "cpu-utility".to_string(),
+            last_insight: String::new(),
+            intent_class: String::new(),
+            intent_abstain: true,
+        }
+    }
+}
+
+mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(values: &[f64], serializer: S) -> Result<S::Ok, S::Error> {
+        values
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<u64>>()
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<f64>, D::Error> {
+        Ok(Vec::<u64>::deserialize(deserializer)?
+            .into_iter()
+            .map(f64::from_bits)
+            .collect())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LinearMap {
+    rows: usize,
+    cols: usize,
+    #[serde(with = "f64_bits")]
+    w: Vec<f64>,
+    #[serde(with = "f64_bits")]
+    b: Vec<f64>,
+}
+
+impl LinearMap {
+    fn identity_like(dim: usize) -> Self {
+        let mut w = vec![0.0; dim * dim];
+        for i in 0..dim {
+            w[i * dim + i] = 1.0;
+        }
+        Self {
+            rows: dim,
+            cols: dim,
+            w,
+            b: vec![0.0; dim],
+        }
+    }
+
+    fn predictor() -> Self {
+        let mut w = vec![0.0; LATENT_DIM * PREDICTOR_IN];
+        for i in 0..LATENT_DIM {
+            w[i * PREDICTOR_IN + i] = 1.0;
+            // Action/horizon columns start non-zero so observational vs
+            // interventional latents differ before any SGD has run.
+            w[i * PREDICTOR_IN + LATENT_DIM] = 0.18 * (((i % 3) as f64) - 1.0);
+            w[i * PREDICTOR_IN + LATENT_DIM + 1] = 0.12 * (((i % 5) as f64) - 2.0) / 2.0;
+            w[i * PREDICTOR_IN + LATENT_DIM + 2] = 0.06;
+            w[i * PREDICTOR_IN + LATENT_DIM + 3] = 0.03;
+        }
+        Self {
+            rows: LATENT_DIM,
+            cols: PREDICTOR_IN,
+            w,
+            b: vec![0.0; LATENT_DIM],
+        }
+    }
+
+    fn apply(&self, input: &[f64]) -> [f64; LATENT_DIM] {
+        let mut out = [0.0; LATENT_DIM];
+        if self.rows != LATENT_DIM || input.len() != self.cols || self.b.len() != LATENT_DIM {
+            return out;
+        }
+        for i in 0..LATENT_DIM {
+            let mut acc = self.b[i];
+            let row = i * self.cols;
+            for j in 0..self.cols {
+                acc += self.w[row + j] * input[j];
+            }
+            out[i] = tanh_sat(acc);
+        }
+        out
+    }
+
+    fn sgd(&mut self, input: &[f64], grad_out: &[f64; LATENT_DIM], lr: f64) {
+        if input.len() != self.cols || self.b.len() != LATENT_DIM {
+            return;
+        }
+        for i in 0..LATENT_DIM {
+            if !grad_out[i].is_finite() {
+                continue;
+            }
+            self.b[i] = clamp_w(self.b[i] - lr * grad_out[i]);
+            let row = i * self.cols;
+            for j in 0..self.cols {
+                self.w[row + j] = clamp_w(self.w[row + j] - lr * grad_out[i] * input[j]);
+            }
+        }
+    }
+
+    fn ema_from(&mut self, other: &Self, tau: f64) {
+        if self.w.len() != other.w.len() || self.b.len() != other.b.len() {
+            return;
+        }
+        for (dst, src) in self.b.iter_mut().zip(other.b.iter()) {
+            *dst = tau * *dst + (1.0 - tau) * *src;
+        }
+        for (dst, src) in self.w.iter_mut().zip(other.w.iter()) {
+            *dst = tau * *dst + (1.0 - tau) * *src;
+        }
+    }
+
+    fn is_finite(&self) -> bool {
+        self.b.iter().all(|v| v.is_finite()) && self.w.iter().all(|value| value.is_finite())
+    }
+
+    fn hash(&self) -> u64 {
+        let mut bytes = Vec::with_capacity((self.w.len() + self.b.len()) * 8);
+        for value in self.w.iter().chain(self.b.iter()) {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        fnv1a64(&bytes)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JepaRuntime {
+    schema: u16,
+    context: LinearMap,
+    target: LinearMap,
+    predictor: LinearMap,
+    predictor_out: LinearMap,
+    last_cycle: u64,
+    last_unix_ms: u64,
+    last_z: Option<[f64; LATENT_DIM]>,
+    pending: Vec<(u64, u8, [f64; LATENT_DIM], PredictionKind, String)>,
+    residual_ema: f64,
+    novelty_ema: f64,
+    drift_ema: f64,
+    consistency_ema: f64,
+    horizon: u8,
+    ticks: u64,
+    last_verdict: JepaVerdict,
+    last_ood: bool,
+    generation: u64,
+    last_inference_us: u64,
+}
+
+impl Default for JepaRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JepaRuntime {
+    pub fn new() -> Self {
+        let context = LinearMap::identity_like(LATENT_DIM);
+        Self {
+            schema: JEPA_SCHEMA,
+            target: context.clone(),
+            context,
+            predictor: LinearMap::predictor(),
+            predictor_out: LinearMap::identity_like(LATENT_DIM),
+            last_cycle: 0,
+            last_unix_ms: 0,
+            last_z: None,
+            pending: Vec::new(),
+            residual_ema: 0.0,
+            novelty_ema: 0.0,
+            drift_ema: 0.0,
+            consistency_ema: 0.5,
+            horizon: DEFAULT_HORIZON,
+            ticks: 0,
+            last_verdict: JepaVerdict::Unknown,
+            last_ood: false,
+            generation: 0,
+            last_inference_us: 0,
+        }
+    }
+
+    pub fn set_horizon(&mut self, horizon: u8) {
+        if HORIZONS.contains(&horizon) {
+            self.horizon = horizon;
+        }
+    }
+
+    pub fn horizon(&self) -> u8 {
+        self.horizon
+    }
+
+    pub fn residual_ema(&self) -> f64 {
+        self.residual_ema
+    }
+
+    pub fn novelty(&self) -> f64 {
+        self.novelty_ema
+    }
+
+    pub fn ood(&self) -> bool {
+        self.last_ood
+    }
+
+    pub fn encoder_hash(&self) -> u64 {
+        self.context.hash() ^ self.predictor.hash() ^ self.predictor_out.hash()
+    }
+
+    pub fn last_inference_us(&self) -> u64 {
+        self.last_inference_us
+    }
+
+    pub fn last_latent(&self) -> Option<[f64; LATENT_DIM]> {
+        self.last_z
+    }
+
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = generation;
+    }
+
+    pub fn status(&self) -> JepaStatus {
+        JepaStatus {
+            verdict: self.last_verdict.as_str().to_string(),
+            horizon: self.horizon,
+            residual_ema: self.residual_ema,
+            novelty: self.novelty_ema,
+            drift: self.drift_ema,
+            temporal_consistency: self.consistency_ema,
+            ood: self.last_ood,
+            disagreement: 0.0,
+            predictions_open: self.pending.len() as u64,
+            encoder_hash: self.encoder_hash(),
+            generation: self.generation,
+            parent_generation: None,
+            inference_us: self.last_inference_us,
+            preferred_compute: String::new(),
+            last_insight: String::new(),
+            intent_class: String::new(),
+            intent_abstain: true,
+        }
+    }
+
+    /// Encode + predict + (when a pending horizon matures) learn. One SGD
+    /// step. Abstains on non-finite, backwards time, stale, or corrupt weights.
+    pub fn step(
+        &mut self,
+        observation: JepaObservation,
+        candidate: &str,
+        kind: PredictionKind,
+    ) -> JepaPrediction {
+        if !self.context.is_finite()
+            || !self.target.is_finite()
+            || !self.predictor.is_finite()
+            || !self.predictor_out.is_finite()
+        {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        }
+        if !observation.is_finite() {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        }
+        if self.last_unix_ms > 0 && observation.unix_ms < self.last_unix_ms {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        }
+        if self.last_cycle > 0 && observation.cycle < self.last_cycle {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        }
+        if self.last_cycle > 0
+            && observation.cycle.saturating_sub(self.last_cycle) > MAX_STALE_CYCLES
+        {
+            self.last_verdict = JepaVerdict::Stale;
+            self.pending.clear();
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Stale,
+            );
+        }
+
+        let x = observation.features();
+        let z = self.context.apply(&x);
+        let Some(latent) = LatentState::from_vector(observation.cycle, observation.unix_ms, z)
+        else {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        };
+
+        let novelty = match self.last_z {
+            Some(prev) => l2(&z, &prev).min(2.0) / 2.0,
+            None => 0.5,
+        };
+        let drift = novelty;
+        self.novelty_ema = ema(self.novelty_ema, novelty);
+        self.drift_ema = ema(self.drift_ema, drift);
+        let ood = self.novelty_ema > 0.65 && self.ticks > 16;
+        self.last_ood = ood;
+
+        self.settle_pending(&z, observation.cycle);
+
+        let started = std::time::Instant::now();
+        let z_hat = self.predict_latent(&z, candidate, self.horizon);
+        self.last_inference_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if u128::from(self.last_inference_us) > INFERENCE_BUDGET_US {
+            self.last_verdict = JepaVerdict::Abstain;
+            return JepaPrediction::abstain(
+                kind,
+                self.horizon,
+                observation.cycle,
+                JepaVerdict::Abstain,
+            );
+        }
+        let residual = match self.last_z {
+            Some(_) if self.ticks > 0 => self.residual_ema,
+            _ => 0.5,
+        };
+        let uncertainty = (0.35 * self.novelty_ema + 0.65 * residual).clamp(0.0, 1.0);
+        let confidence = ((1.0 - uncertainty) * (-residual).exp()).clamp(0.0, 1.0);
+        let verdict = if ood {
+            JepaVerdict::Ood
+        } else if self.ticks < 4 {
+            JepaVerdict::Unknown
+        } else {
+            JepaVerdict::Ready
+        };
+        self.last_verdict = verdict;
+        self.last_z = Some(z);
+        self.last_cycle = observation.cycle;
+        self.last_unix_ms = observation.unix_ms;
+        self.ticks = self.ticks.saturating_add(1);
+        self.pending.push((
+            observation.cycle.saturating_add(u64::from(self.horizon)),
+            self.horizon,
+            z_hat,
+            kind,
+            candidate.chars().take(48).collect(),
+        ));
+        if self.pending.len() > 32 {
+            self.pending.remove(0);
+        }
+
+        JepaPrediction {
+            kind,
+            horizon: self.horizon,
+            candidate: candidate.chars().take(48).collect(),
+            z_hat,
+            confidence,
+            uncertainty,
+            residual: self.residual_ema,
+            novelty: self.novelty_ema,
+            drift: self.drift_ema,
+            temporal_consistency: self.consistency_ema,
+            verdict,
+            cycle: observation.cycle,
+            latent_hash: latent.hash,
+        }
+    }
+
+    pub fn predict_only(
+        &self,
+        observation: JepaObservation,
+        candidate: &str,
+        kind: PredictionKind,
+        horizon: u8,
+    ) -> JepaPrediction {
+        if !observation.is_finite() || !self.context.is_finite() {
+            return JepaPrediction::abstain(kind, horizon, observation.cycle, JepaVerdict::Abstain);
+        }
+        let horizon = if HORIZONS.contains(&horizon) {
+            horizon
+        } else {
+            self.horizon
+        };
+        let z = self.context.apply(&observation.features());
+        let z_hat = self.predict_latent(&z, candidate, horizon);
+        let uncertainty = (0.35 * self.novelty_ema + 0.65 * self.residual_ema).clamp(0.0, 1.0);
+        JepaPrediction {
+            kind,
+            horizon,
+            candidate: candidate.chars().take(48).collect(),
+            z_hat,
+            confidence: ((1.0 - uncertainty) * (-self.residual_ema).exp()).clamp(0.0, 1.0),
+            uncertainty,
+            residual: self.residual_ema,
+            novelty: self.novelty_ema,
+            drift: self.drift_ema,
+            temporal_consistency: self.consistency_ema,
+            verdict: self.last_verdict,
+            cycle: observation.cycle,
+            latent_hash: latent_hash(&z),
+        }
+    }
+
+    pub fn counterfactuals(
+        &self,
+        observation: JepaObservation,
+        candidates: &[&str],
+    ) -> JepaWorldForecast {
+        let observational = self.predict_only(
+            observation,
+            "noop",
+            PredictionKind::Observational,
+            self.horizon,
+        );
+        let interventional = candidates
+            .iter()
+            .filter(|candidate| !candidate.is_empty() && **candidate != "noop")
+            .take(8)
+            .map(|candidate| {
+                (
+                    (*candidate).to_string(),
+                    self.predict_only(
+                        observation,
+                        candidate,
+                        PredictionKind::Interventional,
+                        self.horizon,
+                    ),
+                )
+            })
+            .collect();
+        JepaWorldForecast {
+            cycle: observation.cycle,
+            observational,
+            interventional,
+        }
+    }
+
+    fn predict_latent(
+        &self,
+        z: &[f64; LATENT_DIM],
+        candidate: &str,
+        horizon: u8,
+    ) -> [f64; LATENT_DIM] {
+        let mut input = [0.0; PREDICTOR_IN];
+        input[..LATENT_DIM].copy_from_slice(z);
+        let action = action_embed(candidate);
+        input[LATENT_DIM] = action[0];
+        input[LATENT_DIM + 1] = action[1];
+        let h = (horizon as f64 / 8.0).clamp(0.0, 1.0);
+        input[LATENT_DIM + 2] = h;
+        input[LATENT_DIM + 3] = h * h;
+        let hidden = self.predictor.apply(&input);
+        self.predictor_out.apply(&hidden)
+    }
+
+    fn settle_pending(&mut self, z_now: &[f64; LATENT_DIM], cycle: u64) {
+        let matured: Vec<(u8, [f64; LATENT_DIM], String)> = self
+            .pending
+            .iter()
+            .filter(|(due, _, _, _, _)| *due <= cycle)
+            .map(|(_, horizon, z_hat, _, candidate)| (*horizon, *z_hat, candidate.clone()))
+            .collect();
+        self.pending.retain(|(due, _, _, _, _)| *due > cycle);
+        for (horizon, z_hat, candidate) in matured {
+            let residual = l2(&z_hat, z_now).min(2.0) / 2.0;
+            self.residual_ema = ema(self.residual_ema, residual);
+            self.consistency_ema = ema(self.consistency_ema, 1.0 - residual);
+            let mut grad = [0.0; LATENT_DIM];
+            for i in 0..LATENT_DIM {
+                grad[i] = (z_hat[i] - z_now[i]).clamp(-1.0, 1.0);
+            }
+            let mut input = [0.0; PREDICTOR_IN];
+            if let Some(z_prev) = self.last_z {
+                input[..LATENT_DIM].copy_from_slice(&z_prev);
+            }
+            let action = action_embed(&candidate);
+            input[LATENT_DIM] = action[0];
+            input[LATENT_DIM + 1] = action[1];
+            let h = (horizon as f64 / 8.0).clamp(0.0, 1.0);
+            input[LATENT_DIM + 2] = h;
+            input[LATENT_DIM + 3] = h * h;
+            let hidden = self.predictor.apply(&input);
+            self.predictor_out.sgd(&hidden, &grad, LEARN_RATE);
+            let mut grad_h = [0.0; LATENT_DIM];
+            for j in 0..LATENT_DIM {
+                let mut acc = 0.0;
+                for i in 0..LATENT_DIM {
+                    acc += grad[i] * self.predictor_out.w[i * LATENT_DIM + j];
+                }
+                grad_h[j] = (acc * (1.0 - hidden[j] * hidden[j])).clamp(-1.0, 1.0);
+            }
+            self.predictor.sgd(&input, &grad_h, LEARN_RATE);
+            self.context.sgd(z_now, &grad, LEARN_RATE * 0.25);
+            self.target.ema_from(&self.context, EMA_TAU);
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "jepa-serialize")?;
+        if bytes.len() > MAX_PERSISTED_BYTES {
+            return Err("jepa-too-large");
+        }
+        Ok(bytes)
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_PERSISTED_BYTES {
+            return Err("jepa-too-large");
+        }
+        let runtime: Self = serde_json::from_slice(bytes).map_err(|_| "jepa-parse")?;
+        if runtime.schema != JEPA_SCHEMA {
+            return Err("jepa-generation-incompatible");
+        }
+        if runtime.context.rows != LATENT_DIM
+            || runtime.context.cols != FEATURE_DIM
+            || runtime.predictor.rows != LATENT_DIM
+            || runtime.predictor.cols != PREDICTOR_IN
+            || runtime.predictor_out.rows != LATENT_DIM
+            || runtime.predictor_out.cols != LATENT_DIM
+        {
+            return Err("jepa-generation-incompatible");
+        }
+        if !runtime.context.is_finite()
+            || !runtime.predictor.is_finite()
+            || !runtime.predictor_out.is_finite()
+        {
+            return Err("jepa-corrupt");
+        }
+        Ok(runtime)
+    }
+}
+
+fn action_embed(candidate: &str) -> [f64; ACTION_DIM] {
+    if candidate.is_empty() || candidate == "noop" {
+        return [0.0, 0.0];
+    }
+    let hash = fnv1a64(candidate.as_bytes());
+    let a = ((hash % 1000) as f64 / 1000.0) * 2.0 - 1.0;
+    let b = (((hash / 1000) % 1000) as f64 / 1000.0) * 2.0 - 1.0;
+    [a, b]
+}
+
+fn latent_hash(z: &[f64; LATENT_DIM]) -> u64 {
+    let mut bytes = [0u8; LATENT_DIM * 2];
+    for (i, value) in z.iter().enumerate() {
+        let q = (value.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        bytes[i * 2] = q.to_le_bytes()[0];
+        bytes[i * 2 + 1] = q.to_le_bytes()[1];
+    }
+    fnv1a64(&bytes)
+}
+
+fn l2(a: &[f64; LATENT_DIM], b: &[f64; LATENT_DIM]) -> f64 {
+    a.iter()
+        .zip(b.iter())
+        .map(|(x, y)| (x - y) * (x - y))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn ema(prev: f64, sample: f64) -> f64 {
+    if !sample.is_finite() {
+        return prev;
+    }
+    0.90 * prev + 0.10 * sample.clamp(0.0, 1.0)
+}
+
+fn unit(value: f64) -> f64 {
+    if !value.is_finite() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+fn tanh_sat(x: f64) -> f64 {
+    if !x.is_finite() {
+        0.0
+    } else {
+        x.clamp(-8.0, 8.0).tanh()
+    }
+}
+
+fn clamp_w(value: f64) -> f64 {
+    if !value.is_finite() {
+        0.0
+    } else {
+        value.clamp(-WEIGHT_CLAMP, WEIGHT_CLAMP)
+    }
+}
+
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn obs(cycle: u64, pressure: f64) -> JepaObservation {
+        JepaObservation {
+            cycle,
+            unix_ms: 1_000 + cycle * 2_000,
+            pressure,
+            memory: pressure,
+            cpu: 0.2,
+            qos: 0.9,
+            temporal: ((cycle % 8) as f64) / 8.0,
+            ..JepaObservation::default()
+        }
+    }
+
+    #[test]
+    fn nan_observation_abstains() {
+        let mut runtime = JepaRuntime::new();
+        let mut bad = obs(1, 0.2);
+        bad.pressure = f64::NAN;
+        let prediction = runtime.step(bad, "noop", PredictionKind::Observational);
+        assert_eq!(prediction.verdict, JepaVerdict::Abstain);
+        assert_eq!(prediction.confidence, 0.0);
+    }
+
+    #[test]
+    fn backwards_timestamp_abstains() {
+        let mut runtime = JepaRuntime::new();
+        let _ = runtime.step(obs(2, 0.2), "noop", PredictionKind::Observational);
+        let prediction = runtime.step(obs(1, 0.2), "noop", PredictionKind::Observational);
+        assert_eq!(prediction.verdict, JepaVerdict::Abstain);
+    }
+
+    #[test]
+    fn observational_and_interventional_are_distinct() {
+        let mut runtime = JepaRuntime::new();
+        for cycle in 1..=12 {
+            let _ = runtime.step(obs(cycle, 0.3), "noop", PredictionKind::Observational);
+        }
+        let bundle = runtime.counterfactuals(obs(13, 0.3), &["throttle:noise"]);
+        assert_eq!(bundle.observational.kind, PredictionKind::Observational);
+        assert_eq!(
+            bundle.interventional[0].1.kind,
+            PredictionKind::Interventional
+        );
+        assert_ne!(bundle.observational.z_hat, bundle.interventional[0].1.z_hat);
+    }
+
+    #[test]
+    fn stale_gap_clears_pending_and_does_not_learn_from_it() {
+        let mut runtime = JepaRuntime::new();
+        let _ = runtime.step(obs(1, 0.2), "noop", PredictionKind::Observational);
+        let before = runtime.encoder_hash();
+        let prediction = runtime.step(obs(20, 0.9), "noop", PredictionKind::Observational);
+        assert_eq!(prediction.verdict, JepaVerdict::Stale);
+        assert_eq!(runtime.encoder_hash(), before);
+    }
+
+    #[test]
+    fn corrupt_weights_fail_closed_on_step() {
+        let mut runtime = JepaRuntime::new();
+        runtime.context.w[0] = f64::NAN;
+        let prediction = runtime.step(obs(1, 0.2), "noop", PredictionKind::Observational);
+        assert_eq!(prediction.verdict, JepaVerdict::Abstain);
+        assert_eq!(prediction.confidence, 0.0);
+    }
+
+    #[test]
+    fn roundtrip_preserves_encoder_hash() {
+        let mut runtime = JepaRuntime::new();
+        for cycle in 1..=6 {
+            let _ = runtime.step(obs(cycle, 0.25), "noop", PredictionKind::Observational);
+        }
+        let restored = JepaRuntime::from_bytes(&runtime.to_bytes().unwrap()).unwrap();
+        assert_eq!(restored.encoder_hash(), runtime.encoder_hash());
+    }
+
+    #[test]
+    fn schema_one_is_refused() {
+        let bytes = JepaRuntime::new().to_bytes().unwrap();
+        let json = String::from_utf8(bytes).unwrap();
+        let poisoned = json.replace("\"schema\":2", "\"schema\":1");
+        assert_eq!(
+            JepaRuntime::from_bytes(poisoned.as_bytes()).unwrap_err(),
+            "jepa-generation-incompatible"
+        );
+    }
+}

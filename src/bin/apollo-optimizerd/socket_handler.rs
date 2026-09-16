@@ -774,6 +774,29 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             );
             DaemonResponse::Ok
         }
+        DaemonRequest::SetRsiEnabled { enabled } => {
+            state
+                .rsi_enabled
+                .store(enabled, std::sync::atomic::Ordering::Release);
+            tracing::warn!(enabled, "rsi learning switch");
+            DaemonResponse::Ok
+        }
+        DaemonRequest::RsiRollback => {
+            state
+                .rsi_rollback_requested
+                .store(true, std::sync::atomic::Ordering::Release);
+            tracing::warn!("rsi operator rollback requested");
+            DaemonResponse::Ok
+        }
+        DaemonRequest::Cognitive(request) => match apollo_engine::engine::assistant_api::global() {
+            Some(core) => {
+                let mut guard = core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                DaemonResponse::Cognitive(guard.handle(request))
+            }
+            None => DaemonResponse::Error {
+                message: "cognitive-core-unavailable".to_string(),
+            },
+        },
         DaemonRequest::GetSysctlGovernor => {
             let status = state.hardware.lock_recover().sysctl_governor_status.clone();
             DaemonResponse::SysctlGovernor(status)

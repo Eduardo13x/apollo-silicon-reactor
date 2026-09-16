@@ -82,6 +82,19 @@ impl Default for OverflowThresholds {
     }
 }
 
+impl OverflowThresholds {
+    /// RSI nucleus may tighten bands, never loosen them. Floors still hold.
+    pub fn apply_rsi_core_tighten(&mut self) {
+        let tighten = crate::engine::shadow_signals::rsi_threshold_tighten();
+        if tighten <= 0.0 {
+            return;
+        }
+        self.bg_pressure = (self.bg_pressure - tighten).max(BG_PRESSURE_FLOOR);
+        self.critical_pressure = (self.critical_pressure - tighten).max(CRITICAL_PRESSURE_FLOOR);
+        self.extreme_pressure = (self.extreme_pressure - tighten).max(EXTREME_PRESSURE_FLOOR);
+    }
+}
+
 // ── Historial persistido ──────────────────────────────────────────────────────
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -443,12 +456,14 @@ impl OverflowGuard {
     pub fn thresholds(&self, workload_mode: WorkloadMode) -> OverflowThresholds {
         let total_offset = self.applied_offset(workload_mode);
 
-        OverflowThresholds {
+        let mut thresholds = OverflowThresholds {
             bg_pressure: (BASE_BG_PRESSURE + total_offset).max(BG_PRESSURE_FLOOR),
             critical_pressure: (BASE_CRITICAL_PRESSURE + total_offset).max(CRITICAL_PRESSURE_FLOOR),
             extreme_pressure: (BASE_EXTREME_PRESSURE + total_offset).max(EXTREME_PRESSURE_FLOOR),
             workload_mode,
-        }
+        };
+        thresholds.apply_rsi_core_tighten();
+        thresholds
     }
 
     /// Same as [`thresholds`] but adds a PID derivative term so thresholds

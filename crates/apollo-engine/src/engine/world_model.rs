@@ -35,6 +35,7 @@ use crate::engine::causal_graph::CausalGraph;
 use crate::engine::decision_ledger::CausalDecisionInfluence;
 use crate::engine::gpu_imagination::{GpuCandidateAdvice, GpuImaginationResult};
 use crate::engine::installation_identity::InstallationId;
+use crate::engine::jepa::JepaWorldForecast;
 use crate::engine::local_consolidation::LocalConsolidationView;
 use crate::engine::outcome_tracker::OutcomeTracker;
 use crate::engine::telemetry_medallion::{
@@ -83,6 +84,7 @@ const GPU_COLD_START_TRUST: f64 = 0.25;
 const GPU_MAX_RANK_SUPPORT: f64 = 0.005;
 const FABRIC_PREDICTION_MAX_AGE_CYCLES: u64 = 2;
 const FABRIC_MAX_CONTEXT_SUPPORT: f64 = 0.04;
+const JEPA_MAX_RANK_SUPPORT: f64 = 0.008;
 type EpisodicNeighbor = (f64, f64, f64, bool, f64);
 
 /// The model's verdict for a candidate action.
@@ -173,6 +175,9 @@ pub struct ContextualActionBias {
     pub fabric_predictions: u32,
     /// The bounded portion of `score` contributed by the fresh GPU forecast.
     pub gpu_context_support: f64,
+    /// Bounded ranking-only support from a JEPA interventional vs
+    /// observational latent. Never changes `imagine()` or utility verdicts.
+    pub jepa_rank_support: f64,
     pub gpu_calibration_trust: f64,
     /// True only when a mature exact/workload utility model contributed.
     pub authoritative: bool,
@@ -400,6 +405,7 @@ pub struct WorldModel {
     unified_trust_attached: bool,
     runtime_cycle: u64,
     fabric_prediction: Option<FabricPredictionEntry>,
+    jepa_forecast: Option<JepaWorldForecast>,
 }
 
 impl WorldModel {
@@ -597,6 +603,28 @@ impl WorldModel {
     /// Number of action keys the model can currently imagine.
     pub fn known_actions(&self) -> usize {
         self.predicted.len()
+    }
+
+    /// Do-nothing arm. Distinct from [`imagine`] so callers cannot confuse
+    /// an observational forecast with an interventional one.
+    pub fn observational_prediction(&self) -> Imagined {
+        Imagined::DoNothingDominates {
+            predicted_drop: 0.0,
+            natural_drift: self.natural_drift.max(0.0),
+        }
+    }
+
+    /// Interventional arm: learned Gold pressure drop vs do-nothing.
+    /// JEPA residuals never enter this verdict.
+    pub fn interventional_prediction(&self, action_key: &str) -> Imagined {
+        self.imagine(action_key)
+    }
+
+    pub fn attach_jepa_forecast(&mut self, forecast: JepaWorldForecast) {
+        if forecast.cycle == 0 {
+            return;
+        }
+        self.jepa_forecast = Some(forecast);
     }
 
     pub fn ready_actions(&self) -> usize {
@@ -1365,7 +1393,34 @@ impl WorldModel {
             bias.score = (bias.score + support).clamp(-1.0, 1.0);
             bias.fabric_predictions = 1;
         }
+        if let Some(support) = self.jepa_rank_support(action_key) {
+            bias.score = (bias.score + support).clamp(-1.0, 1.0);
+            bias.jepa_rank_support = support;
+        }
         bias
+    }
+
+    fn jepa_rank_support(&self, action_key: &str) -> Option<f64> {
+        let forecast = self.jepa_forecast.as_ref()?;
+        if self.runtime_cycle < forecast.cycle
+            || self.runtime_cycle.saturating_sub(forecast.cycle) > FABRIC_PREDICTION_MAX_AGE_CYCLES
+        {
+            return None;
+        }
+        if !forecast.observational.verdict.is_usable() {
+            return None;
+        }
+        let obs = forecast.observational.z_hat[4];
+        let pred = forecast
+            .interventional
+            .iter()
+            .find(|(key, _)| key == action_key)
+            .map(|(_, prediction)| prediction.z_hat[4])?;
+        if !obs.is_finite() || !pred.is_finite() {
+            return None;
+        }
+        let support = ((obs - pred) * 0.04).clamp(-JEPA_MAX_RANK_SUPPORT, JEPA_MAX_RANK_SUPPORT);
+        (support.abs() > f64::EPSILON).then_some(support)
     }
 
     fn fabric_context_support(&self, action_key: &str, workload: &str) -> Option<f64> {

@@ -307,6 +307,75 @@ pub fn recent_jetsam_kills() -> u32 {
     u32::from(now.saturating_sub(last) <= JETSAM_FIRED_WINDOW_SECS)
 }
 
+// RSI decision-nucleus overlay. Unset / non-finite reads as 0 (identity).
+// Writers: daemon RSI tick. Readers: PolicyScorer, decide_override,
+// PredictiveBenefitFeature, OverflowGuard. All values are additions to
+// caution; none can make the scorer override a gate-reject.
+static RSI_LAMBDA_COST_ADD: AtomicU64 = AtomicU64::new(0);
+static RSI_LAMBDA_UNC_ADD: AtomicU64 = AtomicU64::new(0);
+static RSI_POLICY_THRESHOLD_ADD: AtomicU64 = AtomicU64::new(0);
+static RSI_THRESHOLD_TIGHTEN: AtomicU64 = AtomicU64::new(0);
+static RSI_REJECT_RELAX: AtomicU64 = AtomicU64::new(0);
+static RSI_PREDICTION_DISCOUNT: AtomicU64 = AtomicU64::new(0);
+
+fn store_unit(slot: &AtomicU64, value: f64, max: f64) {
+    let clamped = if value.is_finite() {
+        value.clamp(0.0, max)
+    } else {
+        0.0
+    };
+    slot.store(clamped.to_bits(), Ordering::Relaxed);
+}
+
+fn load_unit(slot: &AtomicU64, max: f64) -> f64 {
+    let raw = f64::from_bits(slot.load(Ordering::Relaxed));
+    if raw.is_finite() {
+        raw.clamp(0.0, max)
+    } else {
+        0.0
+    }
+}
+
+pub fn set_rsi_core_overlay(
+    lambda_cost_add: f64,
+    lambda_unc_add: f64,
+    threshold_add: f64,
+    tighten: f64,
+    reject_relax: f64,
+    prediction_discount: f64,
+) {
+    store_unit(&RSI_LAMBDA_COST_ADD, lambda_cost_add, 0.25);
+    store_unit(&RSI_LAMBDA_UNC_ADD, lambda_unc_add, 0.15);
+    store_unit(&RSI_POLICY_THRESHOLD_ADD, threshold_add, 0.05);
+    store_unit(&RSI_THRESHOLD_TIGHTEN, tighten, 0.03);
+    store_unit(&RSI_REJECT_RELAX, reject_relax, 0.05);
+    store_unit(&RSI_PREDICTION_DISCOUNT, prediction_discount, 0.15);
+}
+
+pub fn rsi_lambda_cost_add() -> f64 {
+    load_unit(&RSI_LAMBDA_COST_ADD, 0.25)
+}
+
+pub fn rsi_lambda_unc_add() -> f64 {
+    load_unit(&RSI_LAMBDA_UNC_ADD, 0.15)
+}
+
+pub fn rsi_policy_threshold_add() -> f64 {
+    load_unit(&RSI_POLICY_THRESHOLD_ADD, 0.05)
+}
+
+pub fn rsi_threshold_tighten() -> f64 {
+    load_unit(&RSI_THRESHOLD_TIGHTEN, 0.03)
+}
+
+pub fn rsi_reject_relax() -> f64 {
+    load_unit(&RSI_REJECT_RELAX, 0.05)
+}
+
+pub fn rsi_prediction_discount() -> f64 {
+    load_unit(&RSI_PREDICTION_DISCOUNT, 0.15)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

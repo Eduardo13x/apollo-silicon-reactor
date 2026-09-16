@@ -3243,6 +3243,21 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub companion_cross_group_inferences_total: u64,
 
+    /// Live CompanionGraph advice presented to an already-valid interaction
+    /// acceleration candidate. Advice alone cannot create an action.
+    #[serde(default)]
+    pub companion_attention_support_total: u64,
+    /// Existing short leases promoted to the standard TTL after all normal
+    /// identity, Continuity and actuator gates remained authoritative.
+    #[serde(default)]
+    pub companion_attention_influenced_total: u64,
+    /// Advice refused because its cycle or foreground identity did not match
+    /// the action being considered.
+    #[serde(default)]
+    pub companion_attention_rejected_total: u64,
+    #[serde(default)]
+    pub companion_attention_last_score: f64,
+
     /// Phase 4.1 — Adaptive Drift Threshold raises counter (Sprint 7,
     /// 2026-05-16). Cumulative number of
     /// `AdaptiveDriftThreshold::recommended_threshold` calls that
@@ -3797,6 +3812,17 @@ pub struct RuntimeMetrics {
     /// write policy, execute an action, promote evidence, or credit AIS.
     #[serde(default)]
     pub self_improvement_foundry: super::self_improvement_foundry::FoundryStatus,
+    /// Causal RSI runtime. Overlay scale may shrink optional work after
+    /// MutationAuthority promotes a generation; proposing/compiling/shadowing
+    /// does not move AIS.
+    #[serde(default)]
+    pub rsi: super::rsi::RsiStatus,
+    /// JEPA representation status. Residuals never enter AIS.
+    #[serde(default)]
+    pub jepa: super::jepa::JepaStatus,
+    /// Shadow reflex matcher. Scores a closed menu; never admits or actuates.
+    #[serde(default)]
+    pub reflex_match: super::reflex_matcher::ReflexMatchStatus,
     /// Last model-advice masks, in available/consumed/decisive order. They are
     /// independent so a visible source is never mistaken for one that changed
     /// the selected simulation strategy.

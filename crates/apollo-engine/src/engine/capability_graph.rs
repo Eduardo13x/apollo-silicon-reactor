@@ -120,6 +120,34 @@ impl ComputeClass {
             Self::CoreMl => CapabilityId::MlInference,
         }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CpuInteractive => "cpu-interactive",
+            Self::CpuUtility => "cpu-utility",
+            Self::Metal => "metal",
+            Self::CoreMl => "core-ml",
+        }
+    }
+}
+
+impl Default for ComputeClass {
+    fn default() -> Self {
+        Self::CpuUtility
+    }
+}
+
+/// Platform-neutral view for Apollo Assistant. Not an actuator permit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct CapabilitySnapshot {
+    pub revision: u64,
+    pub platform: String,
+    pub compute_classes: Vec<ComputeClass>,
+    pub preferred_inference: ComputeClass,
+    pub accelerator_reason: String,
+    pub metal: bool,
+    pub core_ml: bool,
+    pub nodes: Vec<CapabilityNode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +219,40 @@ impl CapabilityGraph {
             .clamp(1, 4) as usize
     }
 
+    pub fn nodes(&self) -> &[CapabilityNode] {
+        &self.nodes
+    }
+
+    /// JEPA stays on CPU utility cores. Core ML is usable but Degraded for
+    /// this 16-d model; Metal has no JEPA kernel yet.
+    pub fn snapshot(&self) -> CapabilitySnapshot {
+        let metal = self.supports_compute(ComputeClass::Metal);
+        let core_ml = self.supports_compute(ComputeClass::CoreMl);
+        let preferred_inference = if self.supports_compute(ComputeClass::CpuUtility) {
+            ComputeClass::CpuUtility
+        } else {
+            ComputeClass::CpuInteractive
+        };
+        let accelerator_reason =
+            if self.state(CapabilityId::MlInference) == CapabilityState::Degraded {
+                "core-ml-degraded-for-16d-jepa"
+            } else if metal {
+                "metal-no-jepa-kernel"
+            } else {
+                "cpu-only"
+            };
+        CapabilitySnapshot {
+            revision: self.revision,
+            platform: self.platform.clone(),
+            compute_classes: self.compute_classes(),
+            preferred_inference,
+            accelerator_reason: accelerator_reason.to_string(),
+            metal,
+            core_ml,
+            nodes: self.nodes.clone(),
+        }
+    }
+
     pub fn legacy_report(&self) -> CapabilityReport {
         let available = |id| self.state(id).usable();
         let count = |id| {
@@ -224,5 +286,53 @@ impl CapabilityGraph {
             memorystatus_probe: None,
             task_for_pid_probe: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn graph_with_ml(degraded: bool) -> CapabilityGraph {
+        let ml = if degraded {
+            CapabilityState::Degraded
+        } else {
+            CapabilityState::Unavailable
+        };
+        CapabilityGraph::try_new(
+            1,
+            "test",
+            vec![
+                CapabilityNode::capacity(
+                    CapabilityId::CpuInteractive,
+                    CapabilityState::Verified,
+                    Some(4),
+                    CapacityUnit::Workers,
+                ),
+                CapabilityNode::capacity(
+                    CapabilityId::CpuUtility,
+                    CapabilityState::Verified,
+                    Some(6),
+                    CapacityUnit::Workers,
+                ),
+                CapabilityNode::boolean(CapabilityId::GpuCompute, true),
+                CapabilityNode {
+                    id: CapabilityId::MlInference,
+                    state: ml,
+                    capacity: degraded.then_some(1),
+                    unit: CapacityUnit::Boolean,
+                },
+            ],
+        )
+        .expect("test graph")
+    }
+
+    #[test]
+    fn jepa_prefers_cpu_utility_even_when_core_ml_is_present() {
+        let snapshot = graph_with_ml(true).snapshot();
+        assert_eq!(snapshot.preferred_inference, ComputeClass::CpuUtility);
+        assert_eq!(snapshot.accelerator_reason, "core-ml-degraded-for-16d-jepa");
+        assert!(snapshot.core_ml);
+        assert!(snapshot.metal);
     }
 }

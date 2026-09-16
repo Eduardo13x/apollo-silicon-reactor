@@ -522,6 +522,15 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
             compact_counter(m.reflex_reasoning_last_result_age_cycles),
             compact_counter(m.reflex_reasoning_last_latency_us),
         ));
+        if m.companion_attention_support_total > 0 {
+            lines.push(format!(
+                "C-att  S{} ttl{} X{} q{:.0}%",
+                compact_counter(m.companion_attention_support_total),
+                compact_counter(m.companion_attention_influenced_total),
+                compact_counter(m.companion_attention_rejected_total),
+                m.companion_attention_last_score.clamp(0.0, 1.0) * 100.0,
+            ));
+        }
     }
 
     if !m.continuity_state.is_empty() {
@@ -571,7 +580,11 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
     if !m.value_scheduler_phase.is_empty() {
         lines.push(format!(
             "Value  {} obs{} {}/{}ms",
-            m.value_scheduler_phase,
+            if m.value_scheduler_phase == "active" {
+                "optional"
+            } else {
+                m.value_scheduler_phase.as_str()
+            },
             compact_counter(m.value_scheduler_valid_cycles),
             m.value_scheduler_predicted_us / 1_000,
             m.value_scheduler_budget_us / 1_000,
@@ -956,7 +969,7 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
     }
     if m.world_model_actuator_issued_total > 0 {
         lines.push(format!(
-            "Act    G {}/{} P{} q{:.0}%",
+            "WM-mod G {}/{} P{} q{:.0}%",
             format_number(m.world_model_actuator_gold_total),
             format_number(m.world_model_actuator_bronze_total),
             format_number(m.world_model_actuator_pending_total),
@@ -970,7 +983,7 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
         {
             let short_family: String = family.family.chars().take(8).collect();
             lines.push(format!(
-                "Act+   {} G{}/{}",
+                "WM-m+  {} G{}/{}",
                 short_family,
                 format_number(family.gold),
                 format_number(family.resolved)
@@ -2440,6 +2453,71 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         compact_counter(foundry.blocked_observations),
         compact_counter(foundry.rejected_observations),
     )));
+    let rsi = &status.metrics.rsi;
+    lines.push(bounded_learning_line(format!(
+        "RSI {} G{} {} p{} s{} c{} r{} {} x{:.2} m{} hci{} {}",
+        rsi.autonomy.split('-').next().unwrap_or("l1"),
+        compact_counter(rsi.active_generation),
+        rsi.lifecycle,
+        compact_counter(rsi.pending),
+        compact_counter(rsi.in_shadow),
+        compact_counter(rsi.in_canary),
+        compact_counter(rsi.rollbacks),
+        rsi.evidence_grade,
+        rsi.overlay_scale,
+        compact_counter(rsi.mutations_this_hour),
+        rsi.hci,
+        rsi.promotion_blocker,
+    )));
+    let dream = &rsi.dream;
+    lines.push(bounded_learning_line(format!(
+        "Dream {} w{} t{} eval{} used{} {}",
+        dream.policy.as_str(),
+        dream.worlds,
+        dream.trials,
+        compact_counter(dream.evaluations),
+        compact_counter(dream.influenced),
+        dream.blocker,
+    )));
+    let jepa = &status.metrics.jepa;
+    let mut jepa_line = format!(
+        "JEPA adv {} h{} r{:.2} n{:.2} d{:.2} {}",
+        jepa.verdict,
+        jepa.horizon,
+        jepa.residual_ema,
+        jepa.novelty,
+        jepa.drift,
+        if jepa.ood { "ood" } else { "in" },
+    );
+    if !jepa.last_insight.is_empty() {
+        jepa_line.push_str(" · ");
+        jepa_line.push_str(
+            jepa.last_insight
+                .chars()
+                .take(42)
+                .collect::<String>()
+                .as_str(),
+        );
+    }
+    lines.push(bounded_learning_line(jepa_line));
+    let matched = &status.metrics.reflex_match;
+    let match_line = if matched.fail_closed {
+        format!("Match shadow fail-closed kl{:.2}", matched.shuffle_kl)
+    } else if matched.chosen.is_empty() {
+        "Match shadow idle".to_string()
+    } else {
+        format!(
+            "Match shadow {} kl{:.2}",
+            matched.chosen, matched.shuffle_kl
+        )
+    };
+    lines.push(bounded_learning_line(match_line));
+    let mind = if !jepa.intent_abstain && !jepa.intent_class.is_empty() {
+        format!("Mind {}", jepa.intent_class)
+    } else {
+        "Mind abstain".to_string()
+    };
+    lines.push(bounded_learning_line(mind));
     lines
 }
 
@@ -2643,6 +2721,22 @@ mod tests {
             lines.iter().any(|line| line.starts_with("Foundry")),
             "Foundry owns a line unconditionally, same as SurvE: {lines:?}"
         );
+        assert!(
+            lines.iter().any(|line| line.starts_with("RSI")),
+            "RSI owns a line unconditionally: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("JEPA adv")),
+            "JEPA is advisory until MutationAuthority installs: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Match ")),
+            "Match owns a line unconditionally: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|line| line.starts_with("Mind")),
+            "Mind owns a line unconditionally: {lines:?}"
+        );
         assert_eq!(
             lines
                 .iter()
@@ -2651,6 +2745,22 @@ mod tests {
             1,
             "SurvE owns exactly one line: {lines:?}"
         );
+    }
+
+    #[test]
+    fn dream_dashboard_exposes_replay_without_claiming_promotion() {
+        let mut status = dashboard_status();
+        status.metrics.rsi.dream.trials = 12;
+        status.metrics.rsi.dream.worlds = 3;
+        status.metrics.rsi.dream.blocker = "coverage".into();
+        let lines = render_survival_evolution_band(&status);
+        let line = lines
+            .iter()
+            .find(|line| line.starts_with("Dream "))
+            .unwrap();
+        assert!(line.contains("w3 t12"));
+        assert!(line.contains("coverage"));
+        assert!(!line.contains("Gold"));
     }
 
     #[test]
@@ -2998,7 +3108,7 @@ mod tests {
         status.metrics.temporal_prediction_authoritative = false;
 
         let owners = [
-            "Fabric", "Reflex", "Lab", "Pred", "WM-DYN", "Value", "Janelia",
+            "Fabric", "Reflex", "Lab", "Pred", "WM-DYN", "Value", "Janelia", "RSI", "Foundry",
         ];
         for line in render_think_q(&status) {
             if !line.contains("shadow") {
@@ -3707,6 +3817,10 @@ mod tests {
         status.metrics.reflex_reasoning_dropped_total = 1;
         status.metrics.reflex_reasoning_last_result_age_cycles = 2;
         status.metrics.reflex_reasoning_last_latency_us = 39;
+        status.metrics.companion_attention_support_total = 11;
+        status.metrics.companion_attention_influenced_total = 3;
+        status.metrics.companion_attention_rejected_total = 2;
+        status.metrics.companion_attention_last_score = 0.42;
         status.metrics.parallel_expected_profile = "adaptive-multicore".to_string();
         status.metrics.parallel_compiled_profile = "adaptive-multicore".to_string();
         status.metrics.parallel_effective_profile = "adaptive-multicore".to_string();
@@ -3723,6 +3837,7 @@ mod tests {
         assert!(think.iter().any(|line| line == "R-tgt  A5 R2"));
         assert!(think.iter().any(|line| line == "       fast 7us"));
         assert!(think.iter().any(|line| line == "R-deep W4/5 d1 age2 39us"));
+        assert!(think.iter().any(|line| line == "C-att  S11 ttl3 X2 q42%"));
         assert!(think
             .iter()
             .any(|line| line == "CPU-P  exp multi build multi"));
@@ -3988,8 +4103,8 @@ mod tests {
             .any(|line| line == "Caus-I 2/3 ready G127 q100%"));
         assert!(think.iter().any(|line| line == "Caus+  U42 universal Gold"));
         assert!(think.iter().any(|line| line == "Ctx-L  G490 S7 R3 q98%"));
-        assert!(think.iter().any(|line| line == "Act    G 8/10 P2 q94%"));
-        assert!(think.iter().any(|line| line == "Act+   boost G5/6"));
+        assert!(think.iter().any(|line| line == "WM-mod G 8/10 P2 q94%"));
+        assert!(think.iter().any(|line| line == "WM-m+  boost G5/6"));
         assert!(think.iter().any(|line| line == "       eff 4/6 u+3%"));
         assert!(think.iter().any(|line| line == "WM-UTL calibrating 2/7"));
         assert!(think.iter().any(|line| line == "WM-S   V0 rank3"));

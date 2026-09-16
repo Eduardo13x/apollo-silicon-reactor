@@ -1789,6 +1789,8 @@ mod tests {
                 },
             })),
             revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
+            rsi_enabled: Arc::new(AtomicBool::new(true)),
+            rsi_rollback_requested: Arc::new(AtomicBool::new(false)),
             cycle_condvar: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
             resource_interrupt: Arc::new(
                 apollo_engine::engine::thermal_interrupt::ResourceInterruptState::new(),

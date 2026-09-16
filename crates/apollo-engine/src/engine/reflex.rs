@@ -72,6 +72,7 @@ pub enum ReflexSource {
     Causal,
     Gpu,
     Survival,
+    CompanionGraph,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

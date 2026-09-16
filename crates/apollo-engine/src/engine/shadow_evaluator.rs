@@ -86,13 +86,15 @@ pub enum OverrideDecision {
 /// override verdict. Tested in isolation; the caller (decide_actions or
 /// `ShadowEvaluator::evaluate_with_override`) handles all side effects.
 pub fn decide_override(gate_accept: bool, score: &PolicyScore) -> OverrideDecision {
+    let reject_bar = (SCORER_STRONG_REJECT + crate::engine::shadow_signals::rsi_reject_relax())
+        .clamp(SCORER_STRONG_REJECT, -0.25);
     match (gate_accept, score.accept) {
         // Gate accepts + scorer rejects strongly → DEFER to scorer.
-        (true, false) if score.composite < SCORER_STRONG_REJECT => {
-            OverrideDecision::OverrideReject {
-                composite: score.composite,
-            }
-        }
+        // RSI may move the bar toward 0 (more override-reject), never past -0.25
+        // and never into the gate-reject → accept direction.
+        (true, false) if score.composite < reject_bar => OverrideDecision::OverrideReject {
+            composite: score.composite,
+        },
         // Gate rejects + scorer accepts strongly → LOG only (NOT promote).
         (false, true) if score.composite > SCORER_STRONG_ACCEPT => {
             OverrideDecision::LogStrongAccept {

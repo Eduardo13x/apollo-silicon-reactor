@@ -1,0 +1,353 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Apollo: reflejo y cognición",
+    "quality_profile": "showcase",
+    "viewBox": [1320, 790],
+    "repository": {
+      "url": "https://github.com/Eduardo13x/apollo-silicon-reactor",
+      "provider": "github",
+      "revision": "603cfc48bb533c093545f370551892b38c2e5da0"
+    },
+    "views": [
+      {
+        "id": "fast-path",
+        "label": "Fast path",
+        "focus": ["persona", "perception", "matcher", "reflex", "safety", "ledger"],
+        "note": "Firma → allowlist → Admit → safety.rs. 1–5 ms."
+      },
+      {
+        "id": "cognition",
+        "label": "Cognición",
+        "focus": ["perception", "jepa", "world", "router", "janelia"],
+        "note": "JEPA y World Model puntúan; Janelia nunca es dominant."
+      },
+      {
+        "id": "compile",
+        "label": "Compilar reflejos",
+        "focus": ["ledger", "rsi", "authority", "reflex"],
+        "note": "Gold entrena; RSI propone; MutationAuthority instala."
+      }
+    ]
+  },
+  "components": [
+    {
+      "id": "persona",
+      "type": "frontend",
+      "label": "Assistant",
+      "sublabel": "no actúa",
+      "pos": [40, 300],
+      "size": [150, 72]
+    },
+    {
+      "id": "perception",
+      "type": "backend",
+      "label": "Percepción",
+      "sublabel": "snapshot",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/world_state.rs",
+          "line": 93,
+          "label": "WorldStateSnapshot"
+        },
+        {
+          "path": "crates/apollo-engine/src/engine/context_agent.rs",
+          "line": 200,
+          "label": "ContextSummary"
+        }
+      ],
+      "pos": [260, 300],
+      "size": [150, 72]
+    },
+    {
+      "id": "matcher",
+      "type": "backend",
+      "label": "ReflexMatcher",
+      "sublabel": "opción-atención",
+      "tag": "planned",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/reflex.rs",
+          "line": 28,
+          "end_line": 34,
+          "label": "allowlist kinds"
+        }
+      ],
+      "pos": [480, 300],
+      "size": [150, 72]
+    },
+    {
+      "id": "reflex",
+      "type": "backend",
+      "label": "Reflex.decide",
+      "sublabel": "Admit / Veto",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/reflex.rs",
+          "line": 532,
+          "label": "decide"
+        }
+      ],
+      "pos": [700, 300],
+      "size": [150, 72]
+    },
+    {
+      "id": "safety",
+      "type": "security",
+      "label": "safety.rs",
+      "sublabel": "actuación reversible",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/safety.rs",
+          "line": 13,
+          "label": "protected_processes"
+        }
+      ],
+      "pos": [920, 300],
+      "size": [150, 72]
+    },
+    {
+      "id": "jepa",
+      "type": "backend",
+      "label": "JEPA",
+      "sublabel": "z_t ranking",
+      "tag": "WIP",
+      "pos": [260, 80],
+      "size": [150, 72]
+    },
+    {
+      "id": "world",
+      "type": "backend",
+      "label": "World Model",
+      "sublabel": "imagine() aislado",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/world_model.rs",
+          "line": 574,
+          "label": "imagine"
+        }
+      ],
+      "pos": [480, 80],
+      "size": [150, 72]
+    },
+    {
+      "id": "router",
+      "type": "backend",
+      "label": "PolicyScorer",
+      "sublabel": "no promedio",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/action_policy.rs",
+          "line": 362,
+          "label": "score"
+        }
+      ],
+      "pos": [700, 80],
+      "size": [150, 72]
+    },
+    {
+      "id": "janelia",
+      "type": "backend",
+      "label": "Janelia",
+      "sublabel": "shadow only",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/janelia_runtime.rs",
+          "line": 147,
+          "label": "excite"
+        }
+      ],
+      "pos": [1140, 80],
+      "size": [150, 72]
+    },
+    {
+      "id": "ledger",
+      "type": "database",
+      "label": "Decision Ledger",
+      "sublabel": "antes outcome",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/decision_ledger.rs",
+          "line": 1042,
+          "label": "DecisionLedger"
+        }
+      ],
+      "pos": [480, 520],
+      "size": [150, 72]
+    },
+    {
+      "id": "authority",
+      "type": "security",
+      "label": "System 1 Gold",
+      "sublabel": "consolida familias",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/local_consolidation.rs",
+          "line": 205,
+          "label": "consolidate"
+        }
+      ],
+      "pos": [700, 520],
+      "size": [150, 72]
+    },
+    {
+      "id": "rsi",
+      "type": "security",
+      "label": "MutationAuthority",
+      "sublabel": "único promoter",
+      "tag": "WIP",
+      "sources": [
+        {
+          "path": "crates/apollo-engine/src/engine/self_improvement_foundry.rs",
+          "line": 112,
+          "label": "Foundry shadow"
+        }
+      ],
+      "pos": [1140, 520],
+      "size": [150, 72]
+    }
+  ],
+  "boundaries": [
+    {
+      "kind": "region",
+      "label": "Cognición paralela",
+      "wraps": ["jepa", "world", "router", "janelia"]
+    }
+  ],
+  "connections": [
+    {
+      "id": "ask",
+      "from": "persona",
+      "to": "perception",
+      "label": "numérico",
+      "variant": "emphasis",
+      "labelDy": -28
+    },
+    {
+      "id": "sense-fast",
+      "from": "perception",
+      "to": "matcher",
+      "label": "firma + z_t",
+      "variant": "emphasis",
+      "labelDy": -28
+    },
+    {
+      "id": "menu",
+      "from": "matcher",
+      "to": "reflex",
+      "label": "allowlist",
+      "variant": "emphasis",
+      "labelDy": -28
+    },
+    {
+      "id": "admit",
+      "from": "reflex",
+      "to": "safety",
+      "label": "Admit",
+      "variant": "emphasis",
+      "labelDy": -28
+    },
+    {
+      "id": "sense-slow",
+      "from": "perception",
+      "to": "jepa",
+      "label": "observational",
+      "fromSide": "top",
+      "toSide": "bottom",
+      "labelDx": -40
+    },
+    {
+      "id": "rank",
+      "from": "jepa",
+      "to": "world",
+      "label": "ranking only",
+      "labelDy": -28
+    },
+    {
+      "id": "consult",
+      "from": "world",
+      "to": "router",
+      "label": "no promedio",
+      "labelDy": -28
+    },
+    {
+      "id": "shadow",
+      "from": "router",
+      "to": "janelia",
+      "label": "shadow",
+      "variant": "dashed",
+      "labelDy": -28
+    },
+    {
+      "id": "propose",
+      "from": "janelia",
+      "to": "rsi",
+      "label": "propone",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDy": 28
+    },
+    {
+      "id": "gate",
+      "from": "rsi",
+      "to": "authority",
+      "label": "gate",
+      "labelDy": -28
+    },
+    {
+      "id": "compile",
+      "from": "authority",
+      "to": "reflex",
+      "label": "ReflexPolicy",
+      "variant": "dashed",
+      "fromSide": "top",
+      "toSide": "bottom",
+      "labelDx": -40
+    },
+    {
+      "id": "gold",
+      "from": "ledger",
+      "to": "authority",
+      "label": "Gold",
+      "labelDy": 36
+    },
+    {
+      "id": "prepare",
+      "from": "jepa",
+      "to": "matcher",
+      "label": "prepara",
+      "variant": "dashed",
+      "fromSide": "bottom",
+      "toSide": "top",
+      "labelDx": 40
+    }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Ya en HEAD 603cfc48",
+      "items": [
+        "Reflex.decide() con allowlist, identidad y veto",
+        "imagine(), PolicyScorer, Janelia shadow, Gold"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Plan combinado",
+      "items": [
+        "Matcher: un pase sobre ReflexActionKind + noop",
+        "JEPA/RSI/MutationAuthority: working tree, no HEAD"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Techos",
+      "items": [
+        "Fast path no inventa kinds ni freeze/sysctl",
+        "Matcher ≠ AIS ≠ Gold; Assistant no admite"
+      ]
+    }
+  ]
+}

@@ -143,6 +143,8 @@ pub struct ValueSchedulerTickInput<'a> {
     pub webflow_events: &'a [WebFlowEvent],
     pub webflow_observation: Option<WebWorldObservation>,
     pub network_observation: Option<NetworkWorldObservation>,
+    pub rsi_optional_budget_scale: f64,
+    pub rsi_family: apollo_engine::engine::self_improvement_foundry::ImprovementFamily,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -531,6 +533,13 @@ impl ValueSchedulerRuntime {
         scheduler_inputs.level = map_level(input.overhead_level);
         scheduler_inputs.kill_switch = input.kill_switch;
         scheduler_inputs.sleeping = input.sleeping;
+        scheduler_inputs.rsi_optional_budget_scale = if input.rsi_optional_budget_scale.is_finite()
+        {
+            input.rsi_optional_budget_scale.clamp(0.50, 1.0)
+        } else {
+            1.0
+        };
+        scheduler_inputs.rsi_family = input.rsi_family;
         set_due_jobs(&mut scheduler_inputs, &input);
         apply_continuity_restrictions(&mut scheduler_inputs, &input.continuity_budget);
         if let Some(advice) = accepted_survival_advice.as_ref() {
@@ -1231,6 +1240,9 @@ mod tests {
             webflow_events: &[],
             webflow_observation: None,
             network_observation: None,
+            rsi_optional_budget_scale: 1.0,
+            rsi_family:
+                apollo_engine::engine::self_improvement_foundry::ImprovementFamily::OptionalCadence,
         }
     }
 

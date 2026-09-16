@@ -417,8 +417,12 @@ impl PolicyScorer {
         // back to RSS — or RSS mode is selected — use the legacy net.
         // This keeps the threshold semantics stable across modes:
         // `accept iff composite >= threshold AND no veto`.
-        let rss_net =
-            total_benefit - self.lambda_cost * total_cost - self.lambda_unc * total_uncertainty;
+        let lambda_cost =
+            (self.lambda_cost + crate::engine::shadow_signals::rsi_lambda_cost_add()).max(0.0);
+        let lambda_unc =
+            (self.lambda_unc + crate::engine::shadow_signals::rsi_lambda_unc_add()).max(0.0);
+        let threshold = self.threshold + crate::engine::shadow_signals::rsi_policy_threshold_add();
+        let rss_net = total_benefit - lambda_cost * total_cost - lambda_unc * total_uncertainty;
         let net = if self.aggregator_mode == AggregatorMode::Dempster && !ds_fallback_used {
             // Map DS singleton masses to the same scale as RSS so the
             // shipped threshold (0.0) keeps its calibration. The
@@ -427,19 +431,19 @@ impl PolicyScorer {
             // accept of an action with high RSS benefit stays high,
             // while a DS-confident reject of the same action goes
             // negative. The ignorance term inherits `lambda_unc`.
-            let ds_signal = (ds_belief - ds_disbelief)
-                * (total_benefit + self.lambda_cost * total_cost).max(1.0);
-            ds_signal - self.lambda_unc * ds_uncertain
+            let ds_signal =
+                (ds_belief - ds_disbelief) * (total_benefit + lambda_cost * total_cost).max(1.0);
+            ds_signal - lambda_unc * ds_uncertain
         } else {
             rss_net
         };
-        let accept = vetoed_by.is_none() && net >= self.threshold;
+        let accept = vetoed_by.is_none() && net >= threshold;
 
         let reason = build_reason(
             action_kind,
             accept,
             net,
-            self.threshold,
+            threshold,
             total_benefit,
             total_cost,
             total_uncertainty,

@@ -121,20 +121,17 @@ impl WebVitalsPresentationTracker {
     }
 }
 
-/// Nearest-rank p95 over a bounded sample window.
-///
-/// ponytail: nearest-rank on a 64-sample copy, not a streaming quantile
-/// sketch. Upgrade path: swap for a t-digest if the window ever needs to grow
-/// past a few hundred samples.
-fn vitals_p95(samples: &[u32]) -> Option<f64> {
-    if samples.is_empty() {
+/// Nearest-rank p95 over a bounded sample window. Selection is linear and only
+/// copies the ring once; no full ordering is needed for one percentile.
+fn vitals_p95(samples: impl IntoIterator<Item = u32>) -> Option<f64> {
+    let mut values: Vec<u32> = samples.into_iter().collect();
+    if values.is_empty() {
         return None;
     }
-    let mut sorted = samples.to_vec();
-    sorted.sort_unstable();
-    let rank = ((sorted.len() as f64) * 0.95).ceil() as usize;
-    let index = rank.clamp(1, sorted.len()) - 1;
-    Some(f64::from(sorted[index]))
+    let rank = ((values.len() as f64) * 0.95).ceil() as usize;
+    let index = rank.clamp(1, values.len()) - 1;
+    let (_, percentile, _) = values.select_nth_unstable(index);
+    Some(f64::from(*percentile))
 }
 
 #[derive(Debug, Default)]
@@ -261,35 +258,38 @@ impl VitalsWindow {
     }
 
     fn client_segment_p95_ms(&self) -> Option<f64> {
-        vitals_p95(&self.client_segment_ms.iter().copied().collect::<Vec<_>>())
+        vitals_p95(self.client_segment_ms.iter().copied())
     }
 
     fn service_worker_wake_p95_ms(&self) -> Option<f64> {
-        vitals_p95(
-            &self
-                .service_worker_wake_ms
-                .iter()
-                .copied()
-                .collect::<Vec<_>>(),
-        )
+        vitals_p95(self.service_worker_wake_ms.iter().copied())
     }
 
     fn inp_estimate_p95_ms(&self) -> Option<f64> {
-        vitals_p95(&self.inp_estimate_ms.iter().copied().collect::<Vec<_>>())
+        vitals_p95(self.inp_estimate_ms.iter().copied())
     }
 
     fn lcp_p95_ms(&self) -> Option<f64> {
-        vitals_p95(&self.lcp_ms.iter().copied().collect::<Vec<_>>())
+        vitals_p95(self.lcp_ms.iter().copied())
     }
 
     fn event_duration_tail_ms(&self) -> Option<f64> {
-        vitals_p95(&self.event_duration_ms.iter().copied().collect::<Vec<_>>())
+        vitals_p95(self.event_duration_ms.iter().copied())
     }
 
     /// Widest sample count backing the published p95s, so a reader can tell a
     /// three-sample guess from a settled measurement.
     fn samples(&self) -> u64 {
-        self.lcp_ms.len().max(self.event_duration_ms.len()) as u64
+        [
+            self.lcp_ms.len(),
+            self.event_duration_ms.len(),
+            self.inp_estimate_ms.len(),
+            self.client_segment_ms.len(),
+            self.service_worker_wake_ms.len(),
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0) as u64
     }
 }
 
@@ -870,6 +870,25 @@ mod tests {
 
         assert_eq!(output.lcp_p95_ms, Some(1_200.0));
         assert_eq!(output.event_duration_tail_ms, Some(180.0));
+    }
+
+    #[test]
+    fn transport_only_samples_are_counted_in_published_vitals() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
+        let mut event = exact(1);
+        event.event.transport = WebFlowTransport {
+            content_send_started_at_ms: Some(100),
+            service_worker_received_at_ms: Some(112),
+            native_message_started_at_ms: Some(125),
+            tab_queue_depth: Some(1),
+            service_worker_cold_start: Some(false),
+        };
+
+        let output = runtime.tick(input(&[event]));
+
+        assert_eq!(output.transport_client_segment_p95_ms, Some(25.0));
+        assert_eq!(output.transport_sw_wake_p95_ms, Some(12.0));
+        assert_eq!(output.vitals_samples, 1);
     }
 
     #[test]

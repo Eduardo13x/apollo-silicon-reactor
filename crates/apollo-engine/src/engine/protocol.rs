@@ -10,7 +10,8 @@ use crate::engine::webflow_types::WebFlowEvent;
 ///
 /// Cross-crate visibility: read by apollo-optimizerctl to detect daemon version mismatches.
 /// Audited 2026-05-09 during Sprint 5 Mes 0 workspace split.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 7;
+use crate::engine::assistant_api::{CognitiveReply, CognitiveRequest};
 use crate::engine::types::{
     BlockerScore, CapabilityReport, DaemonStatus, HealthReport, LatencyTarget, OptimizationProfile,
     ProfileTransition, RuntimeMetrics, UsageResponse,
@@ -62,6 +63,13 @@ pub enum DaemonRequest {
     ArmCanaryBurst {
         draws: u32,
     },
+    /// Pause or resume RSI learning without pausing Apollo. The last promoted
+    /// generation overlay stays until an explicit rollback.
+    SetRsiEnabled {
+        enabled: bool,
+    },
+    /// Roll the active RSI generation back to its parent. Privileged.
+    RsiRollback,
     Feedback {
         rating: String,
         note: Option<String>,
@@ -90,6 +98,10 @@ pub enum DaemonRequest {
     SubmitWebFlow {
         event: WebFlowEvent,
     },
+    /// Apollo Assistant Cognitive API. Companion queries may be public;
+    /// ObserveContext, TwinQuery, goals, grants and RequestAction are
+    /// privileged and still cannot promote or actuate.
+    Cognitive(CognitiveRequest),
 }
 
 impl DaemonRequest {
@@ -111,6 +123,8 @@ impl DaemonRequest {
             | Self::SubmitContext { .. }
             | Self::SubmitWebFlow { .. } => false,
 
+            Self::Cognitive(request) => request.is_privileged(),
+
             Self::SetProfile { .. }
             | Self::SetLatencyTarget { .. }
             | Self::SetAutoProfile { .. }
@@ -120,6 +134,8 @@ impl DaemonRequest {
             | Self::Feedback { .. }
             | Self::SetCanaryEnabled { .. }
             | Self::ArmCanaryBurst { .. }
+            | Self::SetRsiEnabled { .. }
+            | Self::RsiRollback
             | Self::RevertSysctls
             | Self::Purge => true,
         }
@@ -175,6 +191,7 @@ pub enum DaemonResponse {
     },
     /// Response to GetHealth.
     Health(HealthReport),
+    Cognitive(CognitiveReply),
     PurgeResult {
         fired: bool,
         reason: String,
@@ -193,7 +210,27 @@ mod tests {
         assert!(DaemonRequest::SetCanaryEnabled { enabled: true }.is_privileged());
         assert!(DaemonRequest::SetCanaryEnabled { enabled: false }.is_privileged());
         assert!(DaemonRequest::ArmCanaryBurst { draws: 8 }.is_privileged());
+        assert!(DaemonRequest::SetRsiEnabled { enabled: false }.is_privileged());
+        assert!(DaemonRequest::RsiRollback.is_privileged());
         assert!(!DaemonRequest::GetMetrics.is_privileged());
+        assert!(!DaemonRequest::Cognitive(
+            crate::engine::assistant_api::CognitiveRequest::SystemStateQuery
+        )
+        .is_privileged());
+        assert!(DaemonRequest::Cognitive(
+            crate::engine::assistant_api::CognitiveRequest::RequestAction {
+                action: "promote".to_string(),
+            }
+        )
+        .is_privileged());
+        assert!(DaemonRequest::Cognitive(
+            crate::engine::assistant_api::CognitiveRequest::TwinQuery
+        )
+        .is_privileged());
+        assert!(!DaemonRequest::Cognitive(
+            crate::engine::assistant_api::CognitiveRequest::CoverageQuery
+        )
+        .is_privileged());
     }
 
     use super::*;

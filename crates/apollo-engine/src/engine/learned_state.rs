@@ -173,6 +173,12 @@ pub struct LearnableParams {
     /// `Option<>` for backward-compat with old learned_state.json files.
     #[serde(default)]
     pub policy_rollback_guard: Option<PolicyRollbackGuard>,
+
+    /// Motive for an RSI proposal emitted by `meta_learn`. Not persisted:
+    /// a restart must observe the stuck/converged pattern again before a
+    /// new candidate is allowed to exist.
+    #[serde(skip)]
+    rsi_motive: Option<crate::engine::rsi::RsiMotive>,
 }
 
 // ── LearnableParams defaults (match original hardcoded values) ─────────
@@ -261,6 +267,7 @@ impl Default for LearnableParams {
             tuning_cycles: 0,
             nars_beliefs_stale: false,
             policy_rollback_guard: None,
+            rsi_motive: None,
         }
     }
 }
@@ -343,6 +350,7 @@ impl LearnableParams {
             (current_effectiveness - self.meta_effectiveness_ema).abs() < 0.02;
 
         if velocity_low && effectiveness_falling {
+            self.rsi_motive = Some(crate::engine::rsi::RsiMotive::StuckExplore);
             // Stuck: increase exploration — multiply learning rates ×1.5.
             //
             // B4 fix (round-3): cap at an *interim* ceiling (half of the hard
@@ -366,6 +374,7 @@ impl LearnableParams {
                 );
             self.nars_decay_factor = (self.nars_decay_factor * 0.98).max(0.90); // faster forgetting (bounded by new 0.90 floor — B5)
         } else if velocity_low && effectiveness_stable {
+            self.rsi_motive = Some(crate::engine::rsi::RsiMotive::ConvergedSlow);
             // Converged: slow down — multiply learning rates ×0.8
             // Phase 4.3 WIRED — record the slow-down shift too; the
             // rollback path doesn't discriminate between speedups and
@@ -393,6 +402,47 @@ impl LearnableParams {
         // Threshold shifted with the new 0.90 floor (B5): mark stale when
         // within 2pp of the floor, indicating decay is stuck.
         self.nars_beliefs_stale = self.nars_decay_factor <= 0.92;
+    }
+
+    /// A typed RSI proposal. `meta_learn` still adjusts rates in-generation;
+    /// this is the candidate that must travel Foundry → replay → shadow →
+    /// canary → Survival before it can become a generation.
+    /// The generating signal is meta-effectiveness; later promotion may not
+    /// use that same EMA as the success metric.
+    pub fn take_rsi_proposal(
+        &mut self,
+        cycle: u64,
+        _capability_revision: u64,
+    ) -> Option<crate::engine::rsi::CandidateProposal> {
+        let motive = self.rsi_motive.take()?;
+        let hypothesis = match motive {
+            crate::engine::rsi::RsiMotive::StuckExplore => {
+                "learning velocity collapsed while effectiveness was falling"
+            }
+            crate::engine::rsi::RsiMotive::ConvergedSlow => {
+                "learning velocity collapsed while effectiveness was stable"
+            }
+            crate::engine::rsi::RsiMotive::OptionalWorkWithoutValue
+            | crate::engine::rsi::RsiMotive::JaneliaEligible
+            | crate::engine::rsi::RsiMotive::PoorlyModeledRegime => return None,
+        };
+        Some(crate::engine::rsi::CandidateProposal {
+            candidate_id: crate::engine::rsi::CandidateId(0),
+            parent_generation: crate::engine::rsi::GenerationId(0),
+            origin: crate::engine::rsi::ProposalOrigin::MetaLearn,
+            motive,
+            generating_signal: crate::engine::rsi::GeneratingSignal::MetaEffectiveness,
+            surface: crate::engine::evolvable::EvolvableSurface::ExplorationRate,
+            hypothesis: hypothesis.to_string(),
+            proposed_delta: -0.10,
+            abort_if_thermal: true,
+            abort_if_pressure: 0.65,
+            estimated_cost: 1.0,
+            confidence: 0.35,
+            created_cycle: cycle,
+            rust_source: None,
+            core_target: None,
+        })
     }
 }
 
@@ -601,6 +651,10 @@ pub struct LearnedState {
     /// restart, it is not an archive of a high-frequency stream.
     #[serde(default)]
     pub perceptual_store: Option<crate::engine::perceptual::store::PerceptualStorePersisted>,
+
+    /// Shadow ReflexMatcher + ReflexPolicy table. Absence is a cold matcher.
+    #[serde(default)]
+    pub reflex_matcher: Option<crate::engine::reflex_matcher::ReflexMatcher>,
 }
 
 /// Live snapshots that are owned outside the core learning context but belong
@@ -620,6 +674,7 @@ pub struct LearnedStateSupplement {
     pub exploration_scheduler: Option<ExplorationSchedulerPersisted>,
     pub microexperiment_lab: Option<MicroexperimentLabPersisted>,
     pub perceptual_store: Option<crate::engine::perceptual::store::PerceptualStorePersisted>,
+    pub reflex_matcher: Option<crate::engine::reflex_matcher::ReflexMatcher>,
 }
 
 /// Current schema version for [`LearnedState`].
@@ -750,6 +805,9 @@ impl LearnedState {
         if self.microexperiment_lab.is_none() {
             self.microexperiment_lab = previous.microexperiment_lab;
         }
+        if self.reflex_matcher.is_none() {
+            self.reflex_matcher = previous.reflex_matcher;
+        }
     }
 
     /// Collect snapshots from all live components into a single struct.
@@ -809,6 +867,7 @@ impl LearnedState {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         }
     }
 
@@ -1190,6 +1249,7 @@ impl LearnedState {
         state.exploration_scheduler = supplement.exploration_scheduler;
         state.microexperiment_lab = supplement.microexperiment_lab;
         state.perceptual_store = supplement.perceptual_store;
+        state.reflex_matcher = supplement.reflex_matcher;
         // Components not owned by this checkpoint keep their last committed
         // snapshot. Load and parse once, then merge all such fields in memory.
         if let Some(previous) = Self::load(path) {
@@ -2007,6 +2067,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         state.self_improve();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2049,6 +2110,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         state.self_improve();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2089,6 +2151,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         assert_eq!(
             state
@@ -2148,6 +2211,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         state.self_improve();
         assert_eq!(
@@ -2204,6 +2268,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         state.validate();
         let si = state.signal_intelligence.as_ref().unwrap();
@@ -2261,6 +2326,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         state.validate();
         let ot = state.outcome_tracker.as_ref().unwrap();
@@ -2644,6 +2710,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         seed.persist(&tmp);
         let loaded = LearnedState::load_local_consolidator(&tmp)
@@ -2719,6 +2786,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         let migrated = try_migrate(0, state);
         assert_eq!(
@@ -2766,6 +2834,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         let migrated = try_migrate(1, state);
         assert_eq!(migrated.version, CURRENT_SCHEMA_VERSION);
@@ -2941,6 +3010,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         blank.persist(&path);
 
@@ -3106,6 +3176,7 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            reflex_matcher: None,
         };
         let mut lp = LearnableParams::default();
         let pre = lp.zone_alpha;
