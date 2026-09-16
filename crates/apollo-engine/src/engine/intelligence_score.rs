@@ -410,9 +410,9 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
     let rm_f = |key: &str| rm[key].as_f64().unwrap_or(0.0);
 
     // D1: live actuation only. Outcome-tracker Bayesian weights stay in D3
-    // (causal edges). Mapping historical effective_count/throttle_count onto
-    // noise_total treats "no live throttle opportunity" as failed throttles
-    // and freezes AIS around 74 on an idle host.
+    // (causal edges). Historical tracker-as-noise and the empty-stream 0.5
+    // prior both froze AIS around 74 on an idle host. Missing opportunity
+    // drops evidence_coverage; quiet non-intervention is D1=1.0.
     let boosts = rm_u("boosts_applied");
     let (noise_throttled, noise_total) = live_noise_counts(
         rm_u("throttles_applied"),
@@ -667,11 +667,15 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
         .saturating_add(rm_u("hard_protected_boost_skipped_total"));
     let boost_reverts = rm_u("boost_reverts_total").min(boosts);
     let interaction_activations = rm_u("interaction_qos_activations");
-    let interaction_reverts = rm_u("interaction_qos_reverts").min(interaction_activations);
-    let interaction_in_flight = rm["interaction_qos_active"].as_bool().unwrap_or(false) as u64;
-    let interaction_failed = interaction_activations
-        .saturating_sub(interaction_reverts)
-        .saturating_sub(interaction_in_flight);
+    let interaction_releases = rm_u("interaction_qos_reverts").min(interaction_activations);
+    let interaction_in_flight = rm["interaction_qos_active"].as_bool().unwrap_or(false);
+    let (interactive_boosted, interactive_total) = live_interactive_counts(
+        boosts,
+        boost_reverts,
+        interaction_activations,
+        interaction_releases,
+        interaction_in_flight,
+    );
     let verified_adaptations_correct = pair_evidence.verified_adaptations_correct;
     let verified_adaptations_total = pair_evidence.verified_adaptations_total;
 
@@ -684,12 +688,8 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
         protected_total: preservation_events,
         noise_throttled,
         noise_total,
-        interactive_boosted: boosts
-            .saturating_sub(boost_reverts)
-            .saturating_add(interaction_reverts),
-        interactive_total: boosts
-            .saturating_add(interaction_reverts)
-            .saturating_add(interaction_failed),
+        interactive_boosted,
+        interactive_total,
 
         kalman_rmse,
         cusum_true_positives: 0,
@@ -850,6 +850,16 @@ fn optimization_opportunity(input: &AisInput) -> f64 {
 // - 30% noise throttling (precision)
 // - 30% interactive boosting (recall)
 fn decision_precision(input: &AisInput) -> f64 {
+    // Quiet host with no preserve/throttle/boost evidence is correct
+    // non-intervention. Missing opportunity must lower evidence_coverage,
+    // not capability — the 0.5 empty prior reconstructed AIS ~74 on an
+    // idle M4 even when learning was healthy. High pressure without any
+    // D1 stream stays 0.5: we do not know whether Apollo should have acted.
+    let no_opportunity_prior = if input.current_pressure < 0.55 {
+        1.0
+    } else {
+        0.5
+    };
     weighted_observed(
         &[
             (
@@ -868,7 +878,7 @@ fn decision_precision(input: &AisInput) -> f64 {
                     .then(|| safe_ratio(input.interactive_boosted, input.interactive_total)),
             ),
         ],
-        0.5,
+        no_opportunity_prior,
     )
 }
 
@@ -1477,6 +1487,32 @@ fn live_noise_counts(
     )
 }
 
+/// Live D1 interactive stream. `qos_releases` is every acceleration-lease
+/// close (`interaction_qos_reverts` in metrics): TTL expiry of a reversible
+/// lease is a successful close, not a failed boost. In-flight leases are
+/// excluded. Activations that finished without a close are leaked misses.
+/// Returns `(interactive_boosted, interactive_total)`.
+fn live_interactive_counts(
+    boosts: u64,
+    boost_reverts: u64,
+    qos_activations: u64,
+    qos_releases: u64,
+    qos_in_flight: bool,
+) -> (u64, u64) {
+    let boost_reverts = boost_reverts.min(boosts);
+    let completed_qos = qos_activations.saturating_sub(u64::from(qos_in_flight));
+    let qos_releases = qos_releases.min(completed_qos);
+    let qos_leaked = completed_qos.saturating_sub(qos_releases);
+    (
+        boosts
+            .saturating_sub(boost_reverts)
+            .saturating_add(qos_releases),
+        boosts
+            .saturating_add(qos_releases)
+            .saturating_add(qos_leaked),
+    )
+}
+
 // ── Display ──────────────────────────────────────────────────────────────────
 impl std::fmt::Display for AisScore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1532,10 +1568,30 @@ mod tests {
             protected_total: 18,
             noise_throttled: 0,
             noise_total: 0,
+            current_pressure: 0.27,
             ..Default::default()
         };
         assert_eq!(decision_precision(&idle), 1.0);
         assert!(ais_evidence_coverage(&idle) < 1.0);
+
+        // Same idle host with zero preservation this boot: quiet is still
+        // correct. The 0.5 empty prior was the remaining 74 attractor.
+        let empty_idle = AisInput {
+            current_pressure: 0.27,
+            ..Default::default()
+        };
+        assert_eq!(decision_precision(&empty_idle), 1.0);
+        assert!(ais_evidence_coverage(&empty_idle) < 1.0);
+
+        let empty_crisis = AisInput {
+            current_pressure: 0.85,
+            ..Default::default()
+        };
+        assert!(
+            (decision_precision(&empty_crisis) - 0.5).abs() < 1e-9,
+            "high pressure with no D1 stream stays unknown, got {}",
+            decision_precision(&empty_crisis)
+        );
 
         // The 74 reading was D1=0.375 with only the tracker noise stream
         // observed (preservation counters still 0 at the cycle-1 snapshot).
@@ -1548,6 +1604,35 @@ mod tests {
             (decision_precision(&tracker_only) - 0.375).abs() < 1e-9,
             "tracker-as-noise is the 74-AIS D1 mapping, got {}",
             decision_precision(&tracker_only)
+        );
+    }
+
+    #[test]
+    fn live_interactive_counts_treat_qos_release_as_successful_close() {
+        // Paired acquire/release, nothing in flight.
+        assert_eq!(live_interactive_counts(0, 0, 8, 8, false), (8, 8));
+        let paired = AisInput {
+            interactive_boosted: 8,
+            interactive_total: 8,
+            current_pressure: 0.27,
+            ..Default::default()
+        };
+        assert_eq!(decision_precision(&paired), 1.0);
+
+        // In-flight lease is excluded from the completed stream.
+        assert_eq!(live_interactive_counts(0, 0, 1, 0, true), (0, 0));
+
+        // Activations that finished without a close are leaked misses.
+        assert_eq!(live_interactive_counts(0, 0, 8, 3, false), (3, 8));
+        let leaked = AisInput {
+            interactive_boosted: 3,
+            interactive_total: 8,
+            ..Default::default()
+        };
+        assert!(
+            (decision_precision(&leaked) - 0.375).abs() < 1e-9,
+            "unmatched QoS activations must remain D1 misses, got {}",
+            decision_precision(&leaked)
         );
     }
 
@@ -3520,8 +3605,8 @@ mod tests {
         // a near-perfect score — a system that has done nothing is not intelligent.
         // [Jain 1991 §3] — vacuous truth must not inflate scores.
         //
-        // D1: protected_total=0 → protected_rate=1.0 (vacuous — fixed in code via
-        //     the "empty set" comment in decision_precision()).
+        // D1: empty quiet host is correct non-intervention (D1=1.0). Vacuous
+        //     inflation is blocked by D3/D4/D7, not by punishing idle D1.
         // D2: zero CUSUM/hazard data → fallback to 0.5 neutral.
         // D3: no learning at all → near 0.
         // D4: no cycle data → 0 (habituation_skips and process_evals = 0).
