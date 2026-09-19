@@ -55,6 +55,7 @@ mod daemon_turbo_manager;
 mod daemon_wake_handler;
 mod daemon_wake_unfreeze;
 mod daemon_warn_limits;
+mod gold_distill_tick;
 mod heterogeneous_tick;
 mod jepa_tick;
 mod learning_tick;
@@ -1335,6 +1336,7 @@ fn main() -> anyhow::Result<()> {
                 apollo_engine::engine::telemetry_medallion::TelemetryMedallion::new(
                     installation_id,
                 );
+            let mut gold_distill = gold_distill_tick::GoldDistillRuntime::new();
             let mut decision_ledger = apollo_engine::engine::decision_ledger::DecisionLedger::new();
             let mut unified_learning_health =
                 apollo_engine::engine::unified_learning_health::UnifiedLearningHealthCache::default(
@@ -9113,6 +9115,7 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
                 let causal_runtime_context = state.metrics.lock_recover().metrics.clone();
+                gold_distill.prepare(&mut telemetry_medallion);
                 telemetry_medallion.observe(
                     apollo_engine::engine::telemetry_medallion::TelemetryObservation {
                         snapshot: &snapshot,
@@ -9132,6 +9135,7 @@ fn main() -> anyhow::Result<()> {
                         arousal_level: arousal_state.level as f64,
                     },
                 );
+                gold_distill.tick(&mut telemetry_medallion, &causal_runtime_context);
                 let mut causal_actuator_gold = 0_u64;
                 let new_gold_evidence = telemetry_medallion.drain_new_gold_evidence();
                 let system1_struggling = lctx.outcome_tracker.heuristic_is_struggling();

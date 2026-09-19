@@ -2935,6 +2935,7 @@ mod tests {
                 effective: true,
                 confounder_count: 0,
                 target_present_after: Some(true),
+                gold_distill: None,
             })
             .collect::<VecDeque<_>>();
         let mut model = WorldModel::default();
