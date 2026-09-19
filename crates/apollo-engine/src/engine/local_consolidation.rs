@@ -451,6 +451,7 @@ mod tests {
             effective,
             confounder_count: 0,
             target_present_after: Some(true),
+            gold_distill: None,
         };
         sync_learning_details(&mut evidence);
         evidence

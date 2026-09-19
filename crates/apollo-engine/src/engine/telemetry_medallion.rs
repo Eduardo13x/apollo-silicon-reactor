@@ -30,6 +30,7 @@ use crate::engine::evidence_promotion::{
     EvidencePromotion, EvidencePromotionStore, PromotionResult,
 };
 use crate::engine::execute_actions::ExecuteOutcomes;
+use crate::engine::gold_distill::{idle_qos_should_block_gold, GoldDistillFeatures};
 use crate::engine::gpu_imagination::GpuImaginationResult;
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::iokit_sensors::HardwareSnapshot;
@@ -40,6 +41,10 @@ use crate::engine::model_calibration::{
     ModelCalibrationPersisted, ModelCalibrationStore, ModelCalibrationSummary, PressureBand,
     ProcessClass, ProducerId, SeparabilityState, ThermalBand, TrustState,
 };
+
+type TrustChainKey = (ProducerId, CalibrationActionScope);
+type TrustChainEvents = Vec<(DecisionId, TrustState, TrustState, CalibrationKey)>;
+
 use crate::engine::predictive_agent::Intervention;
 use crate::engine::signal_intelligence::SignalDigest;
 use crate::engine::survival_evolution::SurvivalEvidenceDecision;
@@ -53,6 +58,7 @@ use chrono::Utc;
 
 const MAX_PENDING_ACTIONS: usize = 192;
 const MAX_RECENT_EVIDENCE: usize = 64;
+const MAX_PENDING_DISTILL: usize = 8;
 /// The telemetry -> ledger handoff, drained once per daemon cycle.
 ///
 /// Sized to the largest batch one cycle can legally close rather than to
@@ -231,6 +237,23 @@ pub fn quarantine_experimental_tier(
         proposed
     } else {
         EvidenceTier::Bronze
+    }
+}
+
+fn apply_gold_distill(evidence: &mut ResolvedActuatorEvidence) {
+    let Some(features) = evidence.gold_distill.as_ref() else {
+        return;
+    };
+    let mut decision = features.decision();
+    if idle_qos_should_block_gold(&evidence.action_key, &features.regime) {
+        decision.admit_gold = false;
+        decision.quality_scale = 0.0;
+    }
+    if !decision.admit_gold && evidence.tier == EvidenceTier::Gold {
+        evidence.tier = EvidenceTier::Silver;
+    }
+    if evidence.quality.is_finite() {
+        evidence.quality = (evidence.quality * decision.quality_scale).clamp(0.0, 1.0);
     }
 }
 
@@ -717,6 +740,10 @@ pub struct ResolvedActuatorEvidence {
     pub effective: bool,
     pub confounder_count: u8,
     pub target_present_after: Option<bool>,
+    /// Offline TypeSafe distill labels. Missing means fail closed: leave Gold
+    /// and quality unchanged. Never attached on the daemon tick.
+    #[serde(default)]
+    pub gold_distill: Option<GoldDistillFeatures>,
 }
 
 /// Compact Bronze -> Silver -> Gold lineage for one GPU-imagined candidate.
@@ -1562,6 +1589,9 @@ pub struct TelemetryMedallion {
     recent_evidence: VecDeque<ResolvedActuatorEvidence>,
     episodic_evidence: VecDeque<ResolvedActuatorEvidence>,
     new_gold_evidence: VecDeque<ResolvedActuatorEvidence>,
+    /// Off-cycle TypeSafe labels. Not persisted; overflow admits Gold unlabeled.
+    gold_distill_hold: bool,
+    pending_distill: VecDeque<ResolvedActuatorEvidence>,
     external_counters: ExternalActuatorCounters,
     next_action_id: u64,
     actuator_issued_total: u64,
@@ -1641,6 +1671,8 @@ impl Default for TelemetryMedallion {
             recent_evidence: VecDeque::new(),
             episodic_evidence: VecDeque::new(),
             new_gold_evidence: VecDeque::new(),
+            gold_distill_hold: false,
+            pending_distill: VecDeque::new(),
             external_counters: ExternalActuatorCounters::default(),
             next_action_id: 0,
             actuator_issued_total: 0,
@@ -2864,12 +2896,22 @@ impl TelemetryMedallion {
             effective,
             confounder_count: confounders,
             target_present_after,
+            gold_distill: None,
         };
         self.resolve_gpu_prediction(gpu_prediction_generation, &evidence);
         self.admit_resolved(evidence);
     }
 
     fn admit_resolved(&mut self, mut evidence: ResolvedActuatorEvidence) {
+        apply_gold_distill(&mut evidence);
+        if self.should_hold_for_distill(&evidence) {
+            if self.pending_distill.len() >= MAX_PENDING_DISTILL {
+                // Overflow fail-closed: admit unlabeled rather than stall Gold.
+            } else {
+                self.pending_distill.push_back(evidence);
+                return;
+            }
+        }
         self.actuator_resolved_total = self.actuator_resolved_total.saturating_add(1);
         self.actuator_quality_sum += evidence.quality;
         self.actuator_utility_sum += evidence.net_utility_delta;
@@ -3689,6 +3731,47 @@ impl TelemetryMedallion {
     /// outcomes after a daemon restart.
     pub fn drain_new_gold_evidence(&mut self) -> Vec<ResolvedActuatorEvidence> {
         self.new_gold_evidence.drain(..).collect()
+    }
+
+    pub fn arm_gold_distill(&mut self) {
+        self.gold_distill_hold = true;
+    }
+
+    pub fn disarm_gold_distill(&mut self) {
+        self.gold_distill_hold = false;
+        let pending: Vec<_> = self.pending_distill.drain(..).collect();
+        for evidence in pending {
+            self.admit_resolved(evidence);
+        }
+    }
+
+    pub fn take_pending_distill(&mut self) -> Option<ResolvedActuatorEvidence> {
+        self.pending_distill.pop_front()
+    }
+
+    pub fn pending_distill_len(&self) -> usize {
+        self.pending_distill.len()
+    }
+
+    /// Admit after an off-cycle TypeSafe attempt. `None` features fail closed
+    /// (unlabeled Gold) and will not re-enter the hold queue.
+    pub fn admit_labeled(
+        &mut self,
+        mut evidence: ResolvedActuatorEvidence,
+        features: Option<GoldDistillFeatures>,
+    ) {
+        evidence.gold_distill = features;
+        let was = self.gold_distill_hold;
+        self.gold_distill_hold = false;
+        self.admit_resolved(evidence);
+        self.gold_distill_hold = was;
+    }
+
+    fn should_hold_for_distill(&self, evidence: &ResolvedActuatorEvidence) -> bool {
+        self.gold_distill_hold
+            && evidence.gold_distill.is_none()
+            && evidence.tier == EvidenceTier::Gold
+            && evidence.provenance == EvidenceProvenance::ObservedLocal
     }
 
     /// Hand over the outcomes measured since the previous call.
@@ -4543,10 +4626,7 @@ fn strip_invalid_restored_trust_chains(
     evidence: &mut VecDeque<ResolvedActuatorEvidence>,
     calibration: &ModelCalibrationStore,
 ) {
-    let mut chains: BTreeMap<
-        (ProducerId, CalibrationActionScope),
-        Vec<(DecisionId, TrustState, TrustState, CalibrationKey)>,
-    > = BTreeMap::new();
+    let mut chains: BTreeMap<TrustChainKey, TrustChainEvents> = BTreeMap::new();
     for episode in evidence.iter() {
         let Some(details) = episode.learning_details.as_ref() else {
             continue;
@@ -5432,6 +5512,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: 0.1,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.2,
                 refault_delta_per_sec: 0.0,
@@ -6880,7 +6961,139 @@ mod tests {
             effective: utility > 0.0,
             confounder_count: 0,
             target_present_after: None,
+            gold_distill: None,
         }
+    }
+
+    #[test]
+    fn gold_distill_confound_does_not_calibrate_models() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut evidence = gold_evidence(
+            "interaction_qos:task_qos",
+            0.16,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.target = "python3".to_string();
+        evidence.gold_distill = Some(GoldDistillFeatures {
+            regime: "occupancy-model".to_string(),
+            regime_confidence: 0.80,
+            target_visible: 0.08,
+            outcome_confounded: 0.91,
+            ux_visible: 0.4,
+            ux_confidence: 0.62,
+            who_agrees: 0.05,
+        });
+        medallion.admit_resolved(evidence);
+        let metrics = medallion.metrics();
+        assert_eq!(metrics.actuator_gold_total, 0);
+        assert_eq!(metrics.actuator_silver_total, 1);
+        assert!(medallion.action_models().is_empty());
+        assert_eq!(medallion.model_calibration_metrics().record_count, 0);
+    }
+
+    #[test]
+    fn gold_distill_unused_judgments_leave_gold() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut evidence = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.gold_distill = Some(GoldDistillFeatures {
+            regime: String::new(),
+            regime_confidence: 0.12,
+            target_visible: 0.50,
+            outcome_confounded: 0.48,
+            ux_visible: 1.0,
+            ux_confidence: 0.10,
+            who_agrees: 0.51,
+        });
+        medallion.admit_resolved(evidence);
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        assert!(medallion.action_models().contains_key("boost:Editor"));
+        let stored = medallion.recent_actuator_evidence()[0].clone();
+        assert!((stored.quality - 0.95).abs() < f64::EPSILON);
+        assert_eq!(stored.tier, EvidenceTier::Gold);
+    }
+
+    #[test]
+    fn gold_distill_idle_qos_does_not_calibrate() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut evidence = gold_evidence(
+            "interaction_qos:task_qos",
+            0.02,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.gold_distill = Some(GoldDistillFeatures {
+            regime: "idle".to_string(),
+            regime_confidence: 0.80,
+            target_visible: 0.90,
+            outcome_confounded: 0.10,
+            ux_visible: 0.0,
+            ux_confidence: 0.70,
+            who_agrees: 0.20,
+        });
+        medallion.admit_resolved(evidence);
+        assert_eq!(medallion.metrics().actuator_gold_total, 0);
+        assert!(medallion.action_models().is_empty());
+        assert_eq!(
+            medallion.recent_actuator_evidence()[0].tier,
+            EvidenceTier::Silver
+        );
+    }
+
+    #[test]
+    fn gold_distill_hold_does_not_calibrate_until_labeled() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let evidence = gold_evidence(
+            "interaction_qos:task_qos",
+            0.16,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        medallion.admit_resolved(evidence);
+        assert_eq!(medallion.metrics().actuator_gold_total, 0);
+        assert_eq!(medallion.pending_distill_len(), 1);
+        assert!(medallion.action_models().is_empty());
+
+        let held = medallion.take_pending_distill().expect("held gold");
+        medallion.admit_labeled(
+            held,
+            Some(GoldDistillFeatures {
+                regime: "occupancy-model".to_string(),
+                regime_confidence: 0.80,
+                target_visible: 0.08,
+                outcome_confounded: 0.91,
+                ux_visible: 0.4,
+                ux_confidence: 0.62,
+                who_agrees: 0.05,
+            }),
+        );
+        assert_eq!(medallion.metrics().actuator_gold_total, 0);
+        assert_eq!(medallion.metrics().actuator_silver_total, 1);
+        assert!(medallion.action_models().is_empty());
+    }
+
+    #[test]
+    fn gold_distill_failed_label_fail_closes_to_unlabeled_gold() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let evidence = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        medallion.admit_resolved(evidence);
+        let held = medallion.take_pending_distill().expect("held gold");
+        medallion.admit_labeled(held, None);
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        assert_eq!(medallion.pending_distill_len(), 0);
+        assert!(medallion.action_models().contains_key("boost:Editor"));
     }
 
     /// Fills `action_models` to the hard ceiling with recently useful models so
@@ -8272,6 +8485,7 @@ mod tests {
                 effective: true,
                 confounder_count: 0,
                 target_present_after: None,
+                gold_distill: None,
             });
         }
         // Imported evidence from a prior daemon epoch is ahead of last_cycle
@@ -8306,6 +8520,7 @@ mod tests {
             effective: true,
             confounder_count: 0,
             target_present_after: None,
+            gold_distill: None,
         });
 
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);

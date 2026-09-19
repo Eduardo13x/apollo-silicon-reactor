@@ -1570,6 +1570,7 @@ mod tests {
             effective: true,
             confounder_count: 0,
             target_present_after: Some(true),
+            gold_distill: None,
         };
 
         assert!(graph.observe_actuator_outcome(&evidence, InstallationId(7)));
@@ -1721,7 +1722,7 @@ mod tests {
         g.record_action("throttle:Safari", 0.75, 18);
         g.evaluate(0.70, 21);
         let eff = g.effectiveness("throttle:Safari").unwrap();
-        assert!(eff > 0.5, "should be effective: {}", eff);
+        assert!(eff > 0.5, "should be effective: {eff}");
     }
 
     #[test]
@@ -1732,7 +1733,7 @@ mod tests {
             g.evaluate(0.74, cycle * 4 + 3); // pressure barely changed
         }
         let eff = g.effectiveness("throttle:contactsd").unwrap();
-        assert!(eff < 0.4, "should be ineffective: {}", eff);
+        assert!(eff < 0.4, "should be ineffective: {eff}");
     }
 
     #[test]
@@ -1751,7 +1752,7 @@ mod tests {
     fn test_pending_cap() {
         let mut g = CausalGraph::new();
         for i in 0..250 {
-            g.record_action(&format!("action:{}", i), 0.7, i);
+            g.record_action(&format!("action:{i}"), 0.7, i);
         }
         assert!(g.pending.len() <= 200);
     }
@@ -1795,7 +1796,7 @@ mod tests {
         let map = g.confidence_map();
         // confidence_map uses max(fast, slow), so slow signal should show.
         if let Some(&conf) = map.get("throttle:compactd") {
-            assert!(conf > 0.5, "blended confidence should be > 0.5: {}", conf);
+            assert!(conf > 0.5, "blended confidence should be > 0.5: {conf}");
         }
     }
 
@@ -1918,17 +1919,11 @@ mod tests {
             .get_edge("throttle:Chrome", EFFECT_PRESSURE_DROP)
             .unwrap()
             .avg_delta;
-        assert!(
-            d3 < d0,
-            "drift-adjusted avg_delta {} must be < raw {}",
-            d3,
-            d0
-        );
+        assert!(d3 < d0, "drift-adjusted avg_delta {d3} must be < raw {d0}");
         // Net target = 0.10 - 0.03 = 0.07.
         assert!(
             (d3 - 0.07).abs() < 0.02,
-            "drift-adjusted avg_delta should converge near net 0.07, got {}",
-            d3
+            "drift-adjusted avg_delta should converge near net 0.07, got {d3}"
         );
     }
 
@@ -1947,8 +1942,7 @@ mod tests {
             .avg_delta;
         assert!(
             (d - 0.10).abs() < 0.01,
-            "drift=0 must converge to raw 0.10, got {}",
-            d
+            "drift=0 must converge to raw 0.10, got {d}"
         );
     }
 
@@ -1980,8 +1974,7 @@ mod tests {
             .expect("warm after 400 action observations");
         assert!(
             net_ema.abs() < 0.03,
-            "signed net EMA should converge to ~0.0 (action does nothing net), got {}",
-            net_ema
+            "signed net EMA should converge to ~0.0 (action does nothing net), got {net_ema}"
         );
         // (a) the decision-feeding avg_delta on the drop edge stays RECTIFIED-
         //     positive — the fix does NOT touch it.
@@ -1991,8 +1984,7 @@ mod tests {
             .avg_delta;
         assert!(
             rectified > 0.03,
-            "rectified avg_delta should be positive E[max(0,net)], got {}",
-            rectified
+            "rectified avg_delta should be positive E[max(0,net)], got {rectified}"
         );
         // (c) the gap rectified − signed is the phantom over-promise the OLD
         //     comparison mis-attributed to a no-action ~0 residual.
@@ -2049,8 +2041,7 @@ mod tests {
         let boosted = map["throttle:cloudd"];
         assert!(
             boosted > 0.20,
-            "cloudd should be boosted above skip threshold: {}",
-            boosted
+            "cloudd should be boosted above skip threshold: {boosted}"
         );
     }
 
@@ -2115,7 +2106,7 @@ mod tests {
     fn pending_slow_cap() {
         let mut g = CausalGraph::new();
         for i in 0..250u64 {
-            g.record_action(&format!("action:{}", i), 0.7, i);
+            g.record_action(&format!("action:{i}"), 0.7, i);
         }
         assert!(g.pending_slow.len() <= 200);
     }
@@ -2223,7 +2214,7 @@ mod tests {
         // are ever wired to display percentages.
         let mut g = CausalGraph::new();
         for i in 0..3u64 {
-            g.record_action(&format!("throttle:proc-{}", i), 0.80, i * 10);
+            g.record_action(&format!("throttle:proc-{i}"), 0.80, i * 10);
         }
         let (rss, cpu, swap, unknown) = g.mechanism_breakdown();
         assert_eq!(rss + cpu + swap + unknown, g.edges.len());
@@ -2342,9 +2333,7 @@ mod tests {
         let contact = map.get("throttle:contactsd").copied().unwrap_or(0.0);
         assert!(
             chrome > contact,
-            "Chrome ({}) should rank higher than contactsd ({})",
-            chrome,
-            contact
+            "Chrome ({chrome}) should rank higher than contactsd ({contact})"
         );
     }
 
@@ -2458,17 +2447,12 @@ mod tests {
         let expected = clean_score * (1.0 - EXTERNAL_BLAME_PENALTY);
         assert!(
             (blamed_score - expected).abs() < 1e-6,
-            "blamed score {} must equal clean × (1 - penalty) = {} (penalty={})",
-            blamed_score,
-            expected,
-            EXTERNAL_BLAME_PENALTY,
+            "blamed score {blamed_score} must equal clean × (1 - penalty) = {expected} (penalty={EXTERNAL_BLAME_PENALTY})",
         );
         // And blamed must rank strictly lower than clean.
         assert!(
             blamed_score < clean_score,
-            "blamed {} must rank below clean {}",
-            blamed_score,
-            clean_score,
+            "blamed {blamed_score} must rank below clean {clean_score}",
         );
     }
 
@@ -2501,8 +2485,7 @@ mod tests {
             .unwrap_or(0);
         assert!(
             thermal_count >= 1,
-            "thermal attribution count must be >=1, got attributions={:?}",
-            attributions
+            "thermal attribution count must be >=1, got attributions={attributions:?}"
         );
     }
 
@@ -2535,8 +2518,7 @@ mod tests {
         let attributions = g.recent_external_attributions();
         assert!(
             attributions.is_empty(),
-            "no edges tainted means accessor must return empty Vec, got {:?}",
-            attributions
+            "no edges tainted means accessor must return empty Vec, got {attributions:?}"
         );
     }
 
@@ -2600,20 +2582,15 @@ mod tests {
             .unwrap_or(0);
         assert!(
             thermal >= 2,
-            "expected >=2 thermal blames (2 actions × 1+ horizons), got {} in {:?}",
-            thermal,
-            attributions
+            "expected >=2 thermal blames (2 actions × 1+ horizons), got {thermal} in {attributions:?}"
         );
         assert!(
             disk >= 1,
-            "expected >=1 disk blame, got {} in {:?}",
-            disk,
-            attributions
+            "expected >=1 disk blame, got {disk} in {attributions:?}"
         );
         assert_eq!(
             net, 0,
-            "no network event was emitted, count must be 0; got {} in {:?}",
-            net, attributions
+            "no network event was emitted, count must be 0; got {net} in {attributions:?}"
         );
     }
 }

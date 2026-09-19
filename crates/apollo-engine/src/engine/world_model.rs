@@ -1996,6 +1996,7 @@ mod tests {
             effective: utility > 0.0,
             confounder_count: 0,
             target_present_after: Some(true),
+            gold_distill: None,
         }
     }
 

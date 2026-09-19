@@ -4,6 +4,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod dashboard;
+mod gold_distill_cmd;
 mod perceptual_doctor;
 mod whisper;
 
@@ -126,6 +127,9 @@ enum Commands {
     /// Diagnose the Perceptual Interaction Layer hop by hop. Reports which
     /// component is responsible for missing data instead of a bare zero.
     PerceptualDoctor,
+    /// Offline TypeSafe Gold distill. Reads TYPESAFE_API_KEY or
+    /// ~/.config/apollo/typesafe.key. Never actuates.
+    DistillGold,
 }
 
 #[derive(Subcommand)]
@@ -251,10 +255,15 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if matches!(cli.command, Commands::DistillGold) {
+        return gold_distill_cmd::run();
+    }
+
     let response = match cli.command {
         Commands::Dashboard => unreachable!(),
         Commands::Whisper { .. } => unreachable!(),
         Commands::PerceptualDoctor => unreachable!(),
+        Commands::DistillGold => unreachable!(),
         Commands::Status => send_request(DaemonRequest::GetStatus),
         Commands::Metrics => send_request(DaemonRequest::GetMetrics),
         Commands::TopBlockers => send_request(DaemonRequest::GetTopBlockers),
