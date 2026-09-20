@@ -33,6 +33,7 @@ pub mod closed_loop_metrics;
 pub mod coalition;
 pub mod cognitive_bus;
 pub mod cognitive_contract;
+pub mod cognitive_generation;
 pub mod cognitive_health;
 pub mod cognitive_memory;
 pub mod cognitive_model;
