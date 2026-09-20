@@ -98,6 +98,23 @@ impl CognitiveRuntime {
         Ok(())
     }
 
+    /// Activation is intentionally lineage-bound. A caller must persist the
+    /// same bundle first; this facade refuses partial or sibling replacement.
+    pub fn activate(&mut self, generation: CognitiveGeneration) -> Result<(), &'static str> {
+        generation
+            .validate()
+            .map_err(|_| "invalid-cognitive-generation")?;
+        if generation.id == self.generation.id {
+            return Err("generation-already-active");
+        }
+        if generation.parent != Some(self.generation.id) {
+            return Err("generation-parent-mismatch");
+        }
+        self.learning = generation.learning.clone();
+        self.generation = generation;
+        Ok(())
+    }
+
     pub fn generation(&self) -> &CognitiveGeneration {
         &self.generation
     }

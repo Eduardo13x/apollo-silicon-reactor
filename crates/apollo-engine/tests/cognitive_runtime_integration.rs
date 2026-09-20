@@ -81,3 +81,14 @@ fn shadow_never_materializes_an_adaptive_decision() {
     let output = runtime.decide(CognitiveRequest::default());
     assert_eq!(output.status.materialized, 0);
 }
+
+#[test]
+fn runtime_refuses_a_non_descendant_generation() {
+    let mut runtime = CognitiveRuntime::new(CognitiveRollout::Shadow);
+    let sibling = apollo_engine::engine::cognitive_generation::CognitiveGeneration::new(
+        GenerationId(2),
+        Some(GenerationId(1)),
+        1,
+    );
+    assert_eq!(runtime.activate(sibling), Err("generation-parent-mismatch"));
+}

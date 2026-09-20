@@ -39,7 +39,7 @@ impl CognitiveGeneration {
         self
     }
 
-    fn validate(&self) -> Result<(), GenerationError> {
+    pub fn validate(&self) -> Result<(), GenerationError> {
         if self.feature_schema == 0 {
             return Err(GenerationError::InvalidBundle);
         }
