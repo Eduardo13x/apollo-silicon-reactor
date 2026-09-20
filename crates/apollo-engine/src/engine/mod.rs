@@ -210,6 +210,7 @@ pub mod throttle_refusal;
 pub mod types;
 pub mod unfreeze_decay;
 pub mod unified_cognitive_heads;
+pub mod unified_cognitive_learning;
 pub mod unified_cognitive_state;
 pub mod unified_learning_health;
 pub mod usage_model;
