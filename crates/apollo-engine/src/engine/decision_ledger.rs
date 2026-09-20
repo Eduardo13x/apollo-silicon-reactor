@@ -5,6 +5,7 @@ use std::fmt;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::engine::cognitive_contract::{BoundedSupportSet, CognitiveIdentity, UnifiedIntent};
 use crate::engine::credit_assignment::{attribute, AttributedOutcome};
 use crate::engine::evidence::EvidenceId;
 use crate::engine::exploration_scheduler::ExplorationMetadata;
@@ -631,6 +632,10 @@ pub struct DecisionProposal {
     /// when determining lifecycle, actuator eligibility, or learning authority.
     #[serde(default)]
     pub survival_support: Option<SurvivalSupportTag>,
+    /// Typed intent from the Unified Core. Old producers omit this and remain
+    /// descriptive-only for unified action learning.
+    #[serde(default)]
+    pub unified_intent: Option<UnifiedIntent>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -650,6 +655,8 @@ pub struct DecisionEnvelope {
     pub exploration: Option<ExplorationMetadata>,
     #[serde(default)]
     pub survival_support: Option<SurvivalSupportTag>,
+    #[serde(default)]
+    pub unified_intent: Option<UnifiedIntent>,
     pub lifecycle: DecisionLifecycle,
     pub terminal_reason: String,
     /// Provenance for terminal outcomes that do not carry an execution
@@ -691,6 +698,26 @@ pub struct ResolvedDecisionEpisode {
     pub settled_cycle: u64,
     pub authority_eligible: bool,
     pub envelope: DecisionEnvelope,
+}
+
+impl ResolvedDecisionEpisode {
+    /// Canonical handoff from external empirical truth to the Unified model.
+    /// The Ledger owns this join so teachers cannot reinterpret receipt and
+    /// measurement state independently.
+    pub fn to_unified_learning_episode(
+        &self,
+        identity: CognitiveIdentity,
+        evidence: BoundedSupportSet,
+    ) -> Result<crate::engine::unified_cognitive_learning::LearningEpisode, &'static str> {
+        let proposed = self
+            .envelope
+            .unified_intent
+            .clone()
+            .ok_or("missing-unified-intent")?;
+        crate::engine::unified_cognitive_learning::LearningEpisode::from_resolved(
+            identity, proposed, evidence, self,
+        )
+    }
 }
 
 /// Terminal result emitted by an existing actuator owner. The event is a
@@ -809,6 +836,11 @@ impl ActuatorDecisionEvent {
     /// represents. Invalid tags are omitted at ledger admission.
     pub fn with_survival_support(mut self, support: SurvivalSupportTag) -> Self {
         self.proposal.survival_support = Some(support);
+        self
+    }
+
+    pub fn with_unified_intent(mut self, intent: UnifiedIntent) -> Self {
+        self.proposal.unified_intent = Some(intent);
         self
     }
 

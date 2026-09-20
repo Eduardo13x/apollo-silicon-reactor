@@ -8,6 +8,7 @@ use crate::engine::rsi::GenerationId;
 use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
 use crate::engine::types::RootAction;
 use crate::engine::world_state::WorldIdentity;
+use serde::{Deserialize, Serialize};
 
 pub const MAX_SUPPORT_ORIGINS: usize = 32;
 pub const MAX_COORDINATED_STEPS: usize = 4;
@@ -178,7 +179,7 @@ impl BoundedSupportSet {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CognitiveProcessTarget {
     pub pid: u32,
     pub name: String,
@@ -208,25 +209,25 @@ impl CognitiveProcessTarget {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IntentRationale {
     pub reason: String,
     pub decision_reason: DecisionReason,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessIntent {
     pub target: CognitiveProcessTarget,
     pub rationale: IntentRationale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThrottleIntent {
     pub process: ProcessIntent,
     pub aggressive: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadQosIntent {
     pub process: ProcessIntent,
     pub thread_index: u32,
@@ -234,81 +235,81 @@ pub struct ThreadQosIntent {
     pub affinity_tag: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelTuningIntent {
     pub key: String,
     pub value: String,
     pub rationale: IntentRationale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryPolicyIntent {
     pub target: Option<CognitiveProcessTarget>,
     pub priority: i32,
     pub rationale: IntentRationale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpotlightIntent {
     pub enabled: bool,
     pub rationale: IntentRationale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuarantineIntent {
     pub daemon: String,
     pub active: bool,
     pub rationale: IntentRationale,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrewarmIntent {
     pub application_class: String,
     pub target: Option<CognitiveProcessTarget>,
     pub ttl_cycles: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IoPolicyKind {
     ReleaseRestriction,
     Background,
     Interactive,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IoPolicyIntent {
     pub target: CognitiveProcessTarget,
     pub policy: IoPolicyKind,
     pub ttl_cycles: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NetworkPolicyKind {
     ProtectRealtime,
     BackgroundTransfer,
     RestoreDefault,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPolicyIntent {
     pub policy: NetworkPolicyKind,
     pub ttl_cycles: u16,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnergyPolicyKind {
     FavorResponsiveness,
     FavorEfficiency,
     RestoreDefault,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnergyPolicyIntent {
     pub policy: EnergyPolicyKind,
     pub ttl_cycles: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatedIntent {
     pub steps: Vec<CoordinatedStep>,
 }
@@ -325,7 +326,7 @@ impl CoordinatedIntent {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CoordinatedStep {
     Prewarm(PrewarmIntent),
     ProcessBoost(ProcessIntent),
@@ -335,7 +336,7 @@ pub enum CoordinatedStep {
     EnergyPolicy(EnergyPolicyIntent),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UnifiedIntent {
     ProcessBoost(ProcessIntent),
     ProcessThrottle(ThrottleIntent),
