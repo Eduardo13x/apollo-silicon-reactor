@@ -24,6 +24,7 @@
 //!   foundation that windowed counter would be built on top of.
 
 use crate::engine::audit_types::DecisionReason;
+use crate::engine::cognitive_contract::{AccumulatedAction, ActionBatch, ActionNomination};
 use crate::engine::lse_counters::LockFreeMetrics;
 use crate::engine::types::RootAction;
 use std::sync::atomic::Ordering;
@@ -89,6 +90,7 @@ impl EmitContext {
 #[derive(Default)]
 pub struct ActionAccumulator {
     actions: Vec<RootAction>,
+    entries: Vec<AccumulatedAction>,
     push_count_throttle: u64,
     push_count_freeze: u64,
     push_count_unfreeze: u64,
@@ -134,6 +136,7 @@ impl ActionAccumulator {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             actions: Vec::with_capacity(cap),
+            entries: Vec::with_capacity(cap),
             ..Self::default()
         }
     }
@@ -164,6 +167,40 @@ impl ActionAccumulator {
     #[must_use]
     pub fn finalize(self) -> Vec<RootAction> {
         self.actions
+    }
+
+    /// Terminal typed representation. It preserves insertion order and keeps
+    /// adaptive nominations distinct from the mechanical recovery actions
+    /// which are allowed to bypass cognitive decision ownership.
+    #[must_use]
+    pub fn finalize_typed(self) -> ActionBatch {
+        ActionBatch {
+            entries: self.entries,
+        }
+    }
+
+    /// Add an adaptive proposal without materializing an executable action.
+    /// The Cognitive Runtime consumes this in the ownership migration.
+    pub fn nominate(&mut self, nomination: ActionNomination, _metrics: &LockFreeMetrics) {
+        tracing::debug!(
+            target: "apollo.accumulator",
+            source = ?nomination.source,
+            correlation_group = nomination.origin.correlation_group,
+            "adaptive_nomination_recorded"
+        );
+        self.entries.push(AccumulatedAction::Adaptive(nomination));
+    }
+
+    /// Retain a mechanically authorized action with its original emit context.
+    /// The legacy `push_raw` path delegates here until Task 4 converts adaptive
+    /// producers to typed nominations.
+    pub fn push_mechanical(
+        &mut self,
+        action: RootAction,
+        ctx: EmitContext,
+        metrics: &LockFreeMetrics,
+    ) {
+        self.push_raw(action, ctx, metrics);
     }
 
     /// Internal — increment the per-phase counter for `phase`.
@@ -249,6 +286,10 @@ impl ActionAccumulator {
             .actions_pushed_throttle_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
+        self.entries.push(AccumulatedAction::Mechanical {
+            action: action.clone(),
+            context: ctx,
+        });
         self.actions.push(action);
     }
 
@@ -306,6 +347,10 @@ impl ActionAccumulator {
             .actions_pushed_freeze_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
+        self.entries.push(AccumulatedAction::Mechanical {
+            action: action.clone(),
+            context: ctx,
+        });
         self.actions.push(action);
     }
 
@@ -350,6 +395,10 @@ impl ActionAccumulator {
             .actions_pushed_set_sysctl_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
+        self.entries.push(AccumulatedAction::Mechanical {
+            action: action.clone(),
+            context: ctx,
+        });
         self.actions.push(action);
     }
 
@@ -438,6 +487,10 @@ impl ActionAccumulator {
             }
         }
         self.bump_phase_counter(ctx.phase);
+        self.entries.push(AccumulatedAction::Mechanical {
+            action: action.clone(),
+            context: ctx,
+        });
         self.actions.push(action);
     }
 
@@ -580,6 +633,13 @@ pub fn outcome_name(a: &RootAction) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::cognitive_contract::{
+        ActionNomination, BoundedProbability, CognitiveIdentity, EvidenceOrigin, ExpectedOutcome,
+        ExpertId, NominationSource, OutcomeDirection, SignalFamily, UnifiedIntent,
+    };
+    use crate::engine::rsi::GenerationId;
+    use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
+    use crate::engine::world_state::WorldIdentity;
 
     fn ctx() -> EmitContext {
         EmitContext::new(ActionPhase::Other, "test", "unit")
@@ -587,6 +647,88 @@ mod tests {
 
     fn variant(a: &RootAction) -> &'static str {
         action_variant_name(a)
+    }
+
+    fn nomination() -> ActionNomination {
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                workload_id: 1,
+                capability_revision: 1,
+                thermal_revision: 1,
+                process_revision: 1,
+                session_revision: 1,
+                kill_switch: false,
+                sleeping: false,
+            },
+            GenerationId(0),
+        )
+        .unwrap();
+        let action = RootAction::throttle_full(
+            50,
+            "candidate",
+            false,
+            "learned target",
+            9,
+            2,
+            DecisionReason::PressureContext,
+        );
+        ActionNomination::try_new(
+            identity,
+            NominationSource::LegacyAdapter,
+            EvidenceOrigin::try_new(1, SignalFamily::Memory, ExpertId::Native, 1).unwrap(),
+            UnifiedIntent::from_root_action(&action).unwrap(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::PressureRelief,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+            BoundedProbability::try_new(0.2).unwrap(),
+            EvidenceTier::Bronze,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn typed_batch_preserves_order_without_turning_a_nomination_into_a_mechanical_action() {
+        let lf = LockFreeMetrics::new();
+        let mut acc = ActionAccumulator::new();
+        acc.push_raw(
+            RootAction::unfreeze(10, "first", "restore", DecisionReason::PressureContext),
+            ctx(),
+            &lf,
+        );
+        acc.nominate(nomination(), &lf);
+        acc.push_raw(
+            RootAction::unfreeze(20, "last", "restore", DecisionReason::PressureContext),
+            ctx(),
+            &lf,
+        );
+
+        let batch = acc.finalize_typed();
+
+        assert_eq!(batch.entries.len(), 3);
+        assert_eq!(batch.adaptive().count(), 1);
+        assert_eq!(batch.mechanical().count(), 2);
+        assert!(matches!(
+            batch.entries[0],
+            crate::engine::cognitive_contract::AccumulatedAction::Mechanical {
+                action: RootAction::UnfreezeProcess { pid: 10, .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            batch.entries[1],
+            crate::engine::cognitive_contract::AccumulatedAction::Adaptive(_)
+        ));
+        assert!(matches!(
+            batch.entries[2],
+            crate::engine::cognitive_contract::AccumulatedAction::Mechanical {
+                action: RootAction::UnfreezeProcess { pid: 20, .. },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1292,8 +1434,7 @@ mod tests {
             let label = outcome_name(v);
             assert!(
                 label.is_some(),
-                "outcome_name returned None for variant {:?} — every RootAction must carry an outcome label so learning subsystems (Self-Reward, CausalGraph, co-occurrence graph) receive feedback",
-                v
+                "outcome_name returned None for variant {v:?} — every RootAction must carry an outcome label so learning subsystems (Self-Reward, CausalGraph, co-occurrence graph) receive feedback"
             );
         }
 
