@@ -6,8 +6,13 @@ use apollo_engine::engine::cognitive_contract::{
 use apollo_engine::engine::cognitive_runtime::{
     CognitiveRequest, CognitiveRollout, CognitiveRuntime,
 };
+use apollo_engine::engine::decision_ledger::DecisionId;
 use apollo_engine::engine::rsi::GenerationId;
+use apollo_engine::engine::telemetry_medallion::EvidenceTier;
 use apollo_engine::engine::types::RootAction;
+use apollo_engine::engine::unified_cognitive_learning::{
+    AttributionQuality, GateOutcome, LearningEpisode,
+};
 use apollo_engine::engine::world_state::WorldIdentity;
 
 fn identity() -> CognitiveIdentity {
@@ -91,4 +96,35 @@ fn runtime_refuses_a_non_descendant_generation() {
         1,
     );
     assert_eq!(runtime.activate(sibling), Err("generation-parent-mismatch"));
+}
+
+#[test]
+fn runtime_rejects_duplicate_or_foreign_generation_learning() {
+    let mut runtime = CognitiveRuntime::new(CognitiveRollout::Shadow);
+    let episode = LearningEpisode {
+        identity: CognitiveIdentity::try_new(identity().world, GenerationId(0)).unwrap(),
+        decision_id: DecisionId(9),
+        proposed: UnifiedIntent::from_root_action(&boost()).unwrap(),
+        gate: GateOutcome::Blocked,
+        evidence: Default::default(),
+        tier: EvidenceTier::Bronze,
+        attribution: AttributionQuality::ImportedOrUnknown,
+        effect: None,
+    };
+    runtime.observe(episode.clone()).unwrap();
+    assert_eq!(runtime.observe(episode), Err("duplicate-learning-episode"));
+    let foreign = LearningEpisode {
+        identity: identity(),
+        decision_id: DecisionId(10),
+        proposed: UnifiedIntent::from_root_action(&boost()).unwrap(),
+        gate: GateOutcome::Blocked,
+        evidence: Default::default(),
+        tier: EvidenceTier::Bronze,
+        attribution: AttributionQuality::ImportedOrUnknown,
+        effect: None,
+    };
+    assert_eq!(
+        runtime.observe(foreign),
+        Err("learning-generation-mismatch")
+    );
 }

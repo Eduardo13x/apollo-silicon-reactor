@@ -2,6 +2,7 @@
 
 use crate::engine::cognitive_contract::ActionNomination;
 use crate::engine::cognitive_generation::CognitiveGeneration;
+use crate::engine::decision_ledger::DecisionId;
 use crate::engine::unified_cognitive_heads::{HeadFactors, UnifiedHeads, UnifiedPlan};
 use crate::engine::unified_cognitive_learning::{
     LearningEpisode, UnifiedLearner, UnifiedLearningState,
@@ -44,6 +45,7 @@ pub struct CognitiveRuntime {
     learner: UnifiedLearner,
     learning: UnifiedLearningState,
     status: CognitiveRuntimeStatus,
+    observed_decisions: std::collections::VecDeque<DecisionId>,
 }
 
 impl CognitiveRuntime {
@@ -55,6 +57,7 @@ impl CognitiveRuntime {
             learner: UnifiedLearner,
             learning: UnifiedLearningState::default(),
             status: CognitiveRuntimeStatus::default(),
+            observed_decisions: std::collections::VecDeque::with_capacity(256),
         }
     }
 
@@ -91,7 +94,18 @@ impl CognitiveRuntime {
     }
 
     pub fn observe(&mut self, episode: LearningEpisode) -> Result<(), &'static str> {
+        if episode.identity.generation != self.generation.id {
+            return Err("learning-generation-mismatch");
+        }
+        if self.observed_decisions.contains(&episode.decision_id) {
+            return Err("duplicate-learning-episode");
+        }
+        let decision_id = episode.decision_id;
         let update = self.learner.apply(&mut self.learning, episode)?;
+        if self.observed_decisions.len() == 256 {
+            self.observed_decisions.pop_front();
+        }
+        self.observed_decisions.push_back(decision_id);
         if update.actuator_effect.is_some() {
             self.status.effects = self.status.effects.saturating_add(1);
         }
