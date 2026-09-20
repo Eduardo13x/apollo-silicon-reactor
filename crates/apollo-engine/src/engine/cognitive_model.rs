@@ -510,6 +510,65 @@ impl CognitiveCore {
         UnifiedHeads::new().plan(state, factors, nominations)
     }
 
+    /// The only root-action projection from an admitted Unified plan. Intents
+    /// without an existing root actuator remain typed until their dedicated
+    /// actuator bridge is migrated; they cannot become an accidental bypass.
+    pub fn materialize_unified(plan: &UnifiedPlan) -> Vec<RootAction> {
+        let mut actions = Vec::with_capacity(plan.decisions.len());
+        for decision in &plan.decisions {
+            match &decision.intent {
+                crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(process) => {
+                    actions.push(RootAction::BoostProcess {
+                        pid: process.target.pid,
+                        name: process.target.name.clone(),
+                        reason: process.rationale.reason.clone(),
+                        decision_reason: process.rationale.decision_reason.clone(),
+                        start_sec: process.target.start_sec,
+                        start_usec: process.target.start_usec,
+                    });
+                }
+                crate::engine::cognitive_contract::UnifiedIntent::ProcessThrottle(throttle) => {
+                    let process = &throttle.process;
+                    actions.push(RootAction::ThrottleProcess {
+                        pid: process.target.pid,
+                        name: process.target.name.clone(),
+                        aggressive: throttle.aggressive,
+                        reason: process.rationale.reason.clone(),
+                        decision_reason: process.rationale.decision_reason.clone(),
+                        start_sec: process.target.start_sec,
+                        start_usec: process.target.start_usec,
+                    });
+                }
+                crate::engine::cognitive_contract::UnifiedIntent::ProcessFreeze(process) => {
+                    actions.push(RootAction::FreezeProcess {
+                        pid: process.target.pid,
+                        name: process.target.name.clone(),
+                        reason: process.rationale.reason.clone(),
+                        decision_reason: process.rationale.decision_reason.clone(),
+                        start_sec: process.target.start_sec,
+                        start_usec: process.target.start_usec,
+                    });
+                }
+                crate::engine::cognitive_contract::UnifiedIntent::ThreadQos(qos) => {
+                    let process = &qos.process;
+                    actions.push(RootAction::SetThreadQoS {
+                        pid: process.target.pid,
+                        name: process.target.name.clone(),
+                        thread_index: qos.thread_index,
+                        tier: qos.tier.clone(),
+                        reason: process.rationale.reason.clone(),
+                        decision_reason: process.rationale.decision_reason.clone(),
+                        affinity_tag: qos.affinity_tag,
+                        start_sec: process.target.start_sec,
+                        start_usec: process.target.start_usec,
+                    });
+                }
+                _ => {}
+            }
+        }
+        actions
+    }
+
     /// Native heads from [`SharedZ`] + teachers + packed perception.
     /// Ranking happens here. High pressure alone never invents freeze/boost/throttle.
     /// Teachers never become RootActions.

@@ -2,7 +2,7 @@
 //! delivery. These types carry identity and provenance so a late producer
 //! cannot become an approved decision merely by constructing a `RootAction`.
 
-use crate::engine::action_accumulator::EmitContext;
+use crate::engine::action_accumulator::{ActionPhase, EmitContext};
 use crate::engine::audit_types::DecisionReason;
 use crate::engine::rsi::GenerationId;
 use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
@@ -709,6 +709,15 @@ pub struct ActionBatch {
     pub entries: Vec<AccumulatedAction>,
 }
 
+/// The only terminal form accepted by the Unified planner while legacy
+/// producers are being migrated. Adaptive `RootAction`s become attributable
+/// nominations; rollback and restore actions remain mechanical.
+#[derive(Debug, Clone, Default)]
+pub struct PlanningInputs {
+    pub nominations: Vec<ActionNomination>,
+    pub mechanical: Vec<(RootAction, EmitContext)>,
+}
+
 impl ActionBatch {
     pub fn adaptive(&self) -> impl Iterator<Item = &ActionNomination> {
         self.entries.iter().filter_map(|entry| match entry {
@@ -722,5 +731,89 @@ impl ActionBatch {
             AccumulatedAction::Adaptive(_) => None,
             AccumulatedAction::Mechanical { action, context } => Some((action, *context)),
         })
+    }
+
+    pub fn into_planning_inputs(self, identity: CognitiveIdentity, episode: u64) -> PlanningInputs {
+        let mut output = PlanningInputs::default();
+        for entry in self.entries {
+            match entry {
+                AccumulatedAction::Adaptive(nomination) => output.nominations.push(nomination),
+                AccumulatedAction::Mechanical { action, context } => {
+                    if let Some(nomination) =
+                        legacy_adaptive_nomination(&action, context, identity, episode)
+                    {
+                        output.nominations.push(nomination);
+                    } else {
+                        output.mechanical.push((action, context));
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
+fn legacy_adaptive_nomination(
+    action: &RootAction,
+    context: EmitContext,
+    identity: CognitiveIdentity,
+    episode: u64,
+) -> Option<ActionNomination> {
+    if episode == 0
+        || !matches!(
+            action,
+            RootAction::BoostProcess { .. }
+                | RootAction::ThrottleProcess { .. }
+                | RootAction::FreezeProcess { .. }
+                | RootAction::SetThreadQoS { .. }
+        )
+    {
+        return None;
+    }
+    let (objective, direction) = match action {
+        RootAction::BoostProcess { .. } | RootAction::SetThreadQoS { .. } => {
+            (ActuatorObjective::Responsiveness, OutcomeDirection::Improve)
+        }
+        RootAction::ThrottleProcess { .. } => {
+            (ActuatorObjective::PressureRelief, OutcomeDirection::Improve)
+        }
+        RootAction::FreezeProcess { .. } => {
+            (ActuatorObjective::Recovery, OutcomeDirection::Recover)
+        }
+        _ => return None,
+    };
+    let intent = UnifiedIntent::from_root_action(action).ok()?;
+    ActionNomination::try_new(
+        identity,
+        source_from_context(context.phase),
+        EvidenceOrigin::try_new(episode, SignalFamily::Planning, ExpertId::Native, episode).ok()?,
+        intent,
+        ExpectedOutcome {
+            objective,
+            direction,
+            horizon_cycles: 2,
+        },
+        BoundedProbability::try_new(0.3).ok()?,
+        EvidenceTier::Bronze,
+    )
+    .ok()
+}
+
+fn source_from_context(phase: ActionPhase) -> NominationSource {
+    match phase {
+        ActionPhase::Decide => NominationSource::NativeTargeting,
+        ActionPhase::LearnedPolicy => NominationSource::LearnedPolicy,
+        ActionPhase::ClusterActions => NominationSource::Companion,
+        ActionPhase::AgentActions | ActionPhase::Reactor => NominationSource::Reflex,
+        ActionPhase::Survival => NominationSource::Survival,
+        ActionPhase::SysctlGovernor => NominationSource::SysctlGovernor,
+        ActionPhase::PagingHints => NominationSource::IoGovernor,
+        ActionPhase::NetworkOptimizer => NominationSource::NetworkGovernor,
+        ActionPhase::SkillTick
+        | ActionPhase::Heuristic
+        | ActionPhase::StaleApps
+        | ActionPhase::FreezeExecutor
+        | ActionPhase::DispatchTick
+        | ActionPhase::Other => NominationSource::LegacyAdapter,
     }
 }
