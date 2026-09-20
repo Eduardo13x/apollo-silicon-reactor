@@ -1,0 +1,110 @@
+//! Bounded runtime facade for the versioned unified cognitive model.
+
+use crate::engine::cognitive_contract::ActionNomination;
+use crate::engine::cognitive_generation::CognitiveGeneration;
+use crate::engine::unified_cognitive_heads::{HeadFactors, UnifiedHeads, UnifiedPlan};
+use crate::engine::unified_cognitive_learning::{
+    LearningEpisode, UnifiedLearner, UnifiedLearningState,
+};
+use crate::engine::unified_cognitive_state::UnifiedState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveRollout {
+    Shadow,
+    Canary,
+    Active,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CognitiveRuntimeStatus {
+    pub nominations_seen: u64,
+    pub decisions_proposed: u64,
+    pub materialized: u64,
+    pub effects: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CognitiveRequest {
+    pub state: Option<UnifiedState>,
+    pub factors: HeadFactors,
+    pub nominations: Vec<ActionNomination>,
+    pub canary_eligible: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct CognitiveCycleOutput {
+    pub plan: Option<UnifiedPlan>,
+    pub status: CognitiveRuntimeStatus,
+}
+
+pub struct CognitiveRuntime {
+    generation: CognitiveGeneration,
+    rollout: CognitiveRollout,
+    heads: UnifiedHeads,
+    learner: UnifiedLearner,
+    learning: UnifiedLearningState,
+    status: CognitiveRuntimeStatus,
+}
+
+impl CognitiveRuntime {
+    pub fn new(rollout: CognitiveRollout) -> Self {
+        Self {
+            generation: CognitiveGeneration::new(crate::engine::rsi::GenerationId(0), None, 1),
+            rollout,
+            heads: UnifiedHeads::new(),
+            learner: UnifiedLearner,
+            learning: UnifiedLearningState::default(),
+            status: CognitiveRuntimeStatus::default(),
+        }
+    }
+
+    pub fn decide(&mut self, request: CognitiveRequest) -> CognitiveCycleOutput {
+        self.status.nominations_seen = self
+            .status
+            .nominations_seen
+            .saturating_add(request.nominations.len() as u64);
+        let Some(state) = request.state else {
+            return CognitiveCycleOutput {
+                plan: None,
+                status: self.status.clone(),
+            };
+        };
+        let plan = self
+            .heads
+            .plan(&state, request.factors, request.nominations);
+        self.status.decisions_proposed = self
+            .status
+            .decisions_proposed
+            .saturating_add(plan.decisions.len() as u64);
+        if matches!(self.rollout, CognitiveRollout::Active)
+            || matches!(self.rollout, CognitiveRollout::Canary) && request.canary_eligible
+        {
+            self.status.materialized = self
+                .status
+                .materialized
+                .saturating_add(plan.decisions.len() as u64);
+        }
+        CognitiveCycleOutput {
+            plan: Some(plan),
+            status: self.status.clone(),
+        }
+    }
+
+    pub fn observe(&mut self, episode: LearningEpisode) -> Result<(), &'static str> {
+        let update = self.learner.apply(&mut self.learning, episode)?;
+        if update.actuator_effect.is_some() {
+            self.status.effects = self.status.effects.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    pub fn generation(&self) -> &CognitiveGeneration {
+        &self.generation
+    }
+    pub fn learning(&self) -> &UnifiedLearningState {
+        &self.learning
+    }
+    pub fn status(&self) -> &CognitiveRuntimeStatus {
+        &self.status
+    }
+}

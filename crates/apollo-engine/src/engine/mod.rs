@@ -38,6 +38,7 @@ pub mod cognitive_health;
 pub mod cognitive_memory;
 pub mod cognitive_model;
 pub mod cognitive_router;
+pub mod cognitive_runtime;
 pub mod cognitive_targeting;
 pub mod companion_graph;
 pub mod companion_plane;

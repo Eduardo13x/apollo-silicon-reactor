@@ -3,6 +3,9 @@ use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::cognitive_contract::{
     AccumulatedAction, ActionBatch, CognitiveIdentity, PlanningInputs, UnifiedIntent,
 };
+use apollo_engine::engine::cognitive_runtime::{
+    CognitiveRequest, CognitiveRollout, CognitiveRuntime,
+};
 use apollo_engine::engine::rsi::GenerationId;
 use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::world_state::WorldIdentity;
@@ -71,4 +74,10 @@ fn adaptive_legacy_actions_become_nominations_while_restore_stays_mechanical() {
         mechanical[0].0,
         RootAction::UnfreezeProcess { .. }
     ));
+}
+#[test]
+fn shadow_never_materializes_an_adaptive_decision() {
+    let mut runtime = CognitiveRuntime::new(CognitiveRollout::Shadow);
+    let output = runtime.decide(CognitiveRequest::default());
+    assert_eq!(output.status.materialized, 0);
 }
