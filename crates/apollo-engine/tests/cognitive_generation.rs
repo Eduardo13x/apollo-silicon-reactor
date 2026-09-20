@@ -35,6 +35,17 @@ fn manifest_rejects_a_head_from_another_generation() {
 }
 
 #[test]
+fn baseline_generation_is_a_valid_complete_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store
+        .activate(CognitiveGeneration::new(GenerationId(0), None, 1))
+        .unwrap();
+    assert_eq!(store.active_generation(), GenerationId(0));
+    assert_eq!(store.load_active().unwrap().unwrap().id, GenerationId(0));
+}
+
+#[test]
 fn staged_bundle_without_manifest_swap_keeps_parent_active_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = GenerationStore::open(dir.path()).unwrap();

@@ -40,7 +40,7 @@ impl CognitiveGeneration {
     }
 
     fn validate(&self) -> Result<(), GenerationError> {
-        if self.id.0 == 0 || self.feature_schema == 0 {
+        if self.feature_schema == 0 {
             return Err(GenerationError::InvalidBundle);
         }
         if self.head_generations.iter().any(|head| *head != self.id) {
@@ -95,7 +95,7 @@ impl GenerationStore {
     }
 
     pub fn load_active(&self) -> Result<Option<CognitiveGeneration>, GenerationError> {
-        if self.active.0 == 0 {
+        if self.active.0 == 0 && !self.root.join("active.json").exists() {
             return Ok(None);
         }
         let generation = read_active_bundle(&self.root)?;
