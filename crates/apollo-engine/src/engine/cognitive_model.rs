@@ -22,6 +22,7 @@ use crate::engine::gold_distill::{DistillPrior, CONFIDENCE_USE};
 use crate::engine::jepa::LATENT_DIM;
 use crate::engine::rsi::GenerationId;
 use crate::engine::types::RootAction;
+use crate::engine::unified_cognitive_state::UnifiedState;
 
 pub use crate::engine::cognitive_targeting::{
     AdaptiveIntent, AdaptivePerception, BoostTarget, FreezeTarget, JetsamHint, ProcessObservation,
@@ -312,6 +313,27 @@ pub struct SharedZ {
 }
 
 impl SharedZ {
+    /// Transitional projection for callers still shaped around the original
+    /// four-dimensional Core input. New production code must build a
+    /// [`UnifiedState`] first; unavailable signals intentionally project to
+    /// the legacy neutral baseline rather than fabricated confidence.
+    pub fn from_unified(state: &UnifiedState) -> Self {
+        let signals = state.legacy_core_signals();
+        let jepa = if state.learned.available() && state.learned.values().len() == LATENT_DIM {
+            let mut projection = [0.0f32; LATENT_DIM];
+            projection.copy_from_slice(state.learned.values());
+            Some(projection)
+        } else {
+            None
+        };
+        Self {
+            pressure: signals.pressure.unwrap_or(0.0),
+            ram_occupancy: signals.ram_occupancy.unwrap_or(0.0),
+            compressor: signals.compressor.unwrap_or(0.0),
+            jepa,
+        }
+    }
+
     pub fn encode(
         pressure: f64,
         ram_used: u64,
