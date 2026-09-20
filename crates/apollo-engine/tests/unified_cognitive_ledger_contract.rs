@@ -31,6 +31,24 @@ fn ledger_preserves_the_typed_intent_that_reached_actuation() {
     assert_eq!(learning.proposed, intent());
 }
 
+#[test]
+fn root_action_chokepoint_attaches_the_same_typed_intent() {
+    let action = apollo_engine::engine::types::RootAction::BoostProcess {
+        pid: 7,
+        name: "Editor".into(),
+        reason: "interactive".into(),
+        decision_reason: DecisionReason::InteractiveFocus,
+        start_sec: 8,
+        start_usec: 0,
+    };
+    let event = apollo_engine::engine::execute_actions::decision_event_for_root_action(
+        &action,
+        ActuatorDecisionOutcome::Applied,
+        "applied".into(),
+    );
+    assert_eq!(event.proposal.unified_intent, Some(intent()));
+}
+
 fn identity() -> CognitiveIdentity {
     CognitiveIdentity::try_new(
         WorldIdentity {

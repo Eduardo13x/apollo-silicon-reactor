@@ -122,14 +122,14 @@ fn killall_by_name(daemon: &str, signal: i32) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Toggle Spotlight indexing via `mdutil -a -i on/off`.
-///
-/// mdutil communicates with the Spotlight server via XPC (com.apple.spotlightserver).
-/// Spawned on a detached worker thread to (a) not block the daemon hot path
-/// and (b) actually reap the child instead of leaking a zombie. Previous
-/// `let _ = spawn()` left the Child to drop without `wait()`, accumulating
-/// zombies across the daemon's lifetime (xnu does NOT auto-reap dropped
-/// Child handles — Drop on `std::process::Child` is a no-op by design).
+// Toggle Spotlight indexing via `mdutil -a -i on/off`.
+//
+// mdutil communicates with the Spotlight server via XPC (com.apple.spotlightserver).
+// Spawned on a detached worker thread to (a) not block the daemon hot path
+// and (b) actually reap the child instead of leaking a zombie. Previous
+// `let _ = spawn()` left the Child to drop without `wait()`, accumulating
+// zombies across the daemon's lifetime (xnu does NOT auto-reap dropped
+// Child handles — Drop on `std::process::Child` is a no-op by design).
 // ── Timeout wrappers for kernel syscalls that can block as root ──────────
 //
 // A1 fix (round-3): the previous implementation spawned one `thread::spawn`
@@ -151,6 +151,7 @@ enum SysctlRequest {
         requested: i64,
         reply: std::sync::mpsc::Sender<NumericSysctlTransaction>,
     },
+    #[allow(dead_code)]
     WriteI32 {
         key: String,
         value: i32,
@@ -247,6 +248,7 @@ fn sysctl_numeric_transaction_with_timeout(
 }
 
 /// Write an i32 sysctl with 500ms timeout.
+#[allow(dead_code)]
 fn sysctl_write_i32_with_timeout(key: &str, value: i32) -> bool {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     if sysctl_request_tx()
@@ -409,6 +411,8 @@ pub struct ExecuteOutcomes {
     /// with the actual skip reason instead of falsely claiming success.
     /// Reset to `None` at the start of every action iteration.
     pub last_skip: Option<String>,
+    /// Boosts that reached execute and did not mutate the host.
+    pub boosts_noop: u64,
     /// Audit traces for all intended actions.
     pub audit_traces: Vec<PolicyDecisionTrace>,
     /// Exact bounded proposal/receipt records for this execution batch.
@@ -494,14 +498,20 @@ pub fn decision_event_for_root_action_from(
 ) -> ActuatorDecisionEvent {
     let action_key = crate::engine::telemetry_medallion::actuator_action_key(action)
         .unwrap_or_else(|| format!("root:{}", action.action_class()));
-    ActuatorDecisionEvent::local(
+    let event = ActuatorDecisionEvent::local(
         action_key,
         root_action_target(action),
         0,
         outcome,
         source,
         detail,
-    )
+    );
+    match crate::engine::cognitive_contract::UnifiedIntent::from_root_action(action) {
+        Ok(intent) => event.with_unified_intent(intent),
+        // Mechanical or legacy-inexpressible actions remain observable, but
+        // cannot receive unified action-authority credit without a typed form.
+        Err(_) => event,
+    }
 }
 
 #[derive(Debug)]
@@ -552,6 +562,7 @@ where
 /// `memory_pressure` is the current kernel/compressor pressure in [0.0, 1.0]; at
 /// or above 0.75 the per-PID power-assertion gate is bypassed so OOM-pressure
 /// freezes can land even when a background app holds `PreventUserIdleSleep`.
+#[allow(clippy::too_many_arguments)]
 pub fn execute_actions(
     actions: Vec<RootAction>,
     caps: &CapabilityReport,
@@ -757,6 +768,7 @@ pub fn execute_actions(
                     // fail gracefully via is_sip_protected() in set_tier().
                     if *pid == my_pid || name.contains("apollo-optimizer") {
                         out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
+                        out.boosts_noop = out.boosts_noop.saturating_add(1);
                         block_reason = Some(BlockReason::NoMutation);
                         return Ok(());
                     }
@@ -859,6 +871,7 @@ pub fn execute_actions(
                     out.boosts_applied += (action_applied || dry_run) as u64;
                     if !dry_run && !action_applied {
                         out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
+                        out.boosts_noop = out.boosts_noop.saturating_add(1);
                         block_reason = Some(BlockReason::NoMutation);
                     }
                     // FIX-4-v2 (2026-06-07): phantom-enrollment guard.
