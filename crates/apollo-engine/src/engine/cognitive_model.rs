@@ -17,11 +17,13 @@
 //!
 //! No network, no actuation, no AIS.
 
+use crate::engine::cognitive_contract::ActionNomination;
 use crate::engine::cognitive_targeting::rank;
 use crate::engine::gold_distill::{DistillPrior, CONFIDENCE_USE};
 use crate::engine::jepa::LATENT_DIM;
 use crate::engine::rsi::GenerationId;
 use crate::engine::types::RootAction;
+use crate::engine::unified_cognitive_heads::{HeadFactors, UnifiedHeads, UnifiedPlan};
 use crate::engine::unified_cognitive_state::UnifiedState;
 
 pub use crate::engine::cognitive_targeting::{
@@ -498,6 +500,16 @@ pub struct CoreTick {
 }
 
 impl CognitiveCore {
+    /// Transitional facade for the unified planner. The daemon migration uses
+    /// this instead of adding post-hoc teacher targets to a completed frame.
+    pub fn plan_unified(
+        state: &UnifiedState,
+        factors: HeadFactors,
+        nominations: Vec<ActionNomination>,
+    ) -> UnifiedPlan {
+        UnifiedHeads::new().plan(state, factors, nominations)
+    }
+
     /// Native heads from [`SharedZ`] + teachers + packed perception.
     /// Ranking happens here. High pressure alone never invents freeze/boost/throttle.
     /// Teachers never become RootActions.

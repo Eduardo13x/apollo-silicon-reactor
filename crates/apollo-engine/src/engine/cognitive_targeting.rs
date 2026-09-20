@@ -5,7 +5,13 @@
 //! may nominate; they do not emit RootAction.
 
 use crate::engine::audit_types::DecisionReason;
+use crate::engine::cognitive_contract::{
+    ActionNomination, BoundedProbability, CognitiveIdentity, CognitiveProcessTarget,
+    EvidenceOrigin, ExpectedOutcome, ExpertId, IntentRationale, NominationSource, OutcomeDirection,
+    ProcessIntent, SignalFamily, ThreadQosIntent, ThrottleIntent, UnifiedIntent,
+};
 use crate::engine::mach_qos::ThreadPattern;
+use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
 use crate::engine::thread_selfcounts::IpcClass;
 use crate::engine::types::{BlockerScore, InteractiveContext, LatencyTarget, OptimizationProfile};
 
@@ -243,6 +249,157 @@ pub struct RankedSelection {
     pub trace: TargetingTrace,
 }
 
+/// Deterministic native candidate features for the Unified planner. This is
+/// deliberately not executable: it preserves the existing targeting rules as
+/// teacher-quality nominations while one planner owns final admission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetingFactors {
+    pub selection: RankedSelection,
+    pub candidate_count: usize,
+}
+
+impl TargetingFactors {
+    /// Convert native targeting candidates into attributable inputs for the
+    /// Unified planner. This is intentionally one-way: no executable
+    /// `RootAction` can be constructed on this path.
+    pub fn native_nominations(
+        &self,
+        identity: CognitiveIdentity,
+        episode: u64,
+    ) -> Result<Vec<ActionNomination>, &'static str> {
+        let mut nominations = Vec::new();
+        for target in &self.selection.intent.boosts {
+            push_native_nomination(
+                &mut nominations,
+                identity,
+                episode,
+                target.pid,
+                UnifiedIntent::ProcessBoost(process_intent(
+                    target.pid,
+                    &target.name,
+                    target.start_sec,
+                    target.start_usec,
+                    &target.reason,
+                    &target.decision_reason,
+                )?),
+                ActuatorObjective::Responsiveness,
+            )?;
+        }
+        for target in &self.selection.intent.throttles {
+            let process = process_intent(
+                target.pid,
+                &target.name,
+                target.start_sec,
+                target.start_usec,
+                &target.reason,
+                &target.decision_reason,
+            )?;
+            push_native_nomination(
+                &mut nominations,
+                identity,
+                episode,
+                target.pid,
+                UnifiedIntent::ProcessThrottle(ThrottleIntent {
+                    process,
+                    aggressive: target.aggressive,
+                }),
+                ActuatorObjective::PressureRelief,
+            )?;
+        }
+        for target in &self.selection.intent.freezes {
+            push_native_nomination(
+                &mut nominations,
+                identity,
+                episode,
+                target.pid,
+                UnifiedIntent::ProcessFreeze(process_intent(
+                    target.pid,
+                    &target.name,
+                    target.start_sec,
+                    target.start_usec,
+                    &target.reason,
+                    &target.decision_reason,
+                )?),
+                ActuatorObjective::Recovery,
+            )?;
+        }
+        for target in &self.selection.intent.thread_qos {
+            let process = process_intent(
+                target.pid,
+                &target.name,
+                target.start_sec,
+                target.start_usec,
+                &target.reason,
+                &target.decision_reason,
+            )?;
+            push_native_nomination(
+                &mut nominations,
+                identity,
+                episode,
+                target.pid,
+                UnifiedIntent::ThreadQos(ThreadQosIntent {
+                    process,
+                    thread_index: target.thread_index,
+                    tier: target.tier.clone(),
+                    affinity_tag: target.affinity_tag,
+                }),
+                ActuatorObjective::Responsiveness,
+            )?;
+        }
+        Ok(nominations)
+    }
+}
+
+fn process_intent(
+    pid: u32,
+    name: &str,
+    start_sec: u64,
+    start_usec: u64,
+    reason: &str,
+    decision_reason: &DecisionReason,
+) -> Result<ProcessIntent, &'static str> {
+    Ok(ProcessIntent {
+        target: CognitiveProcessTarget::try_new(pid, name.to_string(), start_sec, start_usec)?,
+        rationale: IntentRationale {
+            reason: reason.to_string(),
+            decision_reason: decision_reason.clone(),
+        },
+    })
+}
+
+fn push_native_nomination(
+    nominations: &mut Vec<ActionNomination>,
+    identity: CognitiveIdentity,
+    episode: u64,
+    pid: u32,
+    intent: UnifiedIntent,
+    objective: ActuatorObjective,
+) -> Result<(), &'static str> {
+    let correlation_group = episode
+        .checked_shl(32)
+        .unwrap_or(u64::MAX)
+        .saturating_add(pid as u64);
+    nominations.push(ActionNomination::try_new(
+        identity,
+        NominationSource::NativeTargeting,
+        EvidenceOrigin::try_new(
+            episode,
+            SignalFamily::Planning,
+            ExpertId::Native,
+            correlation_group,
+        )?,
+        intent,
+        ExpectedOutcome {
+            objective,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 2,
+        },
+        BoundedProbability::try_new(0.2)?,
+        EvidenceTier::Bronze,
+    )?);
+    Ok(())
+}
+
 fn gate_e(swap_used: u64, swap_total: u64, memory_pressure: f64) -> bool {
     let swap_pct = if swap_total > 0 {
         swap_used as f64 / swap_total as f64
@@ -302,8 +459,8 @@ fn hrpo_freeze_admits(obs: &ProcessObservation) -> bool {
     (hash % 1024) < (mult * 1024.0) as u32
 }
 
-/// Unique ranking entry. Called only from CognitiveCore::decide.
-pub fn rank(perception: &AdaptivePerception) -> RankedSelection {
+/// Produce bounded native targeting factors. No [`RootAction`] is created.
+pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
     let mut intent = AdaptiveIntent::default();
     let mut trace = TargetingTrace {
         freeze_gate: "none".to_string(),
@@ -850,7 +1007,16 @@ pub fn rank(perception: &AdaptivePerception) -> RankedSelection {
     }
 
     trace.janelia_opportunities_seen = (intent.freezes.len() + intent.throttles.len()) as u64;
-    RankedSelection { intent, trace }
+    TargetingFactors {
+        selection: RankedSelection { intent, trace },
+        candidate_count: perception.processes.len() + perception.blockers.len(),
+    }
+}
+
+/// Compatibility projection for the legacy Core during the ownership
+/// migration. New callers should consume [`rank_factors`] directly.
+pub fn rank(perception: &AdaptivePerception) -> RankedSelection {
+    rank_factors(perception).selection
 }
 
 #[cfg(test)]
@@ -895,5 +1061,54 @@ mod tests {
         assert_eq!(ranked.intent.throttles.len(), 1);
         assert_eq!(ranked.intent.throttles[0].pid, 22);
         assert!(ranked.intent.throttles[0].reason.contains("teacher:"));
+    }
+
+    #[test]
+    fn targeting_factors_keep_native_candidates_non_executable() {
+        let mut perception = AdaptivePerception::empty();
+        perception.processes.push(ProcessObservation {
+            pid: 11,
+            name: "Editor".into(),
+            interactive: true,
+            acceleration_permitted: true,
+            start_sec: 1,
+            ..ProcessObservation::default()
+        });
+        let factors = rank_factors(&perception);
+        assert_eq!(factors.candidate_count, 1);
+        assert_eq!(factors.selection.intent.boosts.len(), 1);
+    }
+
+    #[test]
+    fn targeting_factors_create_attributable_native_nominations() {
+        let mut perception = AdaptivePerception::empty();
+        perception.processes.push(ProcessObservation {
+            pid: 11,
+            name: "Editor".into(),
+            interactive: true,
+            acceleration_permitted: true,
+            start_sec: 1,
+            ..ProcessObservation::default()
+        });
+        let identity = CognitiveIdentity::try_new(
+            crate::engine::world_state::WorldIdentity {
+                daemon_epoch: 1,
+                revision: 2,
+                capability_revision: 3,
+                ..crate::engine::world_state::WorldIdentity::default()
+            },
+            crate::engine::rsi::GenerationId(4),
+        )
+        .unwrap();
+
+        let nominations = rank_factors(&perception)
+            .native_nominations(identity, 5)
+            .unwrap();
+        assert_eq!(nominations.len(), 1);
+        assert_eq!(nominations[0].source, NominationSource::NativeTargeting);
+        assert!(matches!(
+            nominations[0].intent,
+            UnifiedIntent::ProcessBoost(_)
+        ));
     }
 }

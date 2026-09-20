@@ -34,10 +34,6 @@ impl CognitiveEngine {
             Self::Reflex => "reflex",
         }
     }
-
-    pub fn may_actuate(self) -> bool {
-        !matches!(self, Self::Janelia | Self::Jepa)
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,6 +64,8 @@ pub struct EngineVote {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouterDecision {
+    /// Highest-confidence consulted teacher for observability only. The
+    /// Unified planner remains the sole authority over adaptive intent.
     pub dominant: Option<CognitiveEngine>,
     pub consulted: Vec<CognitiveEngine>,
     pub ignored: Vec<CognitiveEngine>,
@@ -198,7 +196,6 @@ impl CognitiveRouter {
         } else {
             votes
                 .iter()
-                .filter(|vote| vote.engine.may_actuate() || vote.engine == CognitiveEngine::Jepa)
                 .filter(|vote| vote.engine != CognitiveEngine::Janelia)
                 .max_by(|a, b| {
                     a.confidence
