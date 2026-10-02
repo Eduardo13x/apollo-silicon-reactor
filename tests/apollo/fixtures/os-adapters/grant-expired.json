@@ -1,0 +1,5 @@
+{
+  "grant_id": "g1",
+  "expires_monotonic_ns": 1,
+  "now_monotonic_ns": 99
+}

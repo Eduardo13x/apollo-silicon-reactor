@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "description": "Native apollo-check selectors. Empty cargo_args or missing selectors fail. __skip__ on a required case fails.",
+  "selectors": {
+    "unit contracts": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_contracts_v1",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    "unit core-producer": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "cognitive_core_unique_producer",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    "integration continuity": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "continuity_guardian_contract",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    "selftest wrapper": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "apollo_check_wrapper_contract",
+        "--",
+        "--test-threads=1"
+      ]
+    }
+  }
+}

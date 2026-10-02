@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# apollo-check — native verification entrypoint (plan C02).
+# Dispatches selectors from tests/apollo/cases.json through the hardware profile.
+# Empty / unknown / skipped-required selectors fail clearly.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+CASES_JSON="${APOLLO_CHECK_CASES:-$ROOT/tests/apollo/cases.json}"
+PROFILE_SCRIPT="$ROOT/scripts/hardware-build-profile.sh"
+SUMMARY_PATH="${APOLLO_CHECK_SUMMARY:-$ROOT/target/apollo-check-summary.json}"
+
+usage() {
+  cat <<'EOF'
+Usage: ./tools/apollo-check <selector> [extra cargo args...]
+       ./tools/apollo-check all
+Selectors are defined in tests/apollo/cases.json
+EOF
+}
+
+fail() {
+  echo "apollo-check: $*" >&2
+  exit 1
+}
+
+[[ $# -ge 1 ]] || { usage; exit 2; }
+SELECTOR="$1"
+shift || true
+
+[[ -f "$CASES_JSON" ]] || fail "missing cases file: $CASES_JSON"
+[[ -f "$PROFILE_SCRIPT" ]] || fail "missing hardware profile: $PROFILE_SCRIPT"
+command -v python3 >/dev/null 2>&1 || fail "python3 required to resolve selectors"
+command -v cargo >/dev/null 2>&1 || fail "missing runner: cargo not on PATH"
+
+# shellcheck disable=SC1090
+source "$PROFILE_SCRIPT"
+export PATH="${HOME}/.cargo/bin:${PATH}"
+
+PLAN_FILE="$(mktemp)"
+trap 'rm -f "$PLAN_FILE"' EXIT
+
+SELECTOR="$SELECTOR" CASES_JSON="$CASES_JSON" PLAN_FILE="$PLAN_FILE" python3 - <<'PY' || exit $?
+import json, os, sys
+
+path = os.environ["CASES_JSON"]
+sel = os.environ["SELECTOR"]
+with open(path, encoding="utf-8") as f:
+    data = json.load(f)
+cases = data.get("selectors")
+if not isinstance(cases, dict) or not cases:
+    print("apollo-check: empty selector map", file=sys.stderr)
+    sys.exit(3)
+
+if sel == "all":
+    names = list(cases.keys())
+else:
+    if sel not in cases:
+        print(f"apollo-check: unknown selector: {sel}", file=sys.stderr)
+        sys.exit(4)
+    names = [sel]
+
+plan = []
+for name in names:
+    c = cases[name] or {}
+    required = bool(c.get("required", True))
+    args = c.get("cargo_args")
+    if not args:
+        print(f"apollo-check: selector {name} has empty cargo_args", file=sys.stderr)
+        sys.exit(5)
+    plan.append({"name": name, "required": required, "cargo_args": args})
+
+with open(os.environ["PLAN_FILE"], "w", encoding="utf-8") as out:
+    json.dump(plan, out)
+PY
+
+ran_json='[]'
+failed_json='[]'
+skipped_json='[]'
+
+while IFS= read -r line; do
+  name="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$line")"
+  required="$(python3 -c 'import json,sys; print(int(json.loads(sys.argv[1])["required"]))' "$line")"
+  args_json="$(python3 -c 'import json,sys; print(json.dumps(json.loads(sys.argv[1])["cargo_args"]))' "$line")"
+
+  if [[ "$args_json" == '["__skip__"]' ]]; then
+    if [[ "$required" -eq 1 ]]; then
+      echo "apollo-check: required selector '$name' is skipped" >&2
+      failed_json="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); a.append(sys.argv[2]); print(json.dumps(a))' "$failed_json" "$name:skipped-required")"
+    else
+      skipped_json="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); a.append(sys.argv[2]); print(json.dumps(a))' "$skipped_json" "$name")"
+    fi
+    continue
+  fi
+
+  # Build argv without mapfile (macOS bash 3.2).
+  cmd=(cargo)
+  while IFS= read -r arg; do
+    [[ -n "$arg" ]] && cmd+=("$arg")
+  done < <(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1])))' "$args_json")
+  for extra in "$@"; do
+    cmd+=("$extra")
+  done
+
+  echo "apollo-check: running $name -> ${cmd[*]}"
+  set +e
+  "${cmd[@]}"
+  rc=$?
+  set -e
+  ran_json="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); a.append(sys.argv[2]); print(json.dumps(a))' "$ran_json" "$name")"
+  if [[ $rc -ne 0 ]]; then
+    failed_json="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); a.append(sys.argv[2]); print(json.dumps(a))' "$failed_json" "$name:exit-$rc")"
+  fi
+done < <(python3 -c 'import json,sys; [print(json.dumps(x)) for x in json.load(open(sys.argv[1]))]' "$PLAN_FILE")
+
+mkdir -p "$(dirname "$SUMMARY_PATH")"
+SELECTOR="$SELECTOR" SUMMARY_PATH="$SUMMARY_PATH" \
+RAN_JSON="$ran_json" FAILED_JSON="$failed_json" SKIPPED_JSON="$skipped_json" \
+python3 - <<'PY'
+import json, os
+summary = {
+    "selector": os.environ["SELECTOR"],
+    "ran": json.loads(os.environ["RAN_JSON"]),
+    "failed": json.loads(os.environ["FAILED_JSON"]),
+    "skipped": json.loads(os.environ["SKIPPED_JSON"]),
+}
+path = os.environ["SUMMARY_PATH"]
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(summary, f, indent=2)
+    f.write("\n")
+print("apollo-check: summary ->", path)
+print(json.dumps(summary, indent=2))
+PY
+
+failed_count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$failed_json")"
+ran_count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$ran_json")"
+skipped_count="$(python3 -c 'import json,sys; print(len(json.loads(sys.argv[1])))' "$skipped_json")"
+
+if [[ "$failed_count" -gt 0 ]]; then
+  fail "failures: $failed_json"
+fi
+if [[ "$ran_count" -eq 0 && "$skipped_count" -eq 0 ]]; then
+  fail "no cases executed"
+fi
+echo "apollo-check: ok ($ran_count ran, $skipped_count skipped)"

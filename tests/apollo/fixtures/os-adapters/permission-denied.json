@@ -1,0 +1,5 @@
+{
+  "errno": "EPERM",
+  "capability": "task_policy",
+  "support": "UNSUPPORTED"
+}

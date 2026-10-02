@@ -1,0 +1,7 @@
+{
+  "boot_id": "fixture-boot-1",
+  "pid": 4242,
+  "start_time": { "sec": 5000, "usec": 1 },
+  "executable": "FixtureApp",
+  "note": "same pid after recycle — must not match live-pid.json"
+}

@@ -1,0 +1,7 @@
+{
+  "boot_id": "fixture-boot-1",
+  "pid": 4242,
+  "start_time": { "sec": 1000, "usec": 0 },
+  "executable": "FixtureApp",
+  "note": "stable identity for same_process checks"
+}

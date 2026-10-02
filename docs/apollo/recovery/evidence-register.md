@@ -8,7 +8,8 @@ Living log. Prefer preliminary until N≥500 production events or equivalent str
 | 2026-10-01 | same | Release daemon binary exists under profile target | `ls -la $APOLLO_RELEASE_DIR/apollo-optimizerd` | 14M binary dated 2026-09-26 | preliminary (not rebuilt in C00) |
 | 2026-10-01 | same | Writers + Boost/ecore authority mapped read-only | drafts `_c00-writers-draft.md`, `_c00-boost-ecore-draft.md` → `repository-map.md` | Maps written; no Rust production edits in C00 | preliminary |
 | 2026-10-01 | C00 `4a4a292` | Native contract suite baseline | `source scripts/hardware-build-profile.sh && cargo test -p apollo-engine --test cognitive_core_unique_producer --test continuity_guardian_contract -- --test-threads=1` | `cognitive_core_unique_producer`: 18 passed; `continuity_guardian_contract`: 20 passed; exit 0 (~276s incl. compile). Raw: terminal 404554 / `/tmp/apollo-c00-suite.txt` | preliminary |
-| 2026-10-01 | C01 pending | Recovery contracts validators + schemas | `cargo test -p apollo-engine --test recovery_contracts_v1 -- --test-threads=1` | 5 passed (4 named + round-trip); exit 0 (~199s incl. compile) | preliminary |
+| 2026-10-01 | C01 `35ebfcb` | Recovery contracts validators + schemas | `cargo test -p apollo-engine --test recovery_contracts_v1 -- --test-threads=1` | 5 passed (4 named + round-trip); exit 0 (~199s incl. compile) | preliminary |
+| 2026-10-01 | C02 pending | apollo-check wrapper + fixtures | `cargo test -p apollo-engine --test apollo_check_wrapper_contract`; `./tools/apollo-check "unit contracts"` | wrapper 4 passed; apollo-check ok for unit contracts | preliminary |
 | — | — | Production journal/metrics post any deploy | `runtime_metrics.json` + `journal.jsonl` fresh window | not run in C00 (no deploy) | deferred |
 
 ## Metric semantics (inventory)

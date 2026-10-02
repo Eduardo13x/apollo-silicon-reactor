@@ -354,7 +354,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Ejecutarlas con el comando nativo documentado en C00 y comprobar el fallo esperado antes de implementar.
 - [x] Implementar contratos y compatibilidad de lectura; añadir defaults solo cuando su semántica esté definida, nunca para fabricar una medición.
 - [x] Documentar qué significa cada abreviatura del panel o sustituirla por una métrica definida. No reinterpretar históricos ambiguos como datos nuevos.
-- [ ] Verificar round trip, versiones incompatibles y campos obligatorios; commit: `feat(contracts): define versioned decision and effect semantics`.
+- [x] Verificar round trip, versiones incompatibles y campos obligatorios; commit: `feat(contracts): define versioned decision and effect semantics`.
 
 **Aceptación:** no se puede serializar un beneficio válido sin objetivo, unidad, horizonte y procedencia.
 
@@ -364,10 +364,10 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 
 **Consume:** C00/C01. **Produce:** wrapper real, reloj inyectable y adaptador de SO sustituible.
 
-- [ ] Probar `empty_selector_fails`, `missing_runner_fails`, `skipped_required_case_fails` y que las pruebas ordinarias no invocan APIs mutantes reales.
-- [ ] Implementar el wrapper que despacha al runner nativo, conserva salida/código y publica un resumen estructurado con casos ejecutados.
-- [ ] Introducir fixtures de proceso vivo/terminado/reutilizado, fallo de permisos, señal ausente, grant y crash entre etapas. No cambiar todavía la política activa.
-- [ ] Registrar selectores base y verificar `./tools/apollo-check unit contracts` y el autotest del wrapper.
+- [x] Probar `empty_selector_fails`, `missing_runner_fails`, `skipped_required_case_fails` y que las pruebas ordinarias no invocan APIs mutantes reales.
+- [x] Implementar el wrapper que despacha al runner nativo, conserva salida/código y publica un resumen estructurado con casos ejecutados.
+- [x] Introducir fixtures de proceso vivo/terminado/reutilizado, fallo de permisos, señal ausente, grant y crash entre etapas. No cambiar todavía la política activa.
+- [x] Registrar selectores base y verificar `./tools/apollo-check unit contracts` y el autotest del wrapper.
 - [ ] Commit: `test(apollo): add native verification entrypoint and scenario fixtures`.
 
 **Aceptación:** un comando que no corre pruebas falla claramente; la simulación de SO no puede escribir sobre procesos reales.
