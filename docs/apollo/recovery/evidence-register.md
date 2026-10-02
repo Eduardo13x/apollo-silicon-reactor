@@ -29,3 +29,4 @@ Living log. Prefer preliminary until N≥500 production events or equivalent str
 2. `main` passes `core_qos_proposed: false` → new InteractionQoS acquires blocked.  
 3. Dashboard LastF for e-core often `other unk` due to BlockReason Debug strings.  
 4. Uncommitted prior session work (muscle/Continuity/media) may differ from installed binary — deploy only with user go-ahead.
+| 2026-10-01 | C03 pending | recovery telemetry identity/freshness | `./tools/apollo-check "unit telemetry"` | 8 passed; apollo-check ok | preliminary |

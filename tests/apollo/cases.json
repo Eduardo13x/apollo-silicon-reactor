@@ -49,6 +49,30 @@
         "--",
         "--test-threads=1"
       ]
+    },
+    "unit telemetry": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_telemetry_v1",
+        "--",
+        "--test-threads=1"
+      ]
+    },
+    "integration telemetry": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_telemetry_v1",
+        "--",
+        "--test-threads=1"
+      ]
     }
   }
 }

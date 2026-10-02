@@ -368,7 +368,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Implementar el wrapper que despacha al runner nativo, conserva salida/código y publica un resumen estructurado con casos ejecutados.
 - [x] Introducir fixtures de proceso vivo/terminado/reutilizado, fallo de permisos, señal ausente, grant y crash entre etapas. No cambiar todavía la política activa.
 - [x] Registrar selectores base y verificar `./tools/apollo-check unit contracts` y el autotest del wrapper.
-- [ ] Commit: `test(apollo): add native verification entrypoint and scenario fixtures`.
+- [x] Commit: `test(apollo): add native verification entrypoint and scenario fixtures`.
 
 **Aceptación:** un comando que no corre pruebas falla claramente; la simulación de SO no puede escribir sobre procesos reales.
 
@@ -378,11 +378,11 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 
 **Interfaces:** `capture() -> Snapshot`, `same_process(a, b) -> bool`, `freshness(metric, now, profile) -> SignalState`.
 
-- [ ] Reproducir PID reutilizado, reinicio de máquina, salto del reloj UTC, sensor térmico ausente y datos de audio obsoletos.
-- [ ] Preservar timestamp por señal y coherencia por `context_epoch`; rechazar snapshots aparentemente recientes que contienen una señal necesaria caducada.
-- [ ] Normalizar CPU con denominador explícito —un núcleo o capacidad total— y energía con origen/método. Conservar UTC para correlación y reloj monotónico para duraciones.
-- [ ] Verificar atribución aplicación/coalición/proceso con hijos Chromium y procesos compartidos. Un consumidor del ranking ausente del inventario de aplicaciones debe figurar como alcance no cubierto; no asignarlo a otra aplicación por similitud de nombre.
-- [ ] Ejecutar `./tools/apollo-check unit telemetry` y `./tools/apollo-check integration telemetry`.
+- [x] Reproducir PID reutilizado, reinicio de máquina, salto del reloj UTC, sensor térmico ausente y datos de audio obsoletos.
+- [x] Preservar timestamp por señal y coherencia por `context_epoch`; rechazar snapshots aparentemente recientes que contienen una señal necesaria caducada.
+- [x] Normalizar CPU con denominador explícito —un núcleo o capacidad total— y energía con origen/método. Conservar UTC para correlación y reloj monotónico para duraciones.
+- [x] Verificar atribución aplicación/coalición/proceso con hijos Chromium y procesos compartidos. Un consumidor del ranking ausente del inventario de aplicaciones debe figurar como alcance no cubierto; no asignarlo a otra aplicación por similitud de nombre.
+- [x] Ejecutar `./tools/apollo-check unit telemetry` y `./tools/apollo-check integration telemetry`.
 - [ ] Commit: `fix(telemetry): preserve signal validity and process identity`.
 
 **Aceptación:** ninguna señal desconocida habilita una acción que requiere esa señal válida; un proceso nuevo nunca coincide con el anterior por compartir PID.
