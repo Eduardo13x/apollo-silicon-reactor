@@ -171,6 +171,7 @@ pub mod protocol;
 pub mod realtime_signals;
 pub mod recently_applied;
 pub mod recovery_capabilities;
+pub mod recovery_errors;
 pub mod recovery_budget;
 pub mod recovery_contracts;
 pub mod recovery_metrics;
