@@ -1,0 +1,23 @@
+{
+  "profile_id": "m4-16g-balanced-v1",
+  "schema_version": "v1",
+  "hardware": {
+    "p_cores": 4,
+    "e_cores": 6,
+    "ram_gib": 16,
+    "note": "capability regime, not chip marketing name"
+  },
+  "workload": "interactive-dev",
+  "objectives": {
+    "ais_floor": 87,
+    "cycle_p95_ms_max": 130,
+    "memory_pressure_soft_max": 0.65
+  },
+  "resource_budget": {
+    "daemon_cpu_ratio_01_max": 0.05,
+    "teacher_queue_depth_max": 32,
+    "experience_records_max": 300
+  },
+  "modes": ["disabled", "observe", "active"],
+  "justification": "C05 baseline for Apple Silicon 4P+6E/16GiB interactive-dev; budgets provisional until bench series N grows."
+}

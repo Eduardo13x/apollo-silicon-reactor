@@ -397,7 +397,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Separar propuestas, admisiones, aplicaciones, errores, restauraciones y evaluaciones. Modelar `pass/fail` por criterio si pueden coexistir para un candidato.
 - [x] Añadir lectura de eventos históricos etiquetados como legado; lo que no tenga alcance verificable no entra en tasas nuevas.
 - [x] Ejecutar `./tools/apollo-check replay metrics`; exigir igualdad exacta de la proyección y contadores recalculados para la misma ventana.
-- [ ] Commit: `fix(metrics): reconcile counters by intervention and evaluation scope`.
+- [x] Commit: `fix(metrics): reconcile counters by intervention and evaluation scope`.
 
 **Aceptación:** el caso `cand984/pass801/fail508` es explicable por dimensiones explícitas o produce una alerta de inconsistencia, nunca una tasa engañosa.
 
@@ -407,11 +407,12 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 
 **Interfaces:** `measure_overhead(workload, mode, profile) -> OverheadReport`; `validate_profile(profile) -> ValidationResult`.
 
-- [ ] Implementar protocolo reproducible con APOLLO desactivado, observador y activo, variando orden y controlando caché/calor/alimentación; probar que reportes con diferente workload no se combinan.
-- [ ] Medir daemon, helper, teachers y dashboard; registrar CPU, memoria, despertares, I/O, energía total disponible y latencia del ciclo con unidades.
-- [ ] Seleccionar un perfil real de dispositivo/workload, fijar objetivos, presupuesto de recursos, límites de colas y límites de experiencia **antes** de evaluar candidatos. Justificar valores con el baseline.
-- [ ] Distinguir consumo medido de atribución estimada por proceso. Cero muestras de energía produce “no evaluable”, no ahorro cero validado.
-- [ ] Ejecutar `./tools/apollo-check bench overhead --profile <perfil-versionado-creado>`; guardar datos, build y configuración. Commit: `perf(apollo): measure optimizer overhead and define runtime budgets`.
+- [x] Implementar protocolo reproducible con APOLLO desactivado, observador y activo, variando orden y controlando caché/calor/alimentación; probar que reportes con diferente workload no se combinan.
+- [x] Medir daemon, helper, teachers y dashboard; registrar CPU, memoria, despertares, I/O, energía total disponible y latencia del ciclo con unidades.
+- [x] Seleccionar un perfil real de dispositivo/workload, fijar objetivos, presupuesto de recursos, límites de colas y límites de experiencia **antes** de evaluar candidatos. Justificar valores con el baseline.
+- [x] Distinguir consumo medido de atribución estimada por proceso. Cero muestras de energía produce “no evaluable”, no ahorro cero validado.
+- [x] Ejecutar `./tools/apollo-check bench overhead --profile <perfil-versionado-creado>`; guardar datos, build y configuración.
+- [ ] Commit: `perf(apollo): measure optimizer overhead and define runtime budgets`.
 
 **Aceptación:** existe un perfil versionado concreto. Sin él, C10/C17 permiten observar pero no admiten experimentación autónoma.
 

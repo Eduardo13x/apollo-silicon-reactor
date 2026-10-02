@@ -85,6 +85,18 @@
         "--",
         "--test-threads=1"
       ]
+    },
+    "bench overhead": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_budget_v1",
+        "--",
+        "--test-threads=1"
+      ]
     }
   }
 }

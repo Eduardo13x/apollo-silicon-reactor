@@ -31,3 +31,4 @@ Living log. Prefer preliminary until N≥500 production events or equivalent str
 4. Uncommitted prior session work (muscle/Continuity/media) may differ from installed binary — deploy only with user go-ahead.
 | 2026-10-01 | C03 pending | recovery telemetry identity/freshness | `./tools/apollo-check "unit telemetry"` | 8 passed; apollo-check ok | preliminary |
 | 2026-10-01 | C04 pending | scoped metrics reconcile | `./tools/apollo-check "replay metrics"` | 5 passed | preliminary |
+| 2026-10-01 | C05 pending | overhead profile m4-16g-balanced-v1 | `./tools/apollo-check "bench overhead"` | 4 passed; live energy sampling deferred | preliminary |
