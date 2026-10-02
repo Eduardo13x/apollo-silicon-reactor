@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apollo.local/schemas/apollo/v1/metric-value.schema.json",
+  "title": "MetricValue",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "metric_id",
+    "unit",
+    "direction",
+    "state",
+    "source",
+    "monotonic_ts_ns"
+  ],
+  "properties": {
+    "metric_id": { "type": "string", "minLength": 1 },
+    "value": { "type": ["number", "null"] },
+    "unit": {
+      "type": "string",
+      "enum": [
+        "unspecified",
+        "count",
+        "ratio-01",
+        "score-0-to-100",
+        "bytes",
+        "nanoseconds",
+        "watts",
+        "celsius"
+      ]
+    },
+    "direction": {
+      "type": "string",
+      "enum": [
+        "unspecified",
+        "higher-is-better",
+        "lower-is-better",
+        "higher-is-more-actuation",
+        "neutral"
+      ]
+    },
+    "state": {
+      "type": "string",
+      "enum": ["valid", "missing", "stale", "unsupported", "error"]
+    },
+    "source": { "type": "string", "minLength": 1 },
+    "monotonic_ts_ns": { "type": "integer", "minimum": 0 },
+    "uncertainty": { "type": ["number", "null"] }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "state": { "const": "valid" } } },
+      "then": {
+        "required": ["value"],
+        "properties": {
+          "value": { "type": "number" },
+          "unit": { "not": { "const": "unspecified" } },
+          "direction": { "not": { "const": "unspecified" } }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "state": {
+            "enum": ["missing", "stale", "unsupported", "error"]
+          }
+        }
+      },
+      "then": {
+        "properties": { "value": { "type": "null" } }
+      }
+    }
+  ]
+}

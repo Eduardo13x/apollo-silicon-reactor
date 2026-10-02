@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apollo.local/schemas/apollo/v1/evaluation.schema.json",
+  "title": "Evaluation",
+  "description": "Benefit/harm claim. Distinct from ActionReceipt. VALID requires objective, unit, horizon, provenance, benefit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "evaluation_id",
+    "intervention_id",
+    "metric_id",
+    "horizon",
+    "objective",
+    "unit",
+    "provenance",
+    "state",
+    "schema_version"
+  ],
+  "properties": {
+    "evaluation_id": { "type": "string", "minLength": 1 },
+    "intervention_id": { "type": "string", "minLength": 1 },
+    "metric_id": { "type": "string", "minLength": 1 },
+    "horizon": {
+      "type": "object",
+      "required": ["label", "start_monotonic_ns", "end_monotonic_ns", "schema_version"],
+      "properties": {
+        "label": { "type": "string", "minLength": 1 },
+        "start_monotonic_ns": { "type": "integer", "minimum": 0 },
+        "end_monotonic_ns": { "type": "integer", "minimum": 0 },
+        "schema_version": { "const": "v1" }
+      }
+    },
+    "objective": { "type": "string" },
+    "unit": { "type": "string", "minLength": 1 },
+    "provenance": { "type": "string" },
+    "state": {
+      "type": "string",
+      "enum": ["pending", "valid", "insufficient", "censored", "invalid"]
+    },
+    "benefit": { "type": ["number", "null"] },
+    "schema_version": { "const": "v1" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "state": { "const": "valid" } } },
+      "then": {
+        "required": ["benefit"],
+        "properties": {
+          "objective": { "type": "string", "minLength": 1 },
+          "provenance": { "type": "string", "minLength": 1 },
+          "benefit": { "type": "number" },
+          "unit": { "not": { "const": "unspecified" } }
+        }
+      }
+    }
+  ]
+}

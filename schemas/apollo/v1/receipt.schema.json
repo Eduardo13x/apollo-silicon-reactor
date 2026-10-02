@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apollo.local/schemas/apollo/v1/receipt.schema.json",
+  "title": "ActionReceipt",
+  "description": "Execution outcome only. Not a benefit Evaluation.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "intervention_id",
+    "attempt_id",
+    "target_pid",
+    "execution_state",
+    "schema_version"
+  ],
+  "properties": {
+    "intervention_id": { "type": "string", "minLength": 1 },
+    "attempt_id": { "type": "string", "minLength": 1 },
+    "target_pid": { "type": "integer" },
+    "execution_state": {
+      "type": "string",
+      "enum": [
+        "proposed",
+        "denied",
+        "applied-verified",
+        "failed",
+        "uncertain",
+        "restored"
+      ]
+    },
+    "schema_version": { "const": "v1" },
+    "typed_error": { "type": ["object", "null"] }
+  }
+}

@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apollo.local/schemas/apollo/v1/snapshot.schema.json",
+  "title": "Snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "snapshot_id",
+    "boot_id",
+    "sequence",
+    "monotonic_ns",
+    "utc",
+    "context_epoch",
+    "schema_version",
+    "collector_version",
+    "metrics"
+  ],
+  "properties": {
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "boot_id": { "type": "string", "minLength": 1 },
+    "sequence": { "type": "integer", "minimum": 0 },
+    "monotonic_ns": { "type": "integer", "minimum": 0 },
+    "utc": { "type": "string", "minLength": 1 },
+    "context_epoch": { "type": "integer", "minimum": 0 },
+    "schema_version": { "const": "v1" },
+    "collector_version": { "type": "string", "minLength": 1 },
+    "metrics": {
+      "type": "array",
+      "items": { "$ref": "metric-value.schema.json" }
+    }
+  }
+}

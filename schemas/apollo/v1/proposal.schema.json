@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://apollo.local/schemas/apollo/v1/proposal.schema.json",
+  "title": "Proposal",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "proposal_id",
+    "snapshot_id",
+    "policy_version",
+    "action_or_abstain",
+    "expires_monotonic_ns",
+    "expected_benefit",
+    "benefit_unit",
+    "uncertainty",
+    "provenance",
+    "schema_version"
+  ],
+  "properties": {
+    "proposal_id": { "type": "string", "minLength": 1 },
+    "snapshot_id": { "type": "string", "minLength": 1 },
+    "policy_version": { "type": "string", "minLength": 1 },
+    "action_or_abstain": {
+      "oneOf": [
+        { "type": "string", "const": "ABSTAIN" },
+        { "type": "object", "required": ["action_kind"], "properties": {
+          "action_kind": { "type": "string", "minLength": 1 },
+          "resources": { "type": "array", "items": { "type": "string" } }
+        }}
+      ]
+    },
+    "expires_monotonic_ns": { "type": "integer", "minimum": 0 },
+    "expected_benefit": { "type": ["number", "null"] },
+    "benefit_unit": { "type": "string", "minLength": 1 },
+    "uncertainty": { "type": ["number", "null"] },
+    "provenance": { "type": "string", "minLength": 1 },
+    "schema_version": { "const": "v1" }
+  }
+}

@@ -340,7 +340,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Enumerar todas las rutas que modifican prioridades, QoS, memoria, freeze, procesos y políticas; marcar `live/shadow/legacy` y quién las autoriza.
 - [x] Ejecutar build y suites existentes con sus comandos nativos; guardar resultado, omisiones, revisión/configuración y estado inicial. No usar resultados del POS.
 - [x] Rellenar el mapeo de la sección 6 con rutas reales. Registrar reglas de retiro/restauración y decisión de almacenamiento local.
-- [ ] Commit: `docs(apollo): map runtime authority and establish recovery baseline`.
+- [x] Commit: `docs(apollo): map runtime authority and establish recovery baseline`.
 
 **Aceptación:** se puede señalar el archivo y función que generan cada contador H01–H19, o se registra exactamente qué instrumentación falta. Las hipótesis no comprobadas permanecen abiertas.
 
@@ -350,10 +350,10 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 
 **Consume:** inventario. **Produce:** tipos y validadores de la sección 4.
 
-- [ ] Añadir pruebas `unknown_is_not_zero`, `metric_requires_unit_and_direction`, `evaluation_is_not_receipt` y `scope_requires_window_and_version` al runner nativo. Probar que se rechazan mezclas de unidades y estados inválidos.
-- [ ] Ejecutarlas con el comando nativo documentado en C00 y comprobar el fallo esperado antes de implementar.
-- [ ] Implementar contratos y compatibilidad de lectura; añadir defaults solo cuando su semántica esté definida, nunca para fabricar una medición.
-- [ ] Documentar qué significa cada abreviatura del panel o sustituirla por una métrica definida. No reinterpretar históricos ambiguos como datos nuevos.
+- [x] Añadir pruebas `unknown_is_not_zero`, `metric_requires_unit_and_direction`, `evaluation_is_not_receipt` y `scope_requires_window_and_version` al runner nativo. Probar que se rechazan mezclas de unidades y estados inválidos.
+- [x] Ejecutarlas con el comando nativo documentado en C00 y comprobar el fallo esperado antes de implementar.
+- [x] Implementar contratos y compatibilidad de lectura; añadir defaults solo cuando su semántica esté definida, nunca para fabricar una medición.
+- [x] Documentar qué significa cada abreviatura del panel o sustituirla por una métrica definida. No reinterpretar históricos ambiguos como datos nuevos.
 - [ ] Verificar round trip, versiones incompatibles y campos obligatorios; commit: `feat(contracts): define versioned decision and effect semantics`.
 
 **Aceptación:** no se puede serializar un beneficio válido sin objetivo, unidad, horizonte y procedencia.
