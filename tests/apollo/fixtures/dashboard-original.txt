@@ -1,0 +1,93 @@
+🚀 APOLLO Activo │ activo 🔵 balanced-root │ c:34,190 │ c-p95 105… │
+├────────────────────────────────────────────────────────────────────┤
+│                                                                    │
+│ ─ 🔍 SISTEMA ─────────────────── ─ 🧠 CORE ──────────────────────  │
+│ RAM    [██████░░░░░░]  51%       c8 Proposed BI                    │
+│ Swap   [██░░░░░░] 0.3GB          Z p0.51                           │
+│        🟢 Estable                Legacy i0 p34k b0                 │
+│ Therm  k:Nominal sensor:n/a      Block dist0 score0                │
+│ Pres   u=74% p=51% c=34%         Unified nom17k app5k mat5k        │
+│ Score  0.30 🟢 Bajo              Rec 12k unsup0 hold0              │
+│ Throttle low                     Mat err0 unsup0 oth0              │
+│ WS     7% CPU                    Cdown 33 adm 177                  │
+│ UX-p   insufficient-samples      AIS    C82.4 A L77%               │
+│ Wake   WindowServer(324/s)                                         │
+│                                                                    │
+│ ─ 🛡 PROTECCION ──────────────── ─ 🎬 ACTUACION ─────────────────  │
+│ Frame Proposed BI                Exec   202 session · cycle0       │
+│ Route abstain p0 c0 u0           Result apply101 rev101            │
+│ Mat 0 rec 12k drop 0 cap 0              noop27k (sat25)            │
+│ RLCD m3/4 g486 +293 -193         Deny   blk48k rej0 veto6          │
+│ Cal B0.22 U+2% d12k              Other  fail1k exp0 pend0          │
+│ Surv allow · Th nominal          Events drop0                      │
+│ Safety allow                     Effect neg553 rec630 · execfail…  │
+│ MetaCal 88% n5M s3               Fail   retry0 hard0 unk1k         │
+│ FG     🟢 Alacritty              LastF chromium_ecore other unk    │
+│ Activo  🔵 balanced-root         Types  boost201 qos0              │
+│ Base    🔵 balanced-root                io0 prewarm0               │
+│ Motivo  Base estable                    mem0 sys1                  │
+│ Guard  0% · Coalitions 3                restore0 policy0           │
+│                                         other0                     │
+│                                  Roots  B100 T0 F0 U0              │
+│                                  Budget B0/6 T0/18                 │
+│                                         F0/8 H0/15                 │
+│                                  Frozen 0                          │
+│                                  Energy 15.90W                     │
+│                                  Used   19.31Wh 7.53gCO₂           │
+│                                  Saved  0.00Wh 0.00gCO₂            │
+│                                  Reactor normal ok                 │
+│                                  Ep#6M gold q100%                  │
+│                                  Did    boost -> pid:29616         │
+│                                  Gain   S-5.9 H+0.2 AU-2.6%        │
+│                                  By     effect-ledger-~ p+0.0%     │
+│                                                                    │
+│ ACTIVIDAD RECIENTE                                                 │
+│ Cambio  boost:effect_reconcile: pid:29616                          │
+│ Estado  Bloqueo: resource-gate                                     │
+│                                                                    │
+│ 🧠 TEACHERS                                                        │
+│ NARS:ok  JEPA:ood  Jan:idle  Mk:gate  WM:ok  Rx:live  Val:shd      │
+│ Lab:shd  Fab:shd  GPU:rdy  Web:vital  Net:—  Perc:ok  Seq:idle     │
+│ Dyn:ok  Pred:—  ML:cpu  Delib:cal  Caus:ok  RSI:l3  Fnd:shd        │
+│ Match:shd  Cont:prot  Attn:—  Gold:1k  Dist:ok  Fly:shd  Surv:live │
+│ CPU:multi  Purge:—                                                 │
+│                                                                    │
+│ 🚪 GATES                                                           │
+│ survival 🟢 · purge 💤 video/media · freeze 🟢 · wake 🟢           │
+│ audio session-fallback · HAL n/a · guard media                     │
+│ purge totals: 0 fired · 0 skipped                                  │
+│                                                                    │
+│ 🌳 CHROMIUM                                                        │
+│ renderers=21 freeze=off e-core=0 freed=0MB                         │
+│ apps: Cursor, Helium                                               │
+│                                                                    │
+│ ⚡ TOP CONSUMERS                                                   │
+│ 1. Codex (Renderer)       4.34W [████░░░░░░░░]  34%                │
+│ 2. WindowServer           2.60W [██░░░░░░░░░░]  20%                │
+│ 3. xpcproxy               2.34W [██░░░░░░░░░░]  18%                │
+│ 4. fseventsd              1.99W [██░░░░░░░░░░]  15%                │
+│ 5. apollo-optimizerd      1.26W [█░░░░░░░░░░░]  10%                │
+│                                                                    │
+│ Learn  relearning 2 models; best CalGold 0/10 + quality            │
+│ ActGold cand984 pass801 fail508 pend0                              │
+│ Outcome +757 -553 rec630 Perf 801/801                              │
+│ Worst  world-model/boost:action@5s MAE 11% n1 cov 0%               │
+│ Latest boost:effect_reconcile expected -- measured -3% gold/observ │
+│ Ledger huérfanos 0                                                 │
+│                                                                    │
+│ SurvE recording/shadow b:active-incident g:0/0 h:0/13 p:0/0/0/0 m: │
+│ FlyMB shadow n0 Brier n/a/n/a cens18 boundary-change               │
+│ Funnel L prop34k/blk0 · U nom17k/app5k/rec12k · root5k/adm177 brid │
+│ RSI l3 G0 canary-running #12 promising w0/2 ev0/0 pending insuffic │
+│                                                                    │
+│ 🔴 TOP BLOQUEADORES                                                │
+│ ┌────┬──────────────────┬────────┬────────┬─────────────────┐      │
+│ │ #  │ Proceso          │  PID   │ Score  │ Veredicto       │      │
+│ ├────┼──────────────────┼────────┼────────┼─────────────────┤      │
+│ │ 1  │ WindowServer     │ 29616  │ 0.31   │ 🟢 Bajo         │      │
+│ └────┴──────────────────┴────────┴────────┴─────────────────┘      │
+│                                                                    │
+│ 📋 VEREDICTO                                                       │
+│ 🟡 Pressure moderada · cognición estable                           │
+│                                                                    │
+╰────────────────────────────────────────────────────────────────────╯
