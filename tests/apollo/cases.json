@@ -97,6 +97,18 @@
         "--",
         "--test-threads=1"
       ]
+    },
+    "unit capabilities": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_capabilities_v1",
+        "--",
+        "--test-threads=1"
+      ]
     }
   }
 }
