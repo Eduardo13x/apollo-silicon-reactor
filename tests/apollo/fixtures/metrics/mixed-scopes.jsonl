@@ -1,0 +1,11 @@
+{"event_id":"e1","intervention_id":"int-1","attempt_id":"a1","kind":"proposal","monotonic_ns":100,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e2","intervention_id":"int-1","attempt_id":"a1","kind":"admission","monotonic_ns":110,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e3","intervention_id":"int-1","attempt_id":"a1","kind":"application","monotonic_ns":120,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e3","intervention_id":"int-1","attempt_id":"a1","kind":"application","monotonic_ns":121,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e4","intervention_id":"int-1","attempt_id":"a1","kind":"error","monotonic_ns":130,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e5","intervention_id":"int-1","attempt_id":"a2","kind":"application","monotonic_ns":140,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e6","intervention_id":"int-1","attempt_id":"a2","kind":"restoration","monotonic_ns":150,"legacy":false,"scope_label":"h5m","criterion":null,"pass":null}
+{"event_id":"e7","intervention_id":"int-1","attempt_id":null,"kind":"evaluation","monotonic_ns":160,"legacy":false,"scope_label":"h5m","criterion":"ux","pass":true}
+{"event_id":"e8","intervention_id":"int-1","attempt_id":null,"kind":"evaluation","monotonic_ns":170,"legacy":false,"scope_label":"h2h","criterion":"energy","pass":false}
+{"event_id":"e9","intervention_id":"int-1","attempt_id":null,"kind":"evaluation","monotonic_ns":9999,"legacy":false,"scope_label":"h5m","criterion":"ux","pass":true}
+{"event_id":"e10","intervention_id":"legacy-1","attempt_id":null,"kind":"application","monotonic_ns":115,"legacy":true,"scope_label":null,"criterion":null,"pass":null}

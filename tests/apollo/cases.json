@@ -73,6 +73,18 @@
         "--",
         "--test-threads=1"
       ]
+    },
+    "replay metrics": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_metrics_v1",
+        "--",
+        "--test-threads=1"
+      ]
     }
   }
 }

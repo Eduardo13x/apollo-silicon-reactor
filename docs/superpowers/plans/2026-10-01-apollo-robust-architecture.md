@@ -383,7 +383,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Normalizar CPU con denominador explícito —un núcleo o capacidad total— y energía con origen/método. Conservar UTC para correlación y reloj monotónico para duraciones.
 - [x] Verificar atribución aplicación/coalición/proceso con hijos Chromium y procesos compartidos. Un consumidor del ranking ausente del inventario de aplicaciones debe figurar como alcance no cubierto; no asignarlo a otra aplicación por similitud de nombre.
 - [x] Ejecutar `./tools/apollo-check unit telemetry` y `./tools/apollo-check integration telemetry`.
-- [ ] Commit: `fix(telemetry): preserve signal validity and process identity`.
+- [x] Commit: `fix(telemetry): preserve signal validity and process identity`.
 
 **Aceptación:** ninguna señal desconocida habilita una acción que requiere esa señal válida; un proceso nuevo nunca coincide con el anterior por compartir PID.
 
@@ -393,10 +393,10 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 
 **Interfaces:** `project(events, window, scope) -> ScopedMetrics`; `reconcile_projection(events, projection) -> ReconciliationReport`.
 
-- [ ] Crear un fixture con una intervención, dos intentos, una restauración, dos horizontes y un evento duplicado. Afirmar conteos distintos y deduplicación por identidad; probar también llegada tardía y lectura concurrente usando un checkpoint común.
-- [ ] Separar propuestas, admisiones, aplicaciones, errores, restauraciones y evaluaciones. Modelar `pass/fail` por criterio si pueden coexistir para un candidato.
-- [ ] Añadir lectura de eventos históricos etiquetados como legado; lo que no tenga alcance verificable no entra en tasas nuevas.
-- [ ] Ejecutar `./tools/apollo-check replay metrics`; exigir igualdad exacta de la proyección y contadores recalculados para la misma ventana.
+- [x] Crear un fixture con una intervención, dos intentos, una restauración, dos horizontes y un evento duplicado. Afirmar conteos distintos y deduplicación por identidad; probar también llegada tardía y lectura concurrente usando un checkpoint común.
+- [x] Separar propuestas, admisiones, aplicaciones, errores, restauraciones y evaluaciones. Modelar `pass/fail` por criterio si pueden coexistir para un candidato.
+- [x] Añadir lectura de eventos históricos etiquetados como legado; lo que no tenga alcance verificable no entra en tasas nuevas.
+- [x] Ejecutar `./tools/apollo-check replay metrics`; exigir igualdad exacta de la proyección y contadores recalculados para la misma ventana.
 - [ ] Commit: `fix(metrics): reconcile counters by intervention and evaluation scope`.
 
 **Aceptación:** el caso `cand984/pass801/fail508` es explicable por dimensiones explícitas o produce una alerta de inconsistencia, nunca una tasa engañosa.
