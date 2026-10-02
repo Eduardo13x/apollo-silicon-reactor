@@ -121,6 +121,18 @@
         "--",
         "--test-threads=1"
       ]
+    },
+    "integration actuators": {
+      "required": true,
+      "cargo_args": [
+        "test",
+        "-p",
+        "apollo-engine",
+        "--test",
+        "recovery_actuators_v1",
+        "--",
+        "--test-threads=1"
+      ]
     }
   }
 }

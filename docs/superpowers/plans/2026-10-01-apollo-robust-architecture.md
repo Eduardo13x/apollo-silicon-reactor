@@ -412,7 +412,7 @@ Regla general para cada cambio de comportamiento: reproducir la condición con u
 - [x] Seleccionar un perfil real de dispositivo/workload, fijar objetivos, presupuesto de recursos, límites de colas y límites de experiencia **antes** de evaluar candidatos. Justificar valores con el baseline.
 - [x] Distinguir consumo medido de atribución estimada por proceso. Cero muestras de energía produce “no evaluable”, no ahorro cero validado.
 - [x] Ejecutar `./tools/apollo-check bench overhead --profile <perfil-versionado-creado>`; guardar datos, build y configuración.
-- [ ] Commit: `perf(apollo): measure optimizer overhead and define runtime budgets`.
+- [x] Commit: `perf(apollo): measure optimizer overhead and define runtime budgets`.
 
 **Aceptación:** existe un perfil versionado concreto. Sin él, C10/C17 permiten observar pero no admiten experimentación autónoma.
 
