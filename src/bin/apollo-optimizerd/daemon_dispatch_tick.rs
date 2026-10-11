@@ -7,6 +7,8 @@
 //! 4. Circuit breaker and degradation state updates.
 //! 5. Frozen state persistence.
 
+#![allow(dead_code)] // Strangler extract; live path still in main.rs.
+
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -48,6 +50,7 @@ use apollo_engine::engine::telemetry_medallion::DecisionAttribution;
 use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, TelemetryMedallion};
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry, RootAction};
 use apollo_engine::engine::unfreeze_decay::UnfreezeDecayModel;
+use apollo_engine::engine::user_presence::CRITICAL_PRESSURE_BYPASS;
 
 use crate::daemon_cycle_tail::ReflexBroker;
 
@@ -403,7 +406,19 @@ fn evaluate_utility_gate(
     action: &RootAction,
     world_model: &apollo_engine::engine::world_model::WorldModel,
     workload: &str,
+    memory_pressure: f64,
 ) -> UtilityGateDecision {
+    // Survival bypass already dropped politeness. A mature "do nothing"
+    // forecast must not keep Boost/thread QoS off the actuator while pressure
+    // is critical. Freeze/throttle/sysctl stay under the normal gate.
+    if memory_pressure >= CRITICAL_PRESSURE_BYPASS
+        && matches!(
+            action,
+            RootAction::BoostProcess { .. } | RootAction::SetThreadQoS { .. }
+        )
+    {
+        return UtilityGateDecision::Admit;
+    }
     if !apollo_engine::engine::telemetry_medallion::utility_veto_eligible(action) {
         return UtilityGateDecision::Admit;
     }
@@ -1012,6 +1027,10 @@ pub struct DispatchTickInput<'a> {
     pub snapshot: &'a SystemSnapshot,
     pub prev_cog_decision: Option<&'a cognitive_tick::CognitiveDecision>,
     pub causal_qos_names: &'a HashSet<String>,
+    /// Freeze identities explicitly selected by the Unified Core this cycle.
+    /// Post-Core filters may block them, but must not rewrite them into another
+    /// action family because that would sever decision/ledger attribution.
+    pub cognitively_authorized_freezes: &'a HashSet<(u32, u64, u64)>,
     pub reclaim_risk: SwapRisk,
     pub unfreeze_decay: &'a mut UnfreezeDecayModel,
     pub collector: &'a SystemCollector,
@@ -1142,6 +1161,7 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         snapshot,
         prev_cog_decision,
         causal_qos_names,
+        cognitively_authorized_freezes,
         reclaim_risk,
         unfreeze_decay,
         collector,
@@ -1169,6 +1189,7 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         snapshot,
         prev_cog_decision,
         causal_qos_names,
+        cognitively_authorized_freezes,
         reclaim_risk,
     );
     let cb_is_open = filter_outcome.cb_is_open;
@@ -1185,15 +1206,20 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         ));
     }
 
-    // Universal world-model gate for discretionary actions. Pressure relief
-    // and recovery remain governed by their specialist safety paths. An
-    // immature model always abstains, so this cannot starve exploration.
+    // Universal world-model gate for discretionary sysctl/Spotlight/quarantine.
+    // Boost/ThreadQoS are Core muscles: they pass after Safety/Survival admit.
+    // An immature model always abstains, so this cannot starve exploration.
     let mut utility_vetoes = 0_u64;
     let mut last_utility_veto = None;
     let mut utility_abstentions = Vec::new();
     let mut utility_admitted = Vec::with_capacity(filtered_actions.len());
     for action in filtered_actions {
-        match evaluate_utility_gate(&action, world_model, workload) {
+        match evaluate_utility_gate(
+            &action,
+            world_model,
+            workload,
+            snapshot.pressure.memory_pressure,
+        ) {
             UtilityGateDecision::Veto(influence) => {
                 utility_vetoes = utility_vetoes.saturating_add(1);
                 tracing::debug!(action_key = %influence.action_key, workload, "world model vetoed low-utility action");
@@ -1321,6 +1347,9 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     if let Some(broker) = reflex_broker.as_deref_mut() {
         filtered_actions.retain(|action| {
             if !matches!(action, RootAction::BoostProcess { .. }) {
+                return true;
+            }
+            if snapshot.pressure.memory_pressure >= CRITICAL_PRESSURE_BYPASS {
                 return true;
             }
             let Some(intent) =
@@ -1848,6 +1877,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: 0.0,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.0,
                 refault_delta_per_sec: 0.0,
@@ -1899,6 +1929,7 @@ mod tests {
             snapshot: &snapshot,
             prev_cog_decision: None,
             causal_qos_names: &causal_qos,
+            cognitively_authorized_freezes: &HashSet::new(),
             reclaim_risk: SwapRisk::Safe,
             unfreeze_decay: &mut unfreeze_decay,
             collector: &collector,
@@ -2121,6 +2152,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: 0.1,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.2,
                 refault_delta_per_sec: 0.0,
@@ -2255,7 +2287,7 @@ mod tests {
             start_sec: 0,
             start_usec: 0,
             priority: -1,
-            reason: format!("test pid {}", pid),
+            reason: format!("test pid {pid}"),
             decision_reason: DecisionReason::MemoryBudget,
         }
     }
@@ -2263,7 +2295,7 @@ mod tests {
     fn throttle(pid: u32) -> RootAction {
         RootAction::ThrottleProcess {
             pid,
-            name: format!("p{}", pid),
+            name: format!("p{pid}"),
             aggressive: false,
             reason: "test".to_string(),
             decision_reason: DecisionReason::PressureContext,
@@ -2290,7 +2322,7 @@ mod tests {
     fn freeze(pid: u32) -> RootAction {
         RootAction::FreezeProcess {
             pid,
-            name: format!("p{}", pid),
+            name: format!("p{pid}"),
             reason: "test".to_string(),
             decision_reason: DecisionReason::PressureContext,
             start_sec: 0,
@@ -2301,7 +2333,7 @@ mod tests {
     fn boost(pid: u32) -> RootAction {
         RootAction::BoostProcess {
             pid,
-            name: format!("p{}", pid),
+            name: format!("p{pid}"),
             reason: "test".to_string(),
             decision_reason: DecisionReason::PressureContext,
             start_sec: 0,
@@ -2425,7 +2457,7 @@ mod tests {
     fn thread_qos(pid: u32, thread_index: u32) -> RootAction {
         RootAction::SetThreadQoS {
             pid,
-            name: format!("p{}", pid),
+            name: format!("p{pid}"),
             thread_index,
             tier: "interactive".to_string(),
             reason: "test".to_string(),
@@ -2627,7 +2659,7 @@ mod tests {
     }
 
     #[test]
-    fn mature_negative_utility_vetoes_only_discretionary_actions() {
+    fn mature_negative_utility_does_not_veto_core_accelerations() {
         use apollo_engine::engine::telemetry_medallion::{
             ActionModelStats, HardwareRegime, TelemetryContextSummary, TelemetryMedallionMetrics,
             TrustedTelemetryView,
@@ -2644,26 +2676,32 @@ mod tests {
             total_ram_bytes: 16 * 1024 * 1024 * 1024,
             ..Default::default()
         };
-        let action_models = [(
-            "idle|boost:p100".to_string(),
-            ActionModelStats {
-                observations: 12,
-                effective_observations: 1,
-                utility_ema: -0.04,
-                evidence_mass: 12.0,
-                utility_variance_ema: 0.0001,
-                quality_ema: 0.95,
-                last_cycle: 100,
-                last_observed_unix: now_unix,
-                hardware_regime: HardwareRegime {
-                    p_core_count: 4,
-                    e_core_count: 6,
-                    ram_gib: 16,
-                },
-                installation_id,
-                ..ActionModelStats::default()
+        let negative = ActionModelStats {
+            observations: 12,
+            effective_observations: 1,
+            utility_ema: -0.04,
+            evidence_mass: 12.0,
+            utility_variance_ema: 0.0001,
+            quality_ema: 0.95,
+            last_cycle: 100,
+            last_observed_unix: now_unix,
+            hardware_regime: HardwareRegime {
+                p_core_count: 4,
+                e_core_count: 6,
+                ram_gib: 16,
             },
-        )]
+            installation_id,
+            ..ActionModelStats::default()
+        };
+        let qos_key = format!(
+            "idle|{}",
+            apollo_engine::engine::telemetry_medallion::actuator_action_key(&thread_qos(100, 0))
+                .expect("thread qos key")
+        );
+        let action_models = [
+            ("idle|boost:p100".to_string(), negative.clone()),
+            (qos_key, negative),
+        ]
         .into_iter()
         .collect();
         let mut model = WorldModel::default();
@@ -2689,17 +2727,28 @@ mod tests {
         });
 
         assert!(matches!(
-            evaluate_utility_gate(&boost(100), &model, "idle"),
-            UtilityGateDecision::Veto(WorldModelInfluence { action_key, .. })
-                if action_key == "boost:p100"
+            evaluate_utility_gate(&boost(100), &model, "idle", 0.30),
+            UtilityGateDecision::Admit
         ));
         assert_eq!(
-            evaluate_utility_gate(&throttle(100), &model, "idle"),
+            evaluate_utility_gate(&throttle(100), &model, "idle", 0.30),
             UtilityGateDecision::Admit
         );
         assert!(matches!(
-            evaluate_utility_gate(&boost(200), &model, "idle"),
-            UtilityGateDecision::Abstained { .. }
+            evaluate_utility_gate(&boost(200), &model, "idle", 0.30),
+            UtilityGateDecision::Admit
+        ));
+        assert!(matches!(
+            evaluate_utility_gate(&boost(100), &model, "idle", 0.73),
+            UtilityGateDecision::Admit
+        ));
+        assert!(matches!(
+            evaluate_utility_gate(&thread_qos(100, 0), &model, "idle", 0.30),
+            UtilityGateDecision::Admit
+        ));
+        assert!(matches!(
+            evaluate_utility_gate(&thread_qos(100, 0), &model, "idle", 0.73),
+            UtilityGateDecision::Admit
         ));
     }
 

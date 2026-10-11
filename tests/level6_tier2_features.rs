@@ -203,6 +203,7 @@ fn test_network_optimizer_detect_issues_latency() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn test_network_optimizer_sysctl_recommendations() {
     let optimizer = NetworkOptimizer::new();
     let recs = optimizer.get_sysctl_recommendations(NetworkProfile::HighThroughput);

@@ -729,12 +729,7 @@ mod tests {
                         overflow_last_hour: oh,
                     };
                     let idx = state.index();
-                    assert!(
-                        idx < NUM_STATES,
-                        "index {} out of range for {:?}",
-                        idx,
-                        state
-                    );
+                    assert!(idx < NUM_STATES, "index {idx} out of range for {state:?}");
                     seen.insert(idx);
                 }
             }
@@ -765,9 +760,7 @@ mod tests {
         let new_q = agent.q_table[prev_state.index()][prev_action as usize];
         assert!(
             new_q < prev_q,
-            "overflow must decrease Q: prev={} new={}",
-            prev_q,
-            new_q
+            "overflow must decrease Q: prev={prev_q} new={new_q}"
         );
     }
 
@@ -782,8 +775,7 @@ mod tests {
         let max_q = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         assert!(
             max_q > 0.0,
-            "after many stable ticks, best Q should be positive: {}",
-            max_q
+            "after many stable ticks, best Q should be positive: {max_q}"
         );
     }
 
@@ -830,8 +822,7 @@ mod tests {
         let alpha_0 = agent.alpha();
         assert!(
             (alpha_0 - ALPHA_INITIAL).abs() < 1e-6,
-            "initial alpha should be {}",
-            ALPHA_INITIAL
+            "initial alpha should be {ALPHA_INITIAL}"
         );
 
         let state = RlState::from_metrics(0.50, 0.30, 0);
@@ -841,14 +832,11 @@ mod tests {
         let alpha_400 = agent.alpha();
         assert!(
             alpha_400 < alpha_0,
-            "alpha should decay: {} < {}",
-            alpha_400,
-            alpha_0
+            "alpha should decay: {alpha_400} < {alpha_0}"
         );
         assert!(
             alpha_400 >= ALPHA_MIN,
-            "alpha should not go below floor: {}",
-            alpha_400
+            "alpha should not go below floor: {alpha_400}"
         );
     }
 
@@ -870,8 +858,7 @@ mod tests {
         // because early high alpha accumulated reward faster.
         assert!(
             q_after_calm > 2.0,
-            "EMA agent should learn fast from early data: best_q={}",
-            q_after_calm
+            "EMA agent should learn fast from early data: best_q={q_after_calm}"
         );
     }
 
@@ -889,9 +876,7 @@ mod tests {
         let q_after = agent.q_table[s][a];
         assert!(
             q_after < q_before,
-            "negative external reward should decrease Q: {} < {}",
-            q_after,
-            q_before
+            "negative external reward should decrease Q: {q_after} < {q_before}"
         );
     }
 
@@ -936,9 +921,7 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(
             q_drop > q_flat,
-            "pressure drop should yield higher Q than staying high: drop={} flat={}",
-            q_drop,
-            q_flat
+            "pressure drop should yield higher Q than staying high: drop={q_drop} flat={q_flat}"
         );
     }
 
@@ -958,8 +941,7 @@ mod tests {
             .fold(f64::NEG_INFINITY, f64::max);
         assert!(
             best_q < 0.0,
-            "repeated overflow must push best Q negative: best_q={}",
-            best_q
+            "repeated overflow must push best Q negative: best_q={best_q}"
         );
     }
 
@@ -1048,8 +1030,7 @@ mod tests {
             .sum();
         assert!(
             calm_q_sum > 0.0,
-            "Q for calm state must be updated after overflow spike: sum={}",
-            calm_q_sum
+            "Q for calm state must be updated after overflow spike: sum={calm_q_sum}"
         );
     }
 
@@ -1073,8 +1054,7 @@ mod tests {
             for &q in row {
                 assert!(
                     q.is_finite(),
-                    "Q values must remain finite after large RPE spike: {}",
-                    q
+                    "Q values must remain finite after large RPE spike: {q}"
                 );
             }
         }
@@ -1088,8 +1068,7 @@ mod tests {
         let max_effective = base_alpha * 5.0;
         assert!(
             max_effective < 1.0 + 1e-9,
-            "clamped effective_alpha must stay < 1.0: {}",
-            max_effective
+            "clamped effective_alpha must stay < 1.0: {max_effective}"
         );
     }
 

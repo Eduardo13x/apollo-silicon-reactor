@@ -467,7 +467,7 @@ mod tests {
         );
 
         let age = collector.data_age();
-        assert!(age < Duration::from_secs(5), "data_age too old: {:?}", age);
+        assert!(age < Duration::from_secs(5), "data_age too old: {age:?}");
     }
 
     #[test]

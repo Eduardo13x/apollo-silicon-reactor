@@ -783,7 +783,7 @@ mod tests {
     fn scan_self_regions() {
         let pid = std::process::id();
         let summary = scan_regions(pid);
-        assert!(summary.is_some(), "should scan own process (pid={})", pid);
+        assert!(summary.is_some(), "should scan own process (pid={pid})");
         let s = summary.unwrap();
         assert!(
             s.n_regions > 10,
@@ -926,8 +926,7 @@ mod tests {
             let sum = p.pct_hot + p.pct_dram + p.pct_compressed;
             assert!(
                 (sum - 1.0).abs() < 0.01,
-                "fractions should sum to 1.0: {}",
-                sum
+                "fractions should sum to 1.0: {sum}"
             );
         }
     }

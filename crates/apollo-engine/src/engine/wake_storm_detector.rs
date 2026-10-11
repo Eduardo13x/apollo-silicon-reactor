@@ -178,8 +178,7 @@ mod tests {
         let storms = det.detect_storms();
         assert!(
             storms.is_empty(),
-            "3 wakeups should not trigger a storm, got: {:?}",
-            storms
+            "3 wakeups should not trigger a storm, got: {storms:?}"
         );
     }
 

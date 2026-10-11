@@ -13,13 +13,14 @@
 //! 1. **Circuit-breaker snapshot** (read-only) — samples the current
 //!    breaker state so Phase 2 can skip execution when Open.
 //! 2. **Degradation tier** — [Nygard 2018] Release It! circuit-breaker
-//!    + degradation composition.  Updates the degradation controller
+//!    plus degradation composition. Updates the degradation controller
 //!    with `new_failures = 0` at cycle start; new failures from
 //!    execution are folded in *after* Phase 2 by the caller.
 //! 3. **Cognitive gates** — [Lakshminarayanan 2017] + [Sutton 2018 §13]
 //!    epistemic uncertainty gates downgrade the operation mode:
 //!    - `observe_only` (uncertainty > 0.85) → `Observe`
 //!    - `block_aggressive` (uncertainty > 0.70) → `Conservative`
+//!
 //!    Evaluated in this order (observe_only takes precedence).
 //! 4. **Mode filter** — `Emergency`/`Observe`/`Conservative`/`Full`
 //!    each keep a specific allowed-action set.
@@ -87,6 +88,7 @@ static PREV_THROTTLED: std::sync::Mutex<Option<HashSet<u32>>> = std::sync::Mutex
 fn upgrade_causal_qos_actions(
     actions: Vec<RootAction>,
     causal_qos_names: &HashSet<String>,
+    cognitively_authorized_freezes: &HashSet<(u32, u64, u64)>,
 ) -> (Vec<RootAction>, u32) {
     if causal_qos_names.is_empty() {
         return (actions, 0);
@@ -103,7 +105,9 @@ fn upgrade_causal_qos_actions(
                 start_sec,
                 start_usec,
                 decision_reason,
-            } if causal_qos_names.contains(name.as_str()) => {
+            } if causal_qos_names.contains(name.as_str())
+                && !cognitively_authorized_freezes.contains(&(pid, start_sec, start_usec)) =>
+            {
                 upgrades += 1;
                 RootAction::ThrottleProcess {
                     pid,
@@ -189,6 +193,7 @@ pub fn run_filter_pipeline(
     snapshot: &SystemSnapshot,
     prev_cog_decision: Option<&CognitiveDecision>,
     causal_qos_names: &HashSet<String>,
+    cognitively_authorized_freezes: &HashSet<(u32, u64, u64)>,
     swap_risk: SwapRisk,
 ) -> FilterOutcome {
     // ── Circuit breaker snapshot ─────────────────────────────────
@@ -274,8 +279,11 @@ pub fn run_filter_pipeline(
     // CPU-dominant evidence yet — defaults to the safe SIGSTOP path).
     // [Pearl 2009 §3] mediation analysis
     // [Nygard 2018] bulkhead: least-invasive first
-    let (filtered_actions, causal_qos_upgrades) =
-        upgrade_causal_qos_actions(filtered_actions, causal_qos_names);
+    let (filtered_actions, causal_qos_upgrades) = upgrade_causal_qos_actions(
+        filtered_actions,
+        causal_qos_names,
+        cognitively_authorized_freezes,
+    );
 
     // Throttle dedup must see both native and causally upgraded throttles.
     // Without this, recurring proposals repeat Mach calls and journal writes.
@@ -323,8 +331,11 @@ mod tests {
     #[test]
     fn causal_qos_upgrade_runs_before_throttle_dedup() {
         let names = HashSet::from(["background-worker".to_string()]);
-        let (upgraded, count) =
-            upgrade_causal_qos_actions(vec![freeze(42, "background-worker")], &names);
+        let (upgraded, count) = upgrade_causal_qos_actions(
+            vec![freeze(42, "background-worker")],
+            &names,
+            &HashSet::new(),
+        );
 
         assert_eq!(count, 1);
         assert!(matches!(
@@ -349,13 +360,30 @@ mod tests {
     #[test]
     fn causal_qos_upgrade_leaves_unmatched_freeze_unchanged() {
         let names = HashSet::from(["other-worker".to_string()]);
-        let (actions, count) =
-            upgrade_causal_qos_actions(vec![freeze(7, "background-worker")], &names);
+        let (actions, count) = upgrade_causal_qos_actions(
+            vec![freeze(7, "background-worker")],
+            &names,
+            &HashSet::new(),
+        );
 
         assert_eq!(count, 0);
         assert!(matches!(
             actions.as_slice(),
             [RootAction::FreezeProcess { pid: 7, .. }]
+        ));
+    }
+
+    #[test]
+    fn causal_qos_upgrade_preserves_cognitively_authorized_freeze_family() {
+        let names = HashSet::from(["background-worker".to_string()]);
+        let protected = HashSet::from([(42, 10, 20)]);
+        let (actions, count) =
+            upgrade_causal_qos_actions(vec![freeze(42, "background-worker")], &names, &protected);
+
+        assert_eq!(count, 0);
+        assert!(matches!(
+            actions.as_slice(),
+            [RootAction::FreezeProcess { pid: 42, .. }]
         ));
     }
 

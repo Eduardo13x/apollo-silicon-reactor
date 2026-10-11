@@ -626,7 +626,7 @@ mod feature_tests {
             interactive_count: 1.0,
         });
         assert_eq!(mode, WorkloadMode::Build);
-        assert!(conf > 0.5, "confidence={}", conf);
+        assert!(conf > 0.5, "confidence={conf}");
     }
 
     #[test]

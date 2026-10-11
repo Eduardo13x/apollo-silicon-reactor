@@ -730,10 +730,7 @@ impl ChromiumManager {
             // had sockets: their socket may have closed since the last check,
             // and we must not skip-freeze based on a stale `has_inet_sockets=true`.
             let is_idle_freeze_candidate = !entry.frozen && entry.consecutive_idle_cycles > 0;
-            if do_fd_check
-                || !entry.has_inet_sockets
-                || (entry.has_inet_sockets && is_idle_freeze_candidate)
-            {
+            if do_fd_check || !entry.has_inet_sockets || is_idle_freeze_candidate {
                 entry.has_inet_sockets = Self::has_inet_sockets(pid);
             }
         }
@@ -1837,8 +1834,7 @@ mod tests {
         // 50% of 4 = 2, so at most 2 should be frozen
         assert!(
             freeze_count <= 2,
-            "MAX_FREEZE_RATIO violated: {} frozen out of 4 (max=2)",
-            freeze_count
+            "MAX_FREEZE_RATIO violated: {freeze_count} frozen out of 4 (max=2)"
         );
     }
 
@@ -2269,8 +2265,7 @@ mod tests {
         assert_eq!(
             thaws.len(),
             2,
-            "Both frozen Brave renderers must thaw on fg change, got {:?}",
-            thaws
+            "Both frozen Brave renderers must thaw on fg change, got {thaws:?}"
         );
         assert!(thaws.contains(&200), "pid 200 must be thawed");
         assert!(thaws.contains(&201), "pid 201 must be thawed");
@@ -2562,8 +2557,7 @@ mod tests {
         let mb_per_sec = bps / (1024.0 * 1024.0);
         assert!(
             (mb_per_sec - 5.0).abs() < 0.01,
-            "At pressure=0.50 threshold must be ~5 MB/s, got {} MB/s",
-            mb_per_sec
+            "At pressure=0.50 threshold must be ~5 MB/s, got {mb_per_sec} MB/s"
         );
     }
 
@@ -2577,8 +2571,7 @@ mod tests {
         let mb_per_sec = bps / (1024.0 * 1024.0);
         assert!(
             (mb_per_sec - 1.0).abs() < 0.01,
-            "At pressure=0.85 threshold must be ~1 MB/s, got {} MB/s",
-            mb_per_sec
+            "At pressure=0.85 threshold must be ~1 MB/s, got {mb_per_sec} MB/s"
         );
     }
 
@@ -2593,8 +2586,7 @@ mod tests {
         let mb_per_sec = bps / (1024.0 * 1024.0);
         assert!(
             (mb_per_sec - 5.0).abs() < 0.01,
-            "Below pressure=0.50 threshold must clamp to 5 MB/s ceiling, got {} MB/s",
-            mb_per_sec
+            "Below pressure=0.50 threshold must clamp to 5 MB/s ceiling, got {mb_per_sec} MB/s"
         );
     }
 
@@ -2608,8 +2600,7 @@ mod tests {
         let mb_per_sec = bps / (1024.0 * 1024.0);
         assert!(
             (mb_per_sec - 1.0).abs() < 0.01,
-            "Above pressure=0.85 threshold must clamp to 1 MB/s floor, got {} MB/s",
-            mb_per_sec
+            "Above pressure=0.85 threshold must clamp to 1 MB/s floor, got {mb_per_sec} MB/s"
         );
     }
 
@@ -2661,7 +2652,7 @@ mod tests {
         use crate::engine::types::FreezeSource;
         let src = FreezeSource::ChromiumManager;
         // Just needs to compile and be non-panicking
-        let _ = format!("{:?}", src);
+        let _ = format!("{src:?}");
     }
 
     // ── Enhancement A: Predictive pre-thaw (FocusMarkov) ──────────────────────
@@ -3004,8 +2995,7 @@ mod tests {
         let confidence = mgr.freeze_confidence("Brave Browser");
         assert!(
             (confidence - 0.70).abs() < 1e-5,
-            "default freeze confidence must be 0.70, got {}",
-            confidence
+            "default freeze confidence must be 0.70, got {confidence}"
         );
     }
 
@@ -3019,8 +3009,7 @@ mod tests {
         let confidence = mgr.freeze_confidence("Brave Browser");
         assert!(
             confidence < 0.50,
-            "5 failure observations must pull confidence below 0.50, got {}",
-            confidence
+            "5 failure observations must pull confidence below 0.50, got {confidence}"
         );
     }
 
@@ -3146,13 +3135,11 @@ mod tests {
             .collect();
         assert!(
             demoted_pids.contains(&402),
-            "Sustained pressure (>=0.55) alone must demote invisible FG-browser renderer 402; got {:?}",
-            demoted_pids
+            "Sustained pressure (>=0.55) alone must demote invisible FG-browser renderer 402; got {demoted_pids:?}"
         );
         assert!(
             !demoted_pids.contains(&401),
-            "Visible FG-browser renderer 401 must NEVER be demoted; got {:?}",
-            demoted_pids
+            "Visible FG-browser renderer 401 must NEVER be demoted; got {demoted_pids:?}"
         );
     }
 
@@ -3182,13 +3169,11 @@ mod tests {
             .collect();
         assert!(
             purged_pids.contains(&402),
-            "Sustained pressure (>=0.55) alone must purge invisible FG-browser renderer 402; got {:?}",
-            purged_pids
+            "Sustained pressure (>=0.55) alone must purge invisible FG-browser renderer 402; got {purged_pids:?}"
         );
         assert!(
             !purged_pids.contains(&401),
-            "Visible FG-browser renderer 401 must NEVER be purged; got {:?}",
-            purged_pids
+            "Visible FG-browser renderer 401 must NEVER be purged; got {purged_pids:?}"
         );
     }
 }

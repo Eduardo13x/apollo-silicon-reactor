@@ -161,6 +161,7 @@ pub(super) struct ParallelRuntimeConfig {
     pub build: BuildCapabilities,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParallelPoolResolution {
     enabled: bool,
@@ -168,6 +169,7 @@ struct ParallelPoolResolution {
     effective_workers: usize,
 }
 
+#[allow(dead_code)]
 fn resolve_parallel_pool(
     requested_workers: usize,
     build_succeeded: bool,
@@ -308,10 +310,12 @@ pub(super) fn configure_parallel_runtime() -> ParallelRuntimeConfig {
     }
 }
 
+#[allow(dead_code)]
 fn parallel_worker_qos_intent() -> &'static str {
     "utility"
 }
 
+#[allow(dead_code)]
 fn parallel_worker_qos_report(
     apollo_owned_pool: bool,
     failures: u64,
@@ -325,6 +329,7 @@ fn parallel_worker_qos_report(
     }
 }
 
+#[allow(dead_code)]
 fn parallel_worker_qos_class() -> libc::c_uint {
     0x11
 }

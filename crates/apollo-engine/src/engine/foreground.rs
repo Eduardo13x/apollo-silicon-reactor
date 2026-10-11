@@ -828,7 +828,7 @@ mod tests {
                 assert_eq!(app.name, "iTerm2");
                 assert_eq!(app.bundle_id, None);
             }
-            other => panic!("Expected App, got {:?}", other),
+            other => panic!("Expected App, got {other:?}"),
         }
     }
 
@@ -861,7 +861,7 @@ mod tests {
                 assert_eq!(app.pid, 999);
                 assert_eq!(app.name, "Some, App, Name");
             }
-            other => panic!("Expected App, got {:?}", other),
+            other => panic!("Expected App, got {other:?}"),
         }
     }
 

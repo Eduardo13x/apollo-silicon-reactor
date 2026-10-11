@@ -15,6 +15,8 @@
 //! Must run AFTER thermal_action is computed (thermal_bailout.evaluate()) and BEFORE
 //! the main decide_actions pass (thermal_frozen PIDs visible to downstream dedup).
 
+#![allow(clippy::too_many_arguments)]
+
 use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;

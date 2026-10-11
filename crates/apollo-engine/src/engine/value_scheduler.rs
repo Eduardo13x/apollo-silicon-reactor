@@ -639,8 +639,10 @@ pub struct ValueScheduler {
 
 impl ValueScheduler {
     pub fn new(phase: SchedulerPhase) -> Self {
-        let mut metrics = ValueSchedulerMetrics::default();
-        metrics.phase = phase;
+        let metrics = ValueSchedulerMetrics {
+            phase,
+            ..Default::default()
+        };
         Self {
             phase,
             jobs: [JobState::default(); MAX_JOBS],

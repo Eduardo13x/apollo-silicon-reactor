@@ -780,8 +780,7 @@ mod tests {
         let score = pressure_score(&input);
         assert!(
             score >= 0.72,
-            "memory thrash crisis should yield score >= 0.72, got {:.3}",
-            score
+            "memory thrash crisis should yield score >= 0.72, got {score:.3}"
         );
     }
 

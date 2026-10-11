@@ -402,8 +402,8 @@ fn open_completed_and_dedup_state_are_bounded() {
         lab.propose(qos_candidate(99_999), PairGates::healthy_enabled()),
         Err(LabError::Capacity)
     );
-    assert!(MAX_COMPLETED_PAIRS >= MAX_OPEN_PAIRS);
-    assert!(MAX_GOLD_DEDUP >= MAX_OPEN_PAIRS);
+    const _: () = assert!(MAX_COMPLETED_PAIRS >= MAX_OPEN_PAIRS);
+    const _: () = assert!(MAX_GOLD_DEDUP >= MAX_OPEN_PAIRS);
 }
 
 #[test]

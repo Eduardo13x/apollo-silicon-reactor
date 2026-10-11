@@ -31,6 +31,7 @@
 //! - `0xbf` L1D_CACHE_MISS_LD — L1 data cache read misses
 //! - `0xc0` L1D_CACHE_MISS_ST — L1 data cache write misses
 //! - `0xcb` L2D_CACHE_MISS_LD — L2 data cache read misses
+//!
 //! Event programming requires `kpc_set_config()` with class=KPC_CLASS_CONFIGURABLE.
 //! [Hennessy & Patterson 2017] Cache miss rate × miss penalty = memory stall cycles.
 
@@ -524,8 +525,7 @@ mod tests {
         };
         assert!(
             (raw - 1.0).abs() < 0.001,
-            "zero IPC should give score=1.0, got {}",
-            raw
+            "zero IPC should give score=1.0, got {raw}"
         );
     }
 
@@ -554,6 +554,6 @@ mod tests {
         // [@dougallj apple-silicon-pmu-events on GitHub]
         assert_eq!(pmu_events::L1D_CACHE_MISS_LD, 0xbf);
         assert_eq!(pmu_events::L2D_CACHE_MISS_LD, 0xcb);
-        assert!(pmu_events::M1_PEAK_IPC > 4.0, "M1 peak IPC should be ~5.0");
+        const _: () = assert!(pmu_events::M1_PEAK_IPC > 4.0);
     }
 }

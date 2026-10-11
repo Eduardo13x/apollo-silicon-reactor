@@ -18,29 +18,49 @@ fn apollo_check() -> PathBuf {
     repo_root().join("tools/apollo-check")
 }
 
-fn write_cases(body: &str) -> PathBuf {
+struct CaseFixture {
+    directory: tempfile::TempDir,
+}
+
+impl CaseFixture {
+    fn command(&self) -> Command {
+        let mut command = Command::new(apollo_check());
+        command
+            .env(
+                "APOLLO_CHECK_CASES",
+                self.directory.path().join("cases.json"),
+            )
+            .env(
+                "APOLLO_CHECK_SUMMARY",
+                self.directory.path().join("summary.json"),
+            )
+            .env(
+                "APOLLO_CHECK_CARGO",
+                self.directory.path().join("missing-cargo"),
+            )
+            .env("PATH", "/usr/bin:/bin");
+        command
+    }
+}
+
+fn write_cases(body: &str) -> CaseFixture {
     let dir = tempfile::tempdir().expect("tmpdir");
     let path = dir.path().join("cases.json");
     fs::write(&path, body).expect("write cases");
-    // leak dir so path survives test; enough for short contract tests
-    std::mem::forget(dir);
-    path
+    CaseFixture { directory: dir }
 }
 
 #[test]
 fn empty_selector_fails() {
     let cases = write_cases(r#"{"version":1,"selectors":{}}"#);
-    let out = Command::new(apollo_check())
-        .env("APOLLO_CHECK_CASES", &cases)
+    let out = cases
+        .command()
         .arg("all")
         .output()
         .expect("run apollo-check");
     assert!(!out.status.success(), "empty selector map must fail");
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("empty selector") || err.contains("apollo-check"),
-        "stderr={err}"
-    );
+    assert!(err.contains("empty selector"), "stderr={err}");
 }
 
 #[test]
@@ -48,18 +68,14 @@ fn missing_runner_fails() {
     let cases = write_cases(
         r#"{"version":1,"selectors":{"unit contracts":{"required":true,"cargo_args":["test","-p","apollo-engine","--test","recovery_contracts_v1"]}}}"#,
     );
-    let out = Command::new(apollo_check())
-        .env("APOLLO_CHECK_CASES", &cases)
-        .env("PATH", "/usr/bin:/bin") // strip cargo if only in ~/.cargo/bin — may still find system cargo
-        .arg("does-not-exist-selector")
+    let out = cases
+        .command()
+        .arg("unit contracts")
         .output()
         .expect("run apollo-check");
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        err.contains("unknown selector") || err.contains("missing runner"),
-        "stderr={err}"
-    );
+    assert!(err.contains("missing runner"), "stderr={err}");
 }
 
 #[test]
@@ -67,8 +83,8 @@ fn skipped_required_case_fails() {
     let cases = write_cases(
         r#"{"version":1,"selectors":{"ghost":{"required":true,"cargo_args":["__skip__"]}}}"#,
     );
-    let out = Command::new(apollo_check())
-        .env("APOLLO_CHECK_CASES", &cases)
+    let out = cases
+        .command()
         .arg("ghost")
         .output()
         .expect("run apollo-check");

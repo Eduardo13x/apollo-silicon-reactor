@@ -8,11 +8,11 @@
 //!
 //! where
 //!
-//! - `S`            — compressor occupancy (bytes held by the WKdm compressor).
-//! - `dirty_rate`   — `compressions_per_sec × PAGE_SIZE`: pages actively flowing
-//!                    from RAM into the compressor (working-set overflow).
+//! - `S` — compressor occupancy (bytes held by the WKdm compressor).
+//! - `dirty_rate` — `compressions_per_sec × PAGE_SIZE`: pages actively flowing
+//!   from RAM into the compressor (working-set overflow).
 //! - `reclaim_rate` — `(decompressions_per_sec + purges_per_sec) × PAGE_SIZE`:
-//!                    pages freed back to the system (kernel reclaim or purge).
+//!   pages freed back to the system (kernel reclaim or purge).
 //!
 //! The **net accumulation rate** `ṡ = dirty_rate − reclaim_rate` gives a
 //! signed signal that predicts compressor saturation seconds before the level
@@ -497,7 +497,7 @@ mod tests {
         assert_eq!(f.risk, SwapRisk::Building);
         // T_sat should exist and be > CRITICAL_ETA_SEC
         let eta = f.t_sat_sec.unwrap();
-        assert!(eta > CRITICAL_ETA_SEC, "eta={}", eta);
+        assert!(eta > CRITICAL_ETA_SEC, "eta={eta}");
     }
 
     #[test]
@@ -510,7 +510,7 @@ mod tests {
         let f = m.update(&sample_io(10_000.0, 0.0, 0.0, 10.0, used, gb(8)));
         assert_eq!(f.risk, SwapRisk::Critical);
         let eta = f.t_sat_sec.unwrap();
-        assert!(eta <= CRITICAL_ETA_SEC, "eta={}", eta);
+        assert!(eta <= CRITICAL_ETA_SEC, "eta={eta}");
     }
 
     #[test]

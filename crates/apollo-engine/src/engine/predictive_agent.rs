@@ -928,10 +928,8 @@ impl PredictiveAgent {
             return (intervention, 0.0);
         }
 
-        let mut scores = [(0usize, f64::NEG_INFINITY); K];
-        for i in 0..K {
-            scores[i] = (i, self.arms[i].score(&ctx.features, self.alpha));
-        }
+        let mut scores: [(usize, f64); K] =
+            std::array::from_fn(|i| (i, self.arms[i].score(&ctx.features, self.alpha)));
         scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
         let best_arm = scores[0].0;
@@ -1630,7 +1628,7 @@ mod tests {
 
         agent.meta_seed(8.0, 8);
         assert_eq!(agent.warmup_remaining, SEEDED_WARMUP_CYCLES);
-        assert!(SEEDED_WARMUP_CYCLES < WARMUP_CYCLES);
+        const _: () = assert!(SEEDED_WARMUP_CYCLES < WARMUP_CYCLES);
     }
 
     #[test]
@@ -1643,8 +1641,7 @@ mod tests {
         let pulls = agent.arm_pulls();
         assert!(
             pulls.iter().all(|&p| p > 0),
-            "all arms should have pulls: {:?}",
-            pulls
+            "all arms should have pulls: {pulls:?}"
         );
 
         // TightenThresholds (arm 1) should have higher avg reward than Observe (arm 0)
@@ -1652,8 +1649,7 @@ mod tests {
         let avg = agent.arm_avg_rewards();
         assert!(
             avg[1] > avg[0],
-            "TightenThresholds should have higher prior than Observe on 8GB: {:?}",
-            avg
+            "TightenThresholds should have higher prior than Observe on 8GB: {avg:?}"
         );
     }
 
@@ -1900,8 +1896,7 @@ mod tests {
             assert_eq!(
                 Intervention::from_index(v.index()),
                 v,
-                "from_index(index()) should be identity for {:?}",
-                v
+                "from_index(index()) should be identity for {v:?}"
             );
         }
     }
@@ -1918,7 +1913,7 @@ mod tests {
         for v in variants {
             let json = serde_json::to_string(&v).expect("serialize");
             let back: Intervention = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(back, v, "serde roundtrip failed for {:?}", v);
+            assert_eq!(back, v, "serde roundtrip failed for {v:?}");
         }
     }
 
@@ -2183,8 +2178,7 @@ mod tests {
         let pulls = agent.arm_pulls();
         assert!(
             pulls.iter().all(|&p| p == 0),
-            "no arms should have pulls: {:?}",
-            pulls
+            "no arms should have pulls: {pulls:?}"
         );
     }
 

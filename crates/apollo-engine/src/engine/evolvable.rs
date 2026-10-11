@@ -288,7 +288,7 @@ pub fn compile_isolated_rust(
     )?;
     write_file(&workdir.join("src/lib.rs"), source)?;
 
-    let mut child = Command::new("cargo")
+    let mut child = Command::new(cargo_executable())
         .arg("test")
         .arg("--offline")
         .arg("--manifest-path")
@@ -331,6 +331,23 @@ pub fn compile_isolated_rust(
             Err(_) => return Err("cargo-wait"),
         }
     }
+}
+
+/// `cargo test` exports `CARGO` and puts the toolchain on `PATH`. The deploy
+/// gate runs the already-built test binary, so neither is guaranteed there.
+fn cargo_executable() -> String {
+    if let Ok(configured) = std::env::var("CARGO") {
+        if Path::new(&configured).is_file() {
+            return configured;
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let installed = Path::new(&home).join(".cargo/bin/cargo");
+        if installed.is_file() {
+            return installed.to_string_lossy().into_owned();
+        }
+    }
+    "cargo".to_string()
 }
 
 pub fn bounded_optional_cadence_source(delta: f64) -> String {

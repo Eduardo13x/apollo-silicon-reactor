@@ -881,13 +881,15 @@ impl SysctlGovernor {
         actions: &mut Vec<RootAction>,
         now: Instant,
     ) {
-        // Sanitize memory_pressure: NaN must be caught BEFORE clamp because
-        // f64::NAN.clamp(0.0, 1.0) returns NaN.  Treat NaN as 0.5 (moderate).
-        let pressure = if inputs.memory_pressure.is_nan() {
-            0.5
-        } else {
-            inputs.memory_pressure.clamp(0.0, 1.0)
-        };
+        // An invalid sample cannot justify a global VM change, including the
+        // critical-swap fast path. Break hysteresis so a later valid sample
+        // cannot complete a streak that crossed an unobserved interval.
+        if !inputs.memory_pressure.is_finite() || !(0.0..=1.0).contains(&inputs.memory_pressure) {
+            self.vm.consecutive_high = 0;
+            self.vm.consecutive_low = 0;
+            return;
+        }
+        let pressure = inputs.memory_pressure;
 
         if pressure > self.vm_profile.high_pressure {
             self.vm.consecutive_high += 1;
@@ -1639,6 +1641,26 @@ mod tests {
             has_aggressive,
             "expected aggressive VM tuning on high pressure + swap"
         );
+    }
+
+    #[test]
+    fn invalid_pressure_cannot_tune_vm_or_advance_hysteresis() {
+        let mut gov = SysctlGovernor::new(false);
+        gov.unavailable_keys.clear();
+        gov.vm.consecutive_high = gov.vm_profile.high_cycles - 1;
+        gov.vm.consecutive_low = gov.vm_profile.low_cycles - 1;
+        let monitor = test_monitor(0.0, 0.0, 0);
+        let mut inputs = default_inputs(&monitor);
+        inputs.swap_trend = SwapTrend::Critical;
+
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1, 1.1] {
+            inputs.memory_pressure = invalid;
+            let mut actions = Vec::new();
+            gov.tick_vm(&inputs, &mut actions, Instant::now());
+            assert!(actions.is_empty(), "invalid pressure must not tune VM");
+            assert_eq!(gov.vm.consecutive_high, 0);
+            assert_eq!(gov.vm.consecutive_low, 0);
+        }
     }
 
     #[test]

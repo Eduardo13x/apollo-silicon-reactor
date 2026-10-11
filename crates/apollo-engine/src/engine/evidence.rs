@@ -9,12 +9,67 @@ use serde::{Deserialize, Serialize};
 use crate::engine::credit_assignment::{
     AttributedOutcome, AttributionConfidence, AttributionContext,
 };
-use crate::engine::telemetry_medallion::{EvidenceProvenance, WorldStateDelta};
+use crate::engine::telemetry_medallion::{ActuatorFamily, EvidenceProvenance, WorldStateDelta};
 
 /// Identity of one comparison. Distinct from the experiment that produced it;
 /// C6 may later emit more than one candidate from the same experiment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EvidenceId(pub u128);
+
+/// Stable causal identity for independent replications of the same Lab arm.
+/// The experiment id identifies one randomized comparison; this key identifies
+/// what was actually replicated so later adverse evidence can challenge an
+/// older promotion without contaminating unrelated actions or strata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceReplicationKey {
+    family: ActuatorFamily,
+    action_key: String,
+    stratum_hash: u64,
+}
+
+impl EvidenceReplicationKey {
+    pub fn try_new(
+        family: ActuatorFamily,
+        action_key: impl Into<String>,
+        stratum_hash: u64,
+    ) -> Option<Self> {
+        let action_key = action_key.into();
+        (!action_key.is_empty() && action_key.len() <= 320 && stratum_hash != 0).then_some(Self {
+            family,
+            action_key,
+            stratum_hash,
+        })
+    }
+
+    pub fn structurally_valid(&self) -> bool {
+        !self.action_key.is_empty() && self.action_key.len() <= 320 && self.stratum_hash != 0
+    }
+
+    /// Stable compact identity used by persisted Survival component evidence.
+    /// The full key remains on the Lab candidate; Survival stores the digest so
+    /// its bounded `Copy` proof can still establish independent replications
+    /// across restart without retaining another action string.
+    pub fn fingerprint(&self) -> u128 {
+        fn fnv(seed: u64, bytes: impl IntoIterator<Item = u8>) -> u64 {
+            bytes.into_iter().fold(seed, |hash, byte| {
+                (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3)
+            })
+        }
+        let family = self.family.as_str().as_bytes().iter().copied();
+        let action = self.action_key.as_bytes().iter().copied();
+        let stratum = self.stratum_hash.to_le_bytes();
+        let left = fnv(
+            fnv(fnv(0xcbf2_9ce4_8422_2325, family.clone()), action.clone()),
+            stratum,
+        );
+        let right = fnv(
+            fnv(fnv(0x8422_2325_cbf2_9ce4, family), action),
+            self.stratum_hash.to_be_bytes(),
+        );
+        (u128::from(left) << 64) | u128::from(right)
+    }
+}
 
 /// A comparison of a treatment arm against its control. Produced by the Lab
 /// after both arms have an [`AttributedOutcome`]. It does not enter as trusted:
@@ -32,6 +87,8 @@ pub struct EvidenceCandidate {
     repetitions: u32,
     contradictions: u32,
     environment_context: AttributionContext,
+    #[serde(default)]
+    replication_key: Option<EvidenceReplicationKey>,
 }
 
 impl EvidenceCandidate {
@@ -65,7 +122,13 @@ impl EvidenceCandidate {
             repetitions: 1,
             contradictions: 0,
             environment_context: treatment.context().clone(),
+            replication_key: None,
         })
+    }
+
+    pub fn with_replication_key(mut self, key: EvidenceReplicationKey) -> Self {
+        self.replication_key = Some(key);
+        self
     }
 
     /// A candidate is not trusted by construction. C7 is where an edge may
@@ -110,6 +173,16 @@ impl EvidenceCandidate {
         &self.environment_context
     }
 
+    pub fn replication_key(&self) -> Option<&EvidenceReplicationKey> {
+        self.replication_key.as_ref()
+    }
+
+    pub fn replication_fingerprint(&self) -> Option<u128> {
+        self.replication_key
+            .as_ref()
+            .map(EvidenceReplicationKey::fingerprint)
+    }
+
     /// Promotion's own structural gate. Survival already judged the candidate;
     /// this rejects records that cannot be stored as durable evidence.
     pub fn structurally_valid(&self) -> bool {
@@ -119,6 +192,10 @@ impl EvidenceCandidate {
             && self.confidence.is_finite()
             && (0.0..=1.0).contains(&self.confidence)
             && self.repetitions > 0
+            && self
+                .replication_key
+                .as_ref()
+                .is_none_or(EvidenceReplicationKey::structurally_valid)
     }
 }
 

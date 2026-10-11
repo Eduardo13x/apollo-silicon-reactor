@@ -434,8 +434,7 @@ mod tests {
         let conf = fi.confidence(name);
         assert!(
             conf < 0.5,
-            "confidence should drop significantly after 10 failures, got {}",
-            conf
+            "confidence should drop significantly after 10 failures, got {conf}"
         );
     }
 
@@ -449,8 +448,7 @@ mod tests {
         let conf = fi.confidence(name);
         assert!(
             conf >= 0.6,
-            "confidence should remain high after 5 successes, got {}",
-            conf
+            "confidence should remain high after 5 successes, got {conf}"
         );
     }
 

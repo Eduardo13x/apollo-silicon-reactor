@@ -623,11 +623,12 @@ impl WebVitalsSnapshot {
             self.input_delay_total_ms,
             self.processing_total_ms,
             self.presentation_total_ms,
-        ] {
-            if let Some(value) = value {
-                observed = true;
-                total = total.saturating_add(value);
-            }
+        ]
+        .into_iter()
+        .flatten()
+        {
+            observed = true;
+            total = total.saturating_add(value);
         }
         if observed {
             Some(total)

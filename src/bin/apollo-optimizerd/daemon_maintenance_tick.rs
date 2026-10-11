@@ -15,6 +15,9 @@
 //! - Preserves legacy gate diagnostics for compatibility and replay tests
 //! - Never submits global reclaim; ContinuityGuardian owns emergency authority
 
+#![allow(dead_code)] // Strangler extract; tests and upcoming main.rs wiring.
+#![allow(clippy::too_many_arguments)]
+
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 
@@ -495,6 +498,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".into(),
                 compressor_pressure: 0.0,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.0,
                 refault_delta_per_sec: 0.0,
@@ -875,7 +879,7 @@ mod tests {
         // 1.5 GB absolute floor MUST kick in to skip.
         let snap = synth_snap(0.70, 500 * 1024 * 1024, 800 * 1024 * 1024);
         let ctx = idle_ctx();
-        let mut state = MaintenanceState {
+        let state = MaintenanceState {
             purge_band_eligible: true, // B.4: bypass rising-edge, test swap floor
             ..Default::default()
         };
@@ -1081,7 +1085,7 @@ mod tests {
             audio_active: true,
             ..Default::default()
         };
-        let mut state = MaintenanceState {
+        let state = MaintenanceState {
             consecutive_thrash_cycles: EMERGENCY_THRASHING_MIN_CYCLES,
             ..Default::default()
         };
@@ -1207,7 +1211,7 @@ mod tests {
     #[test]
     fn emergency_thrashing_keeps_build_and_bus_blocks() {
         let ctx = idle_ctx();
-        let mut state = MaintenanceState {
+        let state = MaintenanceState {
             consecutive_thrash_cycles: EMERGENCY_THRASHING_MIN_CYCLES,
             ..Default::default()
         };

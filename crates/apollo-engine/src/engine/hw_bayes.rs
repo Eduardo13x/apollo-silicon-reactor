@@ -296,11 +296,10 @@ mod tests {
             cache_latency_us: 8_400.0,
         };
         let (wl, conf) = clf.classify(&coding_hw);
-        println!("Coding hw → {:?} conf={:.2}", wl, conf);
+        println!("Coding hw → {wl:?} conf={conf:.2}");
         assert!(
             matches!(wl, WorkloadType::Coding | WorkloadType::CommandLine),
-            "throughput alto + jitter bajo debe predecir Coding, got {:?}",
-            wl
+            "throughput alto + jitter bajo debe predecir Coding, got {wl:?}"
         );
 
         // Sistema idle: E-cores, sin jitter, cache fría
@@ -310,7 +309,7 @@ mod tests {
             cache_latency_us: 2_900.0,
         };
         let (wl, conf) = clf.classify(&idle_hw);
-        println!("Idle hw    → {:?} conf={:.2}", wl, conf);
+        println!("Idle hw    → {wl:?} conf={conf:.2}");
         assert_eq!(
             wl,
             WorkloadType::Idle,
@@ -324,7 +323,7 @@ mod tests {
             cache_latency_us: 17_000.0,
         };
         let (wl, conf) = clf.classify(&video_hw);
-        println!("VideoEdit  → {:?} conf={:.2}", wl, conf);
+        println!("VideoEdit  → {wl:?} conf={conf:.2}");
         assert!(matches!(wl, WorkloadType::VideoEdit | WorkloadType::Coding));
     }
 
@@ -346,13 +345,12 @@ mod tests {
 
         let idle_idx = wl_idx(WorkloadType::Idle);
         let learned_mean = clf.params[idle_idx][F_THROUGHPUT].mean;
-        println!("Idle throughput mean after 20 obs: {:.1}", learned_mean);
+        println!("Idle throughput mean after 20 obs: {learned_mean:.1}");
 
         // La media debe haberse movido hacia 100 (desde el seed 250)
         assert!(
             learned_mean < 250.0,
-            "mean debe bajar hacia 100, got {:.1}",
-            learned_mean
+            "mean debe bajar hacia 100, got {learned_mean:.1}"
         );
         assert!(
             clf.prior_counts[idle_idx] > 10,
@@ -383,15 +381,11 @@ mod tests {
         let total: f64 = probs.iter().sum();
         println!(
             "Probabilidades normalizadas: {:?}",
-            probs
-                .iter()
-                .map(|p| format!("{:.3}", p))
-                .collect::<Vec<_>>()
+            probs.iter().map(|p| format!("{p:.3}")).collect::<Vec<_>>()
         );
         assert!(
             (total - 1.0).abs() < 1e-9,
-            "probabilidades deben sumar 1, sum={}",
-            total
+            "probabilidades deben sumar 1, sum={total}"
         );
     }
 

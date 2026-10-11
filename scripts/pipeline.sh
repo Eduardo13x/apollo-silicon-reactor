@@ -39,6 +39,14 @@ if [ -z "$CARGO_BIN" ]; then
         exit 1
     fi
 fi
+# Direct test binaries are not launched by Cargo, so they do not inherit
+# CARGO or a toolchain directory on PATH. Isolated RSI compiles need both.
+export CARGO="$CARGO_BIN"
+cargo_dir="$(dirname "$CARGO_BIN")"
+case ":${PATH}:" in
+    *":${cargo_dir}:"*) ;;
+    *) export PATH="${cargo_dir}:${PATH}" ;;
+esac
 
 # Capture a deterministic report without Bash process substitution. Hardened
 # macOS runners may deny /dev/fd even though `>(tee ...)` parsed successfully.
@@ -47,6 +55,7 @@ exec 3>&1
 report_and_exit() {
     status=$?
     trap - EXIT
+    apollo_release_build_lock
     cat "$REPORT" >&3
     exit "$status"
 }
@@ -84,6 +93,14 @@ echo "═══ 2/4 TEST ═══"
 if $SKIP_TEST; then
     warn "skipped (--skip-test)"
 else
+    # Hold the shared build lane through compilation and artifact preparation.
+    # build-release.sh has already released its own lock at this point.
+    apollo_acquire_build_lock
+    TEST_CARGO_CONFIG_ARGS=()
+    if [ "$APOLLO_UNAME" = Darwin ]; then
+        TEST_RUNNER_CONFIG="$(python3 -c 'import json, sys; print("target." + json.dumps("cfg(target_os = \"macos\")") + ".runner=" + json.dumps(["/bin/bash", sys.argv[1]]))' "$APOLLO_SOURCE_ROOT/scripts/run-test-executable.sh")"
+        TEST_CARGO_CONFIG_ARGS=(--config "$TEST_RUNNER_CONFIG")
+    fi
     # Clippy
     CLIPPY_STATUS=0
     CLIPPY_OUT=$("$CARGO_BIN" clippy --workspace --all-targets --message-format=short ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} 2>&1) \
@@ -103,20 +120,117 @@ else
         warn "clippy: $CLIPPY_WARNS warnings (technical debt, command succeeded)"
     fi
 
-    # Run the workspace in parallel, except the daemon E2E suite whose tests
-    # intentionally share one global Unix socket and therefore require serial
-    # isolation. This keeps the M4 busy without manufacturing socket races.
-    TEST_STATUS=0
-    TEST_OUT=$("$CARGO_BIN" test --workspace --quiet ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} -- --skip e2e_ 2>&1) \
-      || TEST_STATUS=$?
-    if [ "$TEST_STATUS" -ne 0 ]; then
-        printf '%s\n' "$TEST_OUT" | tail -80
-        fail "parallel workspace tests failed (exit=$TEST_STATUS)"
-        exit 2
+    # Daemon E2E stays in its own step: those tests share one Unix socket.
+    # Bound compilation/test overlap on memory-constrained hosts. The recorded
+    # acceleration test SIGKILLs were Code Signature Invalid, not evidence of
+    # Jetsam; both paths use the signature-aware runner below.
+    PHYS_BYTES="$(sysctl -n hw.memsize)"
+    TEST_LOG="$(mktemp)"
+    for script_test in apollo-check-test.py test-artifact-selection-test.py; do
+        if ! python3 "$APOLLO_SOURCE_ROOT/tests/scripts/$script_test" >>"$TEST_LOG" 2>&1; then
+            tail -80 "$TEST_LOG"
+            fail "pipeline contract failed: $script_test"
+            exit 2
+        fi
+    done
+    # adaptive-multicore is a feature of apollo-optimizer only. Passing it
+    # to `cargo test -p apollo-engine` makes Cargo exit 101 before any test.
+    # Compile with --no-run before preparing and executing the test artifact.
+    run_one_test() {
+        local pkg="$1"
+        shift
+        local status=0
+        local feature_args=()
+        local doctest=0
+        local arg jsonf exef py_status exe
+        if [ "$pkg" = "apollo-optimizer" ]; then
+            feature_args=(${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"})
+        fi
+        for arg in "$@"; do
+            if [ "$arg" = "--doc" ]; then
+                doctest=1
+            fi
+        done
+        if [ "$doctest" -eq 1 ]; then
+            "$CARGO_BIN" test ${TEST_CARGO_CONFIG_ARGS[@]+"${TEST_CARGO_CONFIG_ARGS[@]}"} -j1 -p "$pkg" "$@" ${feature_args[@]+"${feature_args[@]}"} -- --skip e2e_ --test-threads=1 >>"$TEST_LOG" 2>&1 || status=$?
+            if [ "$status" -ne 0 ]; then
+                tail -50 "$TEST_LOG"
+                fail "cargo test -p $pkg $* (exit=$status)"
+                exit 2
+            fi
+            return 0
+        fi
+        jsonf="$(mktemp)"
+        "$CARGO_BIN" test ${TEST_CARGO_CONFIG_ARGS[@]+"${TEST_CARGO_CONFIG_ARGS[@]}"} -j1 -p "$pkg" "$@" ${feature_args[@]+"${feature_args[@]}"} --no-run --message-format=json >"$jsonf" 2>>"$TEST_LOG" || status=$?
+        if [ "$status" -ne 0 ]; then
+            cat "$jsonf" >>"$TEST_LOG"
+            tail -50 "$TEST_LOG"
+            rm -f "$jsonf"
+            fail "cargo test -p $pkg $* --no-run (exit=$status)"
+            exit 2
+        fi
+        exef="$(mktemp)"
+        py_status=0
+        python3 "$APOLLO_SOURCE_ROOT/scripts/list-test-executables.py" "$jsonf" >"$exef" || py_status=$?
+        rm -f "$jsonf"
+        if [ "$py_status" -ne 0 ]; then
+            rm -f "$exef"
+            fail "no test executable for cargo test -p $pkg $*"
+            exit 2
+        fi
+        while IFS= read -r exe; do
+            [ -n "$exe" ] || continue
+            status=0
+            /bin/bash "$APOLLO_SOURCE_ROOT/scripts/run-test-executable.sh" "$exe" --skip e2e_ --test-threads=1 >>"$TEST_LOG" 2>&1 || status=$?
+            if [ "$status" -ne 0 ]; then
+                tail -50 "$TEST_LOG"
+                rm -f "$exef"
+                fail "run $exe (exit=$status)"
+                exit 2
+            fi
+        done <"$exef"
+        rm -f "$exef"
+    }
+    if [ "$PHYS_BYTES" -le 17179869184 ]; then
+        run_one_test apollo-engine --lib
+        run_one_test apollo-engine --doc
+        for test_src in "$APOLLO_SOURCE_ROOT"/crates/apollo-engine/tests/*.rs; do
+            run_one_test apollo-engine --test "$(basename "$test_src" .rs)"
+        done
+        # Prepare and execute each binary independently in the bounded lane.
+        if [ -f "$APOLLO_SOURCE_ROOT/src/main.rs" ]; then
+            run_one_test apollo-optimizer --bin apollo-optimizer
+        fi
+        for bin_src in "$APOLLO_SOURCE_ROOT"/src/bin/*.rs "$APOLLO_SOURCE_ROOT"/src/bin/*/main.rs; do
+            [ -f "$bin_src" ] || continue
+            case "$bin_src" in
+                */main.rs) bin_name="$(basename "$(dirname "$bin_src")")" ;;
+                *) bin_name="$(basename "$bin_src" .rs)" ;;
+            esac
+            run_one_test apollo-optimizer --bin "$bin_name"
+        done
+        run_one_test apollo-optimizer --doc
+        for test_src in "$APOLLO_SOURCE_ROOT"/tests/*.rs; do
+            test_name="$(basename "$test_src" .rs)"
+            case "$test_name" in
+                e2e_*) continue ;;
+            esac
+            run_one_test apollo-optimizer --test "$test_name"
+        done
+        TEST_OUT="$(cat "$TEST_LOG")"
+    else
+        TEST_STATUS=0
+        TEST_OUT=$("$CARGO_BIN" test ${TEST_CARGO_CONFIG_ARGS[@]+"${TEST_CARGO_CONFIG_ARGS[@]}"} --workspace --quiet ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} -- --skip e2e_ 2>&1) \
+          || TEST_STATUS=$?
+        if [ "$TEST_STATUS" -ne 0 ]; then
+            printf '%s\n' "$TEST_OUT" | tail -80
+            fail "parallel workspace tests failed (exit=$TEST_STATUS)"
+            exit 2
+        fi
     fi
 
     E2E_STATUS=0
-    E2E_OUT=$("$CARGO_BIN" test --test e2e_dry_run --quiet ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} -- --test-threads=1 2>&1) \
+    E2E_OUT=$("$CARGO_BIN" test ${TEST_CARGO_CONFIG_ARGS[@]+"${TEST_CARGO_CONFIG_ARGS[@]}"} --test e2e_dry_run --quiet ${APOLLO_CARGO_FEATURE_ARGS[@]+"${APOLLO_CARGO_FEATURE_ARGS[@]}"} -- --test-threads=1 2>&1) \
       || E2E_STATUS=$?
     if [ "$E2E_STATUS" -ne 0 ]; then
         printf '%s\n' "$E2E_OUT" | tail -80
@@ -127,6 +241,7 @@ else
     TEST_PASS=$(printf '%s\n%s\n' "$TEST_OUT" "$E2E_OUT" \
       | awk '/test result: ok/ { for (i=1; i<=NF; i++) if ($i == "passed;") total += $(i-1) } END { print total+0 }')
     ok "workspace tests: $TEST_PASS passed (parallel core + serial daemon E2E)"
+    apollo_release_build_lock
 fi
 
 # ── 3. DEPLOY ────────────────────────────────────────────────────────────────

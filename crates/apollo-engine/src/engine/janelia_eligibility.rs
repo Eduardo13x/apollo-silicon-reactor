@@ -105,7 +105,10 @@ pub fn compute(evaluations: &[JaneliaShadowEvaluation]) -> EligibilityVerdict {
             blocker: EligibilityBlocker::InsufficientSamples,
         };
     }
-    if !(model_error < baseline_error) {
+    if model_error
+        .partial_cmp(&baseline_error)
+        .is_none_or(|ord| ord != std::cmp::Ordering::Less)
+    {
         return EligibilityVerdict::NotYet {
             blocker: EligibilityBlocker::NoCalibrationDelta,
         };

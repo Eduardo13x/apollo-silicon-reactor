@@ -101,6 +101,21 @@ fn set_nice(pid: u32, nice: i32) -> anyhow::Result<Option<i32>> {
     Ok(Some(current))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BoostNiceMutation {
+    Applied { prior: i32 },
+    AlreadySatisfied,
+}
+
+fn classify_boost_nice_result(
+    result: anyhow::Result<Option<i32>>,
+) -> anyhow::Result<BoostNiceMutation> {
+    result.map(|prior| match prior {
+        Some(prior) => BoostNiceMutation::Applied { prior },
+        None => BoostNiceMutation::AlreadySatisfied,
+    })
+}
+
 /// Send a signal to all processes whose name matches `daemon` exactly.
 /// Equivalent to `/usr/bin/killall <signal> <daemon>` but without fork/exec.
 fn killall_by_name(daemon: &str, signal: i32) -> anyhow::Result<()> {
@@ -767,9 +782,8 @@ pub fn execute_actions(
                     // must be BOOSTABLE. True OS-kernel processes (WindowServer, kernel_task)
                     // fail gracefully via is_sip_protected() in set_tier().
                     if *pid == my_pid || name.contains("apollo-optimizer") {
-                        out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
-                        out.boosts_noop = out.boosts_noop.saturating_add(1);
-                        block_reason = Some(BlockReason::NoMutation);
+                        out.push_skip(format!("boost-protected:{name}:pid={pid}"));
+                        block_reason = Some(BlockReason::ProtectedProcess);
                         return Ok(());
                     }
                     if !crate::engine::safety::acceleration_permitted(name) {
@@ -802,6 +816,7 @@ pub fn execute_actions(
                     let mut tier_syscall_ok = false;
                     let mut latency_syscall_ok = false;
                     let mut io_syscall_ok = false;
+                    let mut nice_error = None;
                     if !dry_run {
                         if caps.can_taskpolicy {
                             // Phase 2: direct Mach syscalls (~50µs vs ~5ms fork/exec).
@@ -835,14 +850,20 @@ pub fn execute_actions(
                                 tier_syscall_ok = outcome.mutated;
                             }
                         }
-                        let nice_prior = set_nice(*pid, -10).ok().flatten();
-                        let nice_applied = nice_prior.is_some();
-                        if nice_prior.is_none() {
-                            crate::engine::effect_ledger::refresh_nice_global(
-                                *pid,
-                                BOOST_EFFECT_TTL,
-                            );
+                        let mut nice_prior = None;
+                        let mut nice_already_satisfied = false;
+                        match classify_boost_nice_result(set_nice(*pid, -10)) {
+                            Ok(BoostNiceMutation::Applied { prior }) => nice_prior = Some(prior),
+                            Ok(BoostNiceMutation::AlreadySatisfied) => {
+                                nice_already_satisfied = true;
+                                crate::engine::effect_ledger::refresh_nice_global(
+                                    *pid,
+                                    BOOST_EFFECT_TTL,
+                                );
+                            }
+                            Err(error) => nice_error = Some(error),
                         }
+                        let nice_applied = nice_prior.is_some();
                         action_applied |=
                             tier_syscall_ok || latency_syscall_ok || io_syscall_ok || nice_applied;
                         // Evolve iter-4 (2026-06-10): unified EffectLedger
@@ -867,10 +888,21 @@ pub fn execute_actions(
                             tier_syscall_ok,
                             latency_syscall_ok,
                         );
+                        if !action_applied && nice_already_satisfied {
+                            out.push_skip(format!(
+                                "boost-already-satisfied:{name}:pid={pid}:nice=-10"
+                            ));
+                        }
                     }
                     out.boosts_applied += (action_applied || dry_run) as u64;
                     if !dry_run && !action_applied {
-                        out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
+                        if !out
+                            .last_skip
+                            .as_deref()
+                            .is_some_and(|skip| skip.starts_with("boost-already-satisfied:"))
+                        {
+                            out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
+                        }
                         out.boosts_noop = out.boosts_noop.saturating_add(1);
                         block_reason = Some(BlockReason::NoMutation);
                     }
@@ -934,6 +966,9 @@ pub fn execute_actions(
                         // otherwise saturate the counter.
                         crate::engine::lse_counters::LSE_COUNTERS
                             .inc_effect_decay_phantom_enroll_skipped();
+                    }
+                    if let Some(error) = nice_error {
+                        return Err(error);
                     }
                 }
                 RootAction::ThrottleProcess {
@@ -1064,6 +1099,11 @@ pub fn execute_actions(
                     // an applied throttle already reports itself.
                     if !action_applied && !dry_run {
                         use crate::engine::mach_qos::QoSAuditDisposition as D;
+                        if matches!(throttle_disposition, Some(D::Failed)) {
+                            anyhow::bail!(
+                                "throttle task-policy execution failed for {name}:pid:{pid}"
+                            );
+                        }
                         let detail = match throttle_disposition {
                             Some(D::Applied) => "applied",
                             Some(D::NoOp) => "already-in-tier",
@@ -1904,6 +1944,10 @@ pub fn execute_actions(
                                 // enrollment opportunity.
                                 crate::engine::lse_counters::LSE_COUNTERS
                                     .inc_effect_decay_phantom_enroll_skipped();
+                                block_reason = Some(BlockReason::CapabilityUnavailable);
+                                out.push_skip(format!(
+                                    "unsupported-actuator:thread-qos-manager-unavailable:{name}"
+                                ));
                             }
                         } else {
                             // task_policy unavailable on this build/host
@@ -1911,6 +1955,10 @@ pub fn execute_actions(
                             // branch.
                             crate::engine::lse_counters::LSE_COUNTERS
                                 .inc_effect_decay_phantom_enroll_skipped();
+                            block_reason = Some(BlockReason::CapabilityUnavailable);
+                            out.push_skip(format!(
+                                "unsupported-actuator:task-policy-unavailable:{name}"
+                            ));
                         }
                     }
                 }
@@ -1938,7 +1986,13 @@ pub fn execute_actions(
             .or(receipt_detail)
             .unwrap_or_else(|| reason.clone());
         if let Some(submission) = async_submission {
-            out.decision_events.push(submission.pending_event(0));
+            let mut event = submission.pending_event(0);
+            if let Ok(intent) =
+                crate::engine::cognitive_contract::UnifiedIntent::from_root_action(&action)
+            {
+                event = event.with_unified_intent(intent);
+            }
+            out.decision_events.push(event);
         } else {
             out.decision_events.push(decision_event_for_root_action(
                 &action,
@@ -1984,6 +2038,12 @@ pub fn execute_actions(
         // SIP-protected process. Keep it in PolicyDecisionTrace for runtime
         // observability, but avoid persistent journal I/O for a retryable no-op.
         if journal_reason.starts_with("skip:boost-no-mutation:") {
+            continue;
+        }
+        if journal_reason.starts_with("skip:boost-already-satisfied:") {
+            continue;
+        }
+        if journal_reason.starts_with("skip:boost-protected:apollo-optimizer") {
             continue;
         }
 
@@ -2172,6 +2232,21 @@ mod tests {
             set_nice(pid, current).expect("same-priority set must be readable"),
             None
         );
+    }
+
+    #[test]
+    fn boost_nice_result_never_converts_a_syscall_failure_into_noop() {
+        assert!(matches!(
+            classify_boost_nice_result(Ok(None)).unwrap(),
+            BoostNiceMutation::AlreadySatisfied
+        ));
+        assert!(matches!(
+            classify_boost_nice_result(Ok(Some(7))).unwrap(),
+            BoostNiceMutation::Applied { prior: 7 }
+        ));
+        let error = classify_boost_nice_result(Err(anyhow::anyhow!("permission denied")))
+            .expect_err("a syscall error must remain a failed actuation");
+        assert!(error.to_string().contains("permission denied"));
     }
 
     #[test]
@@ -2621,11 +2696,19 @@ mod tests {
         assert!(outcomes.decision_events.as_slice()[0]
             .correlation_id
             .is_some());
+        assert!(matches!(
+            outcomes.decision_events.as_slice()[0]
+                .proposal
+                .unified_intent,
+            Some(crate::engine::cognitive_contract::UnifiedIntent::Spotlight(
+                _
+            ))
+        ));
         assert_eq!(outcomes.failures, 0);
     }
 
     #[test]
-    fn boost_without_mutation_stays_auditable_without_journal_flood() {
+    fn self_boost_is_a_protected_block_not_a_fake_noop() {
         let journal = std::env::temp_dir().join("apollo-test-boost-no-mutation.jsonl");
         let _ = std::fs::remove_file(&journal);
         let pid = std::process::id();
@@ -2659,7 +2742,7 @@ mod tests {
                 outcomes.audit_traces.as_slice(),
                 [PolicyDecisionTrace {
                     applied: false,
-                    block_reason: Some(BlockReason::NoMutation),
+                    block_reason: Some(BlockReason::ProtectedProcess),
                     ..
                 }]
             ),
@@ -2668,12 +2751,12 @@ mod tests {
         );
         assert_eq!(
             outcomes.decision_events.as_slice()[0].outcome,
-            crate::engine::decision_ledger::ActuatorDecisionOutcome::NoOp
+            crate::engine::decision_ledger::ActuatorDecisionOutcome::Blocked
         );
         let entries = crate::engine::journal::read_journal(&journal).expect("read journal");
         assert!(
             entries.is_empty(),
-            "expected no-op boost to skip journal I/O"
+            "expected protected self-boost to skip journal I/O"
         );
     }
 

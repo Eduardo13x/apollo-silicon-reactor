@@ -128,6 +128,8 @@ fn fresh_state(ot: OutcomeTrackerPersisted, arousal: Option<ArousalState>) -> Le
         exploration_scheduler: None,
         microexperiment_lab: None,
         decision_ledger: None,
+        effect_ledger: None,
+        cognitive_runtime: None,
         reflex_matcher: None,
     }
 }

@@ -365,6 +365,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.1,
                 verdict: SurvivalEvidenceVerdictKind::Promote,

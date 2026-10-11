@@ -242,20 +242,17 @@ mod tests {
         // without false-failing on busy laptops.
         assert!(
             delta_insn > 100_000,
-            "should have retired >100K instructions, got {}",
-            delta_insn
+            "should have retired >100K instructions, got {delta_insn}"
         );
         assert!(
             delta_cyc > 50_000,
-            "should have used >50K cycles, got {}",
-            delta_cyc
+            "should have used >50K cycles, got {delta_cyc}"
         );
 
         let ipc = delta_insn as f64 / delta_cyc as f64;
         assert!(
             ipc > 0.1 && ipc < 10.0,
-            "IPC should be reasonable: {:.2}",
-            ipc
+            "IPC should be reasonable: {ipc:.2}"
         );
     }
 
@@ -269,7 +266,7 @@ mod tests {
             }
             x
         });
-        assert!(ipc > 0.1, "IPC should be measurable: {:.2}", ipc);
+        assert!(ipc > 0.1, "IPC should be measurable: {ipc:.2}");
     }
 
     #[test]

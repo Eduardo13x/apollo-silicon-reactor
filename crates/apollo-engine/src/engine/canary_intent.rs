@@ -182,9 +182,7 @@ mod tests {
 
     #[test]
     fn an_intent_survives_a_restart() {
-        let dir = std::env::temp_dir().join("apollo-canary-intent-roundtrip");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("canary_intent.json");
+        let path = scratch("canary-intent-roundtrip");
         for intent in [CanaryIntent::On, CanaryIntent::Off, CanaryIntent::Unset] {
             store_intent(&path, intent).expect("store");
             assert_eq!(load_intent(&path), intent);

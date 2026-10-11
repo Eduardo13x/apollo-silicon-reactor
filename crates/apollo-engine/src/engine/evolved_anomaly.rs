@@ -33,6 +33,8 @@
 //! - Stanley & Miikkulainen 2002, "NEAT" (speciation in neuroevolution)
 //! - Cejnek & Bukovsky 2024, "Scalable Online Anomaly Detection" (per-sample SGD)
 
+#![allow(clippy::needless_range_loop)] // NEON 4-lane f32 loops over N_FEATURES.
+
 use crate::engine::telemetry_logger::N_FEATURES;
 
 // ── NEON-accelerated f32 operations ─────────────────────────────────────────

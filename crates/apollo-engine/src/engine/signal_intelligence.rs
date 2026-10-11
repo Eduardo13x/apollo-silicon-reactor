@@ -722,7 +722,7 @@ impl SignalIntelligence {
             Some(prev) => {
                 let secs = now.duration_since(prev).as_secs_f64();
                 // Cap at 72 hours to avoid stale timestamps (e.g. after daemon restart).
-                (secs / 3600.0).min(72.0).max(0.001)
+                (secs / 3600.0).clamp(0.001, 72.0)
             }
             None => 1.0, // Conservative prior for first observed event.
         };
@@ -960,6 +960,7 @@ impl SignalIntelligence {
     ///
     /// - If zones oscillate (alternating up/down), halve alpha (damp).
     /// - If zones haven't moved in 500 cycles, double alpha (explore).
+    ///
     /// Returns the new alpha value.
     pub fn auto_tune_zone_alpha(&mut self, current_alpha: f64) -> f64 {
         // Check oscillation: count sign alternations in last 8 feedbacks.
@@ -1657,8 +1658,7 @@ mod tests {
         let after_hazard = si.subsystem_utilities()[1];
         assert!(
             after_hazard < 0.10,
-            "hazard utility should decay without OOM events: {}",
-            after_hazard
+            "hazard utility should decay without OOM events: {after_hazard}"
         );
     }
 
@@ -1845,15 +1845,11 @@ mod tests {
         let (mid_after, high_after) = si.learned_zones();
         assert!(
             mid_after < mid_before,
-            "mid_entry should decrease: {} < {}",
-            mid_after,
-            mid_before
+            "mid_entry should decrease: {mid_after} < {mid_before}"
         );
         assert!(
             high_after < high_before,
-            "high_entry should decrease: {} < {}",
-            high_after,
-            high_before
+            "high_entry should decrease: {high_after} < {high_before}"
         );
     }
 
@@ -1869,9 +1865,7 @@ mod tests {
         let (mid_after, _) = si.learned_zones();
         assert!(
             mid_after > mid_before,
-            "mid_entry should increase: {} > {}",
-            mid_after,
-            mid_before
+            "mid_entry should increase: {mid_after} > {mid_before}"
         );
     }
 
@@ -1883,8 +1877,8 @@ mod tests {
             si.zone_feedback(0.25, true);
         }
         let (mid, high) = si.learned_zones();
-        assert!(mid >= 0.20, "mid_entry clamped at 0.20: {}", mid);
-        assert!(high >= 0.35, "high_entry clamped at 0.35: {}", high);
+        assert!(mid >= 0.20, "mid_entry clamped at 0.20: {mid}");
+        assert!(high >= 0.35, "high_entry clamped at 0.35: {high}");
     }
 
     // ── Proactive 30s predictor (Feature 1) ───────────────────────────────────
@@ -2009,25 +2003,20 @@ mod tests {
         let elapsed = start.elapsed();
         let rmse = (rmse_history.iter().sum::<f64>() / rmse_history.len() as f64).sqrt();
 
-        eprintln!("Kalman 200 updates: {:?}, RMSE: {:.4}", elapsed, rmse);
+        eprintln!("Kalman 200 updates: {elapsed:?}, RMSE: {rmse:.4}");
         assert!(
             elapsed.as_micros() < 500,
-            "Kalman 200 updates too slow: {:?}",
-            elapsed
+            "Kalman 200 updates too slow: {elapsed:?}"
         );
         // Riccati floor for Q=0.005, R=0.02: P* ≈ 0.0078 → RMSE ≈ 0.088
         assert!(
             rmse < 0.12,
-            "Kalman RMSE {:.4} exceeds threshold — filter not converging",
-            rmse
+            "Kalman RMSE {rmse:.4} exceeds threshold — filter not converging"
         );
         // Convergence: RMSE after warmup should reflect steady-state, not transient
         let early_rmse = rmse_history[..5].iter().sum::<f64>().sqrt();
         let late_rmse = (rmse_history[rmse_history.len() - 5..].iter().sum::<f64>() / 5.0).sqrt();
-        eprintln!(
-            "  Early RMSE: {:.4}, Late RMSE: {:.4}",
-            early_rmse, late_rmse
-        );
+        eprintln!("  Early RMSE: {early_rmse:.4}, Late RMSE: {late_rmse:.4}");
     }
 
     /// CUSUM detection latency: verify regime shifts are detected within 4 cycles.
@@ -2054,10 +2043,7 @@ mod tests {
             }
         }
         let elapsed = start.elapsed();
-        eprintln!(
-            "CUSUM detection at cycle {:?}, time {:?}",
-            detected_at, elapsed
-        );
+        eprintln!("CUSUM detection at cycle {detected_at:?}, time {elapsed:?}");
         assert!(
             detected_at.is_some(),
             "CUSUM failed to detect +0.20 regime shift"
@@ -2069,8 +2055,7 @@ mod tests {
         );
         assert!(
             elapsed.as_micros() < 50,
-            "CUSUM 10 updates too slow: {:?}",
-            elapsed
+            "CUSUM 10 updates too slow: {elapsed:?}"
         );
     }
 
@@ -2099,11 +2084,10 @@ mod tests {
             );
         }
         let elapsed = start.elapsed();
-        eprintln!("SignalIntelligence 100 ticks: {:?}", elapsed);
+        eprintln!("SignalIntelligence 100 ticks: {elapsed:?}");
         assert!(
             elapsed.as_millis() < 10,
-            "100 signal ticks too slow: {:?}",
-            elapsed
+            "100 signal ticks too slow: {elapsed:?}"
         );
     }
 
@@ -2129,13 +2113,12 @@ mod tests {
             })
             .collect();
         let elapsed = start.elapsed();
-        eprintln!("Hazard 200 records + 6 predictions: {:?}", elapsed);
+        eprintln!("Hazard 200 records + 6 predictions: {elapsed:?}");
         // 5ms budget: 200 Cox-regression updates + 6 predictions. Debug builds are ~5×
         // slower than release; give generous headroom for CI and debug runs.
         assert!(
             elapsed.as_millis() < 5,
-            "Hazard calibration too slow: {:?}",
-            elapsed
+            "Hazard calibration too slow: {elapsed:?}"
         );
         // Monotonicity: higher pressure → higher p_oom
         for w in p_ooms.windows(2) {
@@ -2164,7 +2147,7 @@ mod tests {
             let _ = entropy.anomaly_score();
         }
         let elapsed = start.elapsed();
-        eprintln!("Entropy 500 updates: {:?}", elapsed);
+        eprintln!("Entropy 500 updates: {elapsed:?}");
         // 500 updates in under 5 ms measures the machine, not the algorithm:
         // the gate saw 6.0 ms while running 3071 tests in parallel. What is
         // worth catching is an algorithmic regression — an accidental O(n²)
@@ -2172,9 +2155,8 @@ mod tests {
         // magnitude away, not at the edge of scheduler noise.
         assert!(
             elapsed.as_millis() < 500,
-            "Entropy 500 updates is algorithmically slow ({:?}); at 1ms per \
-             update something is quadratic or allocating per sample",
-            elapsed
+            "Entropy 500 updates is algorithmically slow ({elapsed:?}); at 1ms per \
+             update something is quadratic or allocating per sample"
         );
     }
 
@@ -2233,8 +2215,7 @@ mod tests {
         let delta = (last.pressure_predicted_30s - last.pressure_predicted_5s).abs();
         assert!(
             delta < 0.05,
-            "5s vs 30s gap {:.3} should be small on stable signal",
-            delta
+            "5s vs 30s gap {delta:.3} should be small on stable signal"
         );
     }
 
@@ -2298,10 +2279,7 @@ mod tests {
             });
             assert!(
                 u >= prev_urgency,
-                "urgency not monotonic: p={}, urgency={}, prev={}",
-                p,
-                u,
-                prev_urgency
+                "urgency not monotonic: p={p}, urgency={u}, prev={prev_urgency}"
             );
             prev_urgency = u;
         }
@@ -2557,9 +2535,7 @@ mod tests {
         let (mid_browser, _) = si.effective_zones(3);
         assert!(
             mid_build < mid_browser,
-            "build zones should be lower than browser zones: {} vs {}",
-            mid_build,
-            mid_browser
+            "build zones should be lower than browser zones: {mid_build} vs {mid_browser}"
         );
     }
 

@@ -17,7 +17,7 @@
 ///   0.40 + 0.07 + 0.15 + 0.04 = **0.66** → BackgroundPressure, not InteractiveFocus.
 /// Without the boosts, `decide_actions` would classify this as InteractiveFocus and
 /// skip all throttling — systemically under-aggressive in the 0.40–0.60 raw range.
-
+///
 /// All individual pressure contributions, retained for observability and debugging.
 #[derive(Debug, Clone, Default)]
 pub struct PressureComponents {

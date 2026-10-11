@@ -5,6 +5,8 @@
 //! is detected, it emits bounded typed proposals and wakes the daemon loop. The
 //! observer never owns an effector and never performs kernel mutation.
 
+#![allow(clippy::too_many_arguments)]
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -1323,7 +1325,7 @@ mod tests {
         assert_eq!(events.as_slice()[0].proposal.target, "pid:4242");
         assert!(events.as_slice()[0].detail.contains("loop closed"));
         assert_eq!(events.dropped_total(), 0);
-        assert!(events.seal_overflow_summary(99) == false);
+        assert!(!events.seal_overflow_summary(99));
     }
 
     #[test]

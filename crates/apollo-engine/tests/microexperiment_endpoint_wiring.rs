@@ -402,10 +402,8 @@ fn an_episode_without_a_real_decision_id_is_rejected() {
 
 #[test]
 fn imported_cancelled_and_uncommitted_observations_are_rejected_by_authority() {
-    let cases: [(
-        &str,
-        Box<dyn Fn(ResolvedDecisionEpisode) -> ResolvedDecisionEpisode>,
-    ); 4] = [
+    type EpisodeMutator = Box<dyn Fn(ResolvedDecisionEpisode) -> ResolvedDecisionEpisode>;
+    let cases: [(&str, EpisodeMutator); 4] = [
         (
             "imported attribution",
             Box::new(|mut episode: ResolvedDecisionEpisode| {

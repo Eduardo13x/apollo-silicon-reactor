@@ -562,7 +562,7 @@ where
     })
 }
 
-fn serialize_calibration_action<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
+fn serialize_calibration_action<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -574,7 +574,7 @@ where
     )
 }
 
-fn serialize_calibration_workload<S>(value: &String, serializer: S) -> Result<S::Ok, S::Error>
+fn serialize_calibration_workload<S>(value: &str, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -3001,7 +3001,7 @@ mod tests {
         let template = snapshot.records[0].clone();
         let mut duplicate_state = snapshot.clone();
         let mut newer_duplicate = template.clone();
-        newer_duplicate.last_update_sequence = newer_duplicate.last_update_sequence + 1_000;
+        newer_duplicate.last_update_sequence += 1_000;
         newer_duplicate.signed_error_ema = 0.123;
         duplicate_state.records.push(newer_duplicate.clone());
         duplicate_state.models[0].last_update_sequence = newer_duplicate.last_update_sequence;

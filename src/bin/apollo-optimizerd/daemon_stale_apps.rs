@@ -11,6 +11,8 @@
 //! Must run AFTER heuristic_pass (so heuristic_critical_pids is populated) and
 //! AFTER paging hints (so existing_pids dedup is complete).
 
+#![allow(clippy::too_many_arguments)]
+
 use std::collections::HashSet;
 
 use apollo_engine::collector::SystemCollector;

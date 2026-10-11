@@ -647,6 +647,15 @@ impl ContinuityGuardian {
             self.state,
             ContinuityState::Protected | ContinuityState::Emergency | ContinuityState::Recovery
         );
+        // Fluidity-risk alone parks disruptive actuation, but must not starve
+        // Markov cache prewarm — that speculation is how Apollo tests its own
+        // switch predictions on an otherwise calm host.
+        let speculation_parked = match self.state {
+            ContinuityState::Quiescent => true,
+            ContinuityState::Emergency | ContinuityState::Recovery => true,
+            ContinuityState::Protected => self.reason != "fluidity-risk",
+            ContinuityState::Nominal => false,
+        };
 
         ContinuityBudget {
             state: self.state,
@@ -658,7 +667,7 @@ impl ContinuityGuardian {
             optional_rss_bytes,
             persistence_allowed: !hard_protected
                 && (self.state != ContinuityState::Quiescent || !adaptive_budget_enforced),
-            speculation_allowed: !hard_protected && self.state != ContinuityState::Quiescent,
+            speculation_allowed: !speculation_parked,
             deep_models_parked: self.state == ContinuityState::Quiescent
                 && adaptive_budget_enforced,
             max_soft_actions: 2,

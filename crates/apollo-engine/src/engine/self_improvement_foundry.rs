@@ -137,7 +137,7 @@ impl Default for FoundryStatus {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct SelfImprovementFoundry {
     candidates: Vec<ImprovementCandidate>,
     rejected_observations: u64,

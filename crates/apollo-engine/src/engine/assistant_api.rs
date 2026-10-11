@@ -449,11 +449,19 @@ impl CognitiveCore {
         allowed: bool,
     ) -> JepaStatus {
         if !allowed {
+            // Continuity parks *speculation* (forecast attach, Foundry), not
+            // the observational encoder. Skipping `step` here left `last_cycle`
+            // frozen; the next allowed tick then hit MAX_STALE_CYCLES and
+            // never warmed on an interactive Mac.
+            let _ = self
+                .jepa
+                .step(observation, "noop", PredictionKind::Observational);
             return self.decorate_status({
                 let mut status = self.jepa.status();
                 status.verdict = crate::engine::jepa::JepaVerdict::Abstain
                     .as_str()
                     .to_string();
+                status.abstain_reason = "parked".to_string();
                 status
             });
         }
@@ -1213,6 +1221,20 @@ mod tests {
         let mut core = CognitiveCore::new();
         let status = core.tick(obs(1), &[], true, false, false);
         assert_eq!(status.verdict, "abstain");
+        assert_eq!(status.abstain_reason, "parked");
+    }
+
+    #[test]
+    fn parked_observational_ticks_do_not_stale_the_next_unpark() {
+        let mut core = CognitiveCore::new();
+        for cycle in 1..=20 {
+            let status = core.tick(obs(cycle), &[], true, false, false);
+            assert_eq!(status.verdict, "abstain");
+            assert_eq!(status.abstain_reason, "parked");
+        }
+        let status = core.tick(obs(21), &["throttle:idle"], true, false, true);
+        assert_ne!(status.verdict, "stale");
+        assert_ne!(status.abstain_reason, "stale");
     }
 
     fn fluid_goal() -> HumanGoal {

@@ -2,18 +2,22 @@
 //! delivery. These types carry identity and provenance so a late producer
 //! cannot become an approved decision merely by constructing a `RootAction`.
 
-use crate::engine::action_accumulator::{ActionPhase, EmitContext};
+use crate::engine::action_accumulator::{ActionPhase, EmitContext, MAX_ADAPTIVE_ENTRIES_PER_CYCLE};
 use crate::engine::audit_types::DecisionReason;
 use crate::engine::rsi::GenerationId;
 use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
 use crate::engine::types::RootAction;
 use crate::engine::world_state::WorldIdentity;
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
+use serde::de::{Error as DeError, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub const MAX_SUPPORT_ORIGINS: usize = 32;
 pub const MAX_COORDINATED_STEPS: usize = 4;
+const COGNITIVE_PROBABILITY_SCALE: f32 = 10_000.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CognitiveIdentity {
     pub world: WorldIdentity,
     pub generation: GenerationId,
@@ -30,9 +34,15 @@ impl CognitiveIdentity {
     pub fn is_current_for(self, current: Self) -> bool {
         self.generation == current.generation && self.world.accepts_result_for(current.world)
     }
+
+    pub fn materialization_preconditions_match(self, current: Self) -> bool {
+        self.world.kill_switch == current.world.kill_switch
+            && self.world.sleeping == current.world.sleeping
+            && self.world.thermal_revision == current.world.thermal_revision
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExpertId {
     Native,
     WorldModel,
@@ -47,7 +57,7 @@ pub enum ExpertId {
     DeterministicOracle,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SignalFamily {
     Representation,
     Dynamics,
@@ -84,7 +94,7 @@ pub enum NominationSource {
     LegacyAdapter,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EvidenceOrigin {
     pub episode: u64,
     pub signal_family: SignalFamily,
@@ -133,9 +143,42 @@ impl BoundedProbability {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoundedSupportSet {
+    #[serde(deserialize_with = "deserialize_support_origins")]
     origins: Vec<EvidenceOrigin>,
+}
+
+fn deserialize_support_origins<'de, D>(deserializer: D) -> Result<Vec<EvidenceOrigin>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct SupportOriginsVisitor;
+
+    impl<'de> Visitor<'de> for SupportOriginsVisitor {
+        type Value = Vec<EvidenceOrigin>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(formatter, "at most {MAX_SUPPORT_ORIGINS} support origins")
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut origins =
+                Vec::with_capacity(MAX_SUPPORT_ORIGINS.min(sequence.size_hint().unwrap_or(0)));
+            while let Some(origin) = sequence.next_element()? {
+                if origins.len() == MAX_SUPPORT_ORIGINS {
+                    return Err(A::Error::invalid_length(MAX_SUPPORT_ORIGINS + 1, &self));
+                }
+                origins.push(origin);
+            }
+            Ok(origins)
+        }
+    }
+
+    deserializer.deserialize_seq(SupportOriginsVisitor)
 }
 
 impl Default for BoundedSupportSet {
@@ -176,6 +219,19 @@ impl BoundedSupportSet {
 
     pub fn origins(&self) -> &[EvidenceOrigin] {
         &self.origins
+    }
+
+    pub fn sanitized(&self) -> Option<Self> {
+        if self.origins.len() > MAX_SUPPORT_ORIGINS {
+            return None;
+        }
+        let mut bounded = Self::new();
+        for origin in &self.origins {
+            if origin.episode == 0 || origin.correlation_group == 0 || !bounded.insert(*origin) {
+                return None;
+            }
+        }
+        Some(bounded)
     }
 }
 
@@ -354,7 +410,7 @@ pub enum UnifiedIntent {
     Coordinated(CoordinatedIntent),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub enum IntentSemanticKey {
     Process {
         kind: &'static str,
@@ -406,6 +462,97 @@ pub enum IntentSemanticKey {
 }
 
 impl UnifiedIntent {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        let process = |target: &CognitiveProcessTarget| {
+            if target.pid == 0 {
+                return Err("process target pid must be nonzero");
+            }
+            if target.name.is_empty() {
+                return Err("process target name must be nonempty");
+            }
+            Ok(())
+        };
+        let prewarm = |intent: &PrewarmIntent| {
+            if intent.application_class.is_empty() || intent.ttl_cycles == 0 {
+                return Err("invalid prewarm intent");
+            }
+            if let Some(target) = intent.target.as_ref() {
+                process(target)?;
+            }
+            Ok(())
+        };
+        let io = |intent: &IoPolicyIntent| {
+            process(&intent.target)?;
+            if intent.ttl_cycles == 0 {
+                return Err("invalid io policy intent");
+            }
+            Ok(())
+        };
+        let network = |intent: &NetworkPolicyIntent| {
+            (intent.ttl_cycles > 0)
+                .then_some(())
+                .ok_or("invalid network policy intent")
+        };
+        let energy = |intent: &EnergyPolicyIntent| {
+            (intent.ttl_cycles > 0)
+                .then_some(())
+                .ok_or("invalid energy policy intent")
+        };
+
+        match self {
+            Self::ProcessBoost(intent)
+            | Self::ProcessFreeze(intent)
+            | Self::ProcessUnfreeze(intent) => process(&intent.target),
+            Self::ProcessThrottle(intent) => process(&intent.process.target),
+            Self::ThreadQos(intent) => {
+                process(&intent.process.target)?;
+                (!intent.tier.is_empty())
+                    .then_some(())
+                    .ok_or("thread qos tier must be nonempty")
+            }
+            Self::KernelTuning(intent) => (!intent.key.is_empty() && !intent.value.is_empty())
+                .then_some(())
+                .ok_or("kernel tuning intent is incomplete"),
+            Self::MemoryPolicy(intent) => {
+                if let Some(target) = intent.target.as_ref() {
+                    if target.pid == 0 {
+                        return Err("memory target pid must be nonzero");
+                    }
+                }
+                Ok(())
+            }
+            Self::Spotlight(_) => Ok(()),
+            Self::Quarantine(intent) => (!intent.daemon.is_empty())
+                .then_some(())
+                .ok_or("quarantine daemon must be nonempty"),
+            Self::Prewarm(intent) => prewarm(intent),
+            Self::IoPolicy(intent) => io(intent),
+            Self::NetworkPolicy(intent) => network(intent),
+            Self::EnergyPolicy(intent) => energy(intent),
+            Self::Coordinated(intent) => {
+                if intent.steps.is_empty() || intent.steps.len() > MAX_COORDINATED_STEPS {
+                    return Err("invalid coordinated intent");
+                }
+                for step in &intent.steps {
+                    match step {
+                        CoordinatedStep::Prewarm(intent) => prewarm(intent)?,
+                        CoordinatedStep::ProcessBoost(intent) => process(&intent.target)?,
+                        CoordinatedStep::ThreadQos(intent) => {
+                            process(&intent.process.target)?;
+                            if intent.tier.is_empty() {
+                                return Err("thread qos tier must be nonempty");
+                            }
+                        }
+                        CoordinatedStep::IoPolicy(intent) => io(intent)?,
+                        CoordinatedStep::NetworkPolicy(intent) => network(intent)?,
+                        CoordinatedStep::EnergyPolicy(intent) => energy(intent)?,
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn from_root_action(action: &RootAction) -> Result<Self, &'static str> {
         let rationale = |reason: &str, decision_reason: &DecisionReason| IntentRationale {
             reason: reason.to_string(),
@@ -645,18 +792,266 @@ impl CoordinatedStep {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutcomeDirection {
     Improve,
     Preserve,
     Recover,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExpectedOutcome {
     pub objective: ActuatorObjective,
     pub direction: OutcomeDirection,
     pub horizon_cycles: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CognitiveDecisionContext {
+    pub identity: CognitiveIdentity,
+    pub intent: UnifiedIntent,
+    pub support: BoundedSupportSet,
+    pub expected: ExpectedOutcome,
+    /// Proposal-time score emitted by the Unified Core. Quantized so the
+    /// persisted ledger context remains Eq/serde friendly without teaching a
+    /// later stage to reconstruct probability from outcome-time state.
+    #[serde(default)]
+    proposal_probability_q: Option<u16>,
+    #[serde(default)]
+    proposal_confidence_q: Option<u16>,
+    /// Projection id for this Apply. Absent until materialization stamps it.
+    /// Zero is not a valid id. Old ledgers omit the field and stay unstamped.
+    #[serde(default)]
+    materialization_id: Option<u64>,
+    /// Terminal projection reason. Empty until materialization stamps it.
+    #[serde(default)]
+    materialization_reason: String,
+    /// Admission id derived from the materialization id and the terminal reason.
+    /// Absent until admission stamps it. Zero is not a valid id.
+    #[serde(default)]
+    admission_id: Option<u64>,
+    /// Admission terminal. `admitted` or the block reason. Empty until stamped.
+    #[serde(default)]
+    admission_reason: String,
+    /// Execution id derived from the admission id and the actuator result.
+    /// Absent until an execution terminal is observed. Zero is not a valid id.
+    #[serde(default)]
+    execution_id: Option<u64>,
+    /// Actuator result: applied, failed, no-op, or reverted. Not an effect.
+    #[serde(default)]
+    execution_result: String,
+}
+
+impl CognitiveDecisionContext {
+    pub fn try_new(
+        identity: CognitiveIdentity,
+        intent: UnifiedIntent,
+        support: BoundedSupportSet,
+        expected: ExpectedOutcome,
+    ) -> Result<Self, &'static str> {
+        CognitiveIdentity::try_new(identity.world, identity.generation)?;
+        if expected.horizon_cycles == 0 {
+            return Err("expected outcome horizon must be nonzero");
+        }
+        intent.validate()?;
+        let support = support.sanitized().ok_or("invalid bounded support")?;
+        Ok(Self {
+            identity,
+            intent,
+            support,
+            expected,
+            proposal_probability_q: None,
+            proposal_confidence_q: None,
+            materialization_id: None,
+            materialization_reason: String::new(),
+            admission_id: None,
+            admission_reason: String::new(),
+            execution_id: None,
+            execution_result: String::new(),
+        })
+    }
+
+    pub fn try_new_scored(
+        identity: CognitiveIdentity,
+        intent: UnifiedIntent,
+        support: BoundedSupportSet,
+        expected: ExpectedOutcome,
+        probability: BoundedProbability,
+        confidence: BoundedProbability,
+    ) -> Result<Self, &'static str> {
+        let mut context = Self::try_new(identity, intent, support, expected)?;
+        context.proposal_probability_q = Some(quantize_probability(probability));
+        context.proposal_confidence_q = Some(quantize_probability(confidence));
+        Ok(context)
+    }
+
+    pub fn proposal_probability(&self) -> Option<BoundedProbability> {
+        self.proposal_probability_q.and_then(dequantize_probability)
+    }
+
+    pub fn proposal_confidence(&self) -> Option<BoundedProbability> {
+        self.proposal_confidence_q.and_then(dequantize_probability)
+    }
+
+    pub fn materialization_id(&self) -> Option<u64> {
+        self.materialization_id.filter(|id| *id != 0)
+    }
+
+    pub fn materialization_reason(&self) -> &str {
+        self.materialization_reason.as_str()
+    }
+
+    /// Attach the projection that already happened. Does not change the score.
+    pub fn stamp_materialization(&mut self, id: u64, reason: &str) {
+        if id == 0 || reason.is_empty() {
+            return;
+        }
+        self.materialization_id = Some(id);
+        self.materialization_reason = reason.to_string();
+    }
+
+    pub fn admission_id(&self) -> Option<u64> {
+        self.admission_id.filter(|id| *id != 0)
+    }
+
+    pub fn admission_reason(&self) -> &str {
+        self.admission_reason.as_str()
+    }
+
+    /// Attach the admission terminal. The first stamp wins so a later fallback
+    /// cannot replace an explicit admit or block.
+    pub fn stamp_admission(&mut self, id: u64, reason: &str) {
+        if id == 0 || reason.is_empty() || self.admission_id.is_some() {
+            return;
+        }
+        self.admission_id = Some(id);
+        self.admission_reason = reason.to_string();
+    }
+
+    pub fn execution_id(&self) -> Option<u64> {
+        self.execution_id.filter(|id| *id != 0)
+    }
+
+    pub fn execution_result(&self) -> &str {
+        self.execution_result.as_str()
+    }
+
+    /// Attach the actuator result. The first stamp wins. This is not an effect.
+    pub fn stamp_execution(&mut self, id: u64, result: &str) {
+        if id == 0 || result.is_empty() || self.execution_id.is_some() {
+            return;
+        }
+        self.execution_id = Some(id);
+        self.execution_result = result.to_string();
+    }
+
+    pub fn sanitized(self) -> Option<Self> {
+        let materialization_id = self.materialization_id();
+        let materialization_reason = self.materialization_reason.clone();
+        let admission_id = self.admission_id();
+        let admission_reason = self.admission_reason.clone();
+        let execution_id = self.execution_id();
+        let execution_result = self.execution_result.clone();
+        let mut rebuilt = match (self.proposal_probability_q, self.proposal_confidence_q) {
+            (None, None) => {
+                Self::try_new(self.identity, self.intent, self.support, self.expected).ok()
+            }
+            (Some(probability), Some(confidence)) => Self::try_new_scored(
+                self.identity,
+                self.intent,
+                self.support,
+                self.expected,
+                dequantize_probability(probability)?,
+                dequantize_probability(confidence)?,
+            )
+            .ok(),
+            _ => None,
+        }?;
+        if let Some(id) = materialization_id {
+            rebuilt.stamp_materialization(id, &materialization_reason);
+        }
+        if let Some(id) = admission_id {
+            rebuilt.stamp_admission(id, &admission_reason);
+        }
+        if let Some(id) = execution_id {
+            rebuilt.stamp_execution(id, &execution_result);
+        }
+        Some(rebuilt)
+    }
+}
+
+/// Stable admission id for one materialization and its terminal reason.
+/// Distinct reasons on the same projection do not share an id.
+pub fn admission_id_for(materialization_id: u64, reason: &str) -> u64 {
+    let mut mixed = materialization_id.wrapping_mul(0x9E37_79B1) ^ 0xA24B_AED3_96B7_0F1D;
+    for byte in reason.bytes() {
+        mixed = mixed.wrapping_mul(0x0000_0100_0000_01B3) ^ u64::from(byte);
+    }
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
+
+/// Stable execution id for one admission and its actuator result.
+/// Applied and failed do not share an id, and neither id is an effect.
+pub fn execution_id_for(admission_id: u64, result: &str) -> u64 {
+    let mut mixed = admission_id.wrapping_mul(0x9E37_79B1) ^ 0x6C62_272E_07BB_0142;
+    for byte in result.bytes() {
+        mixed = mixed.wrapping_mul(0x0000_0100_0000_01B3) ^ u64::from(byte);
+    }
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
+
+/// Stamp the first unstamped context whose intent is the action's.
+/// A context without a materialization id is left alone.
+pub fn stamp_matching_admissions(
+    contexts: &mut [CognitiveDecisionContext],
+    admitted: &[RootAction],
+    blocked: &[(RootAction, &'static str)],
+) {
+    for action in admitted {
+        stamp_one_admission(contexts, action, "admitted");
+    }
+    for (action, reason) in blocked {
+        stamp_one_admission(contexts, action, reason);
+    }
+}
+
+fn stamp_one_admission(
+    contexts: &mut [CognitiveDecisionContext],
+    action: &RootAction,
+    reason: &'static str,
+) {
+    let Ok(intent) = UnifiedIntent::from_root_action(action) else {
+        return;
+    };
+    let Some(context) = contexts
+        .iter_mut()
+        .find(|context| context.admission_id().is_none() && context.intent == intent)
+    else {
+        return;
+    };
+    let Some(materialization_id) = context.materialization_id() else {
+        return;
+    };
+    context.stamp_admission(admission_id_for(materialization_id, reason), reason);
+}
+
+fn quantize_probability(probability: BoundedProbability) -> u16 {
+    (probability.get() * COGNITIVE_PROBABILITY_SCALE).round() as u16
+}
+
+fn dequantize_probability(value: u16) -> Option<BoundedProbability> {
+    if value > COGNITIVE_PROBABILITY_SCALE as u16 {
+        return None;
+    }
+    BoundedProbability::try_new(value as f32 / COGNITIVE_PROBABILITY_SCALE).ok()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -666,6 +1061,19 @@ pub struct ActionNomination {
     pub origin: EvidenceOrigin,
     pub intent: UnifiedIntent,
     pub expected: ExpectedOutcome,
+    /// Calibrated prior that this concrete intent is the useful action for the
+    /// nominated state. Each intent is an independent binary hypothesis.
+    pub probability: BoundedProbability,
+    /// Producer score before RLCD applies any conservative ceiling. This is the
+    /// value persisted for later calibration/Brier scoring so Apollo never
+    /// grades a prediction against a probability that its own memory already
+    /// changed.
+    pub producer_probability: BoundedProbability,
+    /// Confidence in the nomination's probability before current-state
+    /// freshness and generation authority are applied by the planner.
+    pub confidence: BoundedProbability,
+    /// Producer confidence before RLCD applies any conservative ceiling.
+    pub producer_confidence: BoundedProbability,
     pub uncertainty: BoundedProbability,
     pub tier: EvidenceTier,
 }
@@ -681,15 +1089,49 @@ impl ActionNomination {
         uncertainty: BoundedProbability,
         tier: EvidenceTier,
     ) -> Result<Self, &'static str> {
+        let prior = BoundedProbability::try_new(1.0 - uncertainty.get())?;
+        Self::try_new_scored(
+            identity,
+            source,
+            origin,
+            intent,
+            expected,
+            prior,
+            prior,
+            uncertainty,
+            tier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new_scored(
+        identity: CognitiveIdentity,
+        source: NominationSource,
+        origin: EvidenceOrigin,
+        intent: UnifiedIntent,
+        expected: ExpectedOutcome,
+        probability: BoundedProbability,
+        confidence: BoundedProbability,
+        uncertainty: BoundedProbability,
+        tier: EvidenceTier,
+    ) -> Result<Self, &'static str> {
         if expected.horizon_cycles == 0 {
             return Err("expected outcome horizon must be nonzero");
         }
+        if origin.episode == 0 || origin.correlation_group == 0 {
+            return Err("invalid evidence origin");
+        }
+        intent.validate()?;
         Ok(Self {
             identity,
             source,
             origin,
             intent,
             expected,
+            probability,
+            producer_probability: probability,
+            confidence,
+            producer_confidence: confidence,
             uncertainty,
             tier,
         })
@@ -717,6 +1159,7 @@ pub struct ActionBatch {
 pub struct PlanningInputs {
     pub nominations: Vec<ActionNomination>,
     pub mechanical: Vec<(RootAction, EmitContext)>,
+    pub nominations_dropped: usize,
 }
 
 impl ActionBatch {
@@ -738,12 +1181,23 @@ impl ActionBatch {
         let mut output = PlanningInputs::default();
         for entry in self.entries {
             match entry {
-                AccumulatedAction::Adaptive(nomination) => output.nominations.push(nomination),
+                AccumulatedAction::Adaptive(nomination) => {
+                    if output.nominations.len() < MAX_ADAPTIVE_ENTRIES_PER_CYCLE {
+                        output.nominations.push(nomination);
+                    } else {
+                        output.nominations_dropped = output.nominations_dropped.saturating_add(1);
+                    }
+                }
                 AccumulatedAction::Mechanical { action, context } => {
                     if let Some(nomination) =
                         legacy_adaptive_nomination(&action, context, identity, episode)
                     {
-                        output.nominations.push(nomination);
+                        if output.nominations.len() < MAX_ADAPTIVE_ENTRIES_PER_CYCLE {
+                            output.nominations.push(nomination);
+                        } else {
+                            output.nominations_dropped =
+                                output.nominations_dropped.saturating_add(1);
+                        }
                     } else {
                         output.mechanical.push((action, context));
                     }
@@ -754,32 +1208,40 @@ impl ActionBatch {
     }
 }
 
+pub fn is_legacy_adaptive_root_action(action: &RootAction) -> bool {
+    matches!(
+        action,
+        RootAction::BoostProcess { .. }
+            | RootAction::ThrottleProcess { .. }
+            | RootAction::FreezeProcess { .. }
+            | RootAction::SetThreadQoS { .. }
+    )
+}
+
 fn legacy_adaptive_nomination(
     action: &RootAction,
     context: EmitContext,
     identity: CognitiveIdentity,
     episode: u64,
 ) -> Option<ActionNomination> {
-    if episode == 0
-        || !matches!(
-            action,
-            RootAction::BoostProcess { .. }
-                | RootAction::ThrottleProcess { .. }
-                | RootAction::FreezeProcess { .. }
-                | RootAction::SetThreadQoS { .. }
-        )
-    {
+    if episode == 0 || !is_legacy_adaptive_root_action(action) {
         return None;
     }
     let (objective, direction) = match action {
-        RootAction::BoostProcess { .. } | RootAction::SetThreadQoS { .. } => {
+        RootAction::BoostProcess { .. } => {
             (ActuatorObjective::Responsiveness, OutcomeDirection::Improve)
+        }
+        RootAction::SetThreadQoS { tier, .. } if tier == "interactive" => {
+            (ActuatorObjective::Responsiveness, OutcomeDirection::Improve)
+        }
+        RootAction::SetThreadQoS { .. } => {
+            (ActuatorObjective::Efficiency, OutcomeDirection::Improve)
         }
         RootAction::ThrottleProcess { .. } => {
             (ActuatorObjective::PressureRelief, OutcomeDirection::Improve)
         }
         RootAction::FreezeProcess { .. } => {
-            (ActuatorObjective::Recovery, OutcomeDirection::Recover)
+            (ActuatorObjective::PressureRelief, OutcomeDirection::Improve)
         }
         _ => return None,
     };
@@ -794,10 +1256,22 @@ fn legacy_adaptive_nomination(
             direction,
             horizon_cycles: 2,
         },
-        BoundedProbability::try_new(0.3).ok()?,
+        producer_uncertainty(context),
         EvidenceTier::Bronze,
     )
     .ok()
+}
+
+fn producer_uncertainty(context: EmitContext) -> BoundedProbability {
+    let uncertainty = match context.producer_probability {
+        Some(probability) if probability.is_finite() && (0.0..=1.0).contains(&probability) => {
+            1.0 - probability
+        }
+        _ => 0.3,
+    };
+    BoundedProbability::try_new(uncertainty).unwrap_or_else(|_| {
+        BoundedProbability::try_new(0.3).expect("legacy uncertainty prior is bounded")
+    })
 }
 
 fn source_from_context(phase: ActionPhase) -> NominationSource {

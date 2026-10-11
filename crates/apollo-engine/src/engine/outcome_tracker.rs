@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::engine::data_medallion::CuratedLabel;
 use crate::engine::nars_belief::{DriftDetector, Salience};
 
+type EpisodeCompressKey = (String, Option<super::learning_pipeline::ActionKind>, u8);
+type EpisodeCompressAgg = (f64, f64, u32, u32);
+
 // ── Tipos públicos ────────────────────────────────────────────────────────────
 
 /// Peso Bayesiano de un patrón de proceso.
@@ -487,10 +490,7 @@ impl ExperienceMemory {
 
         // Compress within an episode class. Merging action types or workloads
         // would recreate the attribution bug this memory is meant to prevent.
-        let mut groups: std::collections::HashMap<
-            (String, Option<super::learning_pipeline::ActionKind>, u8),
-            (f64, f64, u32, u32),
-        > = std::collections::HashMap::new();
+        let mut groups: HashMap<EpisodeCompressKey, EpisodeCompressAgg> = HashMap::new();
         for r in &old_records {
             let e = groups
                 .entry((r.process_name.clone(), r.action_type, r.workload))
@@ -988,10 +988,10 @@ impl OutcomeTracker {
     }
 
     /// Resolve pending blocked observations whose evaluation window has
-    /// elapsed. For each one, compute counterfactual delta = (pressure_now
-    /// - pressure_before) - natural_drift_ema (Rubin 1974 potential
-    /// outcomes). If delta > BLOCKED_EFFECTIVE_THRESHOLD the pressure
-    /// rose more than baseline drift would predict, so the blocked
+    /// elapsed. For each one, compute counterfactual delta =
+    /// `(pressure_now - pressure_before) - natural_drift_ema`
+    /// (Rubin 1974 potential outcomes). If delta > BLOCKED_EFFECTIVE_THRESHOLD
+    /// the pressure rose more than baseline drift would predict, so the blocked
     /// action would likely have helped — increment helped count.
     ///
     /// Called from `tick_with_params()`; can also be called standalone in
@@ -1106,6 +1106,11 @@ impl OutcomeTracker {
         F: FnMut(&str, f64, f64, super::learning_pipeline::ActionKind) -> CuratedLabel,
     {
         const BASELINE_ALPHA: f64 = 0.01; // half-life ≈ 69 observaciones
+                                          // Same user-visible regression budget used by RSI's paired canary
+                                          // guard. Pressure relief is still recorded independently, but a host
+                                          // episode that materially hurts fluidity/stall must not reinforce the
+                                          // general "this action works" learner.
+        const UX_REGRESSION_TOLERANCE: f64 = 0.02;
         let check_after = Duration::from_secs(wait_secs);
         let mut effective_names = Vec::new();
         let mut savings_watts = 0.0_f64;
@@ -1147,6 +1152,11 @@ impl OutcomeTracker {
             // that compounds across multiple actions. 1% catches these while still
             // filtering noise. Now adaptive via LearnableParams.
             let effective = pressure_drop >= effective_threshold;
+            let fluidity_delta = self.fluidity_now - outcome.fluidity_before;
+            let stall_fraction_delta = self.stall_now - outcome.stall_before;
+            let host_effective = effective
+                && fluidity_delta >= -UX_REGRESSION_TOLERANCE
+                && stall_fraction_delta <= UX_REGRESSION_TOLERANCE;
 
             // Actualiza el baseline de fluctuación natural: ¿bajó la presión ≥1%
             // en esta ventana de 30s, independientemente de qué proceso causó qué?
@@ -1157,7 +1167,7 @@ impl OutcomeTracker {
             self.baseline_samples = self.baseline_samples.saturating_add(1);
 
             if let Some(w) = self.weights.get_mut(&outcome.process_name) {
-                if effective {
+                if host_effective {
                     w.effective_count += 1;
                 }
             }
@@ -1173,14 +1183,14 @@ impl OutcomeTracker {
                 outcome.swap_gb_at_throttle,
             );
             self.drift_detector
-                .observe_salient(&outcome.process_name, effective, salience);
+                .observe_salient(&outcome.process_name, host_effective, salience);
 
             // HRPO: update group-level effectiveness (Dr. Zero solver feedback).
             let hop = WorkloadHop::from_process_name(&outcome.process_name);
             self.hop_groups
                 .entry(hop)
                 .or_default()
-                .record(effective, pressure_drop);
+                .record(host_effective, pressure_drop);
 
             // Store in experience memory for similarity queries.
             self.experience.push(ExperienceRecord {
@@ -1194,8 +1204,8 @@ impl OutcomeTracker {
                     outcome.workload_at_action
                 },
                 action_type: Some(outcome.action_type),
-                fluidity_delta: self.fluidity_now - outcome.fluidity_before,
-                stall_fraction_delta: self.stall_now - outcome.stall_before,
+                fluidity_delta,
+                stall_fraction_delta,
             });
 
             // Track per-process time-to-effect for adaptive wait (Phase 7).
@@ -1207,7 +1217,7 @@ impl OutcomeTracker {
             *effect_entry = *effect_entry * 0.8 + elapsed_secs * 0.2;
 
             self.total_resolved += 1;
-            if effective {
+            if host_effective {
                 self.total_effective += 1;
                 effective_names.push(outcome.process_name.clone());
                 savings_watts += outcome.watts_before;
@@ -2081,8 +2091,7 @@ mod tests {
         let eff = got.unwrap();
         assert!(
             (eff - 0.3333).abs() < 1e-3,
-            "expected ≈0.333 Laplace-smoothed effectiveness, got {}",
-            eff,
+            "expected ≈0.333 Laplace-smoothed effectiveness, got {eff}",
         );
     }
 
@@ -2099,7 +2108,7 @@ mod tests {
         tracker.baseline_samples = 50;
         // threshold = 0.25 * 0.90 = 0.225, max(0.10, 0.225) = 0.225
         let t = tracker.calibrated_threshold();
-        assert!((t - 0.225).abs() < 1e-6, "expected 0.225, got {}", t);
+        assert!((t - 0.225).abs() < 1e-6, "expected 0.225, got {t}");
     }
 
     #[test]
@@ -2198,6 +2207,48 @@ mod tests {
 
         let w = tracker.weights.get("Dropbox").unwrap();
         assert_eq!(w.effective_count, 1);
+    }
+
+    #[test]
+    fn pressure_success_with_material_ux_regression_is_not_general_host_success() {
+        let mut tracker = OutcomeTracker::new();
+        tracker.pending.push_back(super::PendingOutcome {
+            process_name: "Editor".to_string(),
+            throttled_at: Instant::now() - Duration::from_secs(31),
+            pressure_before: 0.80,
+            watts_before: 2.0,
+            swap_gb_at_throttle: 0.0,
+            action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
+            workload_at_action: u8::MAX,
+            fluidity_before: 0.90,
+            stall_before: 0.10,
+        });
+        tracker.weights.insert(
+            "Editor".to_string(),
+            PatternWeight {
+                throttle_count: 1,
+                effective_count: 0,
+            },
+        );
+        tracker.observe_perceptual(0.80, 0.15);
+
+        let batch = tracker.tick(0.75);
+        assert_eq!(batch.resolved_outcomes.len(), 1);
+        assert!(batch.effective_names.is_empty());
+        assert_eq!(tracker.weights["Editor"].effective_count, 0);
+        assert_eq!(tracker.total_effective, 0);
+
+        let experience = tracker
+            .experience
+            .records()
+            .back()
+            .expect("raw experience remains available for signed analysis");
+        assert!(
+            experience.effective,
+            "pressure relief remains a measured fact"
+        );
+        assert!(experience.fluidity_delta < -0.02);
+        assert!(experience.stall_fraction_delta > 0.02);
     }
 
     #[test]
@@ -2300,8 +2351,7 @@ mod tests {
         let penalty = tracker.rl_penalty();
         assert!(
             (penalty - (-1.0)).abs() < 1e-6,
-            "2 low-value = -1.0 penalty, got {}",
-            penalty
+            "2 low-value = -1.0 penalty, got {penalty}"
         );
     }
 
@@ -2322,8 +2372,7 @@ mod tests {
         let penalty = tracker.rl_penalty();
         assert!(
             (penalty - (-3.0)).abs() < 1e-6,
-            "10 low-value should cap at -3.0, got {}",
-            penalty
+            "10 low-value should cap at -3.0, got {penalty}"
         );
     }
 
@@ -2357,9 +2406,7 @@ mod tests {
         let q_after = rl.last_q_value();
         assert!(
             q_after < q_before,
-            "RL should be penalized by outcome feedback: {} < {}",
-            q_after,
-            q_before
+            "RL should be penalized by outcome feedback: {q_after} < {q_before}"
         );
     }
 
@@ -2826,8 +2873,7 @@ mod tests {
         let causal = tracker.causal_effect(0.08);
         assert!(
             causal < 0.08,
-            "causal effect should be less than raw drop: {} < 0.08",
-            causal
+            "causal effect should be less than raw drop: {causal} < 0.08"
         );
         assert!(
             (causal - (0.08 - drift)).abs() < 1e-9,
@@ -2892,11 +2938,11 @@ mod tests {
         let mut tracker = OutcomeTracker::new();
         // Pair A+B: 10 times
         for _ in 0..10 {
-            tracker.record_co_occurrence(&vec!["A".into(), "B".into()]);
+            tracker.record_co_occurrence(&["A".into(), "B".into()]);
         }
         // Pair C+D: 3 times
         for _ in 0..3 {
-            tracker.record_co_occurrence(&vec!["C".into(), "D".into()]);
+            tracker.record_co_occurrence(&["C".into(), "D".into()]);
         }
 
         let top = tracker.top_causal_pairs(2);
@@ -3025,7 +3071,7 @@ mod tests {
         let mut tracker = OutcomeTracker::new();
         // Simulate 10 pressure events where Safari and cloudd are both active.
         for _ in 0..10 {
-            tracker.record_co_occurrence(&vec![
+            tracker.record_co_occurrence(&[
                 "Safari".into(),
                 "cloudd".into(),
                 "suggestd".into(), // noise: also present but less relevant
@@ -3033,7 +3079,7 @@ mod tests {
         }
         // Simulate 2 events where Safari is alone (cloudd not present).
         for _ in 0..2 {
-            tracker.record_co_occurrence(&vec!["Safari".into(), "WindowServer".into()]);
+            tracker.record_co_occurrence(&["Safari".into(), "WindowServer".into()]);
         }
 
         // Safari + cloudd should be the top pair with count = 10.
@@ -3049,8 +3095,7 @@ mod tests {
         let (_, _, count) = safari_cloudd.unwrap();
         assert!(
             *count >= 8,
-            "count {} must meet the ≥8 gate for coordinated freezing",
-            count
+            "count {count} must meet the ≥8 gate for coordinated freezing"
         );
 
         // is_causal_pair() query (order-invariant) should return the count.
@@ -3094,8 +3139,7 @@ mod tests {
         let v = tracker.pressure_velocity_short();
         assert!(
             v > 0.05 && v < 0.15,
-            "expected ~0.10 short-window velocity, got {}",
-            v
+            "expected ~0.10 short-window velocity, got {v}"
         );
     }
 
@@ -3127,8 +3171,7 @@ mod tests {
         let drift = tracker.natural_drift();
         assert!(
             drift > 0.0,
-            "should have positive natural drift after 70 declining cycles (got {})",
-            drift
+            "should have positive natural drift after 70 declining cycles (got {drift})"
         );
         // Now act many times — short window clears each time
         for _ in 0..5 {
@@ -3234,8 +3277,7 @@ mod tests {
         // Drift score must increase after regime change
         assert!(
             score_phase2 > score_phase1 || drifted >= 1,
-            "regime change (effective→ineffective) must increase drift score. phase1={:.4} phase2={:.4} drifted={}",
-            score_phase1, score_phase2, drifted
+            "regime change (effective→ineffective) must increase drift score. phase1={score_phase1:.4} phase2={score_phase2:.4} drifted={drifted}"
         );
     }
 
@@ -3320,9 +3362,7 @@ mod tests {
             let dist_without = (eff_before - 0.5).abs();
             assert!(
                 dist_with <= dist_without,
-                "recalibrated weights should be closer to neutral prior: with={:.3} without={:.3}",
-                eff_after,
-                eff_before
+                "recalibrated weights should be closer to neutral prior: with={eff_after:.3} without={eff_before:.3}"
             );
         }
         // Even if recalibration wasn't triggered, verify scores moved
@@ -3350,9 +3390,7 @@ mod tests {
         let score_after = restored.nars_drift_score();
         assert!(
             (score_after - score_before).abs() < 1e-9,
-            "drift score must be identical after roundtrip: before={} after={}",
-            score_before,
-            score_after
+            "drift score must be identical after roundtrip: before={score_before} after={score_after}"
         );
         // Belief for proc_B should be present in restored tracker
         assert!(
@@ -3511,9 +3549,7 @@ mod tests {
         // Crisis threshold must be strictly lower (more sensitive)
         assert!(
             crisis_threshold < idle_threshold,
-            "crisis threshold {:.4} should be < idle threshold {:.4}",
-            crisis_threshold,
-            idle_threshold
+            "crisis threshold {crisis_threshold:.4} should be < idle threshold {idle_threshold:.4}"
         );
 
         // Verify the threshold arithmetic: with the same drift score,
@@ -3521,13 +3557,11 @@ mod tests {
         // The key property: crisis_threshold < 0.08 < idle_threshold.
         assert!(
             crisis_threshold < 0.08,
-            "crisis should lower threshold below base: {:.4}",
-            crisis_threshold
+            "crisis should lower threshold below base: {crisis_threshold:.4}"
         );
         assert!(
             idle_threshold > 0.08,
-            "idle should raise threshold above base: {:.4}",
-            idle_threshold
+            "idle should raise threshold above base: {idle_threshold:.4}"
         );
 
         // Suppress unused variable warning
@@ -3619,8 +3653,7 @@ mod tests {
         let unknown = tracker.blocked_effectiveness("freeze:user-protected");
         assert!(
             (unknown - 0.5).abs() < 1e-9,
-            "Laplace prior must be 0.5 with no data, got {}",
-            unknown
+            "Laplace prior must be 0.5 with no data, got {unknown}"
         );
 
         // 1 block, 0 helped → (0+1)/(1+2) = 0.333… (still close to prior).
@@ -3628,8 +3661,7 @@ mod tests {
         let one_block = tracker.blocked_effectiveness("freeze:user-protected");
         assert!(
             (one_block - (1.0 / 3.0)).abs() < 1e-9,
-            "expected 1/3 with 1 block 0 helped, got {}",
-            one_block
+            "expected 1/3 with 1 block 0 helped, got {one_block}"
         );
 
         // 2 blocks, 1 helped (manually inject) → (1+1)/(2+2) = 0.5.
@@ -3641,8 +3673,7 @@ mod tests {
         let half = tracker.blocked_effectiveness("freeze:user-protected");
         assert!(
             (half - 0.5).abs() < 1e-9,
-            "expected 0.5 with 2 blocks 1 helped, got {}",
-            half
+            "expected 0.5 with 2 blocks 1 helped, got {half}"
         );
 
         // Undersample (count<3): still close to 0.5 prior. This is the
@@ -3683,8 +3714,7 @@ mod tests {
         // deserialize with serde(default) → empty map. Test that explicitly.
         assert!(
             json.contains("\"blocked_patterns\""),
-            "expected blocked_patterns field in serialized JSON, got: {}",
-            json
+            "expected blocked_patterns field in serialized JSON, got: {json}"
         );
 
         let parsed: OutcomeTrackerPersisted =
@@ -3713,8 +3743,7 @@ mod tests {
         // (1+1)/(3+2) = 0.4
         assert!(
             (eff - 0.4).abs() < 1e-9,
-            "post-restore effectiveness must equal pre-persist computation, got {}",
-            eff
+            "post-restore effectiveness must equal pre-persist computation, got {eff}"
         );
     }
 

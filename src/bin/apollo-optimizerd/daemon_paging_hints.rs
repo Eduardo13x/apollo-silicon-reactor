@@ -12,6 +12,8 @@
 //! Must run AFTER signal_digest and reclaim_forecast are computed.
 //! Must run BEFORE heuristic_pass (so hinted PIDs are visible for dedup).
 
+#![allow(clippy::too_many_arguments)]
+
 use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decide_actions::is_interactive_app_name;
@@ -371,7 +373,7 @@ mod tests {
     #[test]
     fn ode_velocity_hints_skip_virtualization_vm() {
         let state = test_state();
-        let mut recently_applied = RecentlyApplied::new();
+        let recently_applied = RecentlyApplied::new();
         let procs = vec![proc_snapshot(
             1050,
             "com.apple.Virtualization.VirtualMachine",
@@ -386,7 +388,7 @@ mod tests {
             Some("Brave Browser"),
             &[],
             false,
-            &mut recently_applied,
+            &recently_applied,
             false,
             false,
             true,
@@ -401,7 +403,7 @@ mod tests {
     #[test]
     fn unsupported_pressure_send_skips_hint_generation() {
         let state = test_state();
-        let mut recently_applied = RecentlyApplied::new();
+        let recently_applied = RecentlyApplied::new();
         let procs = vec![proc_snapshot(1051, "background-worker", 1024)];
         let actions = run_paging_hints(
             &procs,
@@ -411,7 +413,7 @@ mod tests {
             None,
             &[],
             false,
-            &mut recently_applied,
+            &recently_applied,
             false,
             false,
             false,

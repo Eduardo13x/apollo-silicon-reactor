@@ -338,6 +338,11 @@ impl SkillRegistry {
         self.skills.len()
     }
 
+    /// True when the registry holds no skills.
+    pub fn is_empty(&self) -> bool {
+        self.skills.is_empty()
+    }
+
     /// Number of reliable skills.
     pub fn reliable_count(&self) -> usize {
         self.skills.values().filter(|s| s.is_reliable()).count()

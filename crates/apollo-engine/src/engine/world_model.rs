@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::causal_dynamics::{CausalDynamicsMetrics, CausalDynamicsModel};
 use crate::engine::causal_graph::CausalGraph;
 use crate::engine::decision_ledger::CausalDecisionInfluence;
+use crate::engine::gold_distill::DistillPrior;
 use crate::engine::gpu_imagination::{GpuCandidateAdvice, GpuImaginationResult};
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::jepa::JepaWorldForecast;
@@ -406,6 +407,7 @@ pub struct WorldModel {
     runtime_cycle: u64,
     fabric_prediction: Option<FabricPredictionEntry>,
     jepa_forecast: Option<JepaWorldForecast>,
+    distill_prior: DistillPrior,
 }
 
 impl WorldModel {
@@ -443,6 +445,17 @@ impl WorldModel {
             p95: p95.clamp(0.0, 1.0),
         });
         true
+    }
+
+    pub fn attach_distill_prior(&mut self, prior: DistillPrior) {
+        self.distill_prior = prior;
+    }
+
+    /// Shadow advice only. Never consulted by [`Self::imagine`] — that
+    /// verdict feeds the inline freeze/throttle skip, and a low prior must
+    /// not turn `DoNothingDominates` into `Unknown` (which admits).
+    pub fn distill_tick_scale(&self, action_key: &str) -> f64 {
+        self.distill_prior.tick_scale(action_key)
     }
 
     /// Attach the bounded reflex memory compiled from universal Gold outcomes.
@@ -2730,6 +2743,33 @@ mod tests {
             }
             other => panic!("expected ActWins, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn distill_prior_does_not_override_inline_imagine() {
+        let mut m = model_with("freeze:Heavy", 0.06, 1.0, 40, 0.01);
+        assert!(matches!(
+            m.imagine("freeze:Heavy"),
+            Imagined::ActWins { .. }
+        ));
+        let mut prior = crate::engine::gold_distill::DistillPrior::default();
+        let confounded = crate::engine::gold_distill::GoldDistillFeatures {
+            outcome_confounded: 0.91,
+            target_visible: 0.10,
+            who_agrees: 0.10,
+            ux_visible: 0.4,
+            ux_confidence: 0.70,
+            ..crate::engine::gold_distill::GoldDistillFeatures::unused()
+        };
+        prior.observe("freeze:Heavy", &confounded);
+        prior.observe("freeze:Heavy", &confounded);
+        prior.observe("freeze:Heavy", &confounded);
+        m.attach_distill_prior(prior);
+        assert!(
+            matches!(m.imagine("freeze:Heavy"), Imagined::ActWins { .. }),
+            "inline imagine must keep ActWins so DoNothingDominates can still skip"
+        );
+        assert!(m.distill_tick_scale("freeze:Heavy") < crate::engine::gold_distill::TICK_ABSTAIN);
     }
 
     #[test]

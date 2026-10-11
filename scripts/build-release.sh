@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 source scripts/hardware-build-profile.sh
+apollo_acquire_build_lock
+trap apollo_release_build_lock EXIT INT TERM
 
 CARGO_BIN="$(command -v cargo 2>/dev/null || true)"
 if [ -z "$CARGO_BIN" ] && [ -x "$HOME/.cargo/bin/cargo" ]; then

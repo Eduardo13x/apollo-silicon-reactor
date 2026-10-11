@@ -189,7 +189,7 @@ use apollo_engine::engine::actuation_broker::{
 };
 use apollo_engine::engine::adaptive_governor::AdaptiveGovernor;
 use apollo_engine::engine::amx_detector;
-use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
+use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::background_collectors::{
     PressureCollector, PressureData, RESPONSIVE_PRESSURE_INTERVAL, RESPONSIVE_PRESSURE_MAX_AGE,
 };
@@ -224,9 +224,7 @@ use apollo_engine::engine::learned_state::{LearnableParams, LearnedState, Restor
 use apollo_engine::engine::local_consolidation::{LocalConsolidationVerdict, LocalConsolidator};
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::lse_counters::LockFreeMetrics;
-use apollo_engine::engine::mach_qos::{
-    MachQoSManager, QoSAuditDisposition, QoSOutcome, SchedulingTier,
-};
+use apollo_engine::engine::mach_qos::{MachQoSManager, SchedulingTier};
 use apollo_engine::engine::overflow_guard::{is_build_tool_name, OverflowGuard};
 use apollo_engine::engine::pipeline::decision_stage::{DecisionStage, PolicyContext};
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
@@ -244,10 +242,12 @@ use apollo_engine::engine::reflex::{
     ReflexActionKind, ReflexBlocker, ReflexDecision, ReflexSafetyContext, ReflexTarget,
 };
 use apollo_engine::engine::reflex_matcher::{
-    ReflexContextFingerprint, ReflexMatchInput, ReflexMatcher,
+    MatcherNextCandidate, MatcherWhoCandidate, ReflexContextFingerprint, ReflexMatchInput,
+    ReflexMatcher,
 };
 use apollo_engine::engine::safety::{
-    critical_background_processes, enforce_limits_with_budget, is_protected_name,
+    can_boost, can_ecore_demote, critical_background_processes, enforce_limits_with_budget_report,
+    is_build_toolchain, is_chromium_family, is_protected_name, matches_dev_runtime,
 };
 use apollo_engine::engine::signal_intelligence::SignalIntelligence;
 use apollo_engine::engine::smc_reader::SmcReader;
@@ -395,6 +395,85 @@ fn fingerprint_top_processes(top: &[apollo_engine::collector::ProcessStats]) -> 
     })
 }
 
+fn shadow_who_eligible(name: &str) -> bool {
+    if name.trim().is_empty() || is_protected_name(name) {
+        return false;
+    }
+    can_boost(name) || (is_chromium_family(name) && can_ecore_demote(name))
+}
+
+fn shadow_matcher_who_candidates(
+    processes: &[apollo_engine::collector::ProcessStats],
+    foreground: Option<&str>,
+    foreground_pid: Option<u32>,
+) -> Vec<MatcherWhoCandidate> {
+    use apollo_engine::engine::reflex_matcher::MAX_WHO;
+
+    let fg_name = foreground.map(str::trim).filter(|name| !name.is_empty());
+    let mut ranked: Vec<&apollo_engine::collector::ProcessStats> = processes
+        .iter()
+        .filter(|process| shadow_who_eligible(&process.name))
+        .collect();
+    ranked.sort_by(|a, b| {
+        let a_fg = fg_name.is_some_and(|fg| a.name == fg) || foreground_pid == Some(a.pid);
+        let b_fg = fg_name.is_some_and(|fg| b.name == fg) || foreground_pid == Some(b.pid);
+        b_fg.cmp(&a_fg)
+            .then_with(|| b.memory_usage.cmp(&a.memory_usage))
+            .then_with(|| a.pid.cmp(&b.pid))
+    });
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for process in ranked {
+        if !seen.insert(process.pid) {
+            continue;
+        }
+        let foreground =
+            fg_name.is_some_and(|fg| process.name == fg) || foreground_pid == Some(process.pid);
+        out.push(MatcherWhoCandidate {
+            label: process.name.clone(),
+            pid: process.pid,
+            foreground,
+            build: is_build_toolchain(&process.name) || matches_dev_runtime(&process.name),
+            chromium: is_chromium_family(&process.name),
+        });
+        if out.len() == MAX_WHO {
+            break;
+        }
+    }
+    if let Some(fg) = fg_name {
+        let already = out.iter().any(|candidate| {
+            candidate.label == fg || foreground_pid.is_some_and(|pid| candidate.pid == pid)
+        });
+        if shadow_who_eligible(fg) && !already {
+            if out.len() >= MAX_WHO {
+                out.pop();
+            }
+            out.insert(
+                0,
+                MatcherWhoCandidate {
+                    label: fg.to_string(),
+                    pid: foreground_pid.unwrap_or(0),
+                    foreground: true,
+                    build: is_build_toolchain(fg) || matches_dev_runtime(fg),
+                    chromium: is_chromium_family(fg),
+                },
+            );
+        }
+    }
+    out
+}
+
+fn shadow_matcher_next_candidates(app: &str) -> Vec<MatcherNextCandidate> {
+    let label = app.trim();
+    if label.is_empty() {
+        Vec::new()
+    } else {
+        vec![MatcherNextCandidate {
+            label: label.to_string(),
+        }]
+    }
+}
+
 fn swap_reclaim_bypass_active(
     swap_used_bytes: u64,
     swap_total_bytes: u64,
@@ -409,49 +488,79 @@ fn swap_reclaim_bypass_active(
     ) || p_oom_30s >= 0.95
 }
 
-fn contention_mach_tier_event(
-    cycle: u64,
-    pid: u32,
-    tier: SchedulingTier,
-    outcome: &QoSOutcome,
-    audit_disposition: QoSAuditDisposition,
-) -> apollo_engine::engine::decision_ledger::ActuatorDecisionEvent {
-    use apollo_engine::engine::decision_ledger::{ActuatorDecisionEvent, ActuatorDecisionOutcome};
+fn rollback_cognitive_stack(
+    rsi_runtime: &mut apollo_engine::engine::rsi::RsiRuntime,
+    generation_store: &mut apollo_engine::engine::cognitive_generation::GenerationStore,
+    cognitive_runtime: &mut apollo_engine::engine::cognitive_runtime::CognitiveRuntime,
+    reason: apollo_engine::engine::rsi::RollbackReason,
+    clock: apollo_engine::engine::rsi::RsiClock,
+    rsi_path: &Path,
+) -> Result<apollo_engine::engine::rsi::GenerationId, String> {
+    let current = rsi_runtime.active_generation();
+    if generation_store.active_generation() != current
+        || cognitive_runtime.generation().id != current
+    {
+        return Err("cognitive stack is not generation-aligned".to_string());
+    }
+    let target = rsi_runtime
+        .rollback_target()
+        .ok_or_else(|| "RSI active generation has no rollback target".to_string())?;
+    let target_bundle = generation_store
+        .load_committed_generation(target)
+        .map_err(|error| format!("authenticated rollback target bundle unavailable: {error:?}"))?;
+    generation_store
+        .load_committed_generation(current)
+        .map_err(|error| format!("active cognitive bundle is not committed: {error:?}"))?;
 
-    let (disposition, detail) = match audit_disposition {
-        QoSAuditDisposition::Applied => (
-            ActuatorDecisionOutcome::Applied,
-            "Mach tier applied".to_string(),
-        ),
-        QoSAuditDisposition::NoOp => (
-            ActuatorDecisionOutcome::NoOp,
-            "requested Mach tier already active".to_string(),
-        ),
-        QoSAuditDisposition::Blocked => (
-            ActuatorDecisionOutcome::Blocked,
-            "Mach tier unavailable or protected".to_string(),
-        ),
-        QoSAuditDisposition::Failed => (
-            ActuatorDecisionOutcome::Failed,
-            outcome
-                .error
-                .clone()
-                .unwrap_or_else(|| "Mach tier syscall failed".to_string()),
-        ),
+    let rsi_before = rsi_runtime.clone();
+    let runtime_before = cognitive_runtime.clone();
+    let restore = |store: &mut apollo_engine::engine::cognitive_generation::GenerationStore,
+                   rsi: &mut apollo_engine::engine::rsi::RsiRuntime,
+                   runtime: &mut apollo_engine::engine::cognitive_runtime::CognitiveRuntime|
+     -> Result<(), String> {
+        *rsi = rsi_before.clone();
+        *runtime = runtime_before.clone();
+        rsi.persist_atomic(rsi_path)
+            .map_err(|error| format!("failed to restore RSI checkpoint: {error}"))?;
+        store.activate_committed(current).map_err(|error| {
+            format!("failed to restore committed cognitive generation: {error:?}")
+        })?;
+        Ok(())
     };
-    let tier_name = match tier {
-        SchedulingTier::Foreground => "foreground",
-        SchedulingTier::Normal => "normal",
-        SchedulingTier::Background => "background",
-    };
-    ActuatorDecisionEvent::local(
-        format!("contention:mach_tier:{tier_name}"),
-        format!("pid:{pid}"),
-        cycle,
-        disposition,
-        "contention-separation",
-        detail,
-    )
+
+    let rolled = rsi_runtime
+        .rollback(reason, clock)
+        .map_err(|error| error.to_string())?;
+    if rolled != target {
+        let _ = restore(generation_store, rsi_runtime, cognitive_runtime);
+        return Err("RSI returned an unexpected rollback generation".to_string());
+    }
+    // Persist RSI's rollback decision before changing the store manifest. If
+    // the process dies after this point, startup can deterministically move the
+    // store back to this committed target instead of resurrecting the child.
+    if let Err(error) = rsi_runtime.persist_atomic(rsi_path) {
+        *rsi_runtime = rsi_before;
+        return Err(format!("RSI rollback checkpoint failed: {error}"));
+    }
+    if let Err(error) = generation_store.activate_committed(target) {
+        let restore_error = restore(generation_store, rsi_runtime, cognitive_runtime).err();
+        if let Some(restore_error) = restore_error {
+            return Err(format!(
+                "cognitive store rollback failed: {error:?}; compensation failed: {restore_error}"
+            ));
+        }
+        return Err(format!("cognitive store rollback failed: {error:?}"));
+    }
+    if let Err(error) = cognitive_runtime.rollback_to(target_bundle) {
+        let restore_error = restore(generation_store, rsi_runtime, cognitive_runtime).err();
+        if let Some(restore_error) = restore_error {
+            return Err(format!(
+                "cognitive runtime rollback failed: {error}; compensation failed: {restore_error}"
+            ));
+        }
+        return Err(format!("cognitive runtime rollback failed: {error}"));
+    }
+    Ok(target)
 }
 
 fn contention_mach_tier_blocked_event(
@@ -514,6 +623,7 @@ fn reflex_match_ledger_event(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn reflex_match_observe_event(
     matcher: &ReflexMatcher,
     broker: &daemon_cycle_tail::ReflexBroker,
@@ -580,31 +690,6 @@ fn reflex_match_observe_event(
         },
     );
     reflex_match_ledger_event(cycle, chosen, Some(pid), decision)
-}
-
-fn authorize_contention_mach_tier(
-    guardian: &mut apollo_engine::engine::continuity::ContinuityGuardian,
-    pid: u32,
-) -> Result<apollo_engine::engine::process_identity::ProcessIdentity, &'static str> {
-    use apollo_engine::engine::continuity::{ActionRisk, AuthorityPurpose, DirectActionTarget};
-
-    let identity = apollo_engine::engine::process_identity::ProcessIdentity::from_pid(pid)
-        .ok_or("process identity unavailable")?;
-    guardian
-        .authorize_direct_effect(
-            ActionRisk::SoftReversible,
-            DirectActionTarget {
-                pid,
-                start_sec: identity.start_sec,
-                start_usec: identity.start_usec,
-            },
-            AuthorityPurpose::Normal,
-        )
-        .map_err(|blocker| blocker.as_str())?;
-    if !identity.is_still_valid() {
-        return Err("process identity changed before Mach tier");
-    }
-    Ok(identity)
 }
 
 /// Sprint 12 perf-fix (2026-05-30). Single-slot cache for the
@@ -1142,47 +1227,22 @@ fn main() -> anyhow::Result<()> {
                     }
                     write_frozen_state(&frozen_state_path, &frozen_state);
                     let count = outcome.applied_count();
+                    let recovery_events = unfreeze_outcome_events(
+                        "unfreeze:startup_recovery",
+                        "startup-recovery",
+                        0,
+                        &outcome,
+                    );
                     {
                         let mut metrics = state.metrics.lock_recover();
                         metrics.metrics.post_wake_defensive_unfreezes += count;
                         metrics.metrics.unfreezes_applied += count;
                         metrics.metrics.throttle_reverted += count;
+                        metrics
+                            .metrics
+                            .actuation
+                            .record_external_events(0, &recovery_events);
                     }
-                }
-            }
-
-            // Evolve iter-5 (2026-06-10): adopt orphan boosts. The EffectLedger
-            // is in-memory and resets on restart, so nice=-10 boosts applied
-            // by a PREVIOUS daemon instance are orphaned — the fresh ledger
-            // never reverts them, and they propagate to children via fork
-            // inheritance (observed: 10 processes at -10 across a restart,
-            // including a shell and all its children). nice EXACTLY -10 is
-            // Apollo's boost signature (the kernel uses -20 for kernel_task,
-            // other negative values for its own daemons); reset those on the
-            // non-hard-protected set. The current foreground app, if any, is
-            // re-boosted within one cycle by the normal loop.
-            {
-                use sysinfo::{ProcessRefreshKind, RefreshKind, System};
-                let sys = System::new_with_specifics(
-                    RefreshKind::new().with_processes(ProcessRefreshKind::new()),
-                );
-                let mut adopted = 0u64;
-                for (pid, proc) in sys.processes() {
-                    let pid_u32 = pid.as_u32();
-                    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid_u32) };
-                    let hp = apollo_engine::engine::safety::hard_protected_contains(proc.name());
-                    if apollo_engine::engine::effect_ledger::is_orphan_boost_signature(nice, hp) {
-                        unsafe {
-                            libc::setpriority(libc::PRIO_PROCESS, pid_u32, 0);
-                        }
-                        adopted += 1;
-                    }
-                }
-                if adopted > 0 {
-                    tracing::info!(
-                        adopted,
-                        "startup: reverted orphan nice=-10 boosts from prior daemon"
-                    );
                 }
             }
 
@@ -1384,6 +1444,7 @@ fn main() -> anyhow::Result<()> {
             // Per-cycle stutter evidence handed to the fluidity tick. Both are
             // already sampled at 500 ms — twice the fluidity cadence — and
             // neither reached that module before.
+            #[allow(unused_assignments)]
             let mut cycle_refault_pages_per_sec: f64 = 0.0;
             let mut cycle_stall_fraction: f64 = 0.0;
             let mut memory_regime_detector =
@@ -1442,7 +1503,7 @@ fn main() -> anyhow::Result<()> {
             // Phase 1 consumer (2026-06-11): the cadence pre-arm reads the
             // planner's hint file every ~15 cycles. Path mirrors the
             // producer's root/non-root selection above.
-            let mut planner_hints_path_for_cadence = std::path::PathBuf::new();
+            let planner_hints_path_for_cadence;
             {
                 // The local `metrics_path` PathBuf is bound much later
                 // (line 795). Use the helper function directly here so
@@ -1581,6 +1642,7 @@ fn main() -> anyhow::Result<()> {
             let mut restored_microexperiment_lab = None;
             let mut restored_perceptual_store = None;
             let mut restored_decision_ledger = None;
+            let mut restored_cognitive_runtime = None;
             if let Some(learned) = LearnedState::load(ls_path) {
                 persist_generations = learned.persist_generations;
                 last_restore_quality = learned.last_restore_quality;
@@ -1590,6 +1652,16 @@ fn main() -> anyhow::Result<()> {
                 restored_microexperiment_lab = learned.microexperiment_lab.clone();
                 restored_perceptual_store = learned.perceptual_store.clone();
                 restored_decision_ledger = learned.decision_ledger.clone();
+                restored_cognitive_runtime = learned.cognitive_runtime.clone();
+                if let Some(effect_ledger) = learned.effect_ledger.clone() {
+                    let stats = apollo_engine::engine::effect_ledger::restore_global(effect_ledger);
+                    tracing::info!(
+                        restored = stats.restored,
+                        rejected = stats.rejected,
+                        capacity_lost = stats.capacity_lost,
+                        "restored durable EffectLedger rollback ownership"
+                    );
+                }
                 if let Some(persisted) = learned.exploration_scheduler.clone() {
                     let (restored, disposition) =
                         apollo_engine::engine::exploration_scheduler::ExplorationScheduler::restore(
@@ -1732,16 +1804,104 @@ fn main() -> anyhow::Result<()> {
                 }
                 restore_monitor = RestoreQualityMonitor::new();
             }
+            // Evolve iter-5 (2026-06-10): clean only truly orphaned boosts.
+            // The durable EffectLedger has already restored by this point, so a
+            // matching PID/start identity still owns its exact prior value and
+            // must NOT be flattened to nice=0 by startup recovery. Legacy or
+            // unowned nice=-10 boosts remain recoverable here (observed: 10
+            // processes at -10 across a restart, including fork descendants).
+            // including a shell and all its children). nice EXACTLY -10 is
+            // Apollo's boost signature (the kernel uses -20 for kernel_task,
+            // other negative values for its own daemons); reset those on the
+            // non-hard-protected set. The current foreground app, if any, is
+            // re-boosted within one cycle by the normal loop.
+            {
+                use sysinfo::{ProcessRefreshKind, RefreshKind, System};
+                let sys = System::new_with_specifics(
+                    RefreshKind::new().with_processes(ProcessRefreshKind::new()),
+                );
+                let mut adopted = 0u64;
+                for (pid, proc) in sys.processes() {
+                    let pid_u32 = pid.as_u32();
+                    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid_u32) };
+                    let hp = apollo_engine::engine::safety::hard_protected_contains(proc.name());
+                    let (start_sec, _) =
+                        apollo_engine::engine::daemon_helpers::pid_start_time(pid_u32);
+                    let effect = apollo_engine::engine::effect_ledger::AppliedEffect::Nice {
+                        pid: pid_u32,
+                        prior: 0,
+                    };
+                    let still_owned =
+                        apollo_engine::engine::effect_ledger::is_global_tracked_identity(
+                            &effect, start_sec,
+                        );
+                    if apollo_engine::engine::effect_ledger::is_orphan_boost_signature(nice, hp)
+                        && !still_owned
+                    {
+                        unsafe {
+                            libc::setpriority(libc::PRIO_PROCESS, pid_u32, 0);
+                        }
+                        adopted += 1;
+                    }
+                }
+                if adopted > 0 {
+                    tracing::info!(
+                        adopted,
+                        "startup: reverted orphan nice=-10 boosts from prior daemon"
+                    );
+                }
+            }
+
             decision_ledger.seed_high_water(telemetry_medallion.decision_id_high_water());
             if let Some(persisted) = restored_decision_ledger {
                 let recent = persisted.recent().len();
                 let episodic = persisted.episodic().len();
                 decision_ledger.restore_from(persisted);
+                let abandoned = decision_ledger.abandon_pending_on_restart(0);
                 tracing::info!(
                     recent,
                     episodic,
+                    abandoned,
                     high_water = decision_ledger.high_water(),
                     "restored decision ledger"
+                );
+            }
+            let restart_expired_execution = {
+                let pending_execution = decision_ledger.take_pending_execution();
+                let expired = pending_execution.len() as u64;
+                if expired > 0 {
+                    let mut events =
+                        apollo_engine::engine::decision_ledger::CycleDecisionEvents::default();
+                    for context in pending_execution {
+                        events.push(
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                "unified:pending-execution",
+                                "cognitive-core",
+                                0,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Expired,
+                                "restart",
+                                "restart interrupted pending execution",
+                            )
+                            .with_cognitive_context(context),
+                        );
+                    }
+                    let _ = decision_ledger.ingest_cycle_events(&mut events);
+                    tracing::info!(
+                        expired,
+                        "restart expired admitted actions still waiting to execute"
+                    );
+                }
+                expired
+            };
+            let mut censored_empirical = 0_u64;
+            for id in telemetry_medallion.drain_censored_decisions() {
+                censored_empirical = censored_empirical
+                    .saturating_add(u64::from(decision_ledger.censor_empirical_outcome(id)));
+            }
+            if censored_empirical > 0 {
+                tracing::info!(
+                    censored_empirical,
+                    "restart explicitly censored actuator windows whose causal continuity could not be resumed"
                 );
             }
             // Temporal app predictor: time-of-day aware app launch prediction.
@@ -1962,7 +2122,10 @@ fn main() -> anyhow::Result<()> {
                 adaptive_stutter::AdaptiveStutterEnvelope::load(&adaptive_stutter_path);
             let adaptive_stutter_writer = adaptive_stutter::AdaptiveStutterWriter::spawn();
             let mut value_scheduler_runtime =
-                value_scheduler_tick::ValueSchedulerRuntime::new(runtime_capability_graph.revision);
+                value_scheduler_tick::ValueSchedulerRuntime::new_with_daemon_epoch(
+                    continuity_daemon_epoch,
+                    runtime_capability_graph.revision,
+                );
             value_scheduler_runtime.connect_handoff_jobs(&[
                 apollo_engine::engine::value_scheduler::JobId::HardwarePrediction,
                 apollo_engine::engine::value_scheduler::JobId::SurvivalSimulation,
@@ -1976,19 +2139,175 @@ fn main() -> anyhow::Result<()> {
             let mut rsi_runtime =
                 apollo_engine::engine::rsi::RsiRuntime::load(Path::new(rsi_state_path()))
                     .unwrap_or_else(|_| apollo_engine::engine::rsi::RsiRuntime::new());
-            if prior_crash && rsi_runtime.active_generation().0 > 0 {
-                let crash_clock = apollo_engine::engine::rsi::RsiClock {
-                    cycle: 0,
-                    unix_ms: 0,
-                };
-                if rsi_runtime
-                    .rollback(
+            // RSI can evolve only a complete Cognitive Core checkpoint. Keep
+            // the authenticated active bundle even when RSI lineage disagrees
+            // so the runtime can remain observable in fail-closed Shadow mode;
+            // fresh promotion stays blocked until both stores agree again.
+            let cognitive_generation_root =
+                PathBuf::from(rsi_state_path()).with_file_name("cognitive-generations");
+            let (
+                mut cognitive_generation_store,
+                active_cognitive_bundle,
+                cognitive_lineage_aligned,
+                startup_reconciled_partial,
+            ) = match apollo_engine::engine::cognitive_generation::GenerationStore::open(
+                &cognitive_generation_root,
+            ) {
+                Ok(mut store) => match store.load_active() {
+                    Ok(Some(bundle)) if bundle.id == rsi_runtime.active_generation() => {
+                        // A crash may land after RSI + active manifest were
+                        // persisted but before the immutable history digest
+                        // was finalized. When both durable authorities agree,
+                        // finish that commit before allowing Active rollout.
+                        let committed = store.is_committed(bundle.id)
+                            || store.finalize_commit(bundle.id).is_ok();
+                        if committed {
+                            (Some(store), Some(bundle), true, false)
+                        } else {
+                            tracing::warn!(generation = bundle.id.0, "matching RSI/cognitive generation could not be authenticated into committed history; runtime is shadow-only");
+                            (None, Some(bundle), false, false)
+                        }
+                    }
+                    Ok(None) if rsi_runtime.active_generation().0 == 0 => {
+                        let baseline =
+                            apollo_engine::engine::cognitive_generation::CognitiveGeneration::new(
+                                apollo_engine::engine::rsi::GenerationId(0),
+                                None,
+                                1,
+                            );
+                        match store.activate(baseline.clone()) {
+                            Ok(()) => (Some(store), Some(baseline), true, false),
+                            Err(error) => {
+                                tracing::warn!(?error, path = %cognitive_generation_root.display(), "cognitive generation baseline unavailable");
+                                (None, None, false, false)
+                            }
+                        }
+                    }
+                    Ok(Some(bundle)) => {
+                        let rsi_generation = rsi_runtime.active_generation();
+                        if let Ok(rsi_bundle) = store.load_committed_generation(rsi_generation) {
+                            if store.activate_committed(rsi_generation).is_ok() {
+                                let _ = store.discard_staged(bundle.id);
+                                tracing::warn!(
+                                        rsi_generation = rsi_generation.0,
+                                        cognitive_generation = bundle.id.0,
+                                        "recovered partial cognitive promotion by restoring the store to persisted RSI authority"
+                                    );
+                                (Some(store), Some(rsi_bundle), true, true)
+                            } else {
+                                (None, Some(bundle), false, false)
+                            }
+                        } else if rsi_runtime.rollback_target() == Some(bundle.id)
+                            && store.load_committed_generation(bundle.id).is_ok()
+                        {
+                            let rsi_before_recovery = rsi_runtime.clone();
+                            let recovery_clock = apollo_engine::engine::rsi::RsiClock {
+                                cycle: 0,
+                                unix_ms: 0,
+                            };
+                            let recovered = rsi_runtime
+                                .rollback(
+                                    apollo_engine::engine::rsi::RollbackReason::Invariant,
+                                    recovery_clock,
+                                )
+                                .is_ok()
+                                && rsi_runtime
+                                    .persist_atomic(Path::new(rsi_state_path()))
+                                    .is_ok();
+                            if recovered && rsi_runtime.active_generation() == bundle.id {
+                                tracing::warn!(
+                                        rsi_generation = rsi_generation.0,
+                                        cognitive_generation = bundle.id.0,
+                                        "recovered partial cognitive promotion by rolling RSI back to the active store generation"
+                                    );
+                                (Some(store), Some(bundle), true, true)
+                            } else {
+                                rsi_runtime = rsi_before_recovery;
+                                let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                                (None, Some(bundle), false, false)
+                            }
+                        } else {
+                            tracing::warn!(
+                                    rsi_generation = rsi_generation.0,
+                                    cognitive_generation = bundle.id.0,
+                                    "cognitive generation lineage mismatch; runtime is shadow-only and RSI promotion is blocked"
+                                );
+                            (None, Some(bundle), false, false)
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                                rsi_generation = rsi_runtime.active_generation().0,
+                                "legacy RSI generation lacks a complete cognitive bundle; runtime is shadow-only and fresh promotion is blocked"
+                            );
+                        (None, None, false, false)
+                    }
+                    Err(error) => {
+                        tracing::warn!(?error, path = %cognitive_generation_root.display(), "cognitive generation checkpoint unavailable");
+                        (None, None, false, false)
+                    }
+                },
+                Err(error) => {
+                    tracing::warn!(?error, path = %cognitive_generation_root.display(), "cognitive generation store unavailable");
+                    (None, None, false, false)
+                }
+            };
+            let runtime_rollout = if cognitive_lineage_aligned {
+                apollo_engine::engine::cognitive_runtime::CognitiveRollout::Active
+            } else {
+                apollo_engine::engine::cognitive_runtime::CognitiveRollout::Shadow
+            };
+            let runtime_bundle = active_cognitive_bundle.unwrap_or_else(|| {
+                apollo_engine::engine::cognitive_generation::CognitiveGeneration::new(
+                    apollo_engine::engine::rsi::GenerationId(0),
+                    None,
+                    1,
+                )
+            });
+            let mut cognitive_runtime =
+                apollo_engine::engine::cognitive_runtime::CognitiveRuntime::restore(
+                    runtime_rollout,
+                    runtime_bundle.clone(),
+                    restored_cognitive_runtime
+                        .take()
+                        .filter(|checkpoint| checkpoint.generation == runtime_bundle.id),
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(?error, generation = runtime_bundle.id.0, "cognitive runtime overlay rejected; using authenticated generation baseline");
+                    apollo_engine::engine::cognitive_runtime::CognitiveRuntime::from_generation(
+                        runtime_rollout,
+                        runtime_bundle,
+                    )
+                    .expect("validated cognitive generation must construct runtime")
+                });
+            if prior_crash && !startup_reconciled_partial && rsi_runtime.active_generation().0 > 0 {
+                if let Some(store) = cognitive_generation_store.as_mut() {
+                    let crash_clock = apollo_engine::engine::rsi::RsiClock {
+                        cycle: 0,
+                        unix_ms: 0,
+                    };
+                    match rollback_cognitive_stack(
+                        &mut rsi_runtime,
+                        store,
+                        &mut cognitive_runtime,
                         apollo_engine::engine::rsi::RollbackReason::Crash,
                         crash_clock,
-                    )
-                    .is_ok()
-                {
-                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                        Path::new(rsi_state_path()),
+                    ) {
+                        Ok(target) => tracing::warn!(
+                            generation = target.0,
+                            "recovered prior crash by rolling back the complete cognitive stack"
+                        ),
+                        Err(error) => tracing::error!(
+                            ?error,
+                            "prior-crash cognitive rollback could not complete; runtime remains fail-closed"
+                        ),
+                    }
+                } else {
+                    tracing::error!(
+                        generation = rsi_runtime.active_generation().0,
+                        "prior-crash rollback blocked because the cognitive generation store is unavailable"
+                    );
                 }
             }
             state
@@ -2704,9 +3023,33 @@ fn main() -> anyhow::Result<()> {
                             .decision_event_overflow_summaries_total
                             .saturating_add(u64::from(overflow_summary_emitted));
                     }
+                    state
+                        .metrics
+                        .lock_recover()
+                        .metrics
+                        .actuation
+                        .record_cycle(cycle_count, &cycle_decision_events);
                     let resolved_decisions =
                         decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
+                    apollo_engine::engine::effect_ledger::bind_resolved_decision_lineage_global(
+                        &resolved_decisions,
+                    );
                     telemetry_medallion.stage_decision_episodes(&resolved_decisions);
+                    // The pause branch intentionally skips live telemetry
+                    // sampling. Do not let already-open empirical windows age
+                    // past their declared horizon and later close against a
+                    // different operating regime. Terminalize those windows as
+                    // explicitly censored, and deliver both those censors and
+                    // any censors emitted by staging before proposal expiry.
+                    telemetry_medallion.censor_due_actuator_windows(cycle_count);
+                    for outcome in telemetry_medallion.drain_observed_outcomes() {
+                        decision_ledger.attach_observed_outcome(outcome);
+                    }
+                    for id in telemetry_medallion.drain_censored_decisions() {
+                        decision_ledger.censor_empirical_outcome(id);
+                    }
+                    decision_ledger.attribute_attached_outcomes();
+                    decision_ledger.expire(cycle_count);
 
                     // A kill-switch pause is operational, not experimental: an
                     // open MicroCanary experiment must still age out past its
@@ -3004,6 +3347,18 @@ fn main() -> anyhow::Result<()> {
                 );
                 let continuity_budget = {
                     let metrics = state.metrics.lock_recover();
+                    // Narrow media for Continuity only. An idle output device
+                    // (`media_output_active`) must not enter Protected — that
+                    // clears speculation_allowed and starves Markov prewarm.
+                    // adaptive_overhead keeps the broad device signal for
+                    // realtime flow. Same predicate as the async preflight.
+                    let continuity_media_active =
+                        apollo_engine::engine::continuity::media_active_from_signals(
+                            metrics.metrics.user_call_in_progress || context_realtime_media,
+                            metrics.metrics.user_audio_active,
+                            context_media_output,
+                            metrics.metrics.user_media_playback_active,
+                        );
                     continuity_guardian.observe_preflight(
                         &runtime_capability_graph,
                         apollo_engine::engine::continuity::ContinuityInput {
@@ -3016,12 +3371,10 @@ fn main() -> anyhow::Result<()> {
                             pressure_fresh: !overhead_pressure_stale,
                             thermal_fresh: !overhead_hardware_stale,
                             context_fresh: context_summary.is_some(),
-                            media_active: overhead_input.realtime_media_active
-                                || overhead_input.media_output_active,
+                            media_active: continuity_media_active,
                             game_active: overhead_input.gpu_render_load >= 0.35
                                 && context_interaction_q >= 0.10
-                                && !overhead_input.realtime_media_active
-                                && !overhead_input.media_output_active,
+                                && !continuity_media_active,
                             visual_contention: context_interaction_q >= 0.05
                                 && overhead_input.compositor_cpu_pct >= 35.0,
                             interactive_build: prev_workload_mode == WorkloadMode::Build,
@@ -3075,6 +3428,8 @@ fn main() -> anyhow::Result<()> {
                         overhead_budget.optional_reason_budget_ms;
                     metrics.metrics.apollo_overhead_policy_speculation_allowed =
                         overhead_budget.allow_speculation;
+                    metrics.metrics.apollo_overhead_speculation_denial =
+                        overhead_budget.speculation_denial.as_str().to_string();
                     metrics.metrics.apollo_overhead_speculation_allowed =
                         overhead_budget.allow_speculation && continuity_budget.speculation_allowed;
                     metrics.metrics.memory_pressure_sample_fresh = !overhead_pressure_stale;
@@ -3639,12 +3994,23 @@ fn main() -> anyhow::Result<()> {
                 // Option C starts observationally: one immutable cycle identity
                 // and one global value plan, with no change to legacy execution.
                 let prior_survival_prearm_advice = survival_prearm_advice.take();
+                let rsi_enabled = state.rsi_enabled.load(Ordering::Acquire);
+                let rsi_gates = apollo_engine::engine::rsi::rsi_work_gates(
+                    rsi_enabled,
+                    snapshot.pressure.memory_pressure,
+                    kill_switch,
+                    sleeping,
+                    continuity_budget.speculation_allowed,
+                    continuity_budget.max_workers,
+                    rsi_runtime.status().lifecycle == "canary-running",
+                );
                 let value_metrics =
                     value_scheduler_runtime.tick(value_scheduler_tick::ValueSchedulerTickInput {
                         cycle: cycle_count,
                         overhead_level: overhead_budget.level,
                         allow_speculation: overhead_budget.allow_speculation
-                            && continuity_budget.speculation_allowed,
+                            && (continuity_budget.speculation_allowed
+                                || rsi_gates.keep_canary_live),
                         continuity_budget: continuity_budget.clone(),
                         holt_cadence: overhead_budget.holt_winters.cadence,
                         page_reclaim_cadence: overhead_budget.page_reclaim.cadence,
@@ -3715,8 +4081,11 @@ fn main() -> anyhow::Result<()> {
                 };
                 let rsi_clock = apollo_engine::engine::rsi::RsiClock::wall_now(cycle_count);
                 let rsi_before = rsi_runtime.checkpoint_token();
-                let rsi_enabled = state.rsi_enabled.load(Ordering::Acquire);
                 rsi_runtime.set_enabled(rsi_enabled);
+                rsi_runtime.set_survival_health_ok(
+                    survival_evolution_runtime.status().blocker
+                        != apollo_engine::engine::survival_evolution::SurvivalBlocker::HealthRegression,
+                );
                 if state.rsi_rollback_requested.swap(false, Ordering::AcqRel)
                     && rsi_runtime
                         .rollback(
@@ -3730,20 +4099,42 @@ fn main() -> anyhow::Result<()> {
                 let competing_actuation = !state.frozen_state.lock_recover().is_empty()
                     || state.micro_canary.lock_recover().open_len() > 0;
                 let prior_meta_confidence = state.metrics.lock_recover().metrics.meta_confidence;
-                let rsi_optional_allowed = rsi_enabled
-                    && snapshot.pressure.memory_pressure < 0.65
-                    && continuity_budget.speculation_allowed
-                    && !kill_switch
-                    && !sleeping;
                 rsi_runtime.set_discovery_context(
                     apollo_engine::engine::dream_replay::DreamScope {
                         installation_id: installation_id.0,
                         capability_revision: runtime_capability_graph.revision,
                         hardware: hierarchy_hardware,
                     },
-                    rsi_optional_allowed,
+                    rsi_gates.admit,
                 );
-                if rsi_optional_allowed {
+                let optional_work_ran = value_metrics.selected_jobs > 0;
+                if rsi_gates.observe && optional_work_ran {
+                    rsi_runtime.remember_episode(
+                        apollo_engine::engine::self_improvement_foundry::ReplayEpisode {
+                            cycle: cycle_count,
+                            safe: snapshot.pressure.thermal_level == "nominal",
+                            user_latency_ms: overhead_input.p95_cycle_ms,
+                            optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
+                            realized_value: if value_metrics.eligible_jobs > 0
+                                && value_metrics.selected_jobs == 0
+                            {
+                                -0.1
+                            } else {
+                                0.0
+                            },
+                            kind: if snapshot.pressure.thermal_level != "nominal" {
+                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Thermal
+                            } else if overhead_input.p95_cycle_ms >= 50.0 {
+                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Stutter
+                            } else if snapshot.pressure.memory_pressure >= 0.50 {
+                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Pressure
+                            } else {
+                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Normal
+                            },
+                        },
+                    );
+                }
+                if rsi_gates.admit {
                     let foundry_proposal =
                         rsi_runtime.foundry().candidates().last().map(|advisory| {
                             let family = rsi_runtime.select_strategy();
@@ -3775,30 +4166,6 @@ fn main() -> anyhow::Result<()> {
                             };
                             rsi_runtime.jepa_proposal(cycle_count, residual, novelty, ood)
                         });
-                    rsi_runtime.remember_episode(
-                        apollo_engine::engine::self_improvement_foundry::ReplayEpisode {
-                            cycle: cycle_count,
-                            safe: snapshot.pressure.thermal_level == "nominal",
-                            user_latency_ms: overhead_input.p95_cycle_ms,
-                            optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
-                            realized_value: if value_metrics.eligible_jobs > 0
-                                && value_metrics.selected_jobs == 0
-                            {
-                                -0.1
-                            } else {
-                                0.0
-                            },
-                            kind: if snapshot.pressure.thermal_level != "nominal" {
-                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Thermal
-                            } else if overhead_input.p95_cycle_ms >= 50.0 {
-                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Stutter
-                            } else if snapshot.pressure.memory_pressure >= 0.50 {
-                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Pressure
-                            } else {
-                                apollo_engine::engine::self_improvement_foundry::ReplayKind::Normal
-                            },
-                        },
-                    );
                     let _ = rsi_runtime.admit_next_proposal(
                         [
                             foundry_proposal,
@@ -3808,9 +4175,27 @@ fn main() -> anyhow::Result<()> {
                         ],
                         rsi_clock,
                     );
+                }
+                if rsi_gates.observe && rsi_runtime.status().lifecycle == "canary-running" {
+                    let hold = if !optional_work_ran {
+                        if !overhead_budget.allow_speculation {
+                            "overhead-budget"
+                        } else if !continuity_budget.speculation_allowed {
+                            "continuity"
+                        } else {
+                            "no-optional-work"
+                        }
+                    } else if competing_actuation {
+                        "competing-actuation"
+                    } else {
+                        ""
+                    };
+                    rsi_runtime.note_canary_hold(hold);
+                }
+                if rsi_gates.observe {
                     rsi_runtime.pump(
                         rsi_clock,
-                        Some(apollo_engine::engine::rsi::CanaryTickSample {
+                        optional_work_ran.then_some(apollo_engine::engine::rsi::CanaryTickSample {
                             optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
                             p95_ms: overhead_input.p95_cycle_ms,
                             fluidity: 1.0 - snapshot.pressure.memory_pressure,
@@ -3818,26 +4203,136 @@ fn main() -> anyhow::Result<()> {
                             pressure: snapshot.pressure.memory_pressure,
                             competing_actuation,
                             interaction_active,
+                            optional_work_ran,
                         }),
                     );
                     if let Some(event) = rsi_runtime.overlay_decision_event(cycle_count) {
                         cycle_decision_events.push(event);
                     }
+                }
+                if rsi_gates.admit {
+                    let swap_danger = swap_reclaim_bypass_active(
+                        snapshot.pressure.swap_used_bytes,
+                        snapshot.pressure.swap_total_bytes,
+                        snapshot.memory.total_ram,
+                        apollo_engine::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0),
+                    );
                     if let Some((candidate_id, artifact_hash)) = rsi_runtime.promotable_pair() {
-                        if overhead_input.p95_cycle_ms < 75.0 {
-                            if let Ok(generation) =
-                                apollo_engine::engine::rsi::MutationAuthority::consider(
-                                    &mut rsi_runtime,
-                                    candidate_id,
-                                    artifact_hash,
-                                    rsi_clock,
-                                )
-                            {
-                                let _ = apollo_engine::engine::rsi::MutationAuthority::install_reflex_policy(
-                                    &mut reflex_matcher,
-                                    &rsi_runtime,
-                                    generation,
-                                );
+                        let promoted_evidence_accepted_total =
+                            telemetry_medallion.evidence_promotions().accepted_total();
+                        let guards = apollo_engine::engine::rsi::PromotionGuards {
+                            p95_ms: overhead_input.p95_cycle_ms,
+                            thermal: snapshot.pressure.thermal_level != "nominal",
+                            fluidity_degraded: overhead_input.fluidity_degraded,
+                            swap_danger,
+                            survival_health_ok: survival_evolution_runtime.status().blocker
+                                != apollo_engine::engine::survival_evolution::SurvivalBlocker::HealthRegression,
+                            promoted_evidence_available: promoted_evidence_accepted_total
+                                > rsi_runtime.promoted_evidence_consumed_total(),
+                        };
+                        let expected_generation = rsi_runtime.next_generation_id();
+                        let prepared_bundle =
+                            apollo_engine::engine::cognitive_generation::CognitiveGeneration::new(
+                                expected_generation,
+                                Some(rsi_runtime.active_generation()),
+                                1,
+                            )
+                            .with_learning(cognitive_runtime.learning().clone())
+                            .with_absorption(
+                                cognitive_runtime.proposed_absorption_states(),
+                                cognitive_runtime.head_parity_snapshot(),
+                            );
+                        if let Some(store) = cognitive_generation_store.as_ref() {
+                            // A staged file with an ID RSI has never committed
+                            // is an interrupted candidate, not generation history.
+                            // Remove it before freezing the new learning snapshot.
+                            let _ = store.discard_staged(expected_generation);
+                        }
+                        let checkpoint_ready =
+                            cognitive_generation_store.as_ref().is_some_and(|store| {
+                                store.active_generation() == rsi_runtime.active_generation()
+                                    && cognitive_runtime.generation().id
+                                        == rsi_runtime.active_generation()
+                                    && store.stage(prepared_bundle.clone()).is_ok()
+                            });
+                        if !checkpoint_ready {
+                            tracing::warn!(
+                                candidate_id = candidate_id.0,
+                                "RSI promotion withheld: complete cognitive generation is not staged"
+                            );
+                        } else {
+                            let rsi_transaction_before = rsi_runtime.clone();
+                            let runtime_transaction_before = cognitive_runtime.clone();
+                            let store_generation_before = rsi_runtime.active_generation();
+                            match apollo_engine::engine::rsi::MutationAuthority::consider(
+                                &mut rsi_runtime,
+                                candidate_id,
+                                artifact_hash,
+                                rsi_clock,
+                                guards,
+                            ) {
+                                Ok(generation) if generation == expected_generation => {
+                                    rsi_runtime.consume_promoted_evidence_through(
+                                        promoted_evidence_accepted_total,
+                                    );
+                                    let activated =
+                                        if let Some(store) = cognitive_generation_store.as_mut() {
+                                            store.activate_staged(generation).is_ok()
+                                                && cognitive_runtime
+                                                    .activate(prepared_bundle.clone())
+                                                    .is_ok()
+                                                && rsi_runtime
+                                                    .persist_atomic(Path::new(rsi_state_path()))
+                                                    .is_ok()
+                                                && store.finalize_commit(generation).is_ok()
+                                                && store.active_generation() == generation
+                                                && store.is_committed(generation)
+                                                && cognitive_runtime.generation().id == generation
+                                                && rsi_runtime.active_generation() == generation
+                                        } else {
+                                            false
+                                        };
+                                    if activated {
+                                        let _ = apollo_engine::engine::rsi::MutationAuthority::install_reflex_policy(
+                                            &mut reflex_matcher,
+                                            &rsi_runtime,
+                                            generation,
+                                        );
+                                    } else {
+                                        tracing::error!(
+                                            generation = generation.0,
+                                            "RSI promotion could not commit the complete cognitive generation; restoring previous stack"
+                                        );
+                                        if let Some(store) = cognitive_generation_store.as_mut() {
+                                            let _ =
+                                                store.activate_committed(store_generation_before);
+                                            let _ = store.discard_staged(expected_generation);
+                                        }
+                                        rsi_runtime = rsi_transaction_before;
+                                        cognitive_runtime = runtime_transaction_before;
+                                        let _ =
+                                            rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                                    }
+                                }
+                                Ok(generation) => {
+                                    tracing::error!(
+                                        expected = expected_generation.0,
+                                        actual = generation.0,
+                                        "RSI promotion returned an unexpected generation; restoring previous stack"
+                                    );
+                                    if let Some(store) = cognitive_generation_store.as_mut() {
+                                        let _ = store.activate_committed(store_generation_before);
+                                        let _ = store.discard_staged(expected_generation);
+                                    }
+                                    rsi_runtime = rsi_transaction_before;
+                                    cognitive_runtime = runtime_transaction_before;
+                                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                                }
+                                Err(_) => {
+                                    if let Some(store) = cognitive_generation_store.as_ref() {
+                                        let _ = store.discard_staged(expected_generation);
+                                    }
+                                }
                             }
                         }
                     }
@@ -3855,7 +4350,9 @@ fn main() -> anyhow::Result<()> {
                         Some(apollo_engine::engine::rsi::RollbackReason::Fluidity)
                     } else if swap_bypass {
                         Some(apollo_engine::engine::rsi::RollbackReason::Regression)
-                    } else if overhead_input.p95_cycle_ms >= 75.0 {
+                    } else if overhead_input.p95_cycle_ms
+                        >= apollo_engine::engine::rsi::PROMOTION_P95_MS
+                    {
                         Some(apollo_engine::engine::rsi::RollbackReason::Latency)
                     } else if prior_meta_confidence < 0.20 {
                         Some(apollo_engine::engine::rsi::RollbackReason::ConfidenceCollapse)
@@ -3863,8 +4360,22 @@ fn main() -> anyhow::Result<()> {
                         None
                     };
                     if let Some(reason) = reason {
-                        if rsi_runtime.rollback(reason, rsi_clock).is_ok() {
-                            let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                        if let Some(store) = cognitive_generation_store.as_mut() {
+                            if let Err(error) = rollback_cognitive_stack(
+                                &mut rsi_runtime,
+                                store,
+                                &mut cognitive_runtime,
+                                reason,
+                                rsi_clock,
+                                Path::new(rsi_state_path()),
+                            ) {
+                                tracing::error!(?error, "coordinated cognitive rollback failed");
+                            }
+                        } else {
+                            tracing::error!(
+                                ?reason,
+                                "RSI rollback blocked because the cognitive generation store is unavailable"
+                            );
                         }
                     }
                 }
@@ -3887,6 +4398,10 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                     metrics.metrics.rsi = rsi_status;
+                    metrics.metrics.rsi_evidence_eligible_total =
+                        telemetry_medallion.evidence_promotions().accepted_total();
+                    metrics.metrics.rsi_evidence_consumed_total =
+                        rsi_runtime.promoted_evidence_consumed_total();
                 }
                 {
                     let mut core = cognitive_core
@@ -3940,11 +4455,21 @@ fn main() -> anyhow::Result<()> {
                     } else {
                         None
                     };
+                    apollo_engine::engine::cognitive_model::publish_jepa_latent(latent);
+                    let who_candidates = shadow_matcher_who_candidates(
+                        &snapshot.top_processes,
+                        foreground_app.as_deref(),
+                        foreground_pid,
+                    );
+                    let next_candidates =
+                        shadow_matcher_next_candidates(&metrics_snapshot.markov_prediction_app);
                     let match_report = reflex_matcher.observe(ReflexMatchInput {
                         cycle: cycle_count,
                         fingerprint: ReflexContextFingerprint::from_observation(&observation),
                         latent: latent.as_ref(),
                         jepa_usable,
+                        who: &who_candidates,
+                        next: &next_candidates,
                     });
                     reflex_matcher.prepare();
                     if match_report.would_fire {
@@ -3979,6 +4504,9 @@ fn main() -> anyhow::Result<()> {
                         knobs.tighten,
                         knobs.reject_relax,
                         knobs.prediction_discount,
+                    );
+                    apollo_engine::engine::shadow_signals::set_rsi_generation_id(
+                        rsi_runtime.active_generation().0,
                     );
                 }
                 let value_handoff = value_scheduler_runtime.take_handoff();
@@ -4346,7 +4874,8 @@ fn main() -> anyhow::Result<()> {
                     temporal_weekday: markov_temporal_weekday,
                     decision_events: markov_decision_events,
                     survival_evidence: markov_survival_evidence,
-                    canary_utility_windows,
+                    mut canary_utility_windows,
+                    pending_prewarm: markov_pending_prewarm,
                 } = daemon_markov_tick::run_markov_tick(
                     foreground_app.as_deref(),
                     foreground_pid,
@@ -4363,7 +4892,6 @@ fn main() -> anyhow::Result<()> {
                     &process_tree,
                     &coalition_tracker,
                     &mut cache_warmer,
-                    &frozen_state_path,
                     &world_model,
                     &mut acceleration_lease,
                     &mut continuity_guardian,
@@ -4371,32 +4899,25 @@ fn main() -> anyhow::Result<()> {
                     &mut markov_exploration_environment,
                 );
 
-                // Micro-canary baseline. Opened here — after the tick, before
-                // `observe` — so `before` is the previous cycle's summary and
-                // therefore precedes this cycle's pre-warm. The property is not
-                // assumed: `TelemetryContextSummary` carries its own `cycle`,
-                // and tests pin `before.cycle < intervention_cycle`.
-                //
-                // Deliberately not a Medallion precondition: endpoint bindings
-                // open their windows after `observe` and are correct to do so.
-                // The ordering belongs to this experiment, not to the authority.
-                if let Some(req) = canary_utility_windows {
-                    // One window, for the arm served this cycle. The medallion
-                    // scores a system-wide objective over the window, so two
-                    // windows opened on the same cycle would subtract one
-                    // delta from itself and call the zero an effect.
-                    if !telemetry_medallion.open_lab_utility_window(
-                        req.served_ledger_id,
-                        apollo_engine::engine::telemetry_medallion::ActuatorFamily::MarkovPrewarm,
-                        req.horizon_cycles,
-                        cycle_count,
-                    ) {
-                        state
-                            .micro_canary
-                            .lock_recover()
-                            .abandon_not_comparable(req.experiment_id);
-                    }
+                {
+                    let metrics = state.metrics.lock_recover();
+                    let qos = foreground_pid.is_some();
+                    let prewarm = markov_pending_prewarm.is_some();
+                    apollo_engine::engine::cognitive_model::publish_legacy_teachers(
+                        metrics.metrics.markov_prediction_confidence,
+                        qos,
+                        foreground_pid,
+                        prewarm,
+                        markov_pending_prewarm.as_ref().map(|p| p.predicted_pid),
+                        markov_pending_prewarm
+                            .as_ref()
+                            .map(|p| p.predicted_app.as_str()),
+                    );
                 }
+
+                // Micro-canary baseline is opened after CognitiveCore proposes
+                // prewarm. Opening it here would score an intervention Markov
+                // is no longer allowed to apply on its own.
                 cycle_decision_events.extend_buffer(&markov_decision_events);
                 temporal_hour = markov_temporal_hour;
                 temporal_weekday = markov_temporal_weekday;
@@ -4961,6 +5482,8 @@ fn main() -> anyhow::Result<()> {
                     let mut metrics = state.metrics.lock_recover();
                     let wait_ns = t_wait.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     let t_held = std::time::Instant::now();
+                    metrics.metrics.ram_used_bytes = snapshot.memory.used_ram;
+                    metrics.metrics.ram_total_bytes = snapshot.memory.total_ram;
                     metrics.metrics.swap_used_bytes = snapshot.pressure.swap_used_bytes;
                     metrics.metrics.swap_total_bytes = snapshot.pressure.swap_total_bytes;
                     metrics.metrics.swap_delta_bps = snapshot.pressure.swap_delta_bytes_per_sec;
@@ -5261,28 +5784,11 @@ fn main() -> anyhow::Result<()> {
                                     (pair.heavy_pid, SchedulingTier::Foreground),
                                     (pair.light_pid, SchedulingTier::Background),
                                 ] {
-                                    if let Err(detail) = authorize_contention_mach_tier(
-                                        &mut continuity_guardian,
-                                        pid,
-                                    ) {
-                                        cycle_decision_events.push(
-                                            contention_mach_tier_blocked_event(
-                                                cycle_count,
-                                                pid,
-                                                tier,
-                                                detail,
-                                            ),
-                                        );
-                                        continue;
-                                    }
-                                    let (outcome, disposition) =
-                                        state.mach_qos.lock_recover().set_tier_audited(pid, tier);
-                                    cycle_decision_events.push(contention_mach_tier_event(
+                                    cycle_decision_events.push(contention_mach_tier_blocked_event(
                                         cycle_count,
                                         pid,
                                         tier,
-                                        &outcome,
-                                        disposition,
+                                        "contention Mach tier requires unified cognitive admission",
                                     ));
                                 }
                             }
@@ -6118,9 +6624,8 @@ fn main() -> anyhow::Result<()> {
                         &state,
                         &mut lctx,
                         &signal_digest,
-                        &memory_regime,
                         &mut specialist_feedback,
-                        &mut overflow_thresholds,
+                        overflow_thresholds,
                         linucb_choice,
                         linucb_confidence,
                         cycle_count,
@@ -6166,11 +6671,13 @@ fn main() -> anyhow::Result<()> {
                 // without suppressing unrelated sensing or observability. The
                 // critical Sense -> Signal -> Decide -> Execute -> Learn ->
                 // Persist path always runs. [Hellerstein 2004 §9].
-                let holt_allowed = overhead_budget.admits(
+                let holt_account = overhead_budget.account(
                     adaptive_overhead::OptionalSubsystem::HoltWinters,
                     cycle_count,
                     _t_reason_start.elapsed().as_millis(),
                 );
+                debug_assert!(holt_account.holds_invariants());
+                let holt_allowed = holt_account.admitted;
                 if !holt_allowed {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.apollo_overhead_optional_skips_total = metrics
@@ -6223,13 +6730,14 @@ fn main() -> anyhow::Result<()> {
                 // If UI responsiveness is degraded, boost reactor_weight to trigger
                 // faster/more aggressive scheduling decisions.
                 let _latency_score_val = {
-                    if jitter_us > 0 {
+                    let probe_jitter = hw_features.as_ref().map(|_| jitter_us);
+                    if latency_monitor::push_schedule_jitter_sample(
+                        &mut schedule_jitter_samples_us,
+                        probe_jitter,
+                        120,
+                    ) {
                         last_schedule_jitter_us = jitter_us;
                         last_schedule_jitter_at = Some(Instant::now());
-                        schedule_jitter_samples_us.push_back(jitter_us);
-                        if schedule_jitter_samples_us.len() > 120 {
-                            schedule_jitter_samples_us.pop_front();
-                        }
                     }
                     // `unwrap_or(0.0)` used to turn "could not read the
                     // foreground process" into "the foreground process is
@@ -6265,6 +6773,14 @@ fn main() -> anyhow::Result<()> {
                         sample_age: last_schedule_jitter_at.map(|at| at.elapsed()),
                     };
                     let assessment = latency_monitor::assess_latency(&observation);
+                    if assessment.score.is_some() {
+                        let regressed = matches!(
+                            assessment.health,
+                            latency_monitor::LatencyHealth::Degraded
+                                | latency_monitor::LatencyHealth::Broken
+                        );
+                        cognitive_runtime.record_host_ux(regressed);
+                    }
                     let latency = latency_monitor::compute_latency(&LatencySignals {
                         jitter_us: last_schedule_jitter_us as f64,
                         windowserver_cpu: local_policy_learning::windowserver_cpu(&snapshot) as f64,
@@ -6323,6 +6839,34 @@ fn main() -> anyhow::Result<()> {
                         }
                         metrics.metrics.perceptual_latency_health =
                             assessment.health.as_str().to_string();
+                        metrics.metrics.perceptual_latency_sample_count = observation.sample_count;
+                        metrics.metrics.perceptual_latency_withhold =
+                            latency_monitor::latency_withhold_reason(&observation)
+                                .unwrap_or("")
+                                .to_string();
+                        match latency_monitor::latency_sample_disposition(
+                            probe_jitter.is_some(),
+                            &observation,
+                        ) {
+                            latency_monitor::LatencySampleDisposition::ProbeAbsent
+                                if observation.sample_count
+                                    < latency_monitor::LATENCY_MIN_SAMPLES =>
+                            {
+                                metrics.metrics.perceptual_latency_probe_absent_total = metrics
+                                    .metrics
+                                    .perceptual_latency_probe_absent_total
+                                    .saturating_add(1);
+                            }
+                            latency_monitor::LatencySampleDisposition::Ineligible(_) => {
+                                metrics.metrics.perceptual_latency_ineligible_total = metrics
+                                    .metrics
+                                    .perceptual_latency_ineligible_total
+                                    .saturating_add(1);
+                            }
+                            latency_monitor::LatencySampleDisposition::ProbeAbsent
+                            | latency_monitor::LatencySampleDisposition::Accumulating
+                            | latency_monitor::LatencySampleDisposition::Eligible => {}
+                        }
                         // A band is a reading of a score. With no score there
                         // is no band, and saying so is the whole point.
                         metrics.metrics.perceptual_latency_category = match assessment.score {
@@ -6347,11 +6891,13 @@ fn main() -> anyhow::Result<()> {
                 // Jiang & Zhang 2005 — proactive beats reactive by 20-40%.
                 // Runs every 10 cycles (~5s) to avoid vm_stat overhead every cycle.
                 let _t_pr_start = Instant::now();
-                let page_reclaim_allowed = overhead_budget.admits(
+                let page_reclaim_account = overhead_budget.account(
                     adaptive_overhead::OptionalSubsystem::PageReclaim,
                     cycle_count,
                     _t_reason_start.elapsed().as_millis(),
                 );
+                debug_assert!(page_reclaim_account.holds_invariants());
+                let page_reclaim_allowed = page_reclaim_account.admitted;
                 if page_reclaim_allowed {
                     // snapshot.pressure.memory_pressure already includes battery
                     // + thermal boosts via effective_pressure::compute(). Don't add again.
@@ -6453,6 +6999,10 @@ fn main() -> anyhow::Result<()> {
                         workload_mode.as_str(),
                     );
                     world_model.attach_context(telemetry_medallion.trusted_view());
+                    world_model.attach_distill_prior(telemetry_medallion.distill_prior().clone());
+                    apollo_engine::engine::cognitive_model::publish_tick_scales(
+                        telemetry_medallion.distill_prior(),
+                    );
                 }
                 CausalGraph::apply_nars_discount(
                     &mut causal_impact,
@@ -6601,6 +7151,26 @@ fn main() -> anyhow::Result<()> {
                 // [Hellerstein 2004 §3 observability invariant + Sprint 9
                 // silent-telemetry-death `4b13a39`].
                 let _t_decide_start = Instant::now();
+                {
+                    let _ = daemon_skill_tick::run_skill_tick(
+                        lctx.skill_registry,
+                        &snapshot,
+                        &state,
+                        &collector,
+                        foreground_pid,
+                        workload_mode.as_str(),
+                        is_root,
+                        &[],
+                        &mut pending_trial_skill,
+                        &world_model,
+                    );
+                    daemon_agent_actions::observe_prethrottle_noise(
+                        &agent_intervention,
+                        &snapshot.top_processes,
+                        &state,
+                        &decide_interactive,
+                    );
+                }
                 let decision = {
                     // S4 cutover (2026-06-06): pass shared Arc to decision_stage.
                     let qos_arc = state.mach_qos.clone();
@@ -6706,6 +7276,43 @@ fn main() -> anyhow::Result<()> {
                     if decision.freeze_gate != "none" {
                         metrics.metrics.freeze_gate_last = decision.freeze_gate.clone();
                     }
+                    let frame = &decision.cognitive_frame;
+                    metrics.metrics.cognitive_contract = u32::from(frame.state.contract);
+                    metrics.metrics.cognitive_last_decision = frame.decision_kind().to_string();
+                    metrics.metrics.cognitive_last_heads = frame.proposed_head_label();
+                    metrics.metrics.cognitive_z_has_jepa = frame.state.z_has_jepa;
+                    metrics.metrics.cognitive_z_pressure = metrics.metrics.memory_pressure as f32;
+                    metrics.metrics.cognitive_ticks_total =
+                        metrics.metrics.cognitive_ticks_total.saturating_add(1);
+                    match frame.decision_kind() {
+                        "no-candidate" => {
+                            metrics.metrics.cognitive_no_candidate_total = metrics
+                                .metrics
+                                .cognitive_no_candidate_total
+                                .saturating_add(1);
+                        }
+                        "proposed" => {
+                            metrics.metrics.cognitive_proposed_total =
+                                metrics.metrics.cognitive_proposed_total.saturating_add(1);
+                        }
+                        "distill-blocked" => {
+                            metrics.metrics.cognitive_blocked_total =
+                                metrics.metrics.cognitive_blocked_total.saturating_add(1);
+                            metrics.metrics.cognitive_distill_blocked_total = metrics
+                                .metrics
+                                .cognitive_distill_blocked_total
+                                .saturating_add(1);
+                        }
+                        "scorer-blocked" => {
+                            metrics.metrics.cognitive_blocked_total =
+                                metrics.metrics.cognitive_blocked_total.saturating_add(1);
+                            metrics.metrics.cognitive_scorer_blocked_total = metrics
+                                .metrics
+                                .cognitive_scorer_blocked_total
+                                .saturating_add(1);
+                        }
+                        _ => {}
+                    }
                     // User context telemetry: wire idle/call/audio/assertion signals.
                     metrics.metrics.user_idle_secs = user_context.idle_secs;
                     metrics.metrics.user_has_sleep_assertion = user_context.has_sleep_assertion;
@@ -6774,32 +7381,8 @@ fn main() -> anyhow::Result<()> {
                     lf_metrics,
                 );
 
-                // Apply learned skills + trial induced skills.
-                // Extracted to daemon_skill_tick::run_skill_tick (Wave 16).
-                // [Fowler 2004] Strangler Fig — pure move, no semantic change.
-                {
-                    let skill_new = daemon_skill_tick::run_skill_tick(
-                        lctx.skill_registry,
-                        &snapshot,
-                        &state,
-                        &collector,
-                        foreground_pid,
-                        workload_mode.as_str(),
-                        is_root,
-                        acc.view(),
-                        &mut pending_trial_skill,
-                        &world_model,
-                    );
-                    acc.extend_raw(
-                        skill_new,
-                        EmitContext::new(
-                            ActionPhase::SkillTick,
-                            "main.rs::3138 skill_tick",
-                            "learned_skills+trial",
-                        ),
-                        lf_metrics,
-                    );
-                }
+                // Skills nominated before CognitiveCore::decide; trial
+                // accounting still runs there. No RootAction from this site.
 
                 // Coordinated cluster freezing + Spotlight pressure gate.
                 // Extracted to daemon_cluster_actions::run_cluster_actions (Wave 18).
@@ -7001,7 +7584,6 @@ fn main() -> anyhow::Result<()> {
                     &recently_applied,
                     &apple_platform_pids,
                 );
-                let heuristic_decisions = heuristic_pass.heuristic_decisions;
                 let heuristic_critical_pids = heuristic_pass.heuristic_critical_pids;
                 let heuristic_stats = heuristic_pass.heuristic_stats;
                 acc.extend_raw(
@@ -7196,16 +7778,34 @@ fn main() -> anyhow::Result<()> {
                                 apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::NoOp
                             }
                         };
-                        cycle_decision_events.push(
+                        let action_key = receipt.action_key();
+                        let target = receipt.target();
+                        let family = action_key
+                            .split_once(':')
+                            .map_or(action_key, |(prefix, _)| prefix);
+                        let parent = receipt.parent_decision_id.or_else(|| {
+                            // Compatibility for an effect restored from a
+                            // checkpoint written before EffectLedger carried
+                            // DecisionId lineage itself.
+                            decision_ledger.latest_applied_parent_for(&target, family)
+                        });
+                        let mut event =
                             apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
-                                receipt.action_key(),
-                                receipt.target(),
+                                action_key,
+                                target,
                                 cycle_count,
                                 outcome,
                                 "effect-ledger-reconcile",
                                 format!("expired effect reconciliation: {:?}", receipt.effect),
-                            ),
-                        );
+                            );
+                        event.proposal.hierarchy.parent = parent;
+                        if let Some(parent_id) = parent {
+                            if let Some(context) = decision_ledger.cognitive_context_for(parent_id)
+                            {
+                                event = event.with_cognitive_context(context);
+                            }
+                        }
+                        cycle_decision_events.push(event);
                     }
                     if reconcile.reverted > 0 || reconcile.failed > 0 {
                         tracing::info!(
@@ -7518,7 +8118,8 @@ fn main() -> anyhow::Result<()> {
                             ActionPhase::Survival,
                             "main.rs::3302 proc_recovery_freeze",
                             "memory_leak_recovery",
-                        ),
+                        )
+                        .with_producer_probability(target.leak_probability as f32),
                         lf_metrics,
                     );
                     proc_recovery.record_kill_attempt(target.pid);
@@ -7551,21 +8152,11 @@ fn main() -> anyhow::Result<()> {
                     &mut continuity_guardian,
                 );
 
-                // Targeted warn-limit paging + expiry.
-                // Extracted to daemon_warn_limits::run_warn_limits (Wave 23).
-                let applied_warn_limits = daemon_warn_limits::run_warn_limits(
-                    snapshot.pressure.memory_pressure,
-                    snapshot.pressure.swap_used_bytes,
-                    is_root,
-                    foreground_pid,
-                    &process_tree,
-                    &proc_snaps,
-                    &coalition_tracker,
-                    &state,
-                    &heuristic_critical_pids,
-                    &mut warn_limit_pids,
-                    &mut continuity_guardian,
-                );
+                // Warn-limit creation was a direct adaptive kernel write outside
+                // the Unified Core. Keep only mechanical cleanup of limits left
+                // by an older daemon generation until the Core owns an exact
+                // typed warn-limit intent and materialization path.
+                daemon_warn_limits::expire_warn_limits(&mut warn_limit_pids);
 
                 // Snapshot workload + ml_class from policy BEFORE acquiring metrics lock
                 // (avoids holding two domain locks simultaneously).
@@ -7777,7 +8368,7 @@ fn main() -> anyhow::Result<()> {
                 // published into `lf_metrics` per push; we read the local
                 // telemetry here for cycle-level audit logging when verbose.
                 let acc_telemetry = acc.telemetry();
-                let mut actions: Vec<RootAction> = acc.finalize();
+                let batch = acc.finalize_typed();
                 if acc_telemetry.rejected_shape > 0 {
                     tracing::warn!(
                         target: "apollo.accumulator",
@@ -7786,19 +8377,692 @@ fn main() -> anyhow::Result<()> {
                         "ActionAccumulator finalize: shape-rejected pushes this cycle"
                     );
                 }
+                if acc_telemetry.adaptive_capacity_drops > 0 {
+                    tracing::warn!(
+                        target: "apollo.accumulator",
+                        dropped = acc_telemetry.adaptive_capacity_drops,
+                        "bounded cognitive ingress rejected excess adaptive proposals"
+                    );
+                }
+                // One final, identity-bound admission point for every legacy
+                // adaptive producer. The old path appended targets to an
+                // already-decided frame; now it converts them to nominations
+                // and lets the Unified planner select the bounded plan. An
+                // unavailable world snapshot preserves the legacy action list
+                // instead of constructing a synthetic state.
+                let planner_context = value_metrics.world_snapshot.as_ref().and_then(|world| {
+                    let metrics = state.metrics.lock_recover();
+                    let ais_fresh = metrics_reporter::ais_snapshot_is_fresh(
+                        cycle_count,
+                        metrics.metrics.ais_updated_cycle,
+                    ) && metrics.metrics.ais_updated_epoch == world.identity.daemon_epoch;
+                    let ais_awareness = if metrics.metrics.ais_score > 0.0 && ais_fresh {
+                        let capability = if metrics.metrics.ais_capability > 0.0 {
+                            metrics.metrics.ais_capability
+                        } else {
+                            metrics.metrics.ais_score
+                        };
+                        apollo_engine::engine::cognitive_runtime::AisAwareness::try_new(
+                            (capability / 100.0).clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_optimization_opportunity.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_evidence_coverage.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_operational_health.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_decision.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_signal.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_learning.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_resource.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_safety.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_adaptability.clamp(0.0, 1.0) as f32,
+                            metrics.metrics.ais_wisdom.clamp(0.0, 1.0) as f32,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let performance_awareness =
+                        metrics_reporter::performance_awareness(&metrics.metrics);
+                    let learned = apollo_engine::engine::shadow_signals::get_jepa_latent().and_then(|z| {
+                        if z.iter().all(|value| value.is_finite()) {
+                            Some(
+                                apollo_engine::engine::unified_cognitive_state::LearnedProjection::jepa(
+                                    z.map(|value| value as f32),
+                                ),
+                            )
+                        } else {
+                            None
+                        }
+                    });
+                    match apollo_engine::engine::unified_cognitive_state::UnifiedState::encode(
+                        world,
+                        &runtime_capability_graph,
+                        apollo_engine::engine::unified_cognitive_state::UnifiedStateInputs {
+                            generation: cognitive_runtime.generation().id,
+                            workload: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                (snapshot.cpu.global_usage / 100.0).clamp(0.0, 1.0),
+                            ]),
+                            memory: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                snapshot.pressure.memory_pressure as f32,
+                                if snapshot.memory.total_ram > 0 {
+                                    snapshot.memory.used_ram as f32 / snapshot.memory.total_ram as f32
+                                } else {
+                                    0.0
+                                },
+                                snapshot.pressure.compressor_occupancy as f32,
+                            ]),
+                            scheduling: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                (snapshot.cpu.global_usage / 100.0).clamp(0.0, 1.0),
+                            ]),
+                            visual: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                (metrics.metrics.windowserver_cpu_pct / 100.0).clamp(0.0, 1.0),
+                            ]),
+                            io_network: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                snapshot.pressure.thrashing_score as f32,
+                            ]),
+                            media: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                f32::from(metrics.metrics.user_audio_active),
+                            ]),
+                            energy_thermal: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                f32::from(matches!(
+                                    snapshot.pressure.thermal_level.as_str(),
+                                    "serious" | "high" | "critical"
+                                )),
+                            ]),
+                            survival: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                snapshot.pressure.refault_delta_per_sec as f32,
+                            ]),
+                            temporal_causal: apollo_engine::engine::shadow_signals::get_p_oom_30s()
+                                .filter(|value| value.is_finite())
+                                .map(|value| {
+                                    apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                        value as f32,
+                                    ])
+                                })
+                                .unwrap_or_else(|| {
+                                    apollo_engine::engine::unified_cognitive_state::RegionInput::stale(
+                                        Vec::new(),
+                                    )
+                                }),
+                            learned,
+                            legacy: apollo_engine::engine::unified_cognitive_state::LegacyCoreSignals {
+                                pressure: Some(snapshot.pressure.memory_pressure as f32),
+                                ram_occupancy: Some(if snapshot.memory.total_ram > 0 {
+                                    snapshot.memory.used_ram as f32 / snapshot.memory.total_ram as f32
+                                } else {
+                                    0.0
+                                }),
+                                compressor: Some(snapshot.pressure.compressor_occupancy as f32),
+                            },
+                        },
+                    ) {
+                        Ok(state) => Some((state, ais_awareness, performance_awareness)),
+                        Err(error) => {
+                            tracing::error!(
+                                ?error,
+                                world_revision = world.identity.revision,
+                                world_capability_revision = world.identity.capability_revision,
+                                graph_capability_revision = runtime_capability_graph.revision,
+                                "unified cognitive state encoding failed"
+                            );
+                            None
+                        }
+                    }
+                });
+                let mut cycle_cognitive_contexts = Vec::new();
+                let mut cognitive_route_last = "none";
+                let mut cognitive_probability_last = 0.0_f32;
+                let mut cognitive_confidence_last = 0.0_f32;
+                let mut cognitive_uncertainty_last = 0.0_f32;
+                let mut cognitive_recommended = 0_u64;
+                let mut cognitive_abstained = 0_u64;
+                let mut cognitive_failed = 0_u64;
+                let mut cognitive_rollout_withheld = 0_u64;
+                let mut cognitive_materialization =
+                    apollo_engine::engine::cognitive_model::MaterializationTerminalBreakdown::default();
+                let mut cognitive_bridge_attempted = 0_u64;
+                let mut cognitive_bridge_resolved = 0_u64;
+                let mut cognitive_bridge_failed = 0_u64;
+                let mut cognitive_root_materialized = 0_u64;
+                let mut cognitive_side_bridge_materialized = 0_u64;
+                let mut cognitive_root_actions = Vec::new();
+                let mut cognitive_funnel_mismatch = 0_u64;
+                let mut cognitive_nomination_capacity_drops = acc_telemetry.adaptive_capacity_drops;
+                let mut admitted_markov_prewarm = None;
+                let mut admitted_markov_prewarm_context = None;
+                let (mut actions, _adaptive_projection_expected, adaptive_after) = if let Some((
+                    planner_state,
+                    ais_awareness,
+                    performance_awareness,
+                )) =
+                    planner_context
+                {
+                    let planning = batch.into_planning_inputs(planner_state.identity, cycle_count);
+                    cognitive_nomination_capacity_drops = cognitive_nomination_capacity_drops
+                        .saturating_add(planning.nominations_dropped as u64);
+                    let teacher_intents = markov_pending_prewarm
+                        .as_ref()
+                        .and_then(|pending| pending.teacher_intent(cycle_count))
+                        .into_iter()
+                        .collect();
+                    let output = cognitive_runtime.decide(
+                        apollo_engine::engine::cognitive_runtime::CognitiveRequest {
+                            state: Some(planner_state),
+                            factors: apollo_engine::engine::unified_cognitive_heads::HeadFactors::empty(),
+                            nominations: planning.nominations,
+                            teacher_intents,
+                            ais_awareness,
+                            performance_awareness,
+                            canary_eligible: false,
+                        },
+                    );
+                    match output.decision_state {
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Decided => {}
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Recommended => {
+                            cognitive_route_last = "recommend";
+                        }
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Abstained(_) => {
+                            cognitive_route_last = "abstain";
+                            cognitive_abstained = 1;
+                        }
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Failed(_) => {
+                            cognitive_route_last = "failed";
+                            cognitive_failed = 1;
+                        }
+                    }
+                    let mut actions = Vec::new();
+                    let mut adaptive_projection_expected = 0;
+                    let mut adaptive_after = 0;
+                    if let Some(plan) = output.plan.as_ref() {
+                        cognitive_recommended = plan.recommendations.len() as u64;
+                        if let Some(decision) = plan.decisions.first() {
+                            cognitive_route_last = "apply";
+                            cognitive_probability_last = decision.probability.get();
+                            cognitive_confidence_last = decision.confidence.get();
+                            cognitive_uncertainty_last = decision.uncertainty.get();
+                        } else if let Some(recommendation) = plan.recommendations.first() {
+                            cognitive_route_last = "recommend";
+                            cognitive_probability_last = recommendation.probability.get();
+                            cognitive_confidence_last = recommendation.confidence.get();
+                            cognitive_uncertainty_last = recommendation.uncertainty.get();
+                        } else if let Some(abstention) = plan.abstentions.first() {
+                            cognitive_route_last = "abstain";
+                            cognitive_probability_last = abstention.probability.get();
+                            cognitive_confidence_last = abstention.confidence.get();
+                            cognitive_uncertainty_last = abstention.uncertainty.get();
+                        }
+                        if output.may_materialize {
+                            adaptive_projection_expected = plan.decisions.len();
+                            admitted_markov_prewarm = plan.decisions.iter().find_map(|decision| {
+                                if decision.source
+                                    != apollo_engine::engine::cognitive_contract::NominationSource::Markov
+                                {
+                                    return None;
+                                }
+                                match &decision.intent {
+                                    apollo_engine::engine::cognitive_contract::UnifiedIntent::Prewarm(intent) => {
+                                        Some(intent.clone())
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            admitted_markov_prewarm_context = plan.decisions.iter().find_map(|decision| {
+                                if decision.source
+                                    != apollo_engine::engine::cognitive_contract::NominationSource::Markov
+                                    || !matches!(
+                                        &decision.intent,
+                                        apollo_engine::engine::cognitive_contract::UnifiedIntent::Prewarm(_)
+                                    )
+                                {
+                                    return None;
+                                }
+                                apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored(
+                                    plan.identity,
+                                    decision.intent.clone(),
+                                    decision.support.clone(),
+                                    decision.expected.clone(),
+                                    decision.producer_probability,
+                                    decision.producer_confidence,
+                                )
+                                .ok()
+                            });
+                            cycle_cognitive_contexts.extend(plan.decisions.iter().filter_map(
+                                |decision| {
+                                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored(
+                                        plan.identity,
+                                        decision.intent.clone(),
+                                        decision.support.clone(),
+                                        decision.expected.clone(),
+                                        decision.producer_probability,
+                                        decision.producer_confidence,
+                                    )
+                                    .ok()
+                                },
+                            ));
+                            let materialization =
+                                apollo_engine::engine::cognitive_model::CognitiveCore::materialize_unified_report(plan);
+                            {
+                                let mut pending = cycle_cognitive_contexts.iter_mut();
+                                for outcome in &materialization.outcomes {
+                                    if let Some(context) =
+                                        pending.find(|context| context.intent == outcome.intent)
+                                    {
+                                        context.stamp_materialization(
+                                            outcome.materialization_id,
+                                            outcome.terminal_reason,
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(context) = admitted_markov_prewarm_context.as_mut() {
+                                if let Some(outcome) = materialization
+                                    .outcomes
+                                    .iter()
+                                    .find(|outcome| outcome.intent == context.intent)
+                                {
+                                    context.stamp_materialization(
+                                        outcome.materialization_id,
+                                        outcome.terminal_reason,
+                                    );
+                                }
+                            }
+                            if !materialization.reconciles(adaptive_projection_expected) {
+                                cognitive_funnel_mismatch =
+                                    cognitive_funnel_mismatch.saturating_add(1);
+                            }
+                            debug_assert!(
+                                materialization.reconciles(adaptive_projection_expected),
+                                "every selected Apply must receive one materialization disposition"
+                            );
+                            let bridge = materialization.bridge_resolution();
+                            if !bridge.conserves(adaptive_projection_expected) {
+                                cognitive_funnel_mismatch =
+                                    cognitive_funnel_mismatch.saturating_add(1);
+                            }
+                            debug_assert!(
+                                bridge.conserves(adaptive_projection_expected),
+                                "every selected Apply must resolve or fail at projection"
+                            );
+                            cognitive_bridge_attempted = bridge.attempted as u64;
+                            cognitive_bridge_resolved = bridge.resolved as u64;
+                            cognitive_bridge_failed = bridge.failed as u64;
+                            adaptive_after = materialization.materialized_count();
+                            cognitive_root_materialized =
+                                materialization.root_action_count() as u64;
+                            cognitive_side_bridge_materialized =
+                                materialization.side_bridge_count() as u64;
+                            cognitive_root_actions = materialization.actions.clone();
+                            cognitive_materialization = materialization.terminal_breakdown();
+                            if cognitive_materialization.unclassified > 0
+                                || !cognitive_materialization
+                                    .accounts(adaptive_projection_expected as u64)
+                            {
+                                cognitive_funnel_mismatch =
+                                    cognitive_funnel_mismatch.saturating_add(1);
+                            }
+                            debug_assert!(
+                                cognitive_materialization
+                                    .accounts(adaptive_projection_expected as u64)
+                                    && cognitive_materialization.unclassified == 0,
+                                "every Apply disposition must land in a named terminal counter"
+                            );
+                            actions = materialization.actions;
+                            cognitive_runtime.record_materialized(adaptive_after);
+                        } else {
+                            cognitive_rollout_withheld = plan.decisions.len() as u64;
+                        }
+                    }
+                    actions.extend(planning.mechanical.into_iter().map(|(action, _)| action));
+                    (actions, adaptive_projection_expected, adaptive_after)
+                } else {
+                    let output = cognitive_runtime.decide(
+                        apollo_engine::engine::cognitive_runtime::CognitiveRequest::default(),
+                    );
+                    match output.decision_state {
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Abstained(_) => {
+                            cognitive_route_last = "abstain";
+                            cognitive_abstained = 1;
+                        }
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Failed(_) => {
+                            cognitive_route_last = "failed";
+                            cognitive_failed = 1;
+                        }
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Decided => {}
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Recommended => {
+                            cognitive_route_last = "recommend";
+                        }
+                    }
+                    let actions: Vec<RootAction> = batch
+                            .entries
+                            .into_iter()
+                            .filter_map(|entry| match entry {
+                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical {
+                                    action,
+                                    ..
+                                } if !apollo_engine::engine::cognitive_contract::is_legacy_adaptive_root_action(&action) => Some(action),
+                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Adaptive(_) => None,
+                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical { .. } => None,
+                            })
+                            .collect();
+                    debug_assert!(matches!(
+                        output.decision_state,
+                        apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Abstained(
+                            apollo_engine::engine::cognitive_runtime::CognitiveAbstentionReason::StateUnavailable
+                        )
+                    ));
+                    (actions, 0, 0)
+                };
+                if admitted_markov_prewarm.is_some() {
+                    if let Some(req) = canary_utility_windows.take() {
+                        if !telemetry_medallion.open_lab_utility_window(
+                            req.served_ledger_id,
+                            apollo_engine::engine::telemetry_medallion::ActuatorFamily::MarkovPrewarm,
+                            req.horizon_cycles,
+                            cycle_count,
+                        ) {
+                            state
+                                .micro_canary
+                                .lock_recover()
+                                .abandon_not_comparable(req.experiment_id);
+                        }
+                    }
+                } else if let Some(req) = canary_utility_windows.take() {
+                    state
+                        .micro_canary
+                        .lock_recover()
+                        .abandon_not_comparable(req.experiment_id);
+                }
+                let mut prewarm = daemon_markov_tick::apply_pending_prewarm(
+                    markov_pending_prewarm,
+                    admitted_markov_prewarm.as_ref(),
+                    admitted_markov_prewarm_context.as_ref(),
+                    &state,
+                    &collector,
+                    &process_tree,
+                    &coalition_tracker,
+                    &mut cache_warmer,
+                    &frozen_state_path,
+                    &mut continuity_guardian,
+                    cycle_count,
+                );
+                let (side_admission_admitted, side_admission_blocked) =
+                    apollo_engine::engine::cognitive_model::account_side_bridge_admission(
+                        cognitive_side_bridge_materialized,
+                        prewarm.admitted,
+                        prewarm.block,
+                    );
+                debug_assert!(
+                    side_admission_admitted.saturating_add(side_admission_blocked.total())
+                        == cognitive_side_bridge_materialized,
+                    "every materialized side bridge needs an admission terminal"
+                );
+                let side_reason =
+                    if side_admission_admitted > 0 && side_admission_blocked.total() == 0 {
+                        "admitted"
+                    } else if let Some(class) = prewarm.block {
+                        class.as_str()
+                    } else if side_admission_blocked.concurrency > 0 {
+                        "concurrency"
+                    } else if side_admission_blocked.stale > 0 {
+                        "stale"
+                    } else {
+                        ""
+                    };
+                if !side_reason.is_empty() {
+                    if let Some(context) = admitted_markov_prewarm_context.as_mut() {
+                        if let Some(materialization_id) = context.materialization_id() {
+                            let admission_id =
+                                apollo_engine::engine::cognitive_contract::admission_id_for(
+                                    materialization_id,
+                                    side_reason,
+                                );
+                            context.stamp_admission(admission_id, side_reason);
+                            if let Some(stored) =
+                                cycle_cognitive_contexts.iter_mut().find(|candidate| {
+                                    candidate.materialization_id() == Some(materialization_id)
+                                        && candidate.admission_id().is_none()
+                                })
+                            {
+                                stored.stamp_admission(admission_id, side_reason);
+                            }
+                            for event in prewarm.events.events_mut() {
+                                if let Some(stored) = event.proposal.cognitive_context.as_mut() {
+                                    if stored.materialization_id() == Some(materialization_id) {
+                                        stored.stamp_admission(admission_id, side_reason);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let prewarm_events = prewarm.events;
+                if !prewarm_events.is_empty() {
+                    if let Some(context) = admitted_markov_prewarm_context.as_ref() {
+                        if let Some(index) = cycle_cognitive_contexts
+                            .iter()
+                            .position(|candidate| candidate == context)
+                        {
+                            cycle_cognitive_contexts.remove(index);
+                        }
+                    }
+                }
+                cycle_decision_events.extend_buffer(&prewarm_events);
+                {
+                    let rlcd = cognitive_runtime.rlcd_summary();
+                    let cognitive_status = cognitive_runtime.status().clone();
+                    let rlcd_recalibrated_total = cognitive_status.rlcd_recalibrated;
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.cognitive_funnel_mismatch_total = metrics
+                        .metrics
+                        .cognitive_funnel_mismatch_total
+                        .saturating_add(cognitive_funnel_mismatch);
+                    metrics.metrics.cognitive_last_materialized = adaptive_after as u64;
+                    metrics.metrics.cognitive_route_last = cognitive_route_last.to_string();
+                    metrics.metrics.cognitive_probability_last = cognitive_probability_last;
+                    metrics.metrics.cognitive_confidence_last = cognitive_confidence_last;
+                    metrics.metrics.cognitive_uncertainty_last = cognitive_uncertainty_last;
+                    metrics.metrics.cognitive_rlcd_records = rlcd.record_count as u64;
+                    metrics.metrics.cognitive_rlcd_mature_records = rlcd.mature_records as u64;
+                    metrics.metrics.cognitive_rlcd_gold_observations = rlcd.observations;
+                    metrics.metrics.cognitive_rlcd_useful_total = rlcd.useful_observations;
+                    metrics.metrics.cognitive_rlcd_harmful_total = rlcd.harmful_observations;
+                    metrics.metrics.cognitive_rlcd_brier = rlcd.mean_brier;
+                    metrics.metrics.cognitive_rlcd_utility = rlcd.mean_utility;
+                    metrics.metrics.cognitive_rlcd_recalibrated_total = rlcd_recalibrated_total;
+                    metrics.metrics.cognitive_gate_memory_capped_total =
+                        cognitive_status.gate_memory_capped;
+                    metrics.metrics.cognitive_rlcd_matched_total =
+                        cognitive_status.rlcd_records_matched;
+                    metrics.metrics.cognitive_rlcd_mature_matched_total =
+                        cognitive_status.rlcd_mature_records_matched;
+                    metrics.metrics.cognitive_rlcd_probability_capped_total =
+                        cognitive_status.rlcd_probability_capped;
+                    metrics.metrics.cognitive_rlcd_confidence_capped_total =
+                        cognitive_status.rlcd_confidence_capped;
+                    metrics.metrics.cognitive_materialized_total = metrics
+                        .metrics
+                        .cognitive_materialized_total
+                        .saturating_add(adaptive_after as u64);
+                    metrics.metrics.cognitive_root_materialized_total = metrics
+                        .metrics
+                        .cognitive_root_materialized_total
+                        .saturating_add(cognitive_root_materialized);
+                    metrics.metrics.cognitive_side_bridge_materialized_total = metrics
+                        .metrics
+                        .cognitive_side_bridge_materialized_total
+                        .saturating_add(cognitive_side_bridge_materialized);
+                    metrics.metrics.cognitive_bridge_attempted_total = metrics
+                        .metrics
+                        .cognitive_bridge_attempted_total
+                        .saturating_add(cognitive_bridge_attempted);
+                    metrics.metrics.cognitive_bridge_resolved_total = metrics
+                        .metrics
+                        .cognitive_bridge_resolved_total
+                        .saturating_add(cognitive_bridge_resolved);
+                    metrics.metrics.cognitive_bridge_failed_total = metrics
+                        .metrics
+                        .cognitive_bridge_failed_total
+                        .saturating_add(cognitive_bridge_failed);
+                    metrics.metrics.cognitive_nominations_seen_total =
+                        cognitive_status.nominations_seen;
+                    metrics.metrics.cognitive_decisions_proposed_total =
+                        cognitive_status.decisions_proposed;
+                    metrics.metrics.cognitive_apply_selected_total =
+                        cognitive_status.apply_selected;
+                    metrics.metrics.cognitive_unsupported_recommended_total =
+                        cognitive_status.unsupported_recommended;
+                    metrics.metrics.cognitive_recommend_below_apply_floor_total =
+                        cognitive_status.recommend_below_apply_floor;
+                    metrics.metrics.cognitive_recommend_no_bridge_total =
+                        cognitive_status.recommend_no_bridge;
+                    metrics.metrics.cognitive_recommend_unsupported_family_total =
+                        cognitive_status.recommend_unsupported_family;
+                    metrics.metrics.cognitive_recommend_action_budget_total =
+                        cognitive_status.recommend_action_budget;
+                    metrics.metrics.cognitive_stale_target_total = cognitive_status.stale_targets;
+                    let gap = &cognitive_status.apply_floor_gap;
+                    metrics.metrics.cognitive_apply_floor_gap =
+                        apollo_engine::engine::types::ApplyFloorGap {
+                            producer: gap.producer,
+                            uncertainty: gap.uncertainty,
+                            authority: gap.authority,
+                            calibration: gap.calibration,
+                            distance_lt_neg_50: gap.distance_lt_neg_50,
+                            distance_neg_50_to_neg_20: gap.distance_neg_50_to_neg_20,
+                            distance_neg_20_to_neg_10: gap.distance_neg_20_to_neg_10,
+                            distance_neg_10_to_zero: gap.distance_neg_10_to_zero,
+                            distance_zero_to_pos_10: gap.distance_zero_to_pos_10,
+                            distance_pos_10_to_pos_20: gap.distance_pos_10_to_pos_20,
+                            distance_gt_pos_20: gap.distance_gt_pos_20,
+                            family_boost: gap.family_boost,
+                            family_throttle: gap.family_throttle,
+                            family_freeze: gap.family_freeze,
+                            family_qos: gap.family_qos,
+                            family_prewarm: gap.family_prewarm,
+                            family_other: gap.family_other,
+                            score_50: gap.score_50,
+                            score_55: gap.score_55,
+                            score_60: gap.score_60,
+                            score_65: gap.score_65,
+                            score_70: gap.score_70,
+                            score_75: gap.score_75,
+                            score_80: gap.score_80,
+                        };
+                    metrics.metrics.cognitive_recommended_total = metrics
+                        .metrics
+                        .cognitive_recommended_total
+                        .saturating_add(cognitive_recommended);
+                    metrics.metrics.cognitive_abstained_total = metrics
+                        .metrics
+                        .cognitive_abstained_total
+                        .saturating_add(cognitive_abstained);
+                    metrics.metrics.cognitive_failed_total = metrics
+                        .metrics
+                        .cognitive_failed_total
+                        .saturating_add(cognitive_failed);
+                    metrics.metrics.cognitive_rollout_withheld_total = metrics
+                        .metrics
+                        .cognitive_rollout_withheld_total
+                        .saturating_add(cognitive_rollout_withheld);
+                    metrics.metrics.cognitive_materialization_error_total = metrics
+                        .metrics
+                        .cognitive_materialization_error_total
+                        .saturating_add(cognitive_materialization.materialization_error);
+                    metrics.metrics.cognitive_materialization_unsupported_total = metrics
+                        .metrics
+                        .cognitive_materialization_unsupported_total
+                        .saturating_add(cognitive_materialization.unsupported);
+                    metrics.metrics.cognitive_materialization_other_total = metrics
+                        .metrics
+                        .cognitive_materialization_other_total
+                        .saturating_add(cognitive_materialization.other);
+                    metrics.metrics.cognitive_materialization_terminal_total = metrics
+                        .metrics
+                        .cognitive_materialization_terminal_total
+                        .saturating_add(cognitive_materialization.terminal_failure());
+                    metrics.metrics.cognitive_materialization_stale_total = metrics
+                        .metrics
+                        .cognitive_materialization_stale_total
+                        .saturating_add(cognitive_materialization.stale);
+                    metrics.metrics.cognitive_materialization_invalid_total = metrics
+                        .metrics
+                        .cognitive_materialization_invalid_total
+                        .saturating_add(cognitive_materialization.invalid_precondition);
+                    metrics.metrics.cognitive_materialization_duplicate_total = metrics
+                        .metrics
+                        .cognitive_materialization_duplicate_total
+                        .saturating_add(cognitive_materialization.duplicate);
+                    metrics.metrics.cognitive_materialization_expired_total = metrics
+                        .metrics
+                        .cognitive_materialization_expired_total
+                        .saturating_add(cognitive_materialization.expired);
+                    metrics.metrics.cognitive_materialization_policy_total = metrics
+                        .metrics
+                        .cognitive_materialization_policy_total
+                        .saturating_add(cognitive_materialization.policy_block);
+                    metrics.metrics.cognitive_materialization_unclassified_total = metrics
+                        .metrics
+                        .cognitive_materialization_unclassified_total
+                        .saturating_add(cognitive_materialization.unclassified);
+                    metrics.metrics.cognitive_materialization_equivalent_total = metrics
+                        .metrics
+                        .cognitive_materialization_equivalent_total
+                        .saturating_add(cognitive_materialization.equivalent);
+                    metrics
+                        .metrics
+                        .cognitive_materialization_already_satisfied_total = metrics
+                        .metrics
+                        .cognitive_materialization_already_satisfied_total
+                        .saturating_add(cognitive_materialization.already_satisfied);
+                    metrics.metrics.cognitive_materialization_cooldown_total = metrics
+                        .metrics
+                        .cognitive_materialization_cooldown_total
+                        .saturating_add(cognitive_materialization.cooldown);
+                    metrics
+                        .metrics
+                        .cognitive_materialization_resource_unavailable_total = metrics
+                        .metrics
+                        .cognitive_materialization_resource_unavailable_total
+                        .saturating_add(cognitive_materialization.resource_unavailable);
+                    metrics
+                        .metrics
+                        .cognitive_materialization_insufficient_evidence_total = metrics
+                        .metrics
+                        .cognitive_materialization_insufficient_evidence_total
+                        .saturating_add(cognitive_materialization.insufficient_evidence);
+                    metrics.metrics.cognitive_materialization_budget_block_total = metrics
+                        .metrics
+                        .cognitive_materialization_budget_block_total
+                        .saturating_add(cognitive_materialization.budget_block);
+                    metrics.metrics.cognitive_nomination_capacity_drops_total = metrics
+                        .metrics
+                        .cognitive_nomination_capacity_drops_total
+                        .saturating_add(cognitive_nomination_capacity_drops);
+                    let dropped = cognitive_rollout_withheld
+                        .saturating_add(cognitive_materialization.terminal_failure());
+                    metrics.metrics.cognitive_filter_dropped_total = metrics
+                        .metrics
+                        .cognitive_filter_dropped_total
+                        .saturating_add(dropped);
+                }
 
                 // F3 + F4 — Safety Precedence + Thermal Master Switch.
                 // Extracted to daemon_action_safety::apply_pre_exec_safety_filters (Wave 36).
                 // [Fowler 2004] Strangler Fig — pure move, no semantic change.
-                let preexec_stats = daemon_action_safety::apply_pre_exec_safety_filters(
-                    &mut actions,
-                    foreground_pid,
-                    &process_tree,
-                    foreground_app.as_deref(),
-                    &fg_detector,
-                    thermal_emergency,
-                    &state,
-                );
+                let preexec_report =
+                    daemon_action_safety::apply_pre_exec_safety_filters_with_report(
+                        &mut actions,
+                        foreground_pid,
+                        &process_tree,
+                        foreground_app.as_deref(),
+                        &fg_detector,
+                        thermal_emergency,
+                        &state,
+                    );
+                let preexec_stats = preexec_report.stats;
+                let mut pre_dispatch_stage_drops: Vec<(RootAction, &'static str)> = preexec_report
+                    .dropped
+                    .into_iter()
+                    .map(|dropped| (dropped.action, dropped.reason.as_str()))
+                    .collect();
                 {
                     // Published every cycle: this is the first place an action
                     // can disappear, and until now it was the only one that
@@ -7811,6 +9075,8 @@ fn main() -> anyhow::Result<()> {
                     m.metrics.preexec_foreground_name_drops += preexec_stats.foreground_name_drops;
                     m.metrics.preexec_recently_active_drops += preexec_stats.recently_active_drops;
                     m.metrics.preexec_thermal_boost_drops += preexec_stats.thermal_boost_drops;
+                    m.metrics.preexec_resource_interrupt_boost_drops +=
+                        preexec_stats.resource_interrupt_boost_drops;
                 }
 
                 // ── Chromium Renderer Manager ────────────────────────────────────
@@ -7947,7 +9213,7 @@ fn main() -> anyhow::Result<()> {
                 // Phase 1: Compute budget-filtered actions (metrics lock held briefly).
                 // BUG 5 fix: split into three phases so the metrics mutex is never held
                 // across the blocking I/O inside execute_actions.
-                let prebudget_actions = {
+                let (prebudget_actions, mut prebudget_stage_drops) = {
                     let mut metrics = state.metrics.lock_recover();
                     // TTL unfreeze + FIFO rotation.
                     // Extracted to daemon_freeze_executor::run_ttl_unfreeze_sweep().
@@ -7956,6 +9222,8 @@ fn main() -> anyhow::Result<()> {
                         &state,
                         &frozen_state_path,
                         snapshot.pressure.memory_pressure,
+                        cycle_count,
+                        &mut cycle_decision_events,
                         &mut metrics,
                     );
                     metrics.metrics.budgets.cycle_boosts = 0;
@@ -7965,8 +9233,56 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.budgets.cycle_sysctl_writes = 0;
                     metrics.metrics.budgets.boost_denied_cooldown = 0;
 
-                    let (mut graced_actions, throttle_suppressed, freeze_suppressed) =
-                        process_enrichment::apply_post_wake_grace_policy(actions, grace_active);
+                    let mut pre_dispatch_stage_drops: Vec<(RootAction, &'static str)> = Vec::new();
+                    let mut grace_input = Vec::with_capacity(actions.len());
+                    let mut cognitive_throttle_policy_drops = 0_u64;
+                    for action in actions {
+                        let cognitive_action =
+                            apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(
+                                &action,
+                            )
+                            .ok()
+                            .is_some_and(|intent| {
+                                cycle_cognitive_contexts
+                                    .iter()
+                                    .any(|context| context.intent == intent)
+                            });
+                        if grace_active
+                            && cognitive_action
+                            && matches!(
+                                &action,
+                                RootAction::ThrottleProcess {
+                                    aggressive: true,
+                                    ..
+                                }
+                            )
+                        {
+                            // Governance may refuse a selected adaptive intent,
+                            // but it may not silently rewrite it into a different
+                            // intent and execute that replacement without lineage.
+                            pre_dispatch_stage_drops.push((action, "policy:post-wake-grace"));
+                            cognitive_throttle_policy_drops =
+                                cognitive_throttle_policy_drops.saturating_add(1);
+                        } else {
+                            grace_input.push(action);
+                        }
+                    }
+                    let grace_report = process_enrichment::apply_post_wake_grace_policy_with_report(
+                        grace_input,
+                        grace_active,
+                    );
+                    let throttle_suppressed = grace_report
+                        .throttle_suppressed
+                        .saturating_add(cognitive_throttle_policy_drops);
+                    let freeze_suppressed =
+                        grace_report.freeze_dropped.len().min(u64::MAX as usize) as u64;
+                    let mut graced_actions = grace_report.actions;
+                    pre_dispatch_stage_drops.extend(
+                        grace_report
+                            .freeze_dropped
+                            .into_iter()
+                            .map(|action| (action, "policy:post-wake-grace")),
+                    );
                     metrics.metrics.post_wake_throttle_suppressed += throttle_suppressed;
                     metrics.metrics.post_wake_freeze_suppressed += freeze_suppressed;
 
@@ -7996,12 +9312,23 @@ fn main() -> anyhow::Result<()> {
 
                     // Freeze confirmation gate: 2 cycles normal, 1 pre-emptive,
                     // 0 during launch. Per-cycle dedup + decay of stale candidates.
-                    // Extracted to daemon_freeze_executor::apply_freeze_confirmation().
-                    let confirmed_actions = daemon_freeze_executor::apply_freeze_confirmation(
-                        graced_actions,
-                        &fluidity_state,
-                        &mut freeze_candidates,
+                    // Keep every non-confirmed freeze as an explicit terminal
+                    // pre-dispatch result. Without the RootAction here its
+                    // CognitiveDecisionContext can only fall into the generic
+                    // "did not reach queue" bucket later.
+                    let freeze_confirmation =
+                        daemon_freeze_executor::apply_freeze_confirmation_with_report(
+                            graced_actions,
+                            &fluidity_state,
+                            &mut freeze_candidates,
+                        );
+                    pre_dispatch_stage_drops.extend(
+                        freeze_confirmation
+                            .dropped
+                            .into_iter()
+                            .map(|dropped| (dropped.action, dropped.reason.as_str())),
                     );
+                    let confirmed_actions = freeze_confirmation.actions;
 
                     // Compressor-aware + deep-scan freeze decisions (v0.7.0).
                     // For top 3 freeze candidates, run vm_region scan + temperature probe.
@@ -8019,6 +9346,9 @@ fn main() -> anyhow::Result<()> {
                     let mut max_hot_frac: f64 = 0.0;
                     let mut max_wss_mb: f64 = 0.0;
                     let confirmed_actions: Vec<RootAction> = confirmed_actions.into_iter().filter_map(|a| {
+                        let cognitive_freeze = apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(&a)
+                            .ok()
+                            .is_some_and(|intent| cycle_cognitive_contexts.iter().any(|context| context.intent == intent));
                         if let RootAction::FreezeProcess { pid, name: ref freeze_name, ref reason, .. } = a {
                             // query_memory_profile falls back to proc_pid_rusage (~3µs)
                             // when task_for_pid fails (ad-hoc signing). No timeout needed.
@@ -8056,6 +9386,10 @@ fn main() -> anyhow::Result<()> {
                                             "hint": format!("{:?}", hint),
                                             "confidence": conf,
                                         }));
+                                        pre_dispatch_stage_drops.push((
+                                            a,
+                                            "safety:deep-scan-layout",
+                                        ));
                                         return None;
                                     }
                                 }
@@ -8094,6 +9428,19 @@ fn main() -> anyhow::Result<()> {
                                 match action {
                                     MemoryAction::PressureHint => {
                                         ds_hint += 1;
+                                        // A deep-scan downgrade is advisory. If
+                                        // the Freeze came from the typed Core,
+                                        // do not substitute a different adaptive
+                                        // intent after authorization; block this
+                                        // proposal and let the next cycle nominate
+                                        // any memory hint through the Core.
+                                        if cognitive_freeze {
+                                            pre_dispatch_stage_drops.push((
+                                                a,
+                                                "materialization-incompatibility:deep-scan-downgrade",
+                                            ));
+                                            return None;
+                                        }
                                         // Cross-cycle dedup (SuperPlan Iter 7):
                         // deep-scan path emits SetMemorystatus -1 every cycle for
                         // stale apps. Check prior-cycle state here; the final
@@ -8102,6 +9449,10 @@ fn main() -> anyhow::Result<()> {
                                             pid,
                                             apollo_engine::engine::recently_applied::CachedActionKind::SetMemorystatus
                                         ) {
+                                            pre_dispatch_stage_drops.push((
+                                                a,
+                                                "duplicate-equivalent:deep-scan-hint-recent",
+                                            ));
                                             None::<RootAction>
                                         } else {
                                         // One target, one mutation: dispatch owns the
@@ -8144,6 +9495,10 @@ fn main() -> anyhow::Result<()> {
                                                 }));
                                             }
                                         }
+                                        pre_dispatch_stage_drops.push((
+                                            a,
+                                            "insufficient-expected-gain:deep-scan-skip",
+                                        ));
                                         None
                                     }
                                     MemoryAction::Freeze => { ds_freeze += 1; Some(a) }
@@ -8173,16 +9528,20 @@ fn main() -> anyhow::Result<()> {
                     // Rosetta AOT: skip freezing oahd/oahd-helper during AOT compilation.
                     let confirmed_actions: Vec<RootAction> = if rosetta_monitor.is_compiling() {
                         let rosetta_immune = apollo_engine::engine::rosetta_monitor::RosettaMonitor::immune_processes();
-                        confirmed_actions
-                            .into_iter()
-                            .filter(|a| {
-                                if let RootAction::FreezeProcess { name, .. } = a {
-                                    !rosetta_immune.iter().any(|ri| name.contains(ri))
-                                } else {
-                                    true
-                                }
-                            })
-                            .collect()
+                        let mut retained = Vec::with_capacity(confirmed_actions.len());
+                        for action in confirmed_actions {
+                            let blocked = matches!(
+                                &action,
+                                RootAction::FreezeProcess { name, .. }
+                                    if rosetta_immune.iter().any(|ri| name.contains(ri))
+                            );
+                            if blocked {
+                                pre_dispatch_stage_drops.push((action, "safety:rosetta-aot"));
+                            } else {
+                                retained.push(action);
+                            }
+                        }
+                        retained
                     } else {
                         confirmed_actions
                     };
@@ -8190,34 +9549,43 @@ fn main() -> anyhow::Result<()> {
                     // Subatomic: skip freeze for processes with tiny RSS (< 5MB).
                     // These processes are already idle/paged-out — SIGSTOP adds no value
                     // and risks stalling IPC for zero memory savings.
-                    let confirmed_actions: Vec<RootAction> = confirmed_actions
-                        .into_iter()
-                        .filter(|a| {
-                            if let RootAction::FreezeProcess { pid, .. } = a {
-                                match proc_taskinfo::get_task_info(*pid) {
-                                    Some(ti) if ti.resident_size < 5 * 1024 * 1024 => false,
-                                    _ => true,
-                                }
-                            } else {
-                                true
-                            }
-                        })
-                        .collect();
+                    let mut rss_filtered = Vec::with_capacity(confirmed_actions.len());
+                    for action in confirmed_actions {
+                        let blocked = matches!(
+                            &action,
+                            RootAction::FreezeProcess { pid, .. }
+                                if matches!(
+                                    proc_taskinfo::get_task_info(*pid),
+                                    Some(ti) if ti.resident_size < 5 * 1024 * 1024
+                                )
+                        );
+                        if blocked {
+                            pre_dispatch_stage_drops
+                                .push((action, "insufficient-expected-gain:tiny-rss"));
+                        } else {
+                            rss_filtered.push(action);
+                        }
+                    }
+                    let confirmed_actions = rss_filtered;
 
                     // Audit fix #4: Wait-graph deadlock prevention.
                     // Check each freeze candidate against the wait-graph before execution.
                     let frozen_pids: HashSet<u32> =
                         state.frozen_state.lock_recover().keys().copied().collect();
-                    let confirmed_actions: Vec<RootAction> = confirmed_actions
-                        .into_iter()
-                        .filter(|a| {
-                            if let RootAction::FreezeProcess { pid, .. } = a {
-                                wait_graph::is_freeze_safe(*pid, &frozen_pids)
-                            } else {
-                                true
-                            }
-                        })
-                        .collect();
+                    let mut waitgraph_filtered = Vec::with_capacity(confirmed_actions.len());
+                    for action in confirmed_actions {
+                        let blocked = matches!(
+                            &action,
+                            RootAction::FreezeProcess { pid, .. }
+                                if !wait_graph::is_freeze_safe(*pid, &frozen_pids)
+                        );
+                        if blocked {
+                            pre_dispatch_stage_drops.push((action, "safety:wait-graph"));
+                        } else {
+                            waitgraph_filtered.push(action);
+                        }
+                    }
+                    let confirmed_actions = waitgraph_filtered;
 
                     // Audit fix #4b: Unfreeze stuck frozen processes (IPC deadlock recovery).
                     let stuck_pids = wait_graph::find_stuck_frozen(&frozen_pids);
@@ -8240,13 +9608,28 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.unfreezes_applied += outcome.applied_count();
                     }
 
-                    process_enrichment::filter_boost_cooldown(
+                    let cooldown_report = process_enrichment::filter_boost_cooldown_with_report(
                         confirmed_actions,
                         &policy,
                         &mut thrash,
-                    )
+                    );
+                    let cooldown_dropped =
+                        cooldown_report.dropped.len().min(u64::MAX as usize) as u64;
+                    pre_dispatch_stage_drops.extend(
+                        cooldown_report
+                            .dropped
+                            .into_iter()
+                            .map(|action| (action, "cooldown:boost")),
+                    );
+                    let filtered = cooldown_report.actions;
+                    metrics.metrics.cognitive_cooldown_dropped_total = metrics
+                        .metrics
+                        .cognitive_cooldown_dropped_total
+                        .saturating_add(cooldown_dropped);
+                    (filtered, pre_dispatch_stage_drops)
                     // metrics lock released here
                 };
+                pre_dispatch_stage_drops.append(&mut prebudget_stage_drops);
 
                 // Universal safety filter runs BEFORE budget accounting. Previously
                 // Apple/protected candidates consumed the complete minute budget and
@@ -8262,36 +9645,50 @@ fn main() -> anyhow::Result<()> {
                         .cloned()
                         .collect()
                 };
-                let (mut budget_candidates, prefilter_stats) =
-                    daemon_action_safety::filter_dispatch_candidates(
-                        prebudget_actions,
-                        &policy_protected,
-                        &recently_applied,
-                        apollo_engine::engine::process_identity::is_apple_platform_process,
-                        |action| pid_identity_still_valid(action, &identity_cache, lf_metrics),
-                    );
+                let prefilter_report = daemon_action_safety::filter_dispatch_candidates_with_report(
+                    prebudget_actions,
+                    &policy_protected,
+                    &recently_applied,
+                    apollo_engine::engine::process_identity::is_apple_platform_process,
+                    |action| pid_identity_still_valid(action, &identity_cache, lf_metrics),
+                );
+                let mut budget_candidates = prefilter_report.actions;
+                let prefilter_stats = prefilter_report.stats;
+                pre_dispatch_stage_drops.extend(
+                    prefilter_report
+                        .dropped
+                        .into_iter()
+                        .map(|dropped| (dropped.action, dropped.reason.as_str())),
+                );
 
                 // Drop relief hints before budgeting when this host offers no
                 // mechanism at all, so an unavailable actuator cannot consume
                 // budget, create backpressure, or fake work. The test is no
                 // longer "does one particular sysctl exist" — that one is gone
                 // on macOS 26 while two working mechanisms remain.
-                let before_capability_filter = budget_candidates.len();
+                let mut unsupported_drops = 0_u64;
                 if apollo_engine::engine::memory_relief::select_self_contained_relief(&caps)
                     .is_none()
                 {
-                    budget_candidates
-                        .retain(|action| !matches!(action, RootAction::SetMemorystatus { .. }));
+                    let mut supported = Vec::with_capacity(budget_candidates.len());
+                    for action in budget_candidates {
+                        if matches!(&action, RootAction::SetMemorystatus { .. }) {
+                            unsupported_drops = unsupported_drops.saturating_add(1);
+                            pre_dispatch_stage_drops
+                                .push((action, "unsupported-actuator:memory-relief"));
+                        } else {
+                            supported.push(action);
+                        }
+                    }
+                    budget_candidates = supported;
                 }
-                let unsupported_drops =
-                    before_capability_filter.saturating_sub(budget_candidates.len()) as u64;
 
                 let minute_cap = match latency_target {
                     LatencyTarget::Max => 120,
                     LatencyTarget::Low => 50,
                     LatencyTarget::Normal => 80,
                 };
-                let final_actions = {
+                let (final_actions, mut budget_limit_drops) = {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.dispatch_prefilter_input_total += prefilter_stats.input;
                     metrics.metrics.dispatch_prefilter_recent_drops += prefilter_stats.recent_drops;
@@ -8303,15 +9700,139 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.dispatch_prefilter_unsupported_drops += unsupported_drops;
                     metrics.metrics.dispatch_prefilter_survivors_total +=
                         prefilter_stats.survivors.saturating_sub(unsupported_drops);
-                    let admitted = enforce_limits_with_budget(
+                    let (admitted, dropped) = enforce_limits_with_budget_report(
                         budget_candidates,
                         &policy,
                         &mut metrics.metrics.budgets,
                         minute_cap,
                     );
+                    let mut admission_blocked_actions = pre_dispatch_stage_drops.clone();
+                    admission_blocked_actions.extend(
+                        dropped
+                            .iter()
+                            .map(|drop| (drop.action.clone(), drop.reason.as_str())),
+                    );
+                    let cognitive_admission =
+                        apollo_engine::engine::cognitive_model::account_unified_admission(
+                            &cognitive_root_actions,
+                            &admitted,
+                            &admission_blocked_actions,
+                        );
+                    apollo_engine::engine::cognitive_contract::stamp_matching_admissions(
+                        &mut cycle_cognitive_contexts,
+                        &admitted,
+                        &admission_blocked_actions,
+                    );
+                    if !cognitive_admission.conserves()
+                        || side_admission_admitted.saturating_add(side_admission_blocked.total())
+                            != cognitive_side_bridge_materialized
+                    {
+                        metrics.metrics.cognitive_funnel_mismatch_total = metrics
+                            .metrics
+                            .cognitive_funnel_mismatch_total
+                            .saturating_add(1);
+                    }
+                    debug_assert!(
+                        cognitive_admission.conserves(),
+                        "Unified RootAction admission must have exactly one terminal"
+                    );
+                    let admitted_adaptive = cognitive_admission.admitted as u64;
+                    let admission_classes = cognitive_admission
+                        .classes
+                        .saturating_add(side_admission_blocked);
+                    metrics.metrics.cognitive_admission_input_total = metrics
+                        .metrics
+                        .cognitive_admission_input_total
+                        .saturating_add(
+                            (cognitive_admission.input as u64)
+                                .saturating_add(cognitive_side_bridge_materialized),
+                        );
+                    metrics.metrics.cognitive_admission_admitted_total = metrics
+                        .metrics
+                        .cognitive_admission_admitted_total
+                        .saturating_add(admitted_adaptive.saturating_add(side_admission_admitted));
+                    metrics.metrics.cognitive_admission_blocked_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_total
+                        .saturating_add(
+                            (cognitive_admission.blocked as u64)
+                                .saturating_add(side_admission_blocked.total()),
+                        );
+                    metrics.metrics.cognitive_admission_unattributed_total = metrics
+                        .metrics
+                        .cognitive_admission_unattributed_total
+                        .saturating_add(cognitive_admission.unattributed as u64);
+                    metrics.metrics.cognitive_admission_unknown_block_total = metrics
+                        .metrics
+                        .cognitive_admission_unknown_block_total
+                        .saturating_add(admission_classes.unknown);
+                    metrics.metrics.cognitive_admission_blocked_cooldown_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_cooldown_total
+                        .saturating_add(admission_classes.cooldown);
+                    metrics.metrics.cognitive_admission_blocked_survival_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_survival_total
+                        .saturating_add(admission_classes.survival);
+                    metrics.metrics.cognitive_admission_blocked_safety_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_safety_total
+                        .saturating_add(admission_classes.safety);
+                    metrics.metrics.cognitive_admission_blocked_budget_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_budget_total
+                        .saturating_add(admission_classes.budget);
+                    metrics.metrics.cognitive_admission_blocked_authority_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_authority_total
+                        .saturating_add(admission_classes.authority);
+                    metrics.metrics.cognitive_admission_blocked_conflict_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_conflict_total
+                        .saturating_add(admission_classes.conflict);
+                    metrics.metrics.cognitive_admission_blocked_ownership_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_ownership_total
+                        .saturating_add(admission_classes.ownership);
+                    metrics
+                        .metrics
+                        .cognitive_admission_blocked_interaction_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_interaction_total
+                        .saturating_add(admission_classes.interaction);
+                    metrics.metrics.cognitive_admission_blocked_thermal_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_thermal_total
+                        .saturating_add(admission_classes.thermal);
+                    metrics.metrics.cognitive_admission_blocked_pressure_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_pressure_total
+                        .saturating_add(admission_classes.pressure);
+                    metrics.metrics.cognitive_admission_blocked_stale_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_stale_total
+                        .saturating_add(admission_classes.stale);
+                    metrics.metrics.cognitive_admission_blocked_rate_limit_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_rate_limit_total
+                        .saturating_add(admission_classes.rate_limit);
+                    metrics
+                        .metrics
+                        .cognitive_admission_blocked_concurrency_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_concurrency_total
+                        .saturating_add(admission_classes.concurrency);
+                    metrics.metrics.cognitive_admission_blocked_policy_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_policy_total
+                        .saturating_add(admission_classes.policy);
+                    metrics.metrics.cognitive_admitted_total = metrics
+                        .metrics
+                        .cognitive_admitted_total
+                        .saturating_add(admitted_adaptive);
                     metrics.metrics.last_actions_summary =
                         metrics.metrics.format_last_actions_summary(&admitted);
-                    admitted
+                    (admitted, dropped)
                 };
 
                 // Central intent planning: resolve contradictory same-process
@@ -8648,27 +10169,157 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                // Priority action queue: buffer this cycle's decided actions and
-                // dispatch at most max_per_cycle per cycle. Urgent (Unfreeze) actions
-                // bypass the cap. Any overflow stays in the queue for the next cycle;
-                // the queue owns pending dedup until an action is drained.
-                action_queue.push_all(final_actions);
+                // Priority action queue: preserve proposal-time cognitive context
+                // across cross-cycle deferral. Mechanical actions remain untagged.
+                // Contexts that disappeared before this seam are explicit Blocked
+                // decisions; contexts accepted into the queue are not terminalized
+                // until dispatch or a real queue drop/eviction occurs.
+                let mut unmatched_cycle_contexts = cycle_cognitive_contexts.clone();
+                let mut pre_dispatch_blocked_contexts: Vec<(
+                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext,
+                    &'static str,
+                )> = Vec::new();
+                for action in final_actions {
+                    let matched =
+                        apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(
+                            &action,
+                        )
+                        .ok()
+                        .and_then(|intent| {
+                            unmatched_cycle_contexts
+                                .iter()
+                                .position(|context| context.intent == intent)
+                        });
+                    if let Some(index) = matched {
+                        let context = unmatched_cycle_contexts.remove(index);
+                        let _ = action_queue.push_with_cognitive_context(action, context);
+                    } else {
+                        let _ = action_queue.push(action);
+                    }
+                }
+                // Earlier governance stages own the exact RootAction and reason,
+                // so resolve them before the generic unmatched-context fallback.
+                // This turns launch defer / duplicate / confirmation waits into
+                // typed blocks rather than invisible materialization loss.
+                for (dropped_action, reason) in pre_dispatch_stage_drops.drain(..) {
+                    let matched =
+                        apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(
+                            &dropped_action,
+                        )
+                        .ok()
+                        .and_then(|intent| {
+                            unmatched_cycle_contexts
+                                .iter()
+                                .position(|context| context.intent == intent)
+                        });
+                    if let Some(index) = matched {
+                        let context = unmatched_cycle_contexts.remove(index);
+                        cycle_decision_events.push(
+                            apollo_engine::engine::execute_actions::decision_event_for_root_action(
+                                &dropped_action,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                reason.to_string(),
+                            )
+                            .with_cognitive_context(context),
+                        );
+                    } else {
+                        cycle_decision_events.push(
+                            apollo_engine::engine::execute_actions::decision_event_for_root_action(
+                                &dropped_action,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                reason.to_string(),
+                            ),
+                        );
+                    }
+                }
+                // Budget/cap drops own an exact RootAction, so preserve their
+                // typed reason and cognitive identity instead of allowing them
+                // to collapse into the generic "did not reach queue" fallback.
+                // Mechanical drops still get a normal blocked receipt so the
+                // global actuation funnel can reconcile by family/reason.
+                for dropped in budget_limit_drops.drain(..) {
+                    let matched =
+                        apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(
+                            &dropped.action,
+                        )
+                        .ok()
+                        .and_then(|intent| {
+                            unmatched_cycle_contexts
+                                .iter()
+                                .position(|context| context.intent == intent)
+                        });
+                    if let Some(index) = matched {
+                        let context = unmatched_cycle_contexts.remove(index);
+                        cycle_decision_events.push(
+                            apollo_engine::engine::execute_actions::decision_event_for_root_action(
+                                &dropped.action,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                dropped.reason.as_str().to_string(),
+                            )
+                            .with_cognitive_context(context),
+                        );
+                    } else {
+                        cycle_decision_events.push(
+                            apollo_engine::engine::execute_actions::decision_event_for_root_action(
+                                &dropped.action,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                dropped.reason.as_str().to_string(),
+                            ),
+                        );
+                    }
+                }
+                let revoked_not_queued = unmatched_cycle_contexts.len() as u64;
+                pre_dispatch_blocked_contexts.extend(unmatched_cycle_contexts.into_iter().map(
+                    |context| {
+                        (
+                            context,
+                            "admitted unified action did not reach the action queue",
+                        )
+                    },
+                ));
+                let dropped_contexts = action_queue.drain_dropped_cognitive_contexts();
+                let revoked_backpressure = dropped_contexts.len() as u64;
+                pre_dispatch_blocked_contexts.extend(dropped_contexts.into_iter().map(|context| {
+                    (
+                        context,
+                        "admitted unified action was dropped by action-queue backpressure",
+                    )
+                }));
+                let mut revoked_identity = 0_u64;
+                let mut revoked_not_dispatched = 0_u64;
                 // Phase A2 (Sprint 2 2026-05-07) — post-drain identity re-verify.
                 // Actions queued cycle N may dispatch cycle N+1 due to priority
                 // budget; PID can die between push and drain. Re-verify here
                 // closes the multi-cycle race window. See pid_identity_still_valid
                 // helper for full semantics (mirrors verify_pid_identity).
                 // [Idempotency Pattern — 1001 patterns slide 7]
-                let final_actions: Vec<RootAction> = action_queue
-                    .drain_cycle()
-                    .into_iter()
-                    .filter(|a| pid_identity_still_valid(a, &identity_cache, lf_metrics))
-                    .collect();
+                let mut dispatch_cognitive_contexts = Vec::new();
+                let mut final_actions: Vec<RootAction> = Vec::new();
+                for queued in action_queue.drain_cycle_tagged() {
+                    if pid_identity_still_valid(&queued.action, &identity_cache, lf_metrics) {
+                        if let Some(context) = queued.cognitive_context {
+                            dispatch_cognitive_contexts.push(context);
+                        }
+                        final_actions.push(queued.action);
+                    } else if let Some(context) = queued.cognitive_context {
+                        revoked_identity = revoked_identity.saturating_add(1);
+                        pre_dispatch_blocked_contexts.push((
+                            context,
+                            "queued unified action lost process identity before dispatch",
+                        ));
+                    }
+                }
                 // Update backpressure metrics (observable in runtime_metrics.json).
+                decision_ledger
+                    .replace_pending_execution(action_queue.pending_cognitive_contexts());
                 {
                     let bp = action_queue.backpressure_ratio();
                     let pending_depth = lctx.outcome_tracker.pending_depth();
                     let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.cognitive_execution_pending =
+                        decision_ledger.pending_execution_len() as u64;
+                    metrics.metrics.cognitive_execution_restart_expired_total =
+                        restart_expired_execution;
                     metrics.metrics.action_queue_backpressure = bp;
                     metrics.metrics.action_queue_capacity_drops = action_queue.capacity_drops();
                     metrics.metrics.action_queue_background_evictions =
@@ -8761,6 +10412,11 @@ fn main() -> anyhow::Result<()> {
                     cycle_count,
                     &mut exploration_scheduler,
                     &mut qos_exploration_environment,
+                    // The legacy InteractionQoS frame is teacher evidence only.
+                    // Until a target/effect-exact UnifiedIntent owns this family
+                    // lease, this call may release an existing lease but cannot
+                    // acquire a new adaptive QoS/I/O effect out of band.
+                    false,
                 );
                 // Micro-canary QoS: both windows open here, before `observe`, so the
                 // baseline is the previous cycle's summary and precedes the acceleration
@@ -8791,6 +10447,22 @@ fn main() -> anyhow::Result<()> {
                 // [Pearl 2009 §3] mediation analysis  [Nygard 2018] bulkhead: least-invasive first
                 let causal_qos_names: std::collections::HashSet<String> =
                     lctx.causal_graph.qos_preferred_names();
+                let cognitively_authorized_freezes: std::collections::HashSet<(u32, u64, u64)> =
+                    dispatch_cognitive_contexts
+                        .iter()
+                        .filter_map(|context| {
+                            match &context.intent {
+                            apollo_engine::engine::cognitive_contract::UnifiedIntent::ProcessFreeze(
+                                process,
+                            ) => Some((
+                                process.target.pid,
+                                process.target.start_sec,
+                                process.target.start_usec,
+                            )),
+                            _ => None,
+                        }
+                        })
+                        .collect();
                 let mut causal_qos_upgrades_cycle = 0u32;
 
                 // Phase 0b: hoist execute-start outside the block scope so it
@@ -8833,6 +10505,7 @@ fn main() -> anyhow::Result<()> {
                         snapshot: &snapshot,
                         prev_cog_decision: prev_cog_decision.as_ref(),
                         causal_qos_names: &causal_qos_names,
+                        cognitively_authorized_freezes: &cognitively_authorized_freezes,
                         reclaim_risk: reclaim_forecast.risk,
                         unfreeze_decay: &mut unfreeze_decay,
                         collector: &collector,
@@ -8865,6 +10538,65 @@ fn main() -> anyhow::Result<()> {
                     )
                 };
                 causal_qos_upgrades_cycle += causal_qos_upgrades;
+                exec_outcomes
+                    .decision_events
+                    .attach_cognitive_contexts(&dispatch_cognitive_contexts);
+                for context in &dispatch_cognitive_contexts {
+                    let represented = exec_outcomes
+                        .decision_events
+                        .as_slice()
+                        .iter()
+                        .any(|event| event.proposal.cognitive_context.as_ref() == Some(context));
+                    if !represented {
+                        revoked_not_dispatched = revoked_not_dispatched.saturating_add(1);
+                        exec_outcomes.decision_events.push(
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                "unified:pre-dispatch",
+                                "cognitive-core",
+                                cycle_count,
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                "pre-dispatch-safety",
+                                "admitted unified action did not reach dispatch",
+                            )
+                            .with_cognitive_context(context.clone()),
+                        );
+                    }
+                }
+                for (context, detail) in pre_dispatch_blocked_contexts {
+                    exec_outcomes.decision_events.push(
+                        apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                            "unified:pre-dispatch",
+                            "cognitive-core",
+                            cycle_count,
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                            "pre-dispatch-safety",
+                            detail,
+                        )
+                        .with_cognitive_context(context),
+                    );
+                }
+                {
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.cognitive_execution_revoked_queue_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_queue_total
+                        .saturating_add(revoked_not_queued);
+                    metrics
+                        .metrics
+                        .cognitive_execution_revoked_backpressure_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_backpressure_total
+                        .saturating_add(revoked_backpressure);
+                    metrics.metrics.cognitive_execution_revoked_identity_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_identity_total
+                        .saturating_add(revoked_identity);
+                    metrics.metrics.cognitive_execution_revoked_dispatch_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_dispatch_total
+                        .saturating_add(revoked_not_dispatched);
+                }
+                exec_outcomes.decision_events.stamp_execution_lineage();
                 cycle_decision_events
                     .extend_buffer_at_cycle(&exec_outcomes.decision_events, cycle_count);
                 acceleration_lease.observe_health(
@@ -8892,34 +10624,6 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                // Warn limits are already a real, non-fatal kernel intervention.
-                // Until now they bypassed the execution audit, so OutcomeTracker
-                // never learned whether an accepted warn limit reduced pressure.
-                // Record only successful calls; proposals and failed kernel calls
-                // remain excluded from the learning signal.
-                for applied in applied_warn_limits {
-                    exec_outcomes.paging_hints_applied += 1;
-                    exec_outcomes.audit_traces.push(PolicyDecisionTrace {
-                        t: Utc::now(),
-                        cycle: cycle_count,
-                        intended_action: RootAction::set_memorystatus(
-                            applied.pid,
-                            -1,
-                            format!(
-                                "warn-limit paging: {} ({}MB inactive limit)",
-                                applied.name, applied.warn_mb
-                            ),
-                            DecisionReason::MemoryBudget,
-                        ),
-                        decision_reason: DecisionReason::MemoryBudget,
-                        applied: true,
-                        block_reason: None,
-                        pressure: snapshot.pressure.memory_pressure as f32,
-                        swap_gb: (snapshot.pressure.swap_used_bytes as f32)
-                            / (1024.0 * 1024.0 * 1024.0),
-                        thrashing: snapshot.pressure.thrashing_score as f32,
-                    });
-                }
                 // Commit cross-cycle suppression only after the actuator confirms
                 // a real mutation. Admission, dry-run simulation, cognitive drops
                 // and failed kernel calls remain retryable.
@@ -8927,6 +10631,14 @@ fn main() -> anyhow::Result<()> {
                     &exec_outcomes.audit_traces,
                     &mut recently_applied,
                 );
+                for trace in &exec_outcomes.audit_traces {
+                    if !trace.applied {
+                        continue;
+                    }
+                    if let RootAction::BoostProcess { pid, .. } = &trace.intended_action {
+                        process_enrichment::note_applied_boost(&mut thrash, *pid);
+                    }
+                }
                 // Capture only applied pressure-reduction actions for the
                 // self-evaluator. Intents blocked during dispatch must not
                 // become neurocognitive "latest_action" evidence.
@@ -9228,6 +10940,10 @@ fn main() -> anyhow::Result<()> {
                 // dashboard consume this cycle's context and any outcomes that
                 // just matured. Dispatch already used the prior-cycle model.
                 world_model.attach_context(telemetry_medallion.trusted_view());
+                world_model.attach_distill_prior(telemetry_medallion.distill_prior().clone());
+                apollo_engine::engine::cognitive_model::publish_tick_scales(
+                    telemetry_medallion.distill_prior(),
+                );
                 world_model.attach_local_consolidation(
                     local_consolidator.view_for_installation(installation_id),
                 );
@@ -9301,6 +11017,7 @@ fn main() -> anyhow::Result<()> {
                         &mut learning_pipeline,
                         &mut telemetry_medallion,
                         &decision_ledger,
+                        &cognitive_runtime,
                         &mut effectiveness_tracker,
                         &mut restore_monitor,
                         &mut last_restore_quality,
@@ -9412,29 +11129,6 @@ fn main() -> anyhow::Result<()> {
                     &world_model,
                     unified_learning_health.health(),
                 );
-                metrics_reporter::apply_io_shaping(
-                    cycle_count,
-                    is_root,
-                    &snapshot,
-                    foreground_pid,
-                    &process_tree,
-                    &heuristic_decisions,
-                    &heuristic_critical_pids,
-                    &power_mgr,
-                    thermal_pressure_boost,
-                    &mut io_shaper,
-                    &state,
-                );
-                metrics_reporter::apply_qos_routing(
-                    cycle_count,
-                    &state,
-                    foreground_pid,
-                    &process_tree,
-                    &heuristic_decisions,
-                    &heuristic_critical_pids,
-                    &thermal_action,
-                );
-
                 metrics_reporter::merge_cycle_metrics(
                     &state,
                     &exec_outcomes,
@@ -9453,6 +11147,7 @@ fn main() -> anyhow::Result<()> {
                     Path::new(&timeline_path),
                     Path::new(&metrics_path),
                     cycle_count,
+                    continuity_daemon_epoch,
                     sleep_notifier.is_sleeping(),
                     continuity_budget.optional_rss_bytes > 0
                         && !continuity_budget.deep_models_parked,
@@ -9750,8 +11445,21 @@ fn main() -> anyhow::Result<()> {
                         influence.model_revision,
                     );
                 }
+                state
+                    .metrics
+                    .lock_recover()
+                    .metrics
+                    .actuation
+                    .record_cycle(cycle_count, &cycle_decision_events);
                 let resolved_decisions =
                     decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
+                // EffectLedger owns the lifetime of reversible kernel state, so
+                // bind its live entries to the stable DecisionIds assigned by
+                // the ledger. This keeps apply -> rollback lineage intact even
+                // after bounded recent/episodic decision history rolls over.
+                apollo_engine::engine::effect_ledger::bind_resolved_decision_lineage_global(
+                    &resolved_decisions,
+                );
                 // Janelia funnel, half two (J5): the real call. Correlate this
                 // cycle's opportunities (recorded far above, at the
                 // `decide_actions` seam) with the decisions they just became,
@@ -9797,10 +11505,143 @@ fn main() -> anyhow::Result<()> {
                     janelia_outcome_decision_ids.push(outcome.decision_id());
                     decision_ledger.attach_observed_outcome(outcome);
                 }
+                for id in telemetry_medallion.drain_censored_decisions() {
+                    decision_ledger.censor_empirical_outcome(id);
+                }
                 // Attribution reads the ledger after attach. The unified
                 // learning health cache for this cycle was already built
                 // further up; it is not the attributed result.
                 decision_ledger.attribute_attached_outcomes();
+                for id in telemetry_medallion.drain_learning_evidence_losses() {
+                    if decision_ledger.abandon_learning(id) {
+                        tracing::warn!(
+                            decision_id = id.0,
+                            "terminalized learning handoff after counted telemetry-outbox capacity loss"
+                        );
+                    }
+                }
+                // The reverse capacity race is also explicit: if the ledger had
+                // to evict a handoff first, do not retain its finalized telemetry
+                // forever. This only removes the join copy; recent/episodic
+                // evidence and its signed outcome remain intact.
+                for id in telemetry_medallion.learning_evidence_decision_ids() {
+                    if !decision_ledger.has_learning_pending(id) {
+                        if decision_ledger.acknowledge_learning_loss(id) {
+                            tracing::warn!(
+                                decision_id = id.0,
+                                "discarding finalized telemetry join after counted DecisionLedger learning-capacity loss"
+                            );
+                        }
+                        telemetry_medallion.acknowledge_learning_evidence(id);
+                    }
+                }
+                if !cognitive_pause {
+                    for mut episode in decision_ledger.learning_ready(cycle_count) {
+                        let decision_id = episode.decision_id;
+                        let measured_intervention = matches!(
+                            episode.gate,
+                            apollo_engine::engine::unified_cognitive_learning::GateOutcome::Admitted
+                                | apollo_engine::engine::unified_cognitive_learning::GateOutcome::Reverted
+                        )
+                            && decision_ledger.empirical_closure(decision_id)
+                                == Some(apollo_engine::engine::decision_ledger::EmpiricalClosure::Measured);
+                        if measured_intervention {
+                            let Some(evidence) = telemetry_medallion
+                                .learning_evidence_for_decision(decision_id)
+                                .cloned()
+                            else {
+                                // Measurement is durable in the ledger, but its
+                                // curation/distill transaction has not reached a
+                                // terminal evidence state yet. Keep the learning
+                                // outbox unacked so the same DecisionId can join
+                                // once final evidence arrives.
+                                continue;
+                            };
+                            let authoritative_gold = episode.gate
+                                == apollo_engine::engine::unified_cognitive_learning::GateOutcome::Admitted
+                                && telemetry_medallion
+                                .evidence_trains_learners(&evidence)
+                                && episode.attribution
+                                    == apollo_engine::engine::unified_cognitive_learning::AttributionQuality::Local
+                                && evidence.confounder_count == 0
+                                && evidence.context_before.valid;
+                            if let Err(error) = episode
+                                .finalize_with_actuator_evidence(&evidence, authoritative_gold)
+                            {
+                                tracing::warn!(
+                                    ?error,
+                                    decision_id = decision_id.0,
+                                    "finalized evidence join rejected; retaining both durable outboxes for inspection/retry"
+                                );
+                                continue;
+                            }
+                            if authoritative_gold {
+                                let feedback = apollo_engine::engine::unified_cognitive_learning::RlcdOutcomeFeedback {
+                                objective: evidence.objective,
+                                horizon_cycles: evidence.horizon_cycles,
+                                pressure_before: evidence.context_before.memory_pressure as f32,
+                                effective: evidence.effective,
+                                utility: evidence.utility.apollo_utility as f32,
+                                quality: evidence.quality as f32,
+                            };
+                                if let Err(error) = episode.attach_rlcd_feedback(feedback) {
+                                    tracing::warn!(
+                                        ?error,
+                                        decision_id = decision_id.0,
+                                        "final Gold evidence failed the RLCD join; retaining the learning outbox for retry"
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                        match cognitive_runtime.observe(episode) {
+                            Ok(()) | Err("duplicate-learning-episode") => {
+                                if decision_ledger.acknowledge_learning(decision_id) {
+                                    telemetry_medallion.acknowledge_learning_evidence(decision_id);
+                                }
+                            }
+                            Err(
+                                error @ ("learning-generation-mismatch"
+                                | "learning-world-authority-mismatch"
+                                | "learning-decision-id-zero"),
+                            ) => {
+                                tracing::warn!(
+                                    ?error,
+                                    decision_id = decision_id.0,
+                                    runtime_generation = cognitive_runtime.generation().id.0,
+                                    "dropping unified learning episode that cannot belong to the active authority"
+                                );
+                                if decision_ledger.acknowledge_learning(decision_id) {
+                                    telemetry_medallion.acknowledge_learning_evidence(decision_id);
+                                }
+                            }
+                            Err("learning-world-unavailable") => {}
+                            Err(error) => {
+                                tracing::warn!(
+                                    ?error,
+                                    decision_id = decision_id.0,
+                                    "unified learning episode rejected transactionally; retaining for retry"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Terminal receipts and empirical closure from this cycle win
+                // over proposal expiry at the same cycle boundary.
+                decision_ledger.expire(cycle_count);
+                {
+                    let rlcd = cognitive_runtime.rlcd_summary();
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.cognitive_rlcd_records = rlcd.record_count as u64;
+                    metrics.metrics.cognitive_rlcd_mature_records = rlcd.mature_records as u64;
+                    metrics.metrics.cognitive_rlcd_gold_observations = rlcd.observations;
+                    metrics.metrics.cognitive_rlcd_useful_total = rlcd.useful_observations;
+                    metrics.metrics.cognitive_rlcd_harmful_total = rlcd.harmful_observations;
+                    metrics.metrics.cognitive_rlcd_brier = rlcd.mean_brier;
+                    metrics.metrics.cognitive_rlcd_utility = rlcd.mean_utility;
+                    metrics.metrics.cognitive_rlcd_recalibrated_total =
+                        cognitive_runtime.status().rlcd_recalibrated;
+                }
                 // Janelia funnel, half three (J5): the evaluation side. Only
                 // decisions that just received a real `ObservedOutcome` this
                 // cycle are candidates; `evaluate_janelia_shadow_proposal`
@@ -9907,17 +11748,22 @@ fn main() -> anyhow::Result<()> {
                         cycle_count,
                         &resolved_decisions,
                     );
+                    let _ = survival_evolution_runtime.enqueue_evidence_candidates(
+                        world,
+                        cycle_count,
+                        &evidence_candidates,
+                    );
+                    // Candidate identity must exist in Survival before PairGold
+                    // is joined so the validated component can persist the
+                    // exact replication key. This is what makes "repeated"
+                    // mean independent experiments rather than the candidate's
+                    // own scar.
                     survival_evolution_runtime.enqueue_pair_gold_records(
                         world,
                         cycle_count,
                         &micro_output.pair_gold,
                     );
                     survival_evolution_runtime.process_pending_pair_gold(world, cycle_count);
-                    let _ = survival_evolution_runtime.enqueue_evidence_candidates(
-                        world,
-                        cycle_count,
-                        &evidence_candidates,
-                    );
                     for decision in survival_evolution_runtime.evaluate_pending_evidence(world) {
                         let _ = telemetry_medallion.consider_survival_evidence(&decision);
                     }
@@ -10387,6 +12233,12 @@ fn main() -> anyhow::Result<()> {
                     .decision_event_overflow_summaries_total
                     .saturating_add(u64::from(shutdown_overflow_summary));
             }
+            state
+                .metrics
+                .lock_recover()
+                .metrics
+                .actuation
+                .record_cycle(cycle_count, &shutdown_decision_events);
             let shutdown_resolved =
                 decision_ledger.ingest_cycle_events(&mut shutdown_decision_events);
             telemetry_medallion.stage_decision_episodes(&shutdown_resolved);
@@ -10470,6 +12322,8 @@ fn main() -> anyhow::Result<()> {
                     medallion_state: Some(learning_pipeline.medallion_snapshot()),
                     telemetry_medallion_state: Some(telemetry_medallion.snapshot()),
                     decision_ledger: Some(decision_ledger.clone()),
+                    effect_ledger: Some(apollo_engine::engine::effect_ledger::snapshot_global()),
+                    cognitive_runtime: Some(cognitive_runtime.checkpoint()),
                     exploration_scheduler: Some(exploration_scheduler.persisted()),
                     microexperiment_lab: Some(microexperiment_runtime.persisted()),
                     perceptual_store: Some(perceptual_store.persisted()),
@@ -10511,12 +12365,11 @@ mod tests {
     //! call count `< 30` (one per fg-burst or graph mutation).
 
     use super::{
-        contention_mach_tier_event, fingerprint_top_processes, governor_memory_evidence,
-        is_dev_tool_name, swap_reclaim_bypass_active, wait_for_cycle_signal, CompanionFgCache,
+        fingerprint_top_processes, governor_memory_evidence, is_dev_tool_name,
+        shadow_matcher_who_candidates, swap_reclaim_bypass_active, wait_for_cycle_signal,
+        CompanionFgCache,
     };
     use apollo_engine::collector::ProcessStats;
-    use apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome;
-    use apollo_engine::engine::mach_qos::{QoSAuditDisposition, QoSOutcome, SchedulingTier};
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex};
@@ -10601,6 +12454,33 @@ mod tests {
     }
 
     #[test]
+    fn continuity_cycle_media_uses_narrow_predicate_not_idle_output_device() {
+        // Prod 2026-09-19: ContinuityInput.media_active ORed media_output_active
+        // (open AudioContext / HAL) into Protected, clearing speculation and
+        // starving Markov prewarm on a calm host with a fresh Helium prediction.
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let cycle = production
+            .find("let continuity_budget = {")
+            .expect("main-cycle Continuity preflight");
+        let body = &production[cycle..cycle + 2_500];
+        assert!(
+            body.contains("media_active_from_signals("),
+            "main-cycle Continuity must use the narrow media predicate"
+        );
+        assert!(
+            !body.contains("media_active: overhead_input.realtime_media_active"),
+            "broad realtime||output path must not feed Continuity.media_active"
+        );
+        assert!(
+            body.contains("media_active: continuity_media_active"),
+            "Continuity must consume the narrow local"
+        );
+    }
+
+    #[test]
     fn exploration_seams_offer_cycle_global_priority_and_natural_baselines() {
         let production = include_str!("main.rs")
             .split("#[cfg(test)]")
@@ -10645,11 +12525,11 @@ mod tests {
             .expect("C6 must consume every Survival verdict");
         assert!(
             attribute < consider
-                && consider < gold
-                && gold < enqueue
-                && enqueue < evaluate
+                && consider < enqueue
+                && enqueue < gold
+                && gold < evaluate
                 && evaluate < promotion,
-            "C5 judges after ledger projection; C6 consumes the verdict"
+            "C5 preserves replication identity before PairGold; C6 consumes the verdict"
         );
         assert!(
             !production[evaluate..promotion].contains("SurvivalEvidenceVerdictKind::Promote"),
@@ -10704,72 +12584,6 @@ mod tests {
     }
 
     #[test]
-    fn contention_mach_receipt_classifies_exact_effector_disposition() {
-        let applied = contention_mach_tier_event(
-            5,
-            101,
-            SchedulingTier::Foreground,
-            &QoSOutcome {
-                pid: 101,
-                tier: SchedulingTier::Foreground,
-                success: true,
-                mutated: true,
-                error: None,
-            },
-            QoSAuditDisposition::Applied,
-        );
-        let no_op = contention_mach_tier_event(
-            5,
-            102,
-            SchedulingTier::Background,
-            &QoSOutcome {
-                pid: 102,
-                tier: SchedulingTier::Background,
-                success: true,
-                mutated: false,
-                error: None,
-            },
-            QoSAuditDisposition::NoOp,
-        );
-        let blocked = contention_mach_tier_event(
-            5,
-            103,
-            SchedulingTier::Background,
-            &QoSOutcome {
-                pid: 103,
-                tier: SchedulingTier::Background,
-                success: true,
-                mutated: false,
-                error: None,
-            },
-            QoSAuditDisposition::Blocked,
-        );
-        let failed = contention_mach_tier_event(
-            5,
-            104,
-            SchedulingTier::Foreground,
-            &QoSOutcome {
-                pid: 104,
-                tier: SchedulingTier::Foreground,
-                success: false,
-                mutated: false,
-                error: Some("task_policy_set failed".to_string()),
-            },
-            QoSAuditDisposition::Failed,
-        );
-
-        assert_eq!(applied.outcome, ActuatorDecisionOutcome::Applied);
-        assert_eq!(no_op.outcome, ActuatorDecisionOutcome::NoOp);
-        assert_eq!(blocked.outcome, ActuatorDecisionOutcome::Blocked);
-        assert_eq!(failed.outcome, ActuatorDecisionOutcome::Failed);
-        assert_eq!(failed.proposal.target, "pid:104");
-        assert_eq!(
-            failed.proposal.action_key,
-            "contention:mach_tier:foreground"
-        );
-    }
-
-    #[test]
     fn dev_tool_name_matches_known_tools_case_insensitively() {
         // Known dev tools (incl. macOS 15-char-truncated language_server and
         // bundle/suffix variants) classify as dev-active.
@@ -10797,9 +12611,48 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shadow_who_menu_filters_protected_and_ranks_foreground_over_rustc() {
+        let mut rustc = mk_proc(22, "rustc");
+        rustc.memory_usage = 900;
+        let mut terminal = mk_proc(11, "Alacritty");
+        terminal.memory_usage = 80;
+        let mut helper = mk_proc(33, "Chromium Helper");
+        helper.memory_usage = 400;
+        let mut background = mk_proc(44, "Preview");
+        background.memory_usage = 700;
+        let processes = vec![
+            mk_proc(1, "kernel_task"),
+            mk_proc(2, "WindowServer"),
+            rustc,
+            helper,
+            terminal,
+            background,
+        ];
+        let who = shadow_matcher_who_candidates(&processes, Some("Alacritty"), Some(11));
+        assert!(who.iter().all(|candidate| candidate.label != "kernel_task"));
+        assert!(who
+            .iter()
+            .all(|candidate| candidate.label != "WindowServer"));
+        assert!(
+            who.iter().all(|candidate| candidate.label != "rustc"),
+            "toolchain stays off the who menu because is_protected_name: {who:?}"
+        );
+        assert_eq!(who[0].label, "Alacritty");
+        assert!(who[0].foreground);
+        assert!(!who[0].build);
+        assert!(who.iter().any(|candidate| candidate.label == "Preview"));
+        let chromium = who
+            .iter()
+            .find(|candidate| candidate.label.contains("Chromium"))
+            .expect("chromium helpers stay rankable for e-core, not freeze");
+        assert!(chromium.chromium);
+        assert!(!chromium.foreground);
+    }
+
     fn mk_top_50() -> Vec<ProcessStats> {
         (0..50u32)
-            .map(|i| mk_proc(1000 + i, &format!("proc_{}", i)))
+            .map(|i| mk_proc(1000 + i, &format!("proc_{i}")))
             .collect()
     }
 
@@ -10821,7 +12674,7 @@ mod tests {
             // cycles when top_processes is unchanged.
             let companion_names = (0..50u32)
                 .filter(|i| i % 5 == 0)
-                .map(|i| format!("proc_{}", i))
+                .map(|i| format!("proc_{i}"))
                 .collect();
             Self {
                 calls: AtomicU64::new(0),
@@ -10887,16 +12740,14 @@ mod tests {
         // Steady-state expectation: only the very first cycle missed.
         assert!(
             hits >= 990,
-            "expected ≥990 cache hits across 1000 stable cycles, got {}",
-            hits
+            "expected ≥990 cache hits across 1000 stable cycles, got {hits}"
         );
         // is_companion_of must NOT be called on hit cycles. One miss
         // ⇒ exactly 50 calls (top_processes.len()).
         let calls = graph.call_count();
         assert!(
             calls < 30 || calls == 50,
-            "expected <30 OR exactly 50 (one-shot top_processes scan), got {}",
-            calls
+            "expected <30 OR exactly 50 (one-shot top_processes scan), got {calls}"
         );
         // Strong assertion: exactly one rebuild on the cold-start cycle.
         assert_eq!(

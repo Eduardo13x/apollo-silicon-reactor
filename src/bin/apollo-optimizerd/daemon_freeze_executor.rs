@@ -14,9 +14,11 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use apollo_engine::engine::daemon_helpers::{
-    should_rotate_oldest, should_unfreeze, unfreeze_pids_outcome, write_frozen_state,
+    should_rotate_oldest, should_unfreeze, unfreeze_outcome_events, unfreeze_pids_outcome,
+    write_frozen_state,
 };
 use apollo_engine::engine::daemon_state::{MetricsState, SharedState};
+use apollo_engine::engine::decision_ledger::CycleDecisionEvents;
 use apollo_engine::engine::fluidity::FluidityState;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::types::RootAction;
@@ -37,6 +39,8 @@ pub fn run_ttl_unfreeze_sweep(
     state: &SharedState,
     frozen_state_path: &Path,
     current_pressure: f64,
+    cycle: u64,
+    decision_events: &mut CycleDecisionEvents,
     metrics: &mut MetricsState,
 ) {
     let now = Utc::now();
@@ -82,6 +86,12 @@ pub fn run_ttl_unfreeze_sweep(
         metrics.metrics.post_wake_defensive_unfreezes += count;
         metrics.metrics.unfreezes_applied += count;
         metrics.metrics.throttle_reverted += count;
+        decision_events.extend_buffer(&unfreeze_outcome_events(
+            "unfreeze:ttl_sweep",
+            "ttl-unfreeze-sweep",
+            cycle,
+            &outcome,
+        ));
     }
 }
 
@@ -108,11 +118,40 @@ pub fn run_ttl_unfreeze_sweep(
 ///
 /// # Returns
 /// The confirmed action list with non-confirmed FreezeProcess entries dropped.
-pub fn apply_freeze_confirmation(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FreezeConfirmationDropReason {
+    LaunchActive,
+    Duplicate,
+    AwaitingConfirmation,
+}
+
+impl FreezeConfirmationDropReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::LaunchActive => "policy:app-launch-freeze-deferred",
+            Self::Duplicate => "duplicate-equivalent:freeze-per-cycle",
+            Self::AwaitingConfirmation => "causal-uncertainty:freeze-confirmation-pending",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct FreezeConfirmationDrop {
+    pub action: RootAction,
+    pub reason: FreezeConfirmationDropReason,
+}
+
+#[derive(Debug, Default)]
+pub struct FreezeConfirmationReport {
+    pub actions: Vec<RootAction>,
+    pub dropped: Vec<FreezeConfirmationDrop>,
+}
+
+pub fn apply_freeze_confirmation_with_report(
     graced_actions: Vec<RootAction>,
     fluidity_state: &FluidityState,
     freeze_candidates: &mut HashMap<u32, u8>,
-) -> Vec<RootAction> {
+) -> FreezeConfirmationReport {
     // Fluidity launch guard: defer ALL new freezes while an app launch is
     // in progress. App startup is a latency-sensitive critical path.
     let fluidity_launch_active = fluidity_state.launch_active;
@@ -157,35 +196,40 @@ pub fn apply_freeze_confirmation(
         .collect();
 
     let mut seen_freeze_pids: HashSet<u32> = HashSet::new();
-    let confirmed_actions: Vec<RootAction> = graced_actions
-        .into_iter()
-        .filter(|a| {
-            if let RootAction::FreezeProcess { pid, .. } = a {
-                if fluidity_launch_active {
-                    return false;
-                }
-                // Per-cycle dedup: FreezeProcess can be proposed by multiple
-                // upstream paths without dedup, downstream deep-scan converts
-                // each dup to a separate SetMemorystatus hit on the same PID.
-                if !seen_freeze_pids.insert(*pid) {
-                    return false;
-                }
-                let count = freeze_candidates.entry(*pid).or_insert(0);
-                let required = if fluidity_preemptive { 1 } else { 2 };
-                // Cap at required+1: PIDs proposed every cycle but skipped
-                // downstream would otherwise accumulate count indefinitely.
-                *count = (*count + 1).min(required + 1);
-                *count >= required
-            } else {
-                true
-            }
-        })
-        .collect();
+    let mut report = FreezeConfirmationReport {
+        actions: Vec::with_capacity(graced_actions.len()),
+        dropped: Vec::new(),
+    };
+    for action in graced_actions {
+        let RootAction::FreezeProcess { pid, .. } = &action else {
+            report.actions.push(action);
+            continue;
+        };
+        let reason = if fluidity_launch_active {
+            Some(FreezeConfirmationDropReason::LaunchActive)
+        } else if !seen_freeze_pids.insert(*pid) {
+            Some(FreezeConfirmationDropReason::Duplicate)
+        } else {
+            let count = freeze_candidates.entry(*pid).or_insert(0);
+            let required = if fluidity_preemptive { 1 } else { 2 };
+            // Cap at required+1: PIDs proposed every cycle but skipped
+            // downstream would otherwise accumulate count indefinitely.
+            *count = (*count + 1).min(required + 1);
+            (*count < required).then_some(FreezeConfirmationDropReason::AwaitingConfirmation)
+        };
+        if let Some(reason) = reason {
+            report
+                .dropped
+                .push(FreezeConfirmationDrop { action, reason });
+        } else {
+            report.actions.push(action);
+        }
+    }
 
     // Decay: remove PIDs no longer proposed for freeze this cycle.
     // Use all-proposals (not just confirmed) so first-cycle candidates
     // survive to reach count >= 2.
     freeze_candidates.retain(|pid, _| proposed_freeze_pids.contains(pid));
 
-    confirmed_actions
+    report
 }

@@ -1,5 +1,6 @@
-//! F4a: experience memory records fluidity/stall damage without changing
-//! whether an episode is marked `effective`. That flag stays pressure-only.
+//! F4a: experience memory preserves the pressure-only `effective` observation,
+//! while general host-success learning also requires that the action did not
+//! materially regress fluidity/stalls.
 
 use apollo_engine::engine::outcome_tracker::{ExperienceMemory, ExperienceRecord, OutcomeTracker};
 
@@ -20,13 +21,16 @@ fn old_experience_json_defaults_damage_terms_to_zero() {
 }
 
 #[test]
-fn effective_flag_ignores_damage_terms() {
+fn raw_effective_flag_survives_damage_without_becoming_general_host_success() {
     let mut tracker = OutcomeTracker::new();
     tracker.observe_perceptual(1.0, 0.0);
     tracker.record_throttle("rss-hog", 0.80, 0.0);
     tracker.observe_perceptual(0.40, 0.35);
     let batch = tracker.tick_with_params(0.70, 0, 0.01, 0);
-    assert_eq!(batch.effective_names, vec!["rss-hog".to_string()]);
+    assert!(
+        batch.effective_names.is_empty(),
+        "pressure relief with material UX damage is not general host success"
+    );
     let rec = tracker
         .experience
         .records()
@@ -41,7 +45,7 @@ fn effective_flag_ignores_damage_terms() {
 }
 
 #[test]
-fn damage_terms_do_not_change_weights_or_effective_count() {
+fn damage_terms_gate_general_success_weights_without_rewriting_raw_effective() {
     let run = |observe_damage: bool| {
         let mut tracker = OutcomeTracker::new();
         if observe_damage {
@@ -61,10 +65,11 @@ fn damage_terms_do_not_change_weights_or_effective_count() {
                 .map(|w| (w.throttle_count, w.effective_count)),
         )
     };
+    assert_eq!(run(true), (Vec::<String>::new(), 0, Some((1, 0))));
     assert_eq!(
-        run(true),
         run(false),
-        "perceptual damage is recorded, not folded into the decision"
+        (vec!["rss-hog".to_string()], 1, Some((1, 1))),
+        "a clean pressure success still advances general host-success learning"
     );
 }
 

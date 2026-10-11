@@ -286,7 +286,7 @@ impl IOReportReader {
             return None;
         }
 
-        let delta = unsafe { apollo_ioreport_delta(prev_ptr as *mut c_void, s2) };
+        let delta = unsafe { apollo_ioreport_delta(prev_ptr, s2) };
         unsafe { apollo_ioreport_release(s2) };
 
         if delta.is_null() {

@@ -741,23 +741,19 @@ mod tests {
         let (da, na, se, ach) = neuro.levels();
         assert!(
             da.is_finite() && (0.0..=1.0).contains(&da),
-            "dopamine not in range: {}",
-            da
+            "dopamine not in range: {da}"
         );
         assert!(
             na.is_finite() && (0.0..=1.0).contains(&na),
-            "noradrenaline not in range: {}",
-            na
+            "noradrenaline not in range: {na}"
         );
         assert!(
             se.is_finite() && (0.0..=1.0).contains(&se),
-            "serotonin not in range: {}",
-            se
+            "serotonin not in range: {se}"
         );
         assert!(
             ach.is_finite() && (0.0..=1.0).contains(&ach),
-            "acetylcholine not in range: {}",
-            ach
+            "acetylcholine not in range: {ach}"
         );
     }
 
@@ -793,9 +789,7 @@ mod tests {
         let warm_err = (warm.dopamine - steady_state_da).abs();
         assert!(
             warm_err < cold_err,
-            "warm-start (err={:.4}) should be closer to steady-state than cold-start (err={:.4})",
-            warm_err,
-            cold_err
+            "warm-start (err={warm_err:.4}) should be closer to steady-state than cold-start (err={cold_err:.4})"
         );
     }
 

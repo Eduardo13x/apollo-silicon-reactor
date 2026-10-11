@@ -264,9 +264,11 @@ fn prediction_debias_counter_round_trips_and_survives_old_payload() {
 #[test]
 fn nars_beliefs_total_serde_default_survives_old_payload() {
     use apollo_engine::engine::types::RuntimeMetrics;
-    let mut m = RuntimeMetrics::default();
-    m.nars_beliefs_total = 3000;
-    m.nars_drifted_beliefs = 0;
+    let m = RuntimeMetrics {
+        nars_beliefs_total: 3000,
+        nars_drifted_beliefs: 0,
+        ..Default::default()
+    };
     let json = serde_json::to_string(&m).expect("serialize");
     assert!(
         json.contains("\"nars_beliefs_total\":3000"),

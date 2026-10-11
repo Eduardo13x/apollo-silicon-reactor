@@ -208,7 +208,7 @@ mod tests {
         assert_eq!(cloned.waiting_threads, 3);
         assert_eq!(cloned.stopped_threads, 1);
         // Debug impl exists
-        let dbg = format!("{:?}", state);
+        let dbg = format!("{state:?}");
         assert!(dbg.contains("42"));
     }
 

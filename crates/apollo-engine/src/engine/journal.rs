@@ -25,8 +25,9 @@ pub fn append_journal(path: &Path, entry: &JournalEntry) -> anyhow::Result<()> {
 /// Amortises the cost of the safety-check stat syscalls, directory creation,
 /// file open and file close across every entry in the batch. At 10 Hz in the
 /// daemon hot path with ~20 actions per cycle the reduction is from
-/// O(N × (6 stat + open + write + close)) down to O(6 stat + open + N write
-/// + close), which is what saves freezes/unfreezes from queuing behind
+/// `O(N × (6 stat + open + write + close))` down to
+/// `O(6 stat + open + N write + close)`, which is what saves
+/// freezes/unfreezes from queuing behind
 /// synchronous journal append calls.
 ///
 /// A partial-batch serialisation failure is still surfaced to the caller,
@@ -193,6 +194,7 @@ mod tests {
             let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
+                .truncate(true)
                 .open(&path)
                 .expect("open file");
             let big_chunk = vec![b'x'; 11 * 1024 * 1024];
@@ -266,6 +268,7 @@ mod tests {
             let mut f = OpenOptions::new()
                 .create(true)
                 .write(true)
+                .truncate(true)
                 .open(&path)
                 .expect("open file");
             f.write_all(valid_line.as_bytes())

@@ -13,12 +13,91 @@ const MAX_GAP_MS: u64 = 5_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct AssociativeCensorReasons {
+    pub boundary_change: u64,
+    pub source_unavailable: u64,
+    pub non_monotonic: u64,
+    pub observation_gap: u64,
+    pub connectome_unavailable: u64,
+    pub replay_segment_ended: u64,
+}
+
+impl AssociativeCensorReasons {
+    pub fn total(&self) -> u64 {
+        self.boundary_change
+            .saturating_add(self.source_unavailable)
+            .saturating_add(self.non_monotonic)
+            .saturating_add(self.observation_gap)
+            .saturating_add(self.connectome_unavailable)
+            .saturating_add(self.replay_segment_ended)
+    }
+
+    fn record(&mut self, reason: CensorReason) {
+        let counter = match reason {
+            CensorReason::BoundaryChange => &mut self.boundary_change,
+            CensorReason::SourceUnavailable => &mut self.source_unavailable,
+            CensorReason::NonMonotonic => &mut self.non_monotonic,
+            CensorReason::ObservationGap => &mut self.observation_gap,
+            CensorReason::ConnectomeUnavailable => &mut self.connectome_unavailable,
+            CensorReason::ReplaySegmentEnded => &mut self.replay_segment_ended,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    fn dominant(&self) -> &'static str {
+        [
+            (self.boundary_change, "boundary-change"),
+            (self.source_unavailable, "source-unavailable"),
+            (self.non_monotonic, "non-monotonic-observation"),
+            (self.observation_gap, "observation-gap"),
+            (self.connectome_unavailable, "connectome-unavailable"),
+            (self.replay_segment_ended, "replay-segment-ended"),
+        ]
+        .into_iter()
+        .fold((0, ""), |best, candidate| {
+            if candidate.0 > best.0 {
+                candidate
+            } else {
+                best
+            }
+        })
+        .1
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CensorReason {
+    BoundaryChange,
+    SourceUnavailable,
+    NonMonotonic,
+    ObservationGap,
+    ConnectomeUnavailable,
+    ReplaySegmentEnded,
+}
+
+impl CensorReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::BoundaryChange => "boundary-change",
+            Self::SourceUnavailable => "source-unavailable",
+            Self::NonMonotonic => "non-monotonic-observation",
+            Self::ObservationGap => "observation-gap",
+            Self::ConnectomeUnavailable => "connectome-unavailable",
+            Self::ReplaySegmentEnded => "replay-segment-ended",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AssociativeSurvivalStatus {
     pub dataset: String,
     pub circuit_neurons: u64,
     pub circuit_edges: u64,
     pub samples: u64,
     pub censored: u64,
+    pub censored_by_reason: AssociativeCensorReasons,
+    pub dominant_censor_reason: String,
     pub predicted_risk_q: Option<u16>,
     pub model_brier_q: Option<u16>,
     pub baseline_brier_q: Option<u16>,
@@ -76,6 +155,12 @@ impl AssociativeSurvival {
         self.status.clone()
     }
 
+    /// End an offline replay segment without teaching across its unobserved
+    /// boundary. Live observation paths do not need to call this.
+    pub fn end_replay_segment(&mut self) {
+        self.censor(CensorReason::ReplaySegmentEnded);
+    }
+
     /// One prediction is scored before training, once per non-overlapping
     /// horizon. Missing coverage censors the window rather than teaching calm.
     pub fn observe(&mut self, world: &WorldStateSnapshot, now: u64, fresh: bool, incident: bool) {
@@ -90,12 +175,18 @@ impl AssociativeSurvival {
             values.len(),
         );
         if self.boundary != Some(boundary) {
-            let censored = self
-                .status
-                .censored
-                .saturating_add(u64::from(self.pending.is_some()));
+            let mut prior_status = self.status.clone();
+            if self.pending.is_some() {
+                prior_status.censored = prior_status.censored.saturating_add(1);
+                prior_status
+                    .censored_by_reason
+                    .record(CensorReason::BoundaryChange);
+            }
             *self = Self::default();
-            self.status.censored = censored;
+            self.status.censored = prior_status.censored;
+            self.status.censored_by_reason = prior_status.censored_by_reason;
+            self.status.dominant_censor_reason =
+                self.status.censored_by_reason.dominant().to_string();
             self.boundary = Some(boundary);
         }
         if !fresh
@@ -104,17 +195,17 @@ impl AssociativeSurvival {
             || values.is_empty()
             || values.iter().any(|v| !v.is_finite())
         {
-            self.censor("source-unavailable");
+            self.censor(CensorReason::SourceUnavailable);
             self.last = None;
             return;
         }
         if let Some((revision, time)) = self.last {
             if id.revision <= revision || now <= time {
-                self.censor("non-monotonic-observation");
+                self.censor(CensorReason::NonMonotonic);
                 return;
             }
             if now - time > MAX_GAP_MS {
-                self.censor("observation-gap");
+                self.censor(CensorReason::ObservationGap);
             }
         }
         self.last = Some((id.revision, now));
@@ -153,7 +244,7 @@ impl AssociativeSurvival {
         // that same incident would leak its label into the input.
         if self.pending.is_none() && !incident {
             let Some(code) = sparse_code(values) else {
-                self.censor("connectome-unavailable");
+                self.censor(CensorReason::ConnectomeUnavailable);
                 return;
             };
             let prediction = code.iter().map(|&i| self.weights[i]).sum::<f32>() / ACTIVE as f32;
@@ -171,13 +262,15 @@ impl AssociativeSurvival {
         }
     }
 
-    fn censor(&mut self, reason: &str) {
-        self.status.censored = self
-            .status
-            .censored
-            .saturating_add(u64::from(self.pending.take().is_some()));
+    fn censor(&mut self, reason: CensorReason) {
+        if self.pending.take().is_some() {
+            self.status.censored = self.status.censored.saturating_add(1);
+            self.status.censored_by_reason.record(reason);
+            self.status.dominant_censor_reason =
+                self.status.censored_by_reason.dominant().to_string();
+        }
         self.status.predicted_risk_q = None;
-        self.status.blocker = reason.into();
+        self.status.blocker = reason.as_str().into();
     }
 }
 
@@ -266,6 +359,32 @@ mod tests {
     }
 
     #[test]
+    fn censorship_is_typed_and_reconciles_with_the_total() {
+        let mut model = AssociativeSurvival::default();
+        model.observe(&world(1), 0, true, false);
+        model.observe(&world(2), 1_000, false, false);
+
+        model.observe(&world(3), 2_000, true, false);
+        model.observe(&world(3), 3_000, true, false);
+
+        model.observe(&world(4), 4_000, true, false);
+        model.observe(&world(5), 10_000, true, false);
+
+        model.observe(&world(6), 11_000, true, false);
+        let mut changed = world(7);
+        changed.identity.capability_revision = 2;
+        model.observe(&changed, 12_000, true, false);
+
+        let status = model.status();
+        assert_eq!(status.censored, status.censored_by_reason.total());
+        assert_eq!(status.censored_by_reason.source_unavailable, 1);
+        assert_eq!(status.censored_by_reason.non_monotonic, 1);
+        assert_eq!(status.censored_by_reason.observation_gap, 1);
+        assert_eq!(status.censored_by_reason.boundary_change, 1);
+        assert_eq!(status.dominant_censor_reason, "boundary-change");
+    }
+
+    #[test]
     fn duplicate_observations_and_existing_incidents_do_not_train() {
         let mut model = AssociativeSurvival::default();
         model.observe(&world(1), 0, true, false);
@@ -314,7 +433,7 @@ mod tests {
                 );
             }
             // Separate replay segments must not score an unobserved gap.
-            model.censor("replay-segment-ended");
+            model.end_replay_segment();
         }
         let status = model.status();
         assert_eq!(status.samples, 80);

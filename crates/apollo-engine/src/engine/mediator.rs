@@ -1346,6 +1346,7 @@ mod tests {
             pid: 1,
             start_sec: 0,
         };
+        #[allow(clippy::single_match)]
         match &e {
             Effect::SigStop { .. } => {}
             _ => {} // required because of #[non_exhaustive]
@@ -1434,7 +1435,7 @@ mod tests {
         let res = mediate(&e, &pre, &eff);
         match res {
             Err(BlockReason::IdentityMismatch { pid, .. }) => assert_eq!(pid, 1234),
-            other => panic!("expected IdentityMismatch, got {:?}", other),
+            other => panic!("expected IdentityMismatch, got {other:?}"),
         }
     }
 
@@ -1550,7 +1551,7 @@ mod tests {
         let pre = PreCondition::default();
         match mediate(&e, &pre, &eff) {
             Err(BlockReason::OsError { errno, .. }) => assert_eq!(errno, 1),
-            other => panic!("expected OsError, got {:?}", other),
+            other => panic!("expected OsError, got {other:?}"),
         }
     }
 
@@ -1629,10 +1630,8 @@ mod tests {
             .mediator_port_hub_probe_unavailable_total
             .load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            post >= pre + 1,
-            "probe-unavailable counter must bump at least once for PID 0 demote: pre={} post={}",
-            pre,
-            post
+            post > pre,
+            "probe-unavailable counter must bump at least once for PID 0 demote: pre={pre} post={post}"
         );
     }
 
@@ -1747,7 +1746,7 @@ mod tests {
             Err(BlockReason::PreconditionViolated { which }) => {
                 assert!(which.contains("unsupported"));
             }
-            other => panic!("expected PreconditionViolated, got {:?}", other),
+            other => panic!("expected PreconditionViolated, got {other:?}"),
         }
     }
 
@@ -1786,7 +1785,7 @@ mod tests {
             Err(BlockReason::PreconditionViolated { which }) => {
                 assert!(which.contains("unsupported"));
             }
-            other => panic!("expected PreconditionViolated, got {:?}", other),
+            other => panic!("expected PreconditionViolated, got {other:?}"),
         }
     }
 
@@ -1819,7 +1818,7 @@ mod tests {
             Err(BlockReason::PreconditionViolated { which }) => {
                 assert!(which.contains("unsupported"));
             }
-            other => panic!("expected PreconditionViolated, got {:?}", other),
+            other => panic!("expected PreconditionViolated, got {other:?}"),
         }
     }
 
@@ -1839,7 +1838,7 @@ mod tests {
             // On some kernels kill(invalid_pid, 0) may be ignored; that case is also acceptable
             // as long as the effector did not panic. Tighten this assertion if it flakes.
             Ok(_) => {}
-            Err(other) => panic!("unexpected error variant: {:?}", other),
+            Err(other) => panic!("unexpected error variant: {other:?}"),
         }
     }
 

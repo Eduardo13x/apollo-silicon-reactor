@@ -1,12 +1,14 @@
-//! Offline TypeSafe distill of closed actuator Gold.
+//! Offline Gold distill: compose labels in code after an episode closes.
 //!
-//! Productive System One (Choice / Noul / Score) labels a resolved episode so
-//! code can reweight learners. This module never calls the network, never
-//! actuates, and never moves AIS. Missing or unused judgments fail closed:
-//! leave Gold and quality unchanged.
+//! This module never calls the network, never actuates, and never moves AIS.
+//! A cloud labeler is optional. Missing or unused judgments fail closed:
+//! leave Gold and quality unchanged. Unplugging the provider falls back to
+//! [`local_features`] — the same compose-in-code surface, no HTTP.
+//! The daemon keeps actuating.
+
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
 
 /// Ignore a Choice/Score whose mass is too flat to use.
 pub const CONFIDENCE_USE: f64 = 0.35;
@@ -14,15 +16,13 @@ pub const CONFIDENCE_USE: f64 = 0.35;
 pub const NOUL_TIE: f64 = 0.15;
 /// High confound: do not admit the episode as Gold.
 pub const CONFOUND_BLOCK: f64 = 0.65;
-
-const MODEL: &str = "jev-latest";
+/// World-model imagination abstains below this family prior.
+pub const TICK_ABSTAIN: f64 = 0.40;
+const MIN_PRIOR_N: u32 = 3;
+const MAX_PRIOR_FAMILIES: usize = 32;
 
 const REGIME_IDLE: &str = "idle";
-const REGIME_BROWSER: &str = "occupancy-browser";
-const REGIME_MODEL: &str = "occupancy-model";
-const REGIME_JETSAM: &str = "jetsam";
 const REGIME_MEDIA: &str = "media";
-const REGIME_BUILD: &str = "build";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -62,7 +62,35 @@ pub struct DistillDecision {
     pub quality_scale: f64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+struct FamilyPrior {
+    confound_ema: f64,
+    scale_ema: f64,
+    n: u32,
+}
+
+/// Per-family memory of distilled judgments. Tick advice only: never a veto
+/// and never an actuator. Immature families return 1.0.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DistillPrior {
+    family: BTreeMap<String, FamilyPrior>,
+}
+
 impl GoldDistillFeatures {
+    pub fn unused() -> Self {
+        Self {
+            regime: String::new(),
+            regime_confidence: 0.0,
+            target_visible: 0.50,
+            outcome_confounded: 0.50,
+            ux_visible: 1.0,
+            ux_confidence: 0.0,
+            who_agrees: 0.50,
+        }
+    }
+
     pub fn decision(&self) -> DistillDecision {
         if used_noul(self.outcome_confounded) && self.outcome_confounded >= CONFOUND_BLOCK {
             return DistillDecision {
@@ -88,172 +116,126 @@ impl GoldDistillFeatures {
             quality_scale: scale.clamp(0.0, 1.0),
         }
     }
+
+    /// Unused judgments must not train: they are a tie, not a teacher.
+    pub fn is_unused(&self) -> bool {
+        !used_noul(self.target_visible)
+            && !used_noul(self.outcome_confounded)
+            && self.ux_confidence < CONFIDENCE_USE
+            && !used_noul(self.who_agrees)
+    }
 }
 
 fn used_noul(value: f64) -> bool {
     value.is_finite() && (value - 0.5).abs() >= NOUL_TIE
 }
 
-/// Request body for the offline TypeSafe System One call. Callers that hold a
-/// key send this; the daemon tick never does.
-pub fn typesafe_request(state: &DistillEpisodeState) -> Value {
-    json!({
-        "state": state,
-        "model": MODEL,
-        "questions": typesafe_questions(),
-    })
-}
-
-pub fn typesafe_questions() -> Value {
-    json!({
-        "regime": {
-            "type": "choice",
-            "instructions": "Which memory/workload regime best describes this closed Apollo episode? Use occupancy-browser when Helium/Chromium/Cursor hold RAM, occupancy-model when a local inference process holds RAM, jetsam when swap/compressor is the story, media when audio/video blocked reclaim, build when compilers dominate, idle when nothing worth acting on happened.",
-            "criteria": {
-                (REGIME_IDLE): "No meaningful occupancy or pressure change; action was a no-op or leftover.",
-                (REGIME_BROWSER): "Browser/Electron helpers dominate mapped RAM.",
-                (REGIME_MODEL): "A local model/python/inference process dominates mapped RAM.",
-                (REGIME_JETSAM): "Swap or compressor pressure is the dominant signal.",
-                (REGIME_MEDIA): "Audio/video/call is active and reclaim was correctly blocked.",
-                (REGIME_BUILD): "Compiler/toolchain is the dominant actor."
-            }
-        },
-        "target_visible": {
-            "type": "noul",
-            "instructions": "Was the actuated target the user-visible foreground process (or a member of that app family)?",
-            "criteria": {
-                "true": "Target name/pid matches foreground or its helpers.",
-                "false": "Target is a different process (e.g. python3 while Helium is foreground)."
-            }
-        },
-        "outcome_confounded": {
-            "type": "noul",
-            "instructions": "Is the measured utility likely caused by the user or the environment rather than the Apollo action (app quit, model unloaded, tab closed, reboot)?",
-            "criteria": {
-                "true": "An external event explains the before/after delta.",
-                "false": "The delta is attributable to the recorded action."
-            }
-        },
-        "ux_visible": {
-            "type": "score",
-            "instructions": "How visible was the effect to interactive UX (stutter, latency, foreground jank)?",
-            "criteria": ["none", "faint", "clear"]
-        },
-        "who_agrees": {
-            "type": "noul",
-            "instructions": "Does matcher_who name the same process family as target? noop or empty who is disagreement.",
-            "criteria": {
-                "true": "who and target refer to the same app/process family.",
-                "false": "who and target disagree or who is empty/noop."
-            }
-        }
-    })
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DistillParseError {
-    MissingAnswers,
-    BadType,
-    NonFinite,
-}
-
-pub fn parse_answers(body: &Value) -> Result<GoldDistillFeatures, DistillParseError> {
-    let answers = body
-        .get("answers")
-        .and_then(Value::as_object)
-        .ok_or(DistillParseError::MissingAnswers)?;
-    Ok(GoldDistillFeatures {
-        regime: choice_used(answers, "regime")?.unwrap_or_default(),
-        regime_confidence: choice_confidence(answers, "regime")?,
-        target_visible: noul(answers, "target_visible")?,
-        outcome_confounded: noul(answers, "outcome_confounded")?,
-        ux_visible: score_value(answers, "ux_visible")?,
-        ux_confidence: score_confidence(answers, "ux_visible")?,
-        who_agrees: noul(answers, "who_agrees")?,
-    })
-}
-
-fn choice_used(
-    answers: &Map<String, Value>,
-    key: &str,
-) -> Result<Option<String>, DistillParseError> {
-    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
-    if answer.get("type").and_then(Value::as_str) != Some("choice") {
-        return Err(DistillParseError::BadType);
-    }
-    let confidence = answer
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .ok_or(DistillParseError::BadType)?;
-    if !confidence.is_finite() {
-        return Err(DistillParseError::NonFinite);
-    }
-    if confidence < CONFIDENCE_USE {
-        return Ok(None);
-    }
-    let choice = answer
-        .get("choice")
-        .and_then(Value::as_str)
-        .ok_or(DistillParseError::BadType)?;
-    Ok(Some(choice.to_string()))
-}
-
-fn choice_confidence(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
-    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
-    let confidence = answer
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .ok_or(DistillParseError::BadType)?;
-    if !confidence.is_finite() {
-        return Err(DistillParseError::NonFinite);
-    }
-    Ok(confidence.clamp(0.0, 1.0))
-}
-
-fn noul(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
-    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
-    if answer.get("type").and_then(Value::as_str) != Some("noul") {
-        return Err(DistillParseError::BadType);
-    }
-    let value = answer
-        .get("noul")
-        .and_then(Value::as_f64)
-        .ok_or(DistillParseError::BadType)?;
-    if !value.is_finite() {
-        return Err(DistillParseError::NonFinite);
-    }
-    Ok(value.clamp(0.0, 1.0))
-}
-
-fn score_value(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
-    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
-    if answer.get("type").and_then(Value::as_str) != Some("score") {
-        return Err(DistillParseError::BadType);
-    }
-    let value = answer
-        .get("score")
-        .and_then(Value::as_f64)
-        .ok_or(DistillParseError::BadType)?;
-    if !value.is_finite() {
-        return Err(DistillParseError::NonFinite);
-    }
-    Ok(value)
-}
-
-fn score_confidence(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
-    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
-    let confidence = answer
-        .get("confidence")
-        .and_then(Value::as_f64)
-        .ok_or(DistillParseError::BadType)?;
-    if !confidence.is_finite() {
-        return Err(DistillParseError::NonFinite);
-    }
-    Ok(confidence.clamp(0.0, 1.0))
+pub fn family_of(action_key: &str) -> &str {
+    action_key
+        .split_once(':')
+        .map(|(family, _)| family)
+        .unwrap_or(action_key)
 }
 
 pub fn idle_qos_should_block_gold(action_key: &str, regime: &str) -> bool {
     regime == REGIME_IDLE && action_key.starts_with("interaction_qos")
+}
+
+/// On-box analog of a System-One label. Unused unless the episode itself is
+/// loud. Never calls the network. Compose the result with [`GoldDistillFeatures::decision`].
+pub fn local_features(state: &DistillEpisodeState) -> GoldDistillFeatures {
+    let mut features = GoldDistillFeatures::unused();
+    if state.media_active {
+        features.regime = REGIME_MEDIA.to_string();
+        features.regime_confidence = 0.80;
+        features.ux_visible = 0.20;
+        features.ux_confidence = 0.70;
+    } else if state.memory_pressure < 0.35
+        && state.ram_occupancy < 0.55
+        && state.swap_bytes == 0
+        && !state.media_active
+    {
+        features.regime = REGIME_IDLE.to_string();
+        features.regime_confidence = 0.70;
+    }
+    match state.target_present_after {
+        Some(true) => features.target_visible = 0.85,
+        Some(false) => features.target_visible = 0.12,
+        None => {}
+    }
+    if state.confounder_count >= 2 {
+        features.outcome_confounded = 0.82;
+    } else if state.confounder_count == 0 && state.target_present_after == Some(true) {
+        features.outcome_confounded = 0.18;
+    }
+    if !state.foreground.is_empty() && !state.target.is_empty() {
+        let agrees = names_agree(&state.foreground, &state.target)
+            || names_agree(&state.matcher_who, &state.target);
+        features.who_agrees = if agrees { 0.88 } else { 0.12 };
+    }
+    features
+}
+
+fn names_agree(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return false;
+    }
+    let left = left.to_ascii_lowercase();
+    let right = right.to_ascii_lowercase();
+    left == right || left.contains(&right) || right.contains(&left)
+}
+
+impl DistillPrior {
+    pub fn observe(&mut self, action_key: &str, features: &GoldDistillFeatures) {
+        let decision = features.decision();
+        let family = family_of(action_key).to_string();
+        if family.is_empty() {
+            return;
+        }
+        let entry = self.family.entry(family).or_default();
+        let alpha = if entry.n == 0 { 1.0 } else { 0.20 };
+        if used_noul(features.outcome_confounded) {
+            entry.confound_ema =
+                alpha * features.outcome_confounded + (1.0 - alpha) * entry.confound_ema;
+        }
+        let scale = if decision.admit_gold {
+            decision.quality_scale
+        } else {
+            0.25
+        };
+        entry.scale_ema = alpha * scale + (1.0 - alpha) * entry.scale_ema;
+        entry.n = entry.n.saturating_add(1).min(64);
+        if self.family.len() > MAX_PRIOR_FAMILIES {
+            if let Some(stale) = self
+                .family
+                .iter()
+                .min_by_key(|(_, prior)| prior.n)
+                .map(|(key, _)| key.clone())
+            {
+                self.family.remove(&stale);
+            }
+        }
+    }
+
+    /// Scale in [0.25, 1.0]. Unknown or immature families stay 1.0.
+    /// Never a hard veto — callers abstain imagination below [`TICK_ABSTAIN`].
+    pub fn tick_scale(&self, action_key: &str) -> f64 {
+        let Some(entry) = self.family.get(family_of(action_key)) else {
+            return 1.0;
+        };
+        if entry.n < MIN_PRIOR_N {
+            return 1.0;
+        }
+        let mut scale = entry.scale_ema.clamp(0.25, 1.0);
+        if used_noul(entry.confound_ema) && entry.confound_ema >= CONFOUND_BLOCK {
+            scale = scale.min(0.25);
+        }
+        scale
+    }
+
+    pub fn family_count(&self) -> usize {
+        self.family.len()
+    }
 }
 
 #[cfg(test)]
@@ -264,100 +246,29 @@ mod tests {
         src.split("#[cfg(test)]").next().unwrap_or(src)
     }
 
-    fn helium_python_state() -> DistillEpisodeState {
-        DistillEpisodeState {
-            action_key: "interaction_qos:task_qos".to_string(),
-            target: "python3:pid:9".to_string(),
-            foreground: "Helium".to_string(),
-            matcher_who: "Helium".to_string(),
-            matcher_kind: "interaction-qos".to_string(),
-            matcher_lane: "task-qos".to_string(),
-            expected_utility: Some(0.16),
-            measured_utility: Some(0.03),
-            memory_pressure: 0.71,
-            ram_occupancy: 0.81,
-            compressor_occupancy: 0.13,
-            swap_bytes: 0,
-            media_active: true,
-            target_present_after: Some(false),
-            confounder_count: 2,
-        }
-    }
-
     #[test]
-    fn production_does_not_actuate_or_name_a_demo() {
+    fn production_does_not_actuate_or_name_a_provider() {
         let production = production_half(include_str!("gold_distill.rs"));
         assert!(!production.contains("MutationAuthority"));
         assert!(!production.contains("execute_actions"));
         assert!(!production.contains("RootAction"));
         assert!(!production.contains("Jevlike"));
         assert!(!production.contains("jevlike"));
+        assert!(!production.contains("jev-latest"));
         assert!(!production.contains("api.typesafe.ai"));
     }
 
     #[test]
-    fn request_asks_five_isolated_questions() {
-        let request = typesafe_request(&helium_python_state());
-        let questions = request["questions"].as_object().unwrap();
-        assert_eq!(questions.len(), 5);
-        assert_eq!(request["model"], MODEL);
-        for key in [
-            "regime",
-            "target_visible",
-            "outcome_confounded",
-            "ux_visible",
-            "who_agrees",
-        ] {
-            assert!(questions.contains_key(key), "{key}");
-        }
-        assert_eq!(questions["regime"]["type"], "choice");
-        assert_eq!(questions["target_visible"]["type"], "noul");
-        assert_eq!(questions["ux_visible"]["type"], "score");
-        for label in [
-            REGIME_IDLE,
-            REGIME_BROWSER,
-            REGIME_MODEL,
-            REGIME_JETSAM,
-            REGIME_MEDIA,
-            REGIME_BUILD,
-        ] {
-            assert!(questions["regime"]["criteria"]
-                .as_object()
-                .unwrap()
-                .contains_key(label));
-        }
-    }
-
-    #[test]
     fn confound_blocks_gold() {
-        let features = parse_answers(&json!({
-            "answers": {
-                "regime": {
-                    "type": "choice",
-                    "choice": "occupancy-model",
-                    "probabilities": {
-                        "idle": 0.02,
-                        "occupancy-browser": 0.10,
-                        "occupancy-model": 0.80,
-                        "jetsam": 0.04,
-                        "media": 0.02,
-                        "build": 0.02
-                    },
-                    "confidence": 0.74
-                },
-                "target_visible": { "type": "noul", "noul": 0.08 },
-                "outcome_confounded": { "type": "noul", "noul": 0.91 },
-                "ux_visible": {
-                    "type": "score",
-                    "score": 0.4,
-                    "legend": { "0": "none", "1": "faint", "2": "clear" },
-                    "probabilities": { "0": 0.7, "1": 0.2, "2": 0.1 },
-                    "confidence": 0.62
-                },
-                "who_agrees": { "type": "noul", "noul": 0.05 }
-            }
-        }))
-        .unwrap();
+        let features = GoldDistillFeatures {
+            regime: "occupancy-model".to_string(),
+            regime_confidence: 0.74,
+            target_visible: 0.08,
+            outcome_confounded: 0.91,
+            ux_visible: 0.4,
+            ux_confidence: 0.62,
+            who_agrees: 0.05,
+        };
         let decision = features.decision();
         assert!(!decision.admit_gold);
         assert_eq!(features.regime, "occupancy-model");
@@ -365,34 +276,15 @@ mod tests {
 
     #[test]
     fn visible_unconfounded_who_keeps_gold_and_scales() {
-        let features = parse_answers(&json!({
-            "answers": {
-                "regime": {
-                    "type": "choice",
-                    "choice": "occupancy-browser",
-                    "probabilities": {
-                        "idle": 0.02,
-                        "occupancy-browser": 0.86,
-                        "occupancy-model": 0.04,
-                        "jetsam": 0.04,
-                        "media": 0.02,
-                        "build": 0.02
-                    },
-                    "confidence": 0.80
-                },
-                "target_visible": { "type": "noul", "noul": 0.92 },
-                "outcome_confounded": { "type": "noul", "noul": 0.10 },
-                "ux_visible": {
-                    "type": "score",
-                    "score": 2.0,
-                    "legend": { "0": "none", "1": "faint", "2": "clear" },
-                    "probabilities": { "0": 0.05, "1": 0.10, "2": 0.85 },
-                    "confidence": 0.78
-                },
-                "who_agrees": { "type": "noul", "noul": 0.94 }
-            }
-        }))
-        .unwrap();
+        let features = GoldDistillFeatures {
+            regime: "occupancy-browser".to_string(),
+            regime_confidence: 0.80,
+            target_visible: 0.92,
+            outcome_confounded: 0.10,
+            ux_visible: 2.0,
+            ux_confidence: 0.78,
+            who_agrees: 0.94,
+        };
         let decision = features.decision();
         assert!(decision.admit_gold);
         assert!(
@@ -400,43 +292,15 @@ mod tests {
             "scale={}",
             decision.quality_scale
         );
-        assert_eq!(features.regime, "occupancy-browser");
     }
 
     #[test]
     fn unused_judgments_fail_closed_without_blocking() {
-        let features = parse_answers(&json!({
-            "answers": {
-                "regime": {
-                    "type": "choice",
-                    "choice": "idle",
-                    "probabilities": {
-                        "idle": 0.22,
-                        "occupancy-browser": 0.20,
-                        "occupancy-model": 0.18,
-                        "jetsam": 0.14,
-                        "media": 0.13,
-                        "build": 0.13
-                    },
-                    "confidence": 0.12
-                },
-                "target_visible": { "type": "noul", "noul": 0.50 },
-                "outcome_confounded": { "type": "noul", "noul": 0.48 },
-                "ux_visible": {
-                    "type": "score",
-                    "score": 1.0,
-                    "legend": { "0": "none", "1": "faint", "2": "clear" },
-                    "probabilities": { "0": 0.33, "1": 0.34, "2": 0.33 },
-                    "confidence": 0.10
-                },
-                "who_agrees": { "type": "noul", "noul": 0.51 }
-            }
-        }))
-        .unwrap();
-        assert!(features.regime.is_empty());
+        let features = GoldDistillFeatures::unused();
         let decision = features.decision();
         assert!(decision.admit_gold);
         assert!((decision.quality_scale - 1.0).abs() < f64::EPSILON);
+        assert!(features.is_unused());
     }
 
     #[test]
@@ -446,5 +310,62 @@ mod tests {
             REGIME_IDLE
         ));
         assert!(!idle_qos_should_block_gold("boost:Editor", REGIME_IDLE));
+    }
+
+    #[test]
+    fn local_features_stay_unused_without_loud_evidence() {
+        let features = local_features(&DistillEpisodeState {
+            action_key: "boost:Editor".to_string(),
+            memory_pressure: 0.50,
+            ram_occupancy: 0.70,
+            ..DistillEpisodeState::default()
+        });
+        let decision = features.decision();
+        assert!(decision.admit_gold);
+        assert!((decision.quality_scale - 1.0).abs() < f64::EPSILON);
+        assert!(features.regime.is_empty());
+    }
+
+    #[test]
+    fn local_features_block_idle_qos_and_loud_confound() {
+        let idle = local_features(&DistillEpisodeState {
+            action_key: "interaction_qos:task_qos".to_string(),
+            memory_pressure: 0.20,
+            ram_occupancy: 0.30,
+            ..DistillEpisodeState::default()
+        });
+        assert_eq!(idle.regime, REGIME_IDLE);
+        assert!(idle_qos_should_block_gold(
+            "interaction_qos:task_qos",
+            &idle.regime
+        ));
+
+        let confounded = local_features(&DistillEpisodeState {
+            action_key: "boost:Editor".to_string(),
+            confounder_count: 3,
+            target_present_after: Some(false),
+            ..DistillEpisodeState::default()
+        });
+        assert!(!confounded.decision().admit_gold);
+    }
+
+    #[test]
+    fn distill_prior_abstains_only_after_repeated_confound() {
+        let mut prior = DistillPrior::default();
+        let confounded = GoldDistillFeatures {
+            outcome_confounded: 0.91,
+            target_visible: 0.10,
+            who_agrees: 0.10,
+            ux_visible: 0.4,
+            ux_confidence: 0.70,
+            ..GoldDistillFeatures::unused()
+        };
+        assert!((prior.tick_scale("boost:Editor") - 1.0).abs() < f64::EPSILON);
+        prior.observe("boost:Editor", &confounded);
+        prior.observe("boost:Editor", &confounded);
+        assert!((prior.tick_scale("boost:Editor") - 1.0).abs() < f64::EPSILON);
+        prior.observe("boost:Editor", &confounded);
+        assert!(prior.tick_scale("boost:Editor") < TICK_ABSTAIN);
+        assert!((prior.tick_scale("freeze:Other") - 1.0).abs() < f64::EPSILON);
     }
 }

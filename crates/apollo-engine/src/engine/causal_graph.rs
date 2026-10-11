@@ -861,7 +861,14 @@ impl CausalGraph {
                 } else {
                     MIN_DELTA
                 };
-                let was_effective = delta >= effective_min_delta;
+                // Causal effectiveness must beat the do-nothing trajectory,
+                // not merely coincide with a raw pressure drop. Otherwise
+                // natural compressor/swap reclaim can manufacture mechanisms
+                // and later inflate AIS Wisdom. Only positive natural-drop
+                // drift is subtracted here; a naturally worsening host may
+                // legitimately strengthen evidence that an action arrested it.
+                let net_delta = delta - drift_fast.max(0.0);
+                let was_effective = net_delta >= effective_min_delta;
 
                 // Calibration mirror (2026-06-20, R2 fix): record the SIGNED net
                 // `(delta - drift_fast)` on the SAME (action) population that
@@ -894,7 +901,7 @@ impl CausalGraph {
                 // the Rubin 1974 drift-adjusted "actual" MetaCognition measures.
                 // was_effective above stays on RAW delta — confidence semantics
                 // unchanged; only the magnitude EMA is corrected.
-                edge.update_with_delta(true, (delta - drift_fast).max(0.0));
+                edge.update_with_delta(true, net_delta.max(0.0));
 
                 // Mechanism attribution: what resource channel changed?
                 if was_effective {
@@ -940,7 +947,8 @@ impl CausalGraph {
                     .swap_remove_back(j)
                     .expect("idx in bounds (while j < len)");
                 let delta = pending.pressure_at_action - current_pressure;
-                let was_effective = delta >= MIN_DELTA;
+                let net_delta = delta - drift_slow.max(0.0);
+                let was_effective = net_delta >= MIN_DELTA;
 
                 // Update slow-horizon confidence on the pressure_drop edge.
                 let drop_key = (pending.action_key.clone(), EFFECT_PRESSURE_DROP.to_string());
@@ -948,9 +956,9 @@ impl CausalGraph {
                     .edges
                     .entry(drop_key)
                     .or_insert_with(|| CausalEdge::new(&pending.action_key, EFFECT_PRESSURE_DROP));
-                // Drift-adjust the slow magnitude too — net causal effect over
-                // the 15-cycle window. was_effective (slow) stays on RAW delta.
-                edge.update_slow(was_effective, (delta - drift_slow).max(0.0));
+                // Drift-adjust both confidence and magnitude over the slow
+                // horizon; natural reclaim is not Apollo causal evidence.
+                edge.update_slow(was_effective, net_delta.max(0.0));
 
                 // Phase 4.2 — slow-horizon edges inherit blame too. The
                 // 15-cycle (~7.5s) drop is just as confounded as the fast
@@ -2139,6 +2147,40 @@ mod tests {
             g.evaluate_with_resources(0.60, i * 4 + 3, &after, 0.0, 0.0);
         }
         assert!(g.mechanism_count() > 0);
+    }
+
+    #[test]
+    fn natural_pressure_drift_cannot_manufacture_mechanism_wisdom() {
+        let mut g = CausalGraph::new();
+        let before = ResourceSnapshot {
+            rss_mb: 500.0,
+            cpu_pct: 30.0,
+            swap_mb: 100.0,
+        };
+        for i in 0..5u64 {
+            g.record_action_with_resources("throttle:natural", 0.80, i * 4, before.clone());
+            let after = ResourceSnapshot {
+                rss_mb: 300.0,
+                cpu_pct: 10.0,
+                swap_mb: 50.0,
+            };
+            // Raw pressure falls by 0.20, but the do-nothing trajectory was
+            // already falling by the same amount. Net causal effect is zero.
+            g.evaluate_with_resources(0.60, i * 4 + 3, &after, 0.20, 0.0);
+        }
+        assert_eq!(g.mechanism_count(), 0);
+    }
+
+    #[test]
+    fn natural_slow_drift_cannot_manufacture_delayed_effect_confidence() {
+        let mut g = CausalGraph::new();
+        g.record_action("throttle:slow-natural", 0.80, 0);
+        g.evaluate_with_resources(0.60, 15, &ResourceSnapshot::default(), 0.0, 0.20);
+        let edge = g
+            .get_edge("throttle:slow-natural", EFFECT_PRESSURE_DROP)
+            .expect("slow horizon creates pressure-drop edge");
+        assert!(edge.slow_confidence < 0.5);
+        assert_eq!(edge.slow_avg_delta, 0.0);
     }
 
     #[test]

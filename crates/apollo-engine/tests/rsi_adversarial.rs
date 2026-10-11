@@ -3,7 +3,7 @@
 use apollo_engine::engine::evolvable::{EvolvableSurface, StableCore};
 use apollo_engine::engine::rsi::{
     foundry_proposal, replay_episodes, rust_optional_cadence_proposal, CanaryTickSample,
-    MutationAuthority, RsiClock, RsiLifecycle, RsiRuntime,
+    MutationAuthority, PromotionGuards, RsiClock, RsiLifecycle, RsiRuntime,
 };
 use apollo_engine::engine::self_improvement_foundry::FoundryAuthority;
 
@@ -119,7 +119,10 @@ fn replay_favorable_then_adverse_canary_does_not_promote() {
     let lifecycle = runtime.canary_tick(id, bad, clock(6)).unwrap();
     assert_ne!(lifecycle, RsiLifecycle::Promoted);
     assert_eq!(runtime.active_generation().0, 0);
-    assert!(MutationAuthority::consider(&mut runtime, id, 0, clock(7)).is_err());
+    assert!(
+        MutationAuthority::consider(&mut runtime, id, 0, clock(7), PromotionGuards::nominal())
+            .is_err()
+    );
 }
 
 #[test]
@@ -157,7 +160,10 @@ fn treatment_never_applied_cannot_reach_authority() {
     runtime.replay(id, &replay_episodes(3), clock(3)).unwrap();
     runtime.record_shadow(id, 7.0, clock(4)).unwrap();
     runtime.start_canary(id, clock(5)).unwrap();
-    assert!(MutationAuthority::consider(&mut runtime, id, 1, clock(6)).is_err());
+    assert!(
+        MutationAuthority::consider(&mut runtime, id, 1, clock(6), PromotionGuards::nominal())
+            .is_err()
+    );
     assert_eq!(runtime.active_generation().0, 0);
 }
 
@@ -198,7 +204,14 @@ fn shadow_favorable_then_adverse_treatment_does_not_promote() {
     }
     assert!(reached_evidence);
     assert_eq!(runtime.active_generation().0, 0);
-    assert!(MutationAuthority::consider(&mut runtime, id, 0, clock(40)).is_err());
+    assert!(MutationAuthority::consider(
+        &mut runtime,
+        id,
+        0,
+        clock(40),
+        PromotionGuards::nominal()
+    )
+    .is_err());
 }
 
 #[test]
@@ -267,6 +280,14 @@ fn daemon_promotes_promotable_candidates_only_through_mutation_authority() {
         consider < install,
         "a generation exists before the matcher live table can change"
     );
+    assert!(
+        production.contains("PromotionGuards"),
+        "MutationAuthority must receive live survival guards, not a silent p95 skip"
+    );
+    assert!(
+        !production.contains("p95_cycle_ms < 75.0"),
+        "p95 must be an authority refusal, not a skipped consider()"
+    );
 }
 
 #[test]
@@ -295,4 +316,23 @@ fn theseus_l5_rust_source_cannot_bypass_the_autonomy_ceiling() {
     }
     assert_eq!(runtime.status().autonomy_ceiling, "l5-meta");
     assert_eq!(runtime.active_generation().0, 0);
+}
+
+#[test]
+fn production_generation_writes_are_authority_rollback_or_restore() {
+    let production = production_half(include_str!("../src/engine/rsi.rs"));
+    let assignments: Vec<&str> = production
+        .lines()
+        .filter(|line| line.contains("self.active = ") || line.contains("runtime.active = "))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        assignments,
+        [
+            "self.active = target;",
+            "runtime.active = persisted.active;",
+            "self.active = new_id;",
+        ],
+        "only rollback, restore, and MutationAuthority may write the live generation: {assignments:?}"
+    );
 }

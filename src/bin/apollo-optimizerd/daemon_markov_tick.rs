@@ -19,6 +19,10 @@ use std::time::{Duration, Instant};
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::engine::cache_warmer::CacheWarmer;
 use apollo_engine::engine::coalition::CoalitionTracker;
+use apollo_engine::engine::cognitive_contract::{
+    CognitiveDecisionContext, CognitiveProcessTarget, EvidenceOrigin, ExpectedOutcome, ExpertId,
+    OutcomeDirection, PrewarmIntent, SignalFamily, UnifiedIntent,
+};
 use apollo_engine::engine::continuity::{
     ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
 };
@@ -32,7 +36,6 @@ use apollo_engine::engine::exploration_scheduler::{
     ExplorationGates, ExplorationMetadata, ExplorationMode, ExplorationScheduler, TimePoint,
 };
 use apollo_engine::engine::focus_markov::{FocusMarkov, PrewarmAdmission, PrewarmContext};
-use apollo_engine::engine::freeze_intelligence::FreezeIntelligence;
 use apollo_engine::engine::jetsam_control;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::mach_qos::{LatencyTier, SchedulingTier, ThroughputTier};
@@ -42,8 +45,9 @@ use apollo_engine::engine::reflex::{
     ReflexActionKind, ReflexAdvice, ReflexDecision, ReflexIntent, ReflexSafetyContext,
     ReflexSource, ReflexTarget, ReflexTrigger,
 };
-use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
+use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, ActuatorObjective, EvidenceTier};
 use apollo_engine::engine::temporal_predictor::TemporalPredictor;
+use apollo_engine::engine::unified_cognitive_heads::TeacherIntent;
 use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
 use chrono::{Timelike, Utc};
 
@@ -53,6 +57,9 @@ const TEMPORAL_PREWARM_COOLDOWN_SECS: u64 = 120;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkovResourceGateBlocker {
+    /// The pressure sample is missing or stale. Fail closed, but do not claim
+    /// the host is actually under memory pressure.
+    PressureStale,
     Pressure,
     Continuity,
     Overhead,
@@ -62,7 +69,8 @@ pub enum MarkovResourceGateBlocker {
 impl MarkovResourceGateBlocker {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Pressure => "pressure-or-stale",
+            Self::PressureStale => "resource-unknown",
+            Self::Pressure => "resource-pressure",
             Self::Continuity => "continuity",
             Self::Overhead => "overhead-budget",
             Self::Ready => "ready",
@@ -72,18 +80,31 @@ impl MarkovResourceGateBlocker {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkovResourceGateStatus {
+    sample_fresh: bool,
     pressure_allowed: bool,
     continuity_allowed: bool,
     overhead_allowed: bool,
 }
 
 impl MarkovResourceGateStatus {
+    /// `pressure_allowed` already combines freshness and the pressure limit.
+    /// A false value here is a measured pressure block, not a missing sample.
     pub const fn evaluate(
         pressure_allowed: bool,
         continuity_allowed: bool,
         overhead_allowed: bool,
     ) -> Self {
+        Self::evaluate_observed(true, pressure_allowed, continuity_allowed, overhead_allowed)
+    }
+
+    pub const fn evaluate_observed(
+        sample_fresh: bool,
+        pressure_allowed: bool,
+        continuity_allowed: bool,
+        overhead_allowed: bool,
+    ) -> Self {
         Self {
+            sample_fresh,
             pressure_allowed,
             continuity_allowed,
             overhead_allowed,
@@ -91,7 +112,9 @@ impl MarkovResourceGateStatus {
     }
 
     pub const fn blocker(self) -> MarkovResourceGateBlocker {
-        if !self.pressure_allowed {
+        if !self.sample_fresh {
+            MarkovResourceGateBlocker::PressureStale
+        } else if !self.pressure_allowed {
             MarkovResourceGateBlocker::Pressure
         } else if !self.continuity_allowed {
             MarkovResourceGateBlocker::Continuity
@@ -122,6 +145,72 @@ pub struct MarkovTickOutput {
     /// One window, not two: the other arm gets its own window at its own
     /// opportunity. Opening both here would measure a single interval twice.
     pub canary_utility_windows: Option<CanaryWindowRequest>,
+    /// Predicted prewarm that passed Markov gates this cycle. Not applied
+    /// until CognitiveCore proposes `Decision<PrewarmTarget>`.
+    pub pending_prewarm: Option<PendingMarkovPrewarm>,
+}
+
+/// Teacher/actuator handoff. Markov observed a candidate; the Core decides.
+#[derive(Debug, Clone)]
+pub struct PendingMarkovPrewarm {
+    pub predicted_pid: u32,
+    pub predicted_app: String,
+    pub predicted_identity: ProcessIdentity,
+    pub allow_kernel_acceleration: bool,
+    pub temporal_cache_only: bool,
+    pub probability: f32,
+}
+
+impl PendingMarkovPrewarm {
+    pub fn teacher_intent(&self, cycle: u64) -> Option<TeacherIntent> {
+        let target = CognitiveProcessTarget::try_new(
+            self.predicted_identity.pid,
+            self.predicted_identity.name.clone(),
+            self.predicted_identity.start_sec,
+            self.predicted_identity.start_usec,
+        )
+        .ok()?;
+        let probability = self.probability.clamp(0.0, 1.0);
+        TeacherIntent::try_new(
+            EvidenceOrigin::try_new(
+                cycle.max(1),
+                SignalFamily::Temporal,
+                ExpertId::Markov,
+                cycle.max(1),
+            )
+            .ok()?,
+            UnifiedIntent::Prewarm(PrewarmIntent {
+                application_class: self.predicted_app.clone(),
+                target: Some(target),
+                ttl_cycles: 12,
+            }),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Prediction,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 12,
+            },
+            probability,
+            probability,
+            1.0 - probability,
+            EvidenceTier::Bronze,
+        )
+        .ok()
+    }
+
+    fn matches_intent(&self, intent: &PrewarmIntent) -> bool {
+        let Some(target) = intent.target.as_ref() else {
+            return false;
+        };
+        intent
+            .application_class
+            .eq_ignore_ascii_case(&self.predicted_app)
+            && target.pid == self.predicted_identity.pid
+            && target.start_sec == self.predicted_identity.start_sec
+            && target.start_usec == self.predicted_identity.start_usec
+            && target
+                .name
+                .eq_ignore_ascii_case(&self.predicted_identity.name)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -358,6 +447,7 @@ struct MarkovShadowLease {
     source_app: String,
     predicted_app: String,
     expires_at: Instant,
+    #[allow(dead_code)]
     calibration_context: PrewarmContext,
     /// When the prediction was made. Without it a shadow arm has no lead time,
     /// so "the prediction was right but too late to act on" is indistinguishable
@@ -513,7 +603,6 @@ fn reflex_blocker(decision: ReflexDecision) -> Option<&'static str> {
 /// - `process_tree` — current-cycle hierarchy used to bound coalition candidates
 /// - `coalition_tracker` — XNU resource-coalition identity verifier
 /// - `cache_warmer` — for cache pre-warming predicted apps
-/// - `frozen_state_path` — for write_frozen_state after pre-thaw
 #[allow(clippy::too_many_arguments)]
 pub fn run_markov_tick(
     foreground_app: Option<&str>,
@@ -528,30 +617,38 @@ pub fn run_markov_tick(
     markov_miss_count: &mut u32,
     state: &SharedState,
     collector: &SystemCollector,
-    process_tree: &ProcessTree,
-    coalition_tracker: &CoalitionTracker,
-    cache_warmer: &mut CacheWarmer,
-    frozen_state_path: &Path,
+    _process_tree: &ProcessTree,
+    _coalition_tracker: &CoalitionTracker,
+    _cache_warmer: &mut CacheWarmer,
     world_model: &WorldModel,
     reflex_broker: &mut ReflexBroker,
-    continuity_guardian: &mut ContinuityGuardian,
+    _continuity_guardian: &mut ContinuityGuardian,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
 ) -> MarkovTickOutput {
     let mut canary_utility_windows: Option<CanaryWindowRequest> = None;
     let mut decision_events = CycleDecisionEvents::default();
     let mut survival_evidence = MarkovSurvivalEvidence::default();
+    let mut pending_prewarm: Option<PendingMarkovPrewarm> = None;
     // Fight-hunt fix (2026-06-10): prefetch is a luxury. Under pressure the
     // maintenance/survival paths are EVICTING file cache while these
     // warm_pid calls fault pages back in — Apollo fighting itself,
     // amplifying thrashing. Gate all speculative cache warming on pressure.
     let now = Instant::now();
-    let (resource_gate, fluidity_degraded, app_launching, calibration_context, workload) = {
+    let (
+        resource_gate,
+        fluidity_degraded,
+        app_launching,
+        calibration_context,
+        workload,
+        overhead_denial,
+    ) = {
         let m = state.metrics.lock_recover();
         let pressure = m.metrics.memory_pressure;
         (
-            MarkovResourceGateStatus::evaluate(
-                m.metrics.memory_pressure_sample_fresh && cache_warm_allowed_at(pressure),
+            MarkovResourceGateStatus::evaluate_observed(
+                m.metrics.memory_pressure_sample_fresh,
+                cache_warm_allowed_at(pressure),
                 m.metrics.continuity_speculation_allowed,
                 m.metrics.apollo_overhead_policy_speculation_allowed,
             ),
@@ -564,6 +661,7 @@ pub fn run_markov_tick(
                 m.metrics.app_launching || m.metrics.window_op_active,
             ),
             m.metrics.current_workload.clone(),
+            overhead_denial_label(&m.metrics.apollo_overhead_speculation_denial),
         )
     };
     let cache_warm_allowed = resource_gate.allowed();
@@ -637,11 +735,7 @@ pub fn run_markov_tick(
             // single observation window. Both are recorded; the causal
             // classification uses the one at resolution.
             let mut timed_out = false;
-            let blocker_at_resolution = if cache_warm_allowed {
-                "ready"
-            } else {
-                "resource-gate"
-            };
+            let blocker_at_resolution = resource_gate.blocker().as_str();
             let lead_ms = now.duration_since(lease.opened_at).as_millis() as u64;
             let outcome = if hit {
                 "hit"
@@ -683,7 +777,7 @@ pub fn run_markov_tick(
                         .metrics
                         .markov_shadow_hits_actionable
                         .saturating_add(1);
-                } else {
+                } else if is_measured_resource_blocker(blocker_at_resolution) {
                     metrics.metrics.markov_shadow_hits_blocked_resources = metrics
                         .metrics
                         .markov_shadow_hits_blocked_resources
@@ -852,7 +946,6 @@ pub fn run_markov_tick(
 
     // ── Markov observe + predicted-app pre-warm ──────────────────────────────
     let markov_prediction = focus_markov.observe(foreground_app);
-    let mut markov_acceleration_allowed = false;
     if let Some(ref pred) = markov_prediction {
         let elapsed = focus_markov.elapsed_dwell_secs();
         let time_to_switch = pred.avg_dwell_secs - elapsed;
@@ -939,7 +1032,7 @@ pub fn run_markov_tick(
         let mut prewarm_eligible = base_eligible && specialist_allowed && !markov_control_withheld;
         // Cache-only probes may test a cold/new context. Reversible acceleration
         // remains reserved for mature transition evidence.
-        markov_acceleration_allowed = allow_kernel_acceleration && cache_warm_allowed;
+        let markov_acceleration_allowed = allow_kernel_acceleration && cache_warm_allowed;
         let probe_transitions_remaining = focus_markov.prewarm_probe_transitions_remaining(
             source_app,
             &pred.app_name,
@@ -952,7 +1045,7 @@ pub fn run_markov_tick(
         let mut blocker = prewarm_blocker(
             pred.probability,
             time_to_switch,
-            cache_warm_allowed,
+            attributed_gate_blocker(resource_gate.blocker(), overhead_denial),
             probability_floor,
             admission,
         );
@@ -1004,8 +1097,7 @@ pub fn run_markov_tick(
             metrics.metrics.markov_prewarm_quarantined = admission == PrewarmAdmission::Quarantined;
             metrics.metrics.markov_prewarm_admission = admission.as_str().to_string();
             metrics.metrics.markov_prewarm_blocker = blocker.to_string();
-            metrics.metrics.markov_resource_gate_detail =
-                resource_gate.blocker().as_str().to_string();
+            metrics.metrics.markov_resource_gate_detail = blocker.to_string();
             if resource_candidate_eligible {
                 metrics.metrics.markov_resource_last_opportunity_cycle = cycle_count;
                 match resource_gate.blocker() {
@@ -1018,6 +1110,12 @@ pub fn run_markov_tick(
                         metrics.metrics.markov_resource_pressure_blocked_total = metrics
                             .metrics
                             .markov_resource_pressure_blocked_total
+                            .saturating_add(1);
+                    }
+                    MarkovResourceGateBlocker::PressureStale => {
+                        metrics.metrics.markov_resource_unknown_blocked_total = metrics
+                            .metrics
+                            .markov_resource_unknown_blocked_total
                             .saturating_add(1);
                     }
                     MarkovResourceGateBlocker::Continuity => {
@@ -1119,12 +1217,14 @@ pub fn run_markov_tick(
                 );
             }
             prewarm_eligible = false;
-            blocker = "resource-gate";
             let mut metrics = state.metrics.lock_recover();
+            blocker = attributed_gate_blocker(
+                late_resource_gate.blocker(),
+                overhead_denial_label(&metrics.metrics.apollo_overhead_speculation_denial),
+            );
             metrics.metrics.markov_prewarm_eligible = false;
             metrics.metrics.markov_prewarm_blocker = blocker.to_string();
-            metrics.metrics.markov_resource_gate_detail =
-                late_resource_gate.blocker().as_str().to_string();
+            metrics.metrics.markov_resource_gate_detail = blocker.to_string();
         }
 
         // Micro-canary. Offered here and nowhere earlier: at this point every
@@ -1219,7 +1319,7 @@ pub fn run_markov_tick(
         }
 
         if markov_prewarm.is_none() && prewarm_eligible && !canary_withholds {
-            if let Some(pid) = predicted_pid {
+            if let (Some(pid), Some(identity)) = (predicted_pid, identity.clone()) {
                 if markov_shadow.active.take().is_some() {
                     let mut metrics = state.metrics.lock_recover();
                     metrics.metrics.markov_shadow_active = false;
@@ -1228,178 +1328,24 @@ pub fn run_markov_tick(
                         .markov_shadow_superseded_total
                         .saturating_add(1);
                 }
-                let (
-                    members,
-                    cache_bytes,
-                    unfrozen_count,
-                    conflict_skips,
-                    identity_recheck_failed,
-                    member_events,
-                ) = acquire_coalition_prewarm(
-                    pid,
-                    state,
-                    collector,
-                    process_tree,
-                    coalition_tracker,
-                    cache_warmer,
-                    frozen_state_path,
-                    allow_kernel_acceleration,
-                    continuity_guardian,
-                    cycle_count,
-                );
-                decision_events.extend_buffer(&member_events);
-                let members_applied = members.len() as u64;
-                let kernel_members = members
-                    .iter()
-                    .filter(|member| {
-                        member.jetsam_applied || member.tier_applied || member.task_qos_applied
-                    })
-                    .count();
-                let applied = !members.is_empty();
-                // The treatment arm's own receipt.
-                //
-                // The control path has emitted a correlated `Blocked` since
-                // this pairing existed; the treatment emitted nothing the
-                // canary could find. Coalition member events cannot stand in
-                // for it: they describe several processes, so a `Failed` from
-                // an unrelated member would censor an arm that applied
-                // perfectly well. One event, one arm, one correlation.
-                if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
-                    correlation,
-                    ..
-                } = &canary_decision
-                {
-                    let mut event = markov_event(
-                        pred.app_name.clone(),
-                        cycle_count,
-                        if applied {
-                            ActuatorDecisionOutcome::Applied
-                        } else {
-                            ActuatorDecisionOutcome::NoOp
-                        },
-                        "micro-canary treatment: pre-warm attempted",
-                    );
-                    event = event.with_correlation(correlation.ledger_correlation_id());
-                    decision_events.push(event);
-                }
-                if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
-                    &canary_decision,
-                    applied,
-                ) {
-                    if let apollo_engine::engine::micro_canary::ArmDecision::Treatment {
-                        experiment_id,
-                        ..
-                    } = canary_decision
-                    {
-                        state
-                            .micro_canary
-                            .lock_recover()
-                            .abandon_not_comparable(experiment_id);
-                        canary_utility_windows = None;
-                    }
-                }
-                let lease_secs = if reflex_broker.phase()
-                    == apollo_engine::engine::reflex::ReflexRolloutPhase::Active
-                {
-                    base_lease_secs.min(12.0)
-                } else {
-                    base_lease_secs
-                };
-                let acquired_at = Instant::now();
-                let mut exploration = exploration_approval.and_then(|approval| {
-                    if applied {
-                        exploration_scheduler.commit_metadata(
-                            approval.metadata.correlation,
-                            exploration_environment().1,
-                            CommitEvidence::MutationApplied,
-                        )
-                    } else {
-                        exploration_scheduler.commit(
-                            approval.metadata.correlation,
-                            exploration_environment().1,
-                            if identity_recheck_failed {
-                                CommitEvidence::StaleIdentity
-                            } else {
-                                CommitEvidence::NoOp
-                            },
-                        );
-                        None
-                    }
-                });
-                if identity_recheck_failed {
-                    if let Some(metadata) = exploration.as_mut() {
-                        metadata.cancelled = Some(
-                            apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::Cancelled,
-                        );
-                    }
-                }
-                *markov_prewarm = Some(MarkovPrewarmLease {
-                    source_app: foreground_app.unwrap_or_default().to_string(),
+                pending_prewarm = Some(PendingMarkovPrewarm {
+                    predicted_pid: pid,
                     predicted_app: pred.app_name.clone(),
-                    acquired_at,
-                    members,
-                    cache_bytes,
-                    expires_at: acquired_at + Duration::from_secs_f64(lease_secs),
-                    activated: false,
-                    activated_at: None,
-                    settle_recorded: false,
-                    calibration_probe: admission == PrewarmAdmission::Probe,
-                    calibration_context,
-                    exploration: exploration.clone(),
+                    predicted_identity: identity,
+                    allow_kernel_acceleration,
+                    temporal_cache_only: false,
+                    probability: pred.probability as f32,
                 });
-                if let Some(metadata) = exploration {
-                    decision_events.push(
-                        markov_event(
-                            pred.app_name.clone(),
-                            cycle_count,
-                            ActuatorDecisionOutcome::Pending,
-                            "bounded cache-only exploration started",
-                        )
-                        .with_exploration(metadata),
-                    );
-                }
-                if identity_recheck_failed {
-                    if let Some(lease) = markov_prewarm.take() {
-                        let release = release_markov_prewarm(lease, state, cycle_count);
-                        decision_events.extend_buffer(&release.decision_events);
-                    }
-                }
+                decision_events.push(markov_event(
+                    pred.app_name.clone(),
+                    cycle_count,
+                    ActuatorDecisionOutcome::Pending,
+                    "teacher evidence; actuation deferred to CognitiveCore",
+                ));
                 let mut metrics = state.metrics.lock_recover();
                 metrics.metrics.markov_prewarm_attempts += 1;
-                metrics.metrics.markov_prewarm_probes_total +=
-                    u64::from(admission == PrewarmAdmission::Probe);
-                metrics.metrics.markov_prewarm_applied += u64::from(applied);
-                metrics.metrics.markov_prewarm_cache_only_total +=
-                    u64::from(admission == PrewarmAdmission::Probe && applied);
-                metrics.metrics.markov_prewarm_conflict_skips_total = metrics
-                    .metrics
-                    .markov_prewarm_conflict_skips_total
-                    .saturating_add(conflict_skips);
-                metrics.metrics.markov_prewarm_active = markov_prewarm.is_some();
-                metrics.metrics.markov_prewarm_members = if markov_prewarm.is_some() {
-                    members_applied as u32
-                } else {
-                    0
-                };
-                metrics.metrics.markov_prewarm_members_applied += members_applied;
-                metrics.metrics.markov_prewarm_cache_bytes = metrics
-                    .metrics
-                    .markov_prewarm_cache_bytes
-                    .saturating_add(cache_bytes);
-                metrics.metrics.unfreezes_applied += unfrozen_count;
-                tracing::debug!(
-                    cycle = cycle_count,
-                    pid,
-                    app = pred.app_name.as_str(),
-                    confidence = pred.probability,
-                    time_to_switch,
-                    cache_bytes,
-                    members = members_applied,
-                    kernel_members,
-                    "markov: acquired predictive coalition acceleration lease"
-                );
             } else {
-                blocker = "target-not-running";
+                blocker = "target-identity-unavailable";
                 state.metrics.lock_recover().metrics.markov_prewarm_blocker = blocker.to_string();
                 decision_events.push(markov_event(
                     pred.app_name.clone(),
@@ -1475,7 +1421,8 @@ pub fn run_markov_tick(
         metrics.metrics.markov_prewarm_quarantined = false;
         metrics.metrics.markov_prewarm_admission.clear();
         metrics.metrics.markov_prewarm_blocker = "no-prediction".to_string();
-        metrics.metrics.markov_resource_gate_detail = resource_gate.blocker().as_str().to_string();
+        metrics.metrics.markov_resource_gate_detail =
+            attributed_gate_blocker(resource_gate.blocker(), overhead_denial).to_string();
         metrics.metrics.markov_prewarm_reliability = 0.5;
         metrics.metrics.markov_prewarm_context_trials = 0;
         metrics.metrics.markov_prewarm_probe_transitions_remaining = 0;
@@ -1485,87 +1432,6 @@ pub fn run_markov_tick(
             ActuatorDecisionOutcome::NoOp,
             "no-prediction",
         ));
-    }
-
-    // ── Universal pre-thaw: FocusMarkov → pre-thaw ALL frozen processes ──────
-    // whose category matches the hint for the predicted next app.
-    // [Altmann & Trafton 2002] Pre-activate resources before predicted task switch.
-    if let Some(ref pred) = markov_prediction {
-        if pred.probability >= 0.35 && markov_acceleration_allowed {
-            let elapsed = focus_markov.elapsed_dwell_secs();
-            let time_to_switch = pred.avg_dwell_secs - elapsed;
-            if time_to_switch > -5.0 && time_to_switch < 10.0 {
-                let hint_categories = FreezeIntelligence::pre_thaw_hint(&pred.app_name);
-                let mut frozen_guard = state.frozen_state.lock_recover();
-                let candidates: std::collections::HashMap<
-                    u32,
-                    apollo_engine::engine::types::FrozenEntry,
-                > = frozen_guard
-                    .iter()
-                    .filter_map(|(&pid, entry)| {
-                        let pname = entry.process_name.as_deref().unwrap_or("");
-                        if !pname.is_empty() {
-                            let cat = FreezeIntelligence::classify(pname);
-                            if hint_categories.contains(&cat) {
-                                return Some((pid, entry.clone()));
-                            }
-                        }
-                        None
-                    })
-                    .collect();
-                if !candidates.is_empty() {
-                    let outcome = unfreeze_pids_verified_outcome(&candidates);
-                    for pid in &outcome.applied_pids {
-                        decision_events.push(ActuatorDecisionEvent::local(
-                            "unfreeze:markov_prethaw",
-                            format!("pid:{pid}"),
-                            cycle_count,
-                            ActuatorDecisionOutcome::Reverted,
-                            "focus-markov",
-                            "predicted category pre-thaw applied",
-                        ));
-                    }
-                    for pid in &outcome.stale_pids {
-                        decision_events.push(ActuatorDecisionEvent::local(
-                            "unfreeze:markov_prethaw",
-                            format!("pid:{pid}"),
-                            cycle_count,
-                            ActuatorDecisionOutcome::Blocked,
-                            "focus-markov",
-                            "stale process identity",
-                        ));
-                    }
-                    for pid in &outcome.failed_pids {
-                        decision_events.push(ActuatorDecisionEvent::local(
-                            "unfreeze:markov_prethaw",
-                            format!("pid:{pid}"),
-                            cycle_count,
-                            ActuatorDecisionOutcome::Failed,
-                            "focus-markov",
-                            "pre-thaw SIGCONT failed",
-                        ));
-                    }
-                    for pid in outcome.forgettable_pids() {
-                        frozen_guard.remove(&pid);
-                    }
-                    for pid in &outcome.applied_pids {
-                        let pname = candidates
-                            .get(pid)
-                            .and_then(|entry| entry.process_name.as_deref())
-                            .unwrap_or("");
-                        tracing::info!(
-                            pid,
-                            process = pname,
-                            predicted_app = pred.app_name.as_str(),
-                            prob = pred.probability,
-                            time_to_switch = time_to_switch,
-                            "freeze_intelligence: universal pre-thaw — switch imminent"
-                        );
-                    }
-                    write_frozen_state(frozen_state_path, &frozen_guard);
-                }
-            }
-        }
     }
 
     // ── Temporal predictor ───────────────────────────────────────────────────
@@ -1674,35 +1540,47 @@ pub fn run_markov_tick(
                                 &workload,
                                 120,
                             );
-                            let bytes = cache_warmer.warm_pid(pid);
-                            let mut event = markov_event(
-                                tpred.app_name.clone(),
-                                cycle_count,
-                                if bytes > 0 {
-                                    ActuatorDecisionOutcome::Applied
-                                } else {
-                                    ActuatorDecisionOutcome::NoOp
-                                },
-                                format!("temporal_cache_bytes={bytes}"),
-                            );
-                            for forecast in forecasts {
-                                event = event.with_prediction(forecast);
+                            let created = match (pending_prewarm.as_ref(), identity) {
+                                (None, Some(identity)) => {
+                                    pending_prewarm = Some(PendingMarkovPrewarm {
+                                        predicted_pid: pid,
+                                        predicted_app: tpred.app_name.clone(),
+                                        predicted_identity: identity,
+                                        allow_kernel_acceleration: false,
+                                        temporal_cache_only: true,
+                                        probability: tpred.probability as f32,
+                                    });
+                                    true
+                                }
+                                (None, None) => {
+                                    decision_events.push(markov_event(
+                                        tpred.app_name.clone(),
+                                        cycle_count,
+                                        ActuatorDecisionOutcome::Blocked,
+                                        "temporal target identity unavailable",
+                                    ));
+                                    false
+                                }
+                                (Some(_), _) => false,
+                            };
+                            if created {
+                                let mut event = markov_event(
+                                    tpred.app_name.clone(),
+                                    cycle_count,
+                                    ActuatorDecisionOutcome::Pending,
+                                    "temporal teacher; actuation deferred to CognitiveCore",
+                                );
+                                for forecast in forecasts {
+                                    event = event.with_prediction(forecast);
+                                }
+                                decision_events.push(event);
+                                markov_shadow.temporal_last_app = Some(tpred.app_name.clone());
+                                markov_shadow.temporal_last_at = Some(Instant::now());
+                                let mut metrics = state.metrics.lock_recover();
+                                metrics.metrics.temporal_prewarm_attempts =
+                                    metrics.metrics.temporal_prewarm_attempts.saturating_add(1);
+                                metrics.metrics.temporal_prewarm_last_app = tpred.app_name.clone();
                             }
-                            decision_events.push(event);
-                            markov_shadow.temporal_last_app = Some(tpred.app_name.clone());
-                            markov_shadow.temporal_last_at = Some(Instant::now());
-                            let mut metrics = state.metrics.lock_recover();
-                            metrics.metrics.temporal_prewarm_attempts =
-                                metrics.metrics.temporal_prewarm_attempts.saturating_add(1);
-                            metrics.metrics.temporal_prewarm_applied = metrics
-                                .metrics
-                                .temporal_prewarm_applied
-                                .saturating_add(u64::from(bytes > 0));
-                            metrics.metrics.temporal_prewarm_cache_bytes = metrics
-                                .metrics
-                                .temporal_prewarm_cache_bytes
-                                .saturating_add(bytes);
-                            metrics.metrics.temporal_prewarm_last_app = tpred.app_name.clone();
                         }
                     }
                 }
@@ -1720,6 +1598,7 @@ pub fn run_markov_tick(
         decision_events,
         survival_evidence,
         canary_utility_windows,
+        pending_prewarm,
     }
 }
 
@@ -1734,6 +1613,165 @@ fn find_running_pid(collector: &SystemCollector, app_name: &str) -> Option<u32> 
         .iter()
         .find(|(_, process)| process.name().eq_ignore_ascii_case(app_name))
         .map(|(pid, _)| pid.as_u32())
+}
+
+/// Apply a Markov-observed prewarm only after CognitiveCore Proposed it.
+/// Teachers do not actuate; this is the executor for a Core decision.
+pub struct PrewarmApplication {
+    pub events: CycleDecisionEvents,
+    /// One when this cycle handed the side bridge to the actuator.
+    pub admitted: u64,
+    /// Set when that handoff was refused before execution.
+    pub block: Option<apollo_engine::engine::cognitive_model::AdmissionBlockClass>,
+}
+
+pub fn apply_pending_prewarm(
+    pending: Option<PendingMarkovPrewarm>,
+    admitted: Option<&PrewarmIntent>,
+    cognitive_context: Option<&CognitiveDecisionContext>,
+    state: &SharedState,
+    collector: &SystemCollector,
+    process_tree: &ProcessTree,
+    coalition_tracker: &CoalitionTracker,
+    cache_warmer: &mut CacheWarmer,
+    frozen_state_path: &Path,
+    continuity_guardian: &mut ContinuityGuardian,
+    cycle: u64,
+) -> PrewarmApplication {
+    let mut decision_events = CycleDecisionEvents::default();
+    let Some(pending) = pending else {
+        return PrewarmApplication {
+            events: decision_events,
+            admitted: 0,
+            block: None,
+        };
+    };
+    if !admitted.is_some_and(|intent| pending.matches_intent(intent)) {
+        decision_events.push(markov_event(
+            pending.predicted_app,
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "CognitiveRuntime did not admit this exact Markov prewarm",
+        ));
+        return PrewarmApplication {
+            events: decision_events,
+            admitted: 0,
+            block: Some(apollo_engine::engine::cognitive_model::AdmissionBlockClass::Authority),
+        };
+    }
+    if !reverify_member_identity(&pending.predicted_identity) {
+        let event = markov_event(
+            pending.predicted_app,
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "process identity changed before prewarm execution",
+        );
+        decision_events.push(match cognitive_context {
+            Some(context) => event.with_cognitive_context(context.clone()),
+            None => event,
+        });
+        return PrewarmApplication {
+            events: decision_events,
+            admitted: 0,
+            block: Some(apollo_engine::engine::cognitive_model::AdmissionBlockClass::Stale),
+        };
+    }
+    if pending.temporal_cache_only {
+        let bytes = cache_warmer.warm_pid(pending.predicted_pid);
+        let event = markov_event(
+            pending.predicted_app.clone(),
+            cycle,
+            if bytes > 0 {
+                ActuatorDecisionOutcome::Applied
+            } else {
+                ActuatorDecisionOutcome::NoOp
+            },
+            format!("temporal_cache_bytes={bytes}"),
+        );
+        decision_events.push(match cognitive_context {
+            Some(context) => event.with_cognitive_context(context.clone()),
+            None => event,
+        });
+        let mut metrics = state.metrics.lock_recover();
+        metrics.metrics.temporal_prewarm_applied = metrics
+            .metrics
+            .temporal_prewarm_applied
+            .saturating_add(u64::from(bytes > 0));
+        metrics.metrics.temporal_prewarm_cache_bytes = metrics
+            .metrics
+            .temporal_prewarm_cache_bytes
+            .saturating_add(bytes);
+        metrics.metrics.markov_prewarm_applied = metrics
+            .metrics
+            .markov_prewarm_applied
+            .saturating_add(u64::from(bytes > 0));
+        metrics.metrics.markov_prewarm_cache_bytes = metrics
+            .metrics
+            .markov_prewarm_cache_bytes
+            .saturating_add(bytes);
+        return PrewarmApplication {
+            events: decision_events,
+            admitted: 1,
+            block: None,
+        };
+    }
+    let (
+        members,
+        cache_bytes,
+        unfrozen_count,
+        conflict_skips,
+        _identity_recheck_failed,
+        member_events,
+    ) = acquire_coalition_prewarm(
+        pending.predicted_pid,
+        state,
+        collector,
+        process_tree,
+        coalition_tracker,
+        cache_warmer,
+        frozen_state_path,
+        pending.allow_kernel_acceleration,
+        continuity_guardian,
+        cycle,
+    );
+    decision_events.extend_buffer(&member_events);
+    let applied = !members.is_empty();
+    let event = markov_event(
+        pending.predicted_app.clone(),
+        cycle,
+        if applied {
+            ActuatorDecisionOutcome::Applied
+        } else {
+            ActuatorDecisionOutcome::NoOp
+        },
+        format!(
+            "coalition_members={} cache_bytes={} conflict_skips={}",
+            members.len(),
+            cache_bytes,
+            conflict_skips
+        ),
+    );
+    decision_events.push(match cognitive_context {
+        Some(context) => event.with_cognitive_context(context.clone()),
+        None => event,
+    });
+    let mut metrics = state.metrics.lock_recover();
+    metrics.metrics.markov_prewarm_applied += u64::from(applied);
+    metrics.metrics.markov_prewarm_members_applied += members.len() as u64;
+    metrics.metrics.markov_prewarm_cache_bytes = metrics
+        .metrics
+        .markov_prewarm_cache_bytes
+        .saturating_add(cache_bytes);
+    metrics.metrics.unfreezes_applied += unfrozen_count;
+    metrics.metrics.markov_prewarm_conflict_skips_total = metrics
+        .metrics
+        .markov_prewarm_conflict_skips_total
+        .saturating_add(conflict_skips);
+    PrewarmApplication {
+        events: decision_events,
+        admitted: 1,
+        block: None,
+    }
 }
 
 const MAX_PREWARM_MEMBERS: usize = 6;
@@ -2106,23 +2144,51 @@ fn prewarm_window_open(
 
 fn current_markov_resource_gate(state: &SharedState) -> MarkovResourceGateStatus {
     let metrics = state.metrics.lock_recover();
-    MarkovResourceGateStatus::evaluate(
-        metrics.metrics.memory_pressure_sample_fresh
-            && cache_warm_allowed_at(metrics.metrics.memory_pressure),
+    MarkovResourceGateStatus::evaluate_observed(
+        metrics.metrics.memory_pressure_sample_fresh,
+        cache_warm_allowed_at(metrics.metrics.memory_pressure),
         metrics.metrics.continuity_speculation_allowed,
         metrics.metrics.apollo_overhead_policy_speculation_allowed,
     )
 }
 
+fn overhead_denial_label(stored: &str) -> &'static str {
+    match stored {
+        "overhead-budget:realtime-media" => "overhead-budget:realtime-media",
+        "overhead-budget:stutter" => "overhead-budget:stutter",
+        "overhead-budget:memory-flow" => "overhead-budget:memory-flow",
+        "overhead-budget:compute" => "overhead-budget:compute",
+        "overhead-budget:media-compositor" => "overhead-budget:media-compositor",
+        "overhead-budget:level" => "overhead-budget:level",
+        "overhead-budget:hold" => "overhead-budget:hold",
+        _ => "overhead-budget",
+    }
+}
+
+fn attributed_gate_blocker(
+    blocker: MarkovResourceGateBlocker,
+    overhead_denial: &'static str,
+) -> &'static str {
+    if blocker == MarkovResourceGateBlocker::Overhead {
+        overhead_denial
+    } else {
+        blocker.as_str()
+    }
+}
+
+fn is_measured_resource_blocker(blocker: &str) -> bool {
+    blocker == "resource-pressure" || blocker == "resource-unknown"
+}
+
 fn prewarm_blocker(
     probability: f64,
     time_to_switch: f64,
-    resources_healthy: bool,
+    gate_blocker: &'static str,
     probability_floor: f64,
     admission: PrewarmAdmission,
 ) -> &'static str {
-    if !resources_healthy {
-        "resource-gate"
+    if gate_blocker != "ready" {
+        gate_blocker
     } else if probability < probability_floor.clamp(0.50, 0.54) {
         "confidence"
     } else if !time_to_switch.is_finite() || !(-2.0..=12.0).contains(&time_to_switch) {
@@ -2455,7 +2521,9 @@ fn lease_resolution(
 /// service restart.
 #[derive(Debug, Default)]
 pub struct MarkovReleaseReport {
+    #[allow(dead_code)]
     pub reverted_effects: u64,
+    #[allow(dead_code)]
     pub deferred_effects: u64,
     pub decision_events: CycleDecisionEvents,
 }
@@ -2726,18 +2794,24 @@ pub fn release_markov_prewarm(
                 apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::ReleaseFailed,
             );
         }
+        let exploration_outcome = if deferred_effects > 0 {
+            ActuatorDecisionOutcome::Failed
+        } else if reverted_effects > 0 {
+            ActuatorDecisionOutcome::Reverted
+        } else {
+            ActuatorDecisionOutcome::Expired
+        };
+        let exploration_detail = if exploration_outcome == ActuatorDecisionOutcome::Failed {
+            "bounded cache-only exploration release failed"
+        } else {
+            "bounded cache-only exploration released"
+        };
         decision_events.push(
             markov_event(
                 exploration_target,
                 cycle,
-                if deferred_effects > 0 {
-                    ActuatorDecisionOutcome::Failed
-                } else if reverted_effects > 0 {
-                    ActuatorDecisionOutcome::Reverted
-                } else {
-                    ActuatorDecisionOutcome::Expired
-                },
-                "bounded cache-only exploration released",
+                exploration_outcome,
+                exploration_detail,
             )
             .with_exploration(metadata),
         );
@@ -3025,25 +3099,53 @@ mod tests {
     #[test]
     fn prewarm_blocker_reports_the_first_real_gate() {
         assert_eq!(
-            prewarm_blocker(0.90, 2.0, false, 0.50, PrewarmAdmission::Ready),
-            "resource-gate"
+            prewarm_blocker(
+                0.90,
+                2.0,
+                "resource-pressure",
+                0.50,
+                PrewarmAdmission::Ready
+            ),
+            "resource-pressure"
         );
         assert_eq!(
-            prewarm_blocker(0.49, 2.0, true, 0.50, PrewarmAdmission::Ready),
+            prewarm_blocker(0.90, 2.0, "continuity", 0.50, PrewarmAdmission::Ready),
+            "continuity"
+        );
+        assert_eq!(
+            prewarm_blocker(0.90, 2.0, "resource-unknown", 0.50, PrewarmAdmission::Ready),
+            "resource-unknown"
+        );
+        assert_eq!(
+            prewarm_blocker(0.49, 2.0, "ready", 0.50, PrewarmAdmission::Ready),
             "confidence"
         );
         assert_eq!(
-            prewarm_blocker(0.90, 20.0, true, 0.50, PrewarmAdmission::Ready),
+            prewarm_blocker(0.90, 20.0, "ready", 0.50, PrewarmAdmission::Ready),
             "timing"
         );
         assert_eq!(
-            prewarm_blocker(0.90, 2.0, true, 0.50, PrewarmAdmission::Quarantined),
+            prewarm_blocker(0.90, 2.0, "ready", 0.50, PrewarmAdmission::Quarantined),
             "quarantine"
         );
         assert_eq!(
-            prewarm_blocker(0.90, 2.0, true, 0.50, PrewarmAdmission::Probe),
+            prewarm_blocker(0.90, 2.0, "ready", 0.50, PrewarmAdmission::Probe),
             "ready"
         );
+    }
+
+    #[test]
+    fn a_stale_pressure_sample_is_not_labeled_as_measured_pressure() {
+        let stale = MarkovResourceGateStatus::evaluate_observed(false, true, true, true);
+        assert_eq!(stale.blocker(), MarkovResourceGateBlocker::PressureStale);
+        assert_eq!(stale.blocker().as_str(), "resource-unknown");
+        assert!(!stale.allowed());
+        let hot = MarkovResourceGateStatus::evaluate_observed(true, false, true, true);
+        assert_eq!(hot.blocker().as_str(), "resource-pressure");
+        let healthy = MarkovResourceGateStatus::evaluate_observed(true, true, true, true);
+        assert!(healthy.allowed());
+        assert!(cache_warm_allowed_at(0.27));
+        assert!(!cache_warm_allowed_at(0.60));
     }
 
     #[test]
@@ -3367,10 +3469,16 @@ mod tests {
         // Production moved from `timing` to `resource-gate` inside one
         // observation window, which is why the causal classification cannot
         // rely on the gate captured at opening alone.
-        let opened_under = prewarm_blocker(0.70, 40.0, true, 0.50, PrewarmAdmission::Probe);
-        let resolved_under = prewarm_blocker(0.70, 8.0, false, 0.50, PrewarmAdmission::Probe);
+        let opened_under = prewarm_blocker(0.70, 40.0, "ready", 0.50, PrewarmAdmission::Probe);
+        let resolved_under = prewarm_blocker(
+            0.70,
+            8.0,
+            "resource-pressure",
+            0.50,
+            PrewarmAdmission::Probe,
+        );
         assert_eq!(opened_under, "timing");
-        assert_eq!(resolved_under, "resource-gate");
+        assert_eq!(resolved_under, "resource-pressure");
         assert_ne!(
             opened_under, resolved_under,
             "the gate standing at resolution is its own fact"
@@ -3382,25 +3490,22 @@ mod tests {
         // `blocker_at_resolution` is derived from the resource health standing
         // when the prediction resolved, not from what was captured at opening.
         // Both are recorded; only one decides whether a hit was actionable.
-        let healthy_at_resolution = true;
-        let blocker_at_resolution = if healthy_at_resolution {
-            "ready"
-        } else {
-            "resource-gate"
-        };
-        assert_eq!(blocker_at_resolution, "ready");
+        let healthy = MarkovResourceGateStatus::evaluate_observed(true, true, true, true);
+        assert_eq!(healthy.blocker().as_str(), "ready");
 
-        let starved_at_resolution = false;
-        let blocker_at_resolution = if starved_at_resolution {
-            "ready"
-        } else {
-            "resource-gate"
-        };
+        let pressured = MarkovResourceGateStatus::evaluate_observed(true, false, true, true);
         assert_eq!(
-            blocker_at_resolution, "resource-gate",
+            pressured.blocker().as_str(),
+            "resource-pressure",
             "a hit that resolved under resource pressure was not actionable, \
              whatever the gate said when the prediction was made"
         );
+        assert!(is_measured_resource_blocker(pressured.blocker().as_str()));
+        assert!(!is_measured_resource_blocker(
+            MarkovResourceGateStatus::evaluate(true, false, true)
+                .blocker()
+                .as_str()
+        ));
     }
 
     #[test]

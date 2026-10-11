@@ -31,8 +31,7 @@ use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::protection_lineage::{freeze_forbidden_pids, LineageSample};
 use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::stability_oracle::StabilityOracle;
-use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
-use chrono::Utc;
+use apollo_engine::engine::types::FrozenEntry;
 
 /// Run one display-off turbo tick.
 ///
@@ -80,7 +79,7 @@ pub fn run_turbo_tick(
     state: &SharedState,
     fg_detector: &ForegroundDetector,
     collector: &SystemCollector,
-    pressure_collector: &PressureCollector,
+    _pressure_collector: &PressureCollector,
     frozen_state_path: &Path,
     stability_oracle: &mut StabilityOracle,
     continuity_guardian: &mut ContinuityGuardian,
@@ -119,8 +118,8 @@ pub fn run_turbo_tick(
                 &policy_protected,
             );
             let fg_pid = fg_detector.detect().pid();
-            let mut frozen_guard = state.frozen_state.lock_recover();
-            let mut turbo_frozen = 0u32;
+            let frozen_guard = state.frozen_state.lock_recover();
+            let turbo_frozen = 0u32;
             let max_freeze = display_turbo.max_freeze_count();
 
             for (pid, process) in collector.system().processes() {
@@ -196,37 +195,13 @@ pub fn run_turbo_tick(
                     ));
                     continue;
                 }
-                if unsafe { libc::kill(pid_u32 as i32, libc::SIGSTOP) } == 0 {
-                    display_turbo.record_turbo_freeze(pid_u32);
-                    frozen_guard.insert(
-                        pid_u32,
-                        FrozenEntry {
-                            frozen_at: Utc::now(),
-                            source: FreezeSource::MainLoop,
-                            pressure_at_freeze: pressure_collector.latest().memory_pressure,
-                            process_name: Some(name.clone()),
-                            // A3: capture start_sec for identity check on unfreeze.
-                            start_sec: identity.start_sec,
-                            original_jetsam_priority: None,
-                        },
-                    );
-                    turbo_frozen += 1;
-                    output.decision_events.push(turbo_freeze_event(
-                        pid_u32,
-                        &name,
-                        cycle,
-                        ActuatorDecisionOutcome::Applied,
-                        "SIGSTOP applied",
-                    ));
-                } else {
-                    output.decision_events.push(turbo_freeze_event(
-                        pid_u32,
-                        &name,
-                        cycle,
-                        ActuatorDecisionOutcome::Failed,
-                        "SIGSTOP failed",
-                    ));
-                }
+                output.decision_events.push(turbo_freeze_event(
+                    pid_u32,
+                    &name,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    "CognitiveCore is the unique freeze producer",
+                ));
             }
             write_frozen_state(frozen_state_path, &frozen_guard);
             drop(frozen_guard);

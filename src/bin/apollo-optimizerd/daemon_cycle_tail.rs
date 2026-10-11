@@ -30,6 +30,8 @@
 //! them. Do not bundle them into a sub-struct (NotebookLM §"Advertencia
 //! de Bloqueo").
 
+#![allow(clippy::too_many_arguments)]
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -623,6 +625,7 @@ impl LeaseTtlBand {
         }
     }
 
+    #[allow(dead_code)]
     fn ttl(self, reason: InteractionReason) -> Duration {
         self.apply(reason.ttl())
     }
@@ -763,15 +766,18 @@ fn select_distinct_ttl_band(
     (best.1 > runner_up.2 + 0.002).then_some(best.0)
 }
 
+#[allow(dead_code)]
 fn contextual_io_release_allowed(bias: ContextualActionBias) -> bool {
     !bias.authoritative || bias.score > -0.50
 }
 
+#[allow(dead_code)]
 fn contextual_io_outcome(bias: ContextualActionBias) -> Option<ActuatorDecisionOutcome> {
     (bias.is_informative() && !contextual_io_release_allowed(bias))
         .then_some(ActuatorDecisionOutcome::Vetoed)
 }
 
+#[allow(dead_code)]
 fn lease_renewal_outcome() -> ActuatorDecisionOutcome {
     ActuatorDecisionOutcome::NoOp
 }
@@ -1540,7 +1546,7 @@ fn select_acceleration_family_with_resources(
             + role_bonus
             + cpu * 100.0
             + contention * 1_000.0
-            + f64::from(snapshot.wakeups_per_sec.max(0.0).min(1_000.0));
+            + f64::from(snapshot.wakeups_per_sec.clamp(0.0, 1_000.0));
         insert_bounded_candidate(
             &mut selected,
             AccelerationCandidate {
@@ -1803,7 +1809,14 @@ fn acquire_acceleration_lease(
                 IoPromotionDisposition::NoOp => ActuatorDecisionOutcome::NoOp,
                 IoPromotionDisposition::Failed => ActuatorDecisionOutcome::Failed,
             },
-            "interactive I/O release evaluated",
+            match outcome.disposition {
+                IoPromotionDisposition::Applied => "interactive I/O release applied",
+                IoPromotionDisposition::NoOp => "interactive I/O release already interactive",
+                // A rejected set_io_tier is an execution failure, not an effect.
+                IoPromotionDisposition::Failed => {
+                    "interactive I/O release execution failed: set_io_tier rejected"
+                }
+            },
         ));
     }
     for (candidate, identity, task_conflict, nice_conflict) in prepared {
@@ -1986,7 +1999,6 @@ fn acquire_acceleration_lease(
         .iter()
         .filter(|member| member.task_qos_mutated)
         .count() as u64;
-    member_count > 0;
     {
         let mut metrics = state.metrics.lock_recover();
         metrics.metrics.acceleration_lease_identity_skips_total = metrics
@@ -2150,6 +2162,7 @@ fn update_acceleration_lease_inner(
     cycle: u64,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
+    core_qos_proposed: bool,
 ) -> (CycleDecisionEvents, Option<CanaryWindowRequest>) {
     let mut canary_utility_windows: Option<CanaryWindowRequest> = None;
     let mut decision_events = CycleDecisionEvents::default();
@@ -2202,6 +2215,13 @@ fn update_acceleration_lease_inner(
     });
     if must_release {
         decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
+    }
+
+    if !core_qos_proposed {
+        if controller.active.is_some() {
+            decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
+        }
+        return (decision_events, canary_utility_windows);
     }
 
     let reasoning_identity = target_root
@@ -2674,6 +2694,7 @@ pub fn update_acceleration_lease(
     cycle: u64,
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
+    core_qos_proposed: bool,
 ) -> AccelerationTickOutput {
     let prior_root = controller.active.as_ref().map(|lease| lease.root_pid);
     let expired = controller.active.as_ref().is_some_and(|lease| {
@@ -2700,6 +2721,7 @@ pub fn update_acceleration_lease(
         cycle,
         exploration_scheduler,
         exploration_environment,
+        core_qos_proposed,
     );
     let target = controller
         .active
@@ -3948,13 +3970,13 @@ pub fn wire_enriched_telemetry(
     // WindowServer CPU — use EMA from FluidityState (already computed
     // each cycle in the proc_snaps block). More stable than raw sample.
     m.metrics.windowserver_cpu_pct = inputs.fluidity_state.windowserver_cpu_ema;
-    // Compression signal from the EMA-smoothed compressor_pressure already
-    // computed by the collector (ratio of compressor pages to total physical
-    // pages × 0.85). The old formula used_ram - (total - free) was wrong:
-    // on macOS total ≠ used + free (inactive/wired/speculative pages exist),
-    // producing saturating_sub underflow → always 0 or nonsense.
-    m.metrics.compressed_memory_ratio =
-        inputs.snapshot.pressure.compressor_pressure.clamp(0.0, 1.0);
+    // Occupancy, not relieved compressor_pressure: relief can zero the
+    // actuation signal while the compressor still holds hundreds of MB.
+    m.metrics.compressed_memory_ratio = inputs
+        .snapshot
+        .pressure
+        .compressor_occupancy
+        .clamp(0.0, 1.0);
     // Frozen RAM: precomputed by the caller via `compute_frozen_ram_mb`
     // BEFORE this lock was taken. Under pressure, walking the sysinfo
     // process table for ~N frozen PIDs scaled to 30ms (Phase-1 F2 trace)

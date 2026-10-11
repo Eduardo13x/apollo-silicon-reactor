@@ -330,8 +330,7 @@ mod tests {
         let score = tracker.blended_score("nonexistent_process");
         assert!(
             (score - 0.5).abs() < 1e-9,
-            "unknown process should return neutral 0.5, got {}",
-            score
+            "unknown process should return neutral 0.5, got {score}"
         );
     }
 
@@ -344,8 +343,7 @@ mod tests {
         let score = tracker.blended_score("Safari");
         assert!(
             (score - 0.5).abs() < 1e-9,
-            "zero Bayesian obs should keep score at 0.5, got {}",
-            score
+            "zero Bayesian obs should keep score at 0.5, got {score}"
         );
     }
 
@@ -361,8 +359,7 @@ mod tests {
         let score = tracker.blended_score("Firefox");
         assert!(
             score > 0.85,
-            "high-effectiveness Bayesian-only should yield >0.85, got {}",
-            score
+            "high-effectiveness Bayesian-only should yield >0.85, got {score}"
         );
     }
 
@@ -376,8 +373,7 @@ mod tests {
         // → score = 1.0 × 0.90 / 1.0 = 0.90
         assert!(
             (score - 0.90).abs() < 1e-6,
-            "causal-only at full credibility should ≈ confidence, got {}",
-            score
+            "causal-only at full credibility should ≈ confidence, got {score}"
         );
     }
 
@@ -390,8 +386,7 @@ mod tests {
         // Skill credibility = 10/10 = 1.0 → score = 0.80.
         assert!(
             (score - 0.80).abs() < 1e-6,
-            "skill-only at full credibility should ≈ rate, got {}",
-            score
+            "skill-only at full credibility should ≈ rate, got {score}"
         );
     }
 
@@ -411,8 +406,7 @@ mod tests {
         // Weighted: (0.10 × 0.30 + 1.0 × 0.90) / (0.10 + 1.0) = (0.03 + 0.90) / 1.10 ≈ 0.845
         assert!(
             score > 0.70,
-            "causal should dominate weak Bayesian, got {}",
-            score
+            "causal should dominate weak Bayesian, got {score}"
         );
     }
 
@@ -429,8 +423,7 @@ mod tests {
         // All credibilities at max → simple mean of (0.955, 0.80, 0.80) ≈ 0.852
         assert!(
             score > 0.75,
-            "three-source consensus at 0.80 should yield >0.75, got {}",
-            score
+            "three-source consensus at 0.80 should yield >0.75, got {score}"
         );
     }
 
@@ -446,11 +439,10 @@ mod tests {
         tracker.update_from_skill("ProcA", 0.5, 1000, 1);
 
         let score = tracker.blended_score("ProcA");
-        assert!(score.is_finite(), "score must be finite, got {}", score);
+        assert!(score.is_finite(), "score must be finite, got {score}");
         assert!(
             (0.0..=1.0).contains(&score),
-            "score must be in [0,1], got {}",
-            score
+            "score must be in [0,1], got {score}"
         );
     }
 
@@ -458,11 +450,13 @@ mod tests {
     #[test]
     fn test_restore_clamping() {
         let mut tracker = EffectivenessTracker::new();
-        let mut corrupt = ProcessEffectiveness::default();
-        corrupt.bayesian_eff = 2.5; // out of range
-        corrupt.causal_confidence = -0.3; // out of range
-        corrupt.bayesian_obs = 20;
-        corrupt.causal_obs = 5;
+        let corrupt = ProcessEffectiveness {
+            bayesian_eff: 2.5,       // out of range
+            causal_confidence: -0.3, // out of range
+            bayesian_obs: 20,
+            causal_obs: 5,
+            ..Default::default()
+        };
 
         let mut map = HashMap::new();
         map.insert("CorruptProc".to_string(), corrupt);
@@ -471,8 +465,7 @@ mod tests {
         let score = tracker.blended_score("CorruptProc");
         assert!(
             score.is_finite() && (0.0..=1.0).contains(&score),
-            "restored score must be clamped to [0,1], got {}",
-            score
+            "restored score must be clamped to [0,1], got {score}"
         );
     }
 

@@ -91,6 +91,9 @@ pub enum BlockReason {
     DryRun,
     /// Action blocked by global safety circuit-breaker.
     CircuitBreakerActive,
+    /// This build/host does not expose the actuator capability required by the
+    /// typed action. Distinct from a successful no-op.
+    CapabilityUnavailable,
     /// Epistemic uncertainty too high.
     EpistemicHigh,
     /// Process belongs to a coalition that was foreground within the

@@ -551,6 +551,7 @@ fn main() {
     let lock_file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
+        .truncate(false)
         .open(lock_path)
         .expect("lock file");
     use std::os::unix::io::AsRawFd;

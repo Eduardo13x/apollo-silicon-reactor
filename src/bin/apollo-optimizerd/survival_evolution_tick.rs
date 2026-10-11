@@ -598,6 +598,7 @@ pub struct SurvivalPermitCompletion {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct SurvivalRuntimeTickOutput {
     pub status: SurvivalEvolutionStatus,
     pub completions: Vec<SurvivalPermitCompletion>,
@@ -620,7 +621,7 @@ struct WorkerResult {
 }
 
 enum WorkerCommand {
-    Simulate(SurvivalSimulationRequest),
+    Simulate(Box<SurvivalSimulationRequest>),
     Shutdown,
 }
 
@@ -644,6 +645,7 @@ struct QueuedSurvivalPairGold {
 
 pub struct SurvivalEvolutionRuntime {
     engine: SurvivalEvolutionEngine,
+    #[allow(dead_code)]
     checkpoint_path: PathBuf,
     checkpoint_writer: SurvivalEvolutionWriter,
     installation_id: InstallationId,
@@ -718,6 +720,7 @@ impl SurvivalEvolutionRuntime {
                 while let Ok(command) = worker_rx.recv() {
                     match command {
                         WorkerCommand::Simulate(request) => {
+                            let request = *request;
                             let started = Instant::now();
                             let captured_mono_ms = request.captured_mono_ms;
                             let mut result = VerifiedSurvivalSimulation::run(request);
@@ -832,12 +835,15 @@ impl SurvivalEvolutionRuntime {
         self.model_advice_status
     }
 
+    #[allow(dead_code)]
     pub fn accepts_prearm_advice(&self, advice: &SurvivalPrearmAdvice, cycle: u64) -> bool {
         advice.generation == self.engine.generation()
             && cycle <= advice.valid_through_cycle
             && self.engine.current_identity().is_some_and(|identity| {
-                advice.identity.accepts_recent_result_for(identity, 2)
-                    && !identity.kill_switch
+                advice.identity.accepts_recent_result_for(
+                    identity,
+                    apollo_engine::engine::survival_evolution::SURVIVAL_PERMIT_FRESHNESS_REVISIONS,
+                ) && !identity.kill_switch
                     && !identity.sleeping
             })
     }
@@ -852,14 +858,17 @@ impl SurvivalEvolutionRuntime {
             .record_prearm_scheduler_outcome(would_apply, applied, rejected);
     }
 
+    #[allow(dead_code)]
     pub fn checkpoint_path(&self) -> &Path {
         &self.checkpoint_path
     }
 
+    #[allow(dead_code)]
     pub fn checkpoint_dropped_total(&self) -> u64 {
         self.checkpoint_writer.dropped_total()
     }
 
+    #[allow(dead_code)]
     pub fn checkpoint_failure_total(&self) -> u64 {
         self.checkpoint_writer.failure_total()
     }
@@ -1098,9 +1107,8 @@ impl SurvivalEvolutionRuntime {
             if active_or_recovering
                 || input.world.identity.kill_switch
                 || input.world.identity.sleeping
+                || self.in_flight_permit.is_some()
             {
-                completions.push(cancelled_completion(permit, None, input.monotonic_ms));
-            } else if self.in_flight_permit.is_some() {
                 completions.push(cancelled_completion(permit, None, input.monotonic_ms));
             } else if let Some(request) = self.engine.take_simulation_request(
                 input.world,
@@ -1114,7 +1122,7 @@ impl SurvivalEvolutionRuntime {
                 match self
                     .worker_tx
                     .as_ref()
-                    .map(|worker_tx| worker_tx.try_send(WorkerCommand::Simulate(request)))
+                    .map(|worker_tx| worker_tx.try_send(WorkerCommand::Simulate(Box::new(request))))
                 {
                     Some(Ok(())) => {
                         self.in_flight_permit = Some(InFlightPermit {
@@ -2059,13 +2067,15 @@ mod tests {
 
     #[test]
     fn model_advice_builder_maps_exact_inputs_without_inventing_causal_evidence() {
-        let mut template = SurvivalModelAdvice::default();
-        template.identity = world(1).identity;
-        template.generation = 3;
-        template.episode_id = 5;
-        template.captured_cycle = 9;
-        template.captured_mono_ms = 11;
-        template.peak_severity_q = 8_000;
+        let template = SurvivalModelAdvice {
+            identity: world(1).identity,
+            generation: 3,
+            episode_id: 5,
+            captured_cycle: 9,
+            captured_mono_ms: 11,
+            peak_severity_q: 8_000,
+            ..Default::default()
+        };
         let advice = build_survival_model_advice(
             template,
             SurvivalModelInputs {
@@ -2103,10 +2113,12 @@ mod tests {
 
     #[test]
     fn model_advice_builder_keeps_missing_evidence_neutral() {
-        let mut template = SurvivalModelAdvice::default();
-        template.identity = world(1).identity;
-        template.generation = 3;
-        template.episode_id = 5;
+        let template = SurvivalModelAdvice {
+            identity: world(1).identity,
+            generation: 3,
+            episode_id: 5,
+            ..Default::default()
+        };
         let advice = build_survival_model_advice(template, SurvivalModelInputs::default());
 
         assert_eq!(advice.available_source_mask, 0);
@@ -2246,10 +2258,12 @@ mod tests {
 
     #[test]
     fn numeric_model_advice_never_serializes_process_or_content_data() {
-        let mut template = SurvivalModelAdvice::default();
-        template.identity = world(1).identity;
-        template.generation = 3;
-        template.episode_id = 5;
+        let template = SurvivalModelAdvice {
+            identity: world(1).identity,
+            generation: 3,
+            episode_id: 5,
+            ..Default::default()
+        };
         let advice = build_survival_model_advice(
             template,
             SurvivalModelInputs {

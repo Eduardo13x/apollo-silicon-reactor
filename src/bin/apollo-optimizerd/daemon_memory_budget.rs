@@ -12,6 +12,8 @@
 //! Must run AFTER proc_snaps is populated (process_enrichment) and BEFORE
 //! the main decision pass.
 
+#![allow(dead_code)] // Strangler extract; live path still in main.rs.
+
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 

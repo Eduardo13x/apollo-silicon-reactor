@@ -13,6 +13,8 @@
 //! Must run AFTER overflow_thresholds is computed (D-term PID) and signal_tick,
 //! so the seasonal tightening stacks on top of the reactive adjustment.
 
+#![allow(clippy::too_many_arguments)]
+
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::holt_winters::HoltWinters;
 use apollo_engine::engine::lock_ext::LockRecover;

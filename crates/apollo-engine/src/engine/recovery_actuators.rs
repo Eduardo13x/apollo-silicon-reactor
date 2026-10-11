@@ -1,6 +1,6 @@
 //! Actuator effect contracts (plan C08) — fake OS adapters only in unit tests.
 
-use crate::engine::recovery_errors::{ErrorClass, ExecutionError, classify};
+use crate::engine::recovery_errors::{classify, ErrorClass, ExecutionError};
 use crate::engine::recovery_telemetry::ScopedProcessIdentity;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

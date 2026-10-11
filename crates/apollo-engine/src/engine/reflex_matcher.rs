@@ -1,20 +1,24 @@
-//! Shadow first hop: recognise a closed reflex menu, never fire it.
+//! Shadow first hop: recognise closed reflex menus, never fire them.
 //!
-//! Frozen 2026-09-16. Name: [`ReflexMatcher`] (option-attention). Not a second
-//! brain, not an actuator, not a promoter.
+//! Frozen 2026-09-16, extended 2026-09-17. Name: [`ReflexMatcher`]
+//! (option-attention). Not a second brain, not an actuator, not a promoter.
 //!
-//! Menu this hop: [`ReflexActionKind::InteractionQos`],
-//! [`ReflexActionKind::TemporalBoost`], plus noop. Other kinds are rejected.
-//! Phase is Shadow only. [`ReflexMatcher::observe`] never returns Admit, never
-//! performs a syscall, and never names a promoter.
+//! Kind hop: [`ReflexActionKind::InteractionQos`],
+//! [`ReflexActionKind::TemporalBoost`], plus noop. Other kinds are rejected
+//! for policies. Isolated questions (act / who / lane / next / ttl) share the
+//! same context encode, do not attend to each other, and never set
+//! [`would_fire`](ReflexMatchReport::would_fire). Phase is Shadow only.
+//! [`ReflexMatcher::observe`] never returns Admit, never performs a syscall,
+//! and never names a promoter.
 //!
-//! Pending vs live: [`ReflexMatcher::prepare`] stages one evidence-0 policy.
-//! Live policies enter only through [`ReflexMatcher::install_policy`], which
-//! production calls from the promoter in `rsi.rs`. Gold may update
-//! confidence on the live table; it cannot install.
+//! Pending vs live: [`ReflexMatcher::prepare`] stages one evidence-0 policy
+//! from the kind hop. Live policies enter only through
+//! [`ReflexMatcher::install_policy`], which production calls from the promoter
+//! in `rsi.rs`. Gold may update confidence on the live table; it cannot install.
 //!
-//! Shuffle-KL below [`SHUFFLE_KL_MIN`] fail-closes: the scores ignored context
-//! and only memorised a prior. Matcher scores ≠ AIS ≠ Gold ≠ causal.
+//! Shuffle-KL below [`SHUFFLE_KL_MIN`] fail-closes that question: the scores
+//! ignored context and only memorised a prior. Matcher scores ≠ AIS ≠ Gold ≠
+//! causal.
 
 use std::time::Instant;
 
@@ -25,13 +29,16 @@ use crate::engine::reflex::{
     ReflexActionKind, ReflexIntent, ReflexSource, ReflexTarget, ReflexTrigger,
 };
 
-const MATCHER_SCHEMA: u16 = 1;
+const MATCHER_SCHEMA: u16 = 2;
 const CONTEXT_DIM: usize = LATENT_DIM;
 const MENU_LEN: usize = 3;
+pub const MAX_WHO: usize = 8;
+pub const MAX_NEXT: usize = 4;
 const MAX_POLICIES: usize = 16;
 const MIN_TTL_MS: u64 = 100;
 const MAX_TTL_MS: u64 = 12_000;
 const MAX_EVIDENCE: u32 = 256;
+const LABEL_CHARS: usize = 16;
 pub const SHUFFLE_KL_MIN: f64 = 0.05;
 const ENTROPY_FAIL: f64 = 0.95;
 const LATENT_BLEND: f64 = 0.70;
@@ -233,12 +240,41 @@ impl ReflexPolicy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatcherWhoCandidate {
+    pub label: String,
+    pub pid: u32,
+    pub foreground: bool,
+    pub build: bool,
+    pub chromium: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatcherNextCandidate {
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ReflexMatchInput<'a> {
     pub cycle: u64,
     pub fingerprint: ReflexContextFingerprint,
     pub latent: Option<&'a [f64; LATENT_DIM]>,
     pub jepa_usable: bool,
+    pub who: &'a [MatcherWhoCandidate],
+    pub next: &'a [MatcherNextCandidate],
+}
+
+impl<'a> ReflexMatchInput<'a> {
+    pub fn new(cycle: u64, fingerprint: ReflexContextFingerprint) -> Self {
+        Self {
+            cycle,
+            fingerprint,
+            latent: None,
+            jepa_usable: false,
+            who: &[],
+            next: &[],
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -252,6 +288,12 @@ pub struct ReflexMatchReport {
     pub evidence_count: u32,
     pub origin: String,
     pub scores: Vec<f64>,
+    pub act: String,
+    pub who: String,
+    pub who_pid: u32,
+    pub lane: String,
+    pub next: String,
+    pub ttl: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -269,6 +311,12 @@ pub struct ReflexMatchStatus {
     pub ticks: u64,
     pub fail_closed_total: u64,
     pub would_fire_total: u64,
+    pub act: String,
+    pub who: String,
+    pub who_pid: u32,
+    pub lane: String,
+    pub next: String,
+    pub ttl: String,
 }
 
 impl Default for ReflexMatchStatus {
@@ -286,6 +334,12 @@ impl Default for ReflexMatchStatus {
             ticks: 0,
             fail_closed_total: 0,
             would_fire_total: 0,
+            act: String::new(),
+            who: String::new(),
+            who_pid: 0,
+            lane: String::new(),
+            next: String::new(),
+            ttl: String::new(),
         }
     }
 }
@@ -477,6 +531,12 @@ impl ReflexMatcher {
             evidence_count: 0,
             origin: String::new(),
             scores: vec![0.0; MENU_LEN],
+            act: String::new(),
+            who: String::new(),
+            who_pid: 0,
+            lane: String::new(),
+            next: String::new(),
+            ttl: String::new(),
         };
         if !input.fingerprint.is_finite() {
             return self.finish(report, started);
@@ -485,6 +545,7 @@ impl ReflexMatcher {
         if context.iter().any(|value| !value.is_finite()) {
             return self.finish(report, started);
         }
+        fill_isolated_questions(&mut report, &context, input.who, input.next);
         let logits = score_menu(&self.keys, &context);
         let Some(probs) = softmax(&logits) else {
             return self.finish(report, started);
@@ -560,6 +621,12 @@ impl ReflexMatcher {
             ticks: self.ticks,
             fail_closed_total: self.fail_closed_total,
             would_fire_total: self.would_fire_total,
+            act: report.act.clone(),
+            who: report.who.clone(),
+            who_pid: report.who_pid,
+            lane: report.lane.clone(),
+            next: report.next.clone(),
+            ttl: report.ttl.clone(),
         };
         report
     }
@@ -597,6 +664,202 @@ fn option_keys() -> [[f64; CONTEXT_DIM]; MENU_LEN] {
     keys[2][7] = 0.8;
     keys[2][4] = 0.3;
     keys
+}
+
+pub fn compact_menu_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed.chars().take(LABEL_CHARS).collect()
+}
+
+fn fill_isolated_questions(
+    report: &mut ReflexMatchReport,
+    context: &[f64; CONTEXT_DIM],
+    who: &[MatcherWhoCandidate],
+    next: &[MatcherNextCandidate],
+) {
+    let act_names = ["noop", "act"];
+    let act_keys = act_keys();
+    if let Some(index) = pick_isolated(&act_keys, context) {
+        report.act = act_names[index].to_string();
+    }
+
+    let mut who_names = vec!["noop".to_string()];
+    let mut who_keys = vec![qos_key()];
+    let mut who_pids = vec![0_u32];
+    for candidate in who.iter().take(MAX_WHO) {
+        let label = compact_menu_label(&candidate.label);
+        if label.is_empty() {
+            continue;
+        }
+        who_names.push(label);
+        who_keys.push(who_key(candidate));
+        who_pids.push(candidate.pid);
+    }
+    if let Some(index) = pick_isolated(&who_keys, context) {
+        report.who = who_names[index].clone();
+        report.who_pid = who_pids[index];
+    }
+
+    let lane_names = ["noop", "task-qos", "nice", "io-release"];
+    let lane_keys = lane_keys();
+    if let Some(index) = pick_isolated(&lane_keys, context) {
+        report.lane = lane_names[index].to_string();
+    }
+
+    let mut next_names = vec!["noop".to_string()];
+    let mut next_keys = vec![qos_key()];
+    for candidate in next.iter().take(MAX_NEXT) {
+        let label = compact_menu_label(&candidate.label);
+        if label.is_empty() {
+            continue;
+        }
+        next_names.push(label);
+        next_keys.push(next_key());
+    }
+    if let Some(index) = pick_isolated(&next_keys, context) {
+        report.next = next_names[index].clone();
+    }
+
+    let ttl_names = ["skip", "short", "standard", "long"];
+    let ttl_keys = ttl_keys();
+    if let Some(index) = pick_isolated(&ttl_keys, context) {
+        report.ttl = ttl_names[index].to_string();
+    }
+}
+
+fn qos_key() -> [f64; CONTEXT_DIM] {
+    let mut key = [0.0; CONTEXT_DIM];
+    key[3] = 1.0;
+    key
+}
+
+fn act_keys() -> [[f64; CONTEXT_DIM]; 2] {
+    let mut keys = [[0.0; CONTEXT_DIM]; 2];
+    keys[0][3] = 1.0;
+    keys[1][1] = 2.0;
+    keys
+}
+
+fn lane_keys() -> [[f64; CONTEXT_DIM]; 4] {
+    let mut keys = [[0.0; CONTEXT_DIM]; 4];
+    keys[0][3] = 1.0;
+    keys[1][1] = 1.0;
+    keys[1][2] = 0.8;
+    keys[1][3] = 0.4;
+    keys[2][4] = 1.0;
+    keys[2][0] = 0.5;
+    keys[3][1] = 0.4;
+    keys[3][7] = 1.0;
+    keys[3][5] = 0.3;
+    keys
+}
+
+fn ttl_keys() -> [[f64; CONTEXT_DIM]; 4] {
+    let mut keys = [[0.0; CONTEXT_DIM]; 4];
+    keys[0][3] = 1.0;
+    keys[1][1] = 1.0;
+    keys[2][2] = 0.7;
+    keys[2][3] = 0.4;
+    keys[3][0] = 1.0;
+    keys[3][4] = 0.5;
+    keys
+}
+
+fn who_key(candidate: &MatcherWhoCandidate) -> [f64; CONTEXT_DIM] {
+    let mut key = [0.0; CONTEXT_DIM];
+    if candidate.foreground {
+        key[1] = 2.0;
+        key[2] = 0.8;
+        return key;
+    }
+    if candidate.build {
+        key[0] = 1.0;
+        key[4] = 0.9;
+        return key;
+    }
+    if candidate.chromium {
+        key[7] = 1.0;
+        key[1] = 0.7;
+        return key;
+    }
+    key[5] = 0.5;
+    key[4] = 0.3;
+    key
+}
+
+fn next_key() -> [f64; CONTEXT_DIM] {
+    let mut key = [0.0; CONTEXT_DIM];
+    key[1] = 2.0;
+    key[7] = 0.3;
+    key
+}
+
+fn pick_isolated(keys: &[[f64; CONTEXT_DIM]], context: &[f64; CONTEXT_DIM]) -> Option<usize> {
+    if keys.len() < 2 {
+        return None;
+    }
+    let logits = score_keys(keys, context);
+    let probs = softmax_slice(&logits)?;
+    let shuffled = shuffle_context(context);
+    let shuffled_probs = softmax_slice(&score_keys(keys, &shuffled))?;
+    let kl = kl_slice(&probs, &shuffled_probs);
+    if !kl.is_finite() || kl < SHUFFLE_KL_MIN {
+        return None;
+    }
+    probs
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(index, _)| index)
+}
+
+fn score_keys(keys: &[[f64; CONTEXT_DIM]], context: &[f64; CONTEXT_DIM]) -> Vec<f64> {
+    keys.iter()
+        .map(|key| {
+            key.iter()
+                .zip(context.iter())
+                .map(|(k, c)| k * c)
+                .sum::<f64>()
+        })
+        .collect()
+}
+
+fn softmax_slice(logits: &[f64]) -> Option<Vec<f64>> {
+    if logits.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut exps = Vec::with_capacity(logits.len());
+    let mut sum = 0.0;
+    for logit in logits {
+        let exp = (logit - max).exp();
+        if !exp.is_finite() {
+            return None;
+        }
+        exps.push(exp);
+        sum += exp;
+    }
+    if !(sum.is_finite() && sum > 0.0) {
+        return None;
+    }
+    for value in &mut exps {
+        *value /= sum;
+    }
+    Some(exps)
+}
+
+fn kl_slice(p: &[f64], q: &[f64]) -> f64 {
+    p.iter()
+        .zip(q.iter())
+        .map(|(pi, qi)| {
+            let p = (*pi).max(FLOOR);
+            let q = (*qi).max(FLOOR);
+            p * (p / q).ln()
+        })
+        .sum()
 }
 
 fn compose_context(
@@ -700,9 +963,9 @@ mod tests {
     }
 
     fn stutter_input<'a>(latent: Option<&'a [f64; LATENT_DIM]>) -> ReflexMatchInput<'a> {
-        ReflexMatchInput {
-            cycle: 9,
-            fingerprint: ReflexContextFingerprint {
+        let mut input = ReflexMatchInput::new(
+            9,
+            ReflexContextFingerprint {
                 pressure: 0.1,
                 stutter: 0.9,
                 foreground: 0.9,
@@ -712,15 +975,16 @@ mod tests {
                 thermal: 0.0,
                 latency: 0.1,
             },
-            latent,
-            jepa_usable: latent.is_some(),
-        }
+        );
+        input.latent = latent;
+        input.jepa_usable = latent.is_some();
+        input
     }
 
     fn pressure_input<'a>(latent: Option<&'a [f64; LATENT_DIM]>) -> ReflexMatchInput<'a> {
-        ReflexMatchInput {
-            cycle: 9,
-            fingerprint: ReflexContextFingerprint {
+        let mut input = ReflexMatchInput::new(
+            9,
+            ReflexContextFingerprint {
                 pressure: 0.9,
                 stutter: 0.1,
                 foreground: 0.0,
@@ -730,15 +994,16 @@ mod tests {
                 thermal: 0.2,
                 latency: 0.8,
             },
-            latent,
-            jepa_usable: latent.is_some(),
-        }
+        );
+        input.latent = latent;
+        input.jepa_usable = latent.is_some();
+        input
     }
 
     fn uninformative_input() -> ReflexMatchInput<'static> {
-        ReflexMatchInput {
-            cycle: 3,
-            fingerprint: ReflexContextFingerprint {
+        ReflexMatchInput::new(
+            3,
+            ReflexContextFingerprint {
                 pressure: 0.0,
                 stutter: 0.0,
                 foreground: 0.0,
@@ -748,9 +1013,7 @@ mod tests {
                 thermal: 0.0,
                 latency: 0.0,
             },
-            latent: None,
-            jepa_usable: false,
-        }
+        )
     }
 
     #[test]
@@ -761,6 +1024,8 @@ mod tests {
         assert!(!production.contains("RootAction"));
         assert!(!production.contains("SIGSTOP"));
         assert!(!production.contains("ReflexDecision::Admit"));
+        assert!(!production.contains("Jevlike"));
+        assert!(!production.contains("jevlike"));
     }
 
     #[test]
@@ -828,14 +1093,11 @@ mod tests {
     #[test]
     fn non_finite_fingerprint_fail_closes() {
         let mut matcher = ReflexMatcher::new();
-        let mut fingerprint = ReflexContextFingerprint::default();
-        fingerprint.pressure = f64::NAN;
-        let report = matcher.observe(ReflexMatchInput {
-            cycle: 1,
-            fingerprint,
-            latent: None,
-            jepa_usable: false,
-        });
+        let fingerprint = ReflexContextFingerprint {
+            pressure: f64::NAN,
+            ..Default::default()
+        };
+        let report = matcher.observe(ReflexMatchInput::new(1, fingerprint));
         assert!(report.fail_closed);
         assert!(report.chosen.is_empty());
     }
@@ -943,5 +1205,139 @@ mod tests {
         matcher.observe_gold(ReflexActionKind::InteractionQos, false, 0.0);
         let after = matcher.observe(stutter_input(None));
         assert!(!after.would_fire);
+    }
+
+    #[test]
+    fn isolated_questions_do_not_change_kind_hop() {
+        let who = [
+            MatcherWhoCandidate {
+                label: "Alacritty".to_string(),
+                pid: 11,
+                foreground: true,
+                build: false,
+                chromium: false,
+            },
+            MatcherWhoCandidate {
+                label: "rustc".to_string(),
+                pid: 22,
+                foreground: false,
+                build: true,
+                chromium: false,
+            },
+        ];
+        let next = [MatcherNextCandidate {
+            label: "Safari".to_string(),
+        }];
+        let mut input = stutter_input(None);
+        input.who = &who;
+        input.next = &next;
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(input);
+        assert!(!report.fail_closed, "kl={}", report.shuffle_kl);
+        assert_eq!(report.chosen, "interaction-qos");
+        assert!(!report.would_fire);
+        assert_eq!(matcher.last_status().phase, "shadow");
+    }
+
+    #[test]
+    fn stutter_foreground_prefers_terminal_over_rustc() {
+        let who = [
+            MatcherWhoCandidate {
+                label: "Alacritty".to_string(),
+                pid: 11,
+                foreground: true,
+                build: true,
+                chromium: false,
+            },
+            MatcherWhoCandidate {
+                label: "rustc".to_string(),
+                pid: 22,
+                foreground: false,
+                build: true,
+                chromium: false,
+            },
+        ];
+        let mut input = stutter_input(None);
+        input.who = &who;
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(input);
+        assert_eq!(report.who, "Alacritty");
+        assert_eq!(report.who_pid, 11);
+        assert_ne!(report.who, "rustc");
+        assert!(!report.would_fire);
+    }
+
+    #[test]
+    fn stutter_lane_prefers_task_qos_not_nice() {
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(stutter_input(None));
+        assert_eq!(report.lane, "task-qos");
+        assert_ne!(report.lane, "nice");
+        assert_ne!(report.chosen, "nice");
+        assert!(!kind_on_menu(ReflexActionKind::Nice));
+    }
+
+    #[test]
+    fn isolated_questions_never_set_would_fire() {
+        let who = [MatcherWhoCandidate {
+            label: "Alacritty".to_string(),
+            pid: 11,
+            foreground: true,
+            build: false,
+            chromium: false,
+        }];
+        let mut input = stutter_input(None);
+        input.who = &who;
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(input);
+        assert_eq!(report.act, "act");
+        assert_eq!(report.who, "Alacritty");
+        assert_eq!(report.lane, "task-qos");
+        assert_eq!(report.ttl, "short");
+        assert!(!report.would_fire);
+        assert!(matcher
+            .intent_for(
+                9,
+                ReflexTarget {
+                    pid: 11,
+                    start_sec: 1,
+                    start_usec: 1,
+                    name: "Alacritty".to_string(),
+                },
+            )
+            .is_none());
+    }
+
+    #[test]
+    fn next_app_scores_in_shadow_and_empty_next_fail_closes_that_question() {
+        let next = [MatcherNextCandidate {
+            label: "Safari".to_string(),
+        }];
+        let mut with_next = stutter_input(None);
+        with_next.next = &next;
+        let mut matcher = ReflexMatcher::new();
+        let picked = matcher.observe(with_next);
+        assert_eq!(picked.next, "Safari");
+        assert!(!picked.would_fire);
+        let empty = matcher.observe(stutter_input(None));
+        assert!(empty.next.is_empty());
+    }
+
+    #[test]
+    fn empty_who_fail_closes_who_without_touching_kind() {
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(stutter_input(None));
+        assert_eq!(report.chosen, "interaction-qos");
+        assert!(report.who.is_empty());
+        assert_eq!(report.who_pid, 0);
+    }
+
+    #[test]
+    fn pressure_lane_can_prefer_nice_while_kind_stays_temporal_boost() {
+        let mut matcher = ReflexMatcher::new();
+        let report = matcher.observe(pressure_input(None));
+        assert_eq!(report.chosen, "temporal-boost");
+        assert_eq!(report.lane, "nice");
+        assert!(!report.would_fire);
     }
 }

@@ -267,6 +267,7 @@ impl OverflowGuard {
     /// - presión RAM > 0.92 sostenida
     ///
     /// `compressor_pressure` is the raw compressor ratio (0.0-1.0) for RL state.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_event(
         &mut self,
         memory_pressure: f64,
@@ -645,13 +646,11 @@ mod tests {
 
         assert!(
             offset_fresh < -0.04,
-            "evento reciente debe tener offset alto: {}",
-            offset_fresh
+            "evento reciente debe tener offset alto: {offset_fresh}"
         );
         assert!(
             offset_old > -0.03,
-            "evento de 8h debe tener offset reducido: {}",
-            offset_old
+            "evento de 8h debe tener offset reducido: {offset_old}"
         );
         assert!(
             offset_old > offset_fresh,
@@ -666,8 +665,7 @@ mod tests {
         let offset = guard.compute_dynamic_offset();
         assert!(
             offset > -0.10,
-            "20 eventos de 24h+ no deben mantener offset al piso: {}",
-            offset
+            "20 eventos de 24h+ no deben mantener offset al piso: {offset}"
         );
     }
 
@@ -677,8 +675,7 @@ mod tests {
         let offset = guard.compute_dynamic_offset();
         assert!(
             offset >= -0.20,
-            "offset nunca debe bajar del piso -20pp: {}",
-            offset
+            "offset nunca debe bajar del piso -20pp: {offset}"
         );
     }
 

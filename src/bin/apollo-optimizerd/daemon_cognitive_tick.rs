@@ -62,7 +62,6 @@ use apollo_engine::engine::iokit_sensors::HardwareSnapshot;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::lotka_volterra::StabilityRegime;
 use apollo_engine::engine::maintenance_state::MaintenanceState;
-use apollo_engine::engine::memory_regime::{MemoryRegime, MemoryRegimeEvidence};
 use apollo_engine::engine::nars_belief::TruthValue;
 use apollo_engine::engine::overflow_guard::OverflowThresholds;
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
@@ -70,7 +69,6 @@ use apollo_engine::engine::predictive_agent::{
     specialist, tally_votes, Intervention, SpecialistVote,
 };
 use apollo_engine::engine::signal_intelligence::SignalDigest;
-use apollo_engine::engine::types::OptimizationProfile;
 use apollo_engine::engine::workload_classifier::WorkloadMode;
 use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
 
@@ -84,12 +82,6 @@ const MONOPOLY_BELIEF_CONFIDENCE_TARGET: f32 = 0.80;
 /// completely [Gray & Reuter 1992 §11, evidence-gated decisions].
 const MONOPOLY_MATURITY_FLOOR: f64 = 0.4;
 
-/// A predictive recommendation alone must not pin the daemon to an
-/// aggressive profile. Require both meaningful present pressure and an
-/// independent imminent-risk signal before installing an automatic override.
-const AGGRESSIVE_OVERRIDE_PRESSURE_FLOOR: f64 = 0.50;
-const AGGRESSIVE_OVERRIDE_OOM_RISK_FLOOR: f64 = 0.30;
-const AGGRESSIVE_OVERRIDE_ODE_URGENCY_FLOOR: f64 = 0.75;
 use apollo_engine::engine::user_context::UserContext;
 
 /// Per-process habituation bucket window size: unchanged ≥ this many cycles
@@ -161,8 +153,8 @@ pub struct SpecialistVotingOutput {
     /// tuple for the daemon to store in `last_specialist_votes` so Loop 3 can
     /// issue outcome feedback next cycle.  `None` when consensus.
     pub disagreement_record: Option<(Vec<SpecialistVote>, Intervention)>,
-    /// Predictive recommendation that produced a real threshold/profile
-    /// change this cycle. This is consumed by the causal telemetry lane.
+    /// Specialist voting is a teacher/oracle lane. It never mutates policy,
+    /// therefore it cannot claim a directly applied intervention.
     pub applied_intervention: Option<Intervention>,
 }
 
@@ -197,28 +189,6 @@ pub fn apply_presence_factor(votes: &mut [SpecialistVote], factor: f64) -> u64 {
         }
     }
     modulated
-}
-
-/// Decides whether a `SuggestAggressive` recommendation may temporarily
-/// override the automatic profile controller. The predictor may recommend an
-/// intervention while the machine is calm; that recommendation must remain
-/// advisory until the physical signals corroborate it.
-#[inline]
-fn should_apply_aggressive_override(
-    pressure_smooth: f64,
-    pressure_velocity: f64,
-    pressure_predicted_30s: f64,
-    p_oom_30s: f64,
-    ode_t_sat_urgency: f64,
-    background_pressure_threshold: f64,
-) -> bool {
-    if pressure_smooth < AGGRESSIVE_OVERRIDE_PRESSURE_FLOOR {
-        return false;
-    }
-
-    p_oom_30s >= AGGRESSIVE_OVERRIDE_OOM_RISK_FLOOR
-        || ode_t_sat_urgency >= AGGRESSIVE_OVERRIDE_ODE_URGENCY_FLOOR
-        || (pressure_velocity > 0.0 && pressure_predicted_30s >= background_pressure_threshold)
 }
 
 /// Phase 3.1 — Skill-Aware Prediction confidence multiplier.
@@ -261,16 +231,18 @@ fn contextual_vote_factor(bias: ContextualActionBias) -> f64 {
     (1.0 + bias.score.clamp(-1.0, 1.0) * 0.15).clamp(0.85, 1.15)
 }
 
+type ContextualBiasOutcome = (
+    u64,
+    u64,
+    Option<(Intervention, f64)>,
+    Option<(Intervention, f64)>,
+);
+
 fn apply_contextual_world_model_bias(
     votes: &mut [SpecialistVote],
     world_model: &WorldModel,
     workload: &str,
-) -> (
-    u64,
-    u64,
-    Option<(Intervention, f64)>,
-    Option<(Intervention, f64)>,
-) {
+) -> ContextualBiasOutcome {
     let mut cache: [Option<ContextualActionBias>; 4] = [None; 4];
     let mut modulated = 0_u64;
     let mut gpu_modulated = 0_u64;
@@ -313,17 +285,6 @@ fn apply_contextual_world_model_bias(
     (modulated, gpu_modulated, strongest, strongest_gpu)
 }
 
-#[inline]
-fn has_physical_memory_authority(memory_evidence: &MemoryRegimeEvidence) -> bool {
-    memory_evidence.sustained
-        && memory_evidence.adverse_flow
-        && memory_evidence.confidence > 0.0
-        && matches!(
-            memory_evidence.regime,
-            MemoryRegime::Contended | MemoryRegime::Crisis
-        )
-}
-
 /// Super Learner specialist voting + accuracy feedback.
 ///
 /// Runs once per cycle, **after** `PredictiveAgent::select_action_with_confidence`
@@ -331,17 +292,16 @@ fn has_physical_memory_authority(memory_evidence: &MemoryRegimeEvidence) -> bool
 /// `decision_stage::run`.  Mutates `feedback` in-place so the next cycle can
 /// read back the actual firing signals.
 ///
-/// Side effects: on disagreement, emits a `specialist_disagreement` audit
-/// line; on `SuggestAggressive`, may set a short predictive governor lease only
-/// when current pressure and an independent risk signal corroborate it.
+/// Side effects are observational only: disagreement telemetry, specialist
+/// accuracy, and confidence counters. The result is teacher/oracle evidence;
+/// production policy is owned by `CognitiveRuntime`.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_specialist_voting(
     state: &SharedState,
     lctx: &mut LearningContext<'_>,
     signal_digest: &SignalDigest,
-    memory_evidence: &MemoryRegimeEvidence,
     feedback: &mut SpecialistFeedbackState,
-    overflow_thresholds: &mut OverflowThresholds,
+    overflow_thresholds: OverflowThresholds,
     linucb_choice: Intervention,
     linucb_confidence: f64,
     cycle_count: u64,
@@ -657,60 +617,10 @@ pub fn apply_specialist_voting(
         intervention
     };
 
-    // Apply the ensemble winner, not the earlier LinUCB proposal.  The
-    // distinction matters: telemetry may only claim a threshold treatment
-    // when the final voted intervention actually changed policy.
-    let physical_corroboration = has_physical_memory_authority(memory_evidence);
-    let thresholds_before = *overflow_thresholds;
-    if intervention != Intervention::TightenThresholds || physical_corroboration {
-        *overflow_thresholds = lctx
-            .predictive_agent
-            .adjust_thresholds_for(intervention, *overflow_thresholds);
-    }
-    let mut applied_intervention = if intervention == Intervention::TightenThresholds
-        && (thresholds_before.bg_pressure != overflow_thresholds.bg_pressure
-            || thresholds_before.critical_pressure != overflow_thresholds.critical_pressure
-            || thresholds_before.extreme_pressure != overflow_thresholds.extreme_pressure)
-    {
-        Some(Intervention::TightenThresholds)
-    } else {
-        None
-    };
-
-    // A learned recommendation is advisory while the machine is calm. Only
-    // let it take over the profile controller when physical telemetry confirms
-    // an imminent memory-risk condition.
-    if intervention == Intervention::SuggestAggressive
-        && physical_corroboration
-        && should_apply_aggressive_override(
-            signal_digest.pressure_smooth,
-            signal_digest.pressure_velocity,
-            signal_digest.pressure_predicted_30s,
-            signal_digest.p_oom_30s,
-            ode_t_sat_urgency,
-            overflow_thresholds.bg_pressure,
-        )
-    {
-        let mut pg = state.policy.lock_recover();
-        if pg.governor.set_predictive_override(
-            OptimizationProfile::AggressiveRoot,
-            30,
-            "predictive-agent: proactive pressure mitigation".to_string(),
-        ) {
-            applied_intervention = Some(Intervention::SuggestAggressive);
-        }
-    } else {
-        state
-            .policy
-            .lock_recover()
-            .governor
-            .clear_predictive_override();
-    }
-
     SpecialistVotingOutput {
         intervention,
         disagreement_record,
-        applied_intervention,
+        applied_intervention: None,
     }
 }
 
@@ -917,37 +827,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn suggest_aggressive_stays_advisory_when_the_machine_is_calm() {
-        assert!(
-            !should_apply_aggressive_override(
-                0.32, // current pressure on the M4 when the bug reproduced
-                0.01, 0.38, 0.0, 0.0, 0.65,
-            ),
-            "a learned recommendation must not override a calm profile"
-        );
-    }
-
-    #[test]
-    fn suggest_aggressive_requires_current_pressure_plus_risk_evidence() {
-        // Even severe-looking forecasts cannot pin an idle machine to
-        // aggressive mode without meaningful current pressure.
-        assert!(!should_apply_aggressive_override(
-            0.49, 0.10, 0.90, 0.90, 0.90, 0.65,
-        ));
-
-        // Any corroborating risk source may escalate once pressure is real.
-        assert!(should_apply_aggressive_override(
-            0.50, 0.01, 0.70, 0.0, 0.0, 0.65,
-        ));
-        assert!(should_apply_aggressive_override(
-            0.50, 0.0, 0.40, 0.30, 0.0, 0.65,
-        ));
-        assert!(should_apply_aggressive_override(
-            0.50, 0.0, 0.40, 0.0, 0.75, 0.65,
-        ));
-    }
-
     // ── Phase 5.1 wiring — `apply_presence_factor` helper ────────────────────
 
     fn vote(name: &'static str, intervention: Intervention, confidence: f64) -> SpecialistVote {
@@ -1106,8 +985,7 @@ mod tests {
         // ~midway between floor and 1.0 (0.7 ± ε)
         assert!(
             factor > MONOPOLY_MATURITY_FLOOR + 0.2 && factor < 1.0,
-            "half-progress factor was {}",
-            factor
+            "half-progress factor was {factor}"
         );
     }
 
@@ -1117,8 +995,8 @@ mod tests {
         let f_young = monopoly_maturity_factor(Some(100));
         let f_mid = monopoly_maturity_factor(Some(4));
         let f_mature = monopoly_maturity_factor(Some(1));
-        assert!(f_young <= f_mid, "{} <= {}", f_young, f_mid);
-        assert!(f_mid <= f_mature, "{} <= {}", f_mid, f_mature);
+        assert!(f_young <= f_mid, "{f_young} <= {f_mid}");
+        assert!(f_mid <= f_mature, "{f_mid} <= {f_mature}");
     }
 
     #[test]
@@ -1129,28 +1007,6 @@ mod tests {
         assert!(!fb.prev_monopoly_fired);
         assert!(!fb.prev_kalman_fired);
         assert!(!fb.prev_linucb_intervened);
-    }
-
-    #[test]
-    fn learned_memory_actions_require_sustained_physical_authority() {
-        let mut evidence = MemoryRegimeEvidence {
-            regime: MemoryRegime::Contended,
-            generation: 1,
-            confidence: 1.0,
-            normalized_score: 0.8,
-            swap_fraction_of_ram: 0.3,
-            swap_growth_fraction_per_minute: 0.01,
-            adverse_flow: true,
-            sustained: false,
-            vm_work_saturation: None,
-        };
-        assert!(!has_physical_memory_authority(&evidence));
-
-        evidence.sustained = true;
-        assert!(has_physical_memory_authority(&evidence));
-
-        evidence.adverse_flow = false;
-        assert!(!has_physical_memory_authority(&evidence));
     }
 
     // ── Phase 4.3.1 — Specialist accuracy purge inhibition ───────────────────
@@ -1236,9 +1092,7 @@ mod tests {
         let after = tracker.weight(specialist::HAZARD);
         assert!(
             after < before,
-            "HAZARD weight should depress when accepting 'wrong' update outside purge window: {} -> {}",
-            before,
-            after
+            "HAZARD weight should depress when accepting 'wrong' update outside purge window: {before} -> {after}"
         );
     }
 

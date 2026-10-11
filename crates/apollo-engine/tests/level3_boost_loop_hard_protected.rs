@@ -111,6 +111,7 @@ fn ctx_under_pressure(level: ProtectionLevel) -> ActionContext {
         is_on_battery: Some(false),
         wakeups_per_sec: Some(40.0),
         ctx_switches_per_sec: Some(200.0),
+        distill_tick_scale: None,
     }
 }
 

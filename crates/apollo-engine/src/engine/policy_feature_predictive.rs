@@ -129,6 +129,7 @@ mod tests {
             is_on_battery: None,
             wakeups_per_sec: None,
             ctx_switches_per_sec: None,
+            distill_tick_scale: None,
         }
     }
 

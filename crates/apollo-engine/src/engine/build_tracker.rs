@@ -238,7 +238,7 @@ mod tests {
         let mut bt = BuildTracker::new();
         // Peak 10 rustc
         let peak_names: Vec<&str> = std::iter::once("cargo")
-            .chain(std::iter::repeat("rustc").take(10))
+            .chain(std::iter::repeat_n("rustc", 10))
             .collect();
         bt.tick(&procs(&peak_names));
         // 1 rustc remaining → 90% → Finishing

@@ -504,6 +504,61 @@ pub enum OverrideOrigin {
     Predictive,
 }
 
+/// Why a bridged recommendation stayed under the apply floor, and how far.
+///
+/// Counters only. They do not feed the planner and they do not move the floors.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyFloorGap {
+    #[serde(default)]
+    pub producer: u64,
+    #[serde(default)]
+    pub uncertainty: u64,
+    #[serde(default)]
+    pub authority: u64,
+    #[serde(default)]
+    pub calibration: u64,
+    #[serde(default)]
+    pub distance_lt_neg_50: u64,
+    #[serde(default)]
+    pub distance_neg_50_to_neg_20: u64,
+    #[serde(default)]
+    pub distance_neg_20_to_neg_10: u64,
+    #[serde(default)]
+    pub distance_neg_10_to_zero: u64,
+    #[serde(default)]
+    pub distance_zero_to_pos_10: u64,
+    #[serde(default)]
+    pub distance_pos_10_to_pos_20: u64,
+    #[serde(default)]
+    pub distance_gt_pos_20: u64,
+    #[serde(default)]
+    pub family_boost: u64,
+    #[serde(default)]
+    pub family_throttle: u64,
+    #[serde(default)]
+    pub family_freeze: u64,
+    #[serde(default)]
+    pub family_qos: u64,
+    #[serde(default)]
+    pub family_prewarm: u64,
+    #[serde(default)]
+    pub family_other: u64,
+    #[serde(default)]
+    pub score_50: u64,
+    #[serde(default)]
+    pub score_55: u64,
+    #[serde(default)]
+    pub score_60: u64,
+    #[serde(default)]
+    pub score_65: u64,
+    #[serde(default)]
+    pub score_70: u64,
+    #[serde(default)]
+    pub score_75: u64,
+    #[serde(default)]
+    pub score_80: u64,
+}
+
 /// Cross-crate visibility: used by apollo-optimizerd socket_handler.rs, metrics_reporter.rs,
 /// and daemon_dispatch_tick.rs tests; also by apollo-menubar (indirectly via DaemonStatus).
 /// Audited 2026-05-09 during Sprint 5 Mes 0 workspace split.
@@ -511,6 +566,9 @@ pub enum OverrideOrigin {
 #[serde(default)]
 pub struct RuntimeMetrics {
     pub cycles: u64,
+    /// Current daemon/world epoch. Zero means legacy/unknown identity.
+    #[serde(default)]
+    pub daemon_epoch: u64,
     pub boosts_applied: u64,
     pub throttles_applied: u64,
     pub freezes_applied: u64,
@@ -550,6 +608,22 @@ pub struct RuntimeMetrics {
     /// how `UX-p broken 100%` was reported on a responsive machine.
     #[serde(default)]
     pub perceptual_latency_health: String,
+    /// Schedule-jitter observations currently eligible for `UX-p`.
+    /// The required minimum stays [`crate::engine::latency_monitor::LATENCY_MIN_SAMPLES`].
+    #[serde(default)]
+    pub perceptual_latency_sample_count: u64,
+    /// Why `UX-p` has no score. Empty when the observation was assessed.
+    /// Does not change [`crate::engine::latency_monitor::LATENCY_MIN_SAMPLES`].
+    #[serde(default)]
+    pub perceptual_latency_withhold: String,
+    /// Cycles with no finished probe while the sample count is still under
+    /// [`crate::engine::latency_monitor::LATENCY_MIN_SAMPLES`]. Not a rejection.
+    #[serde(default)]
+    pub perceptual_latency_probe_absent_total: u64,
+    /// Completed probes that could not be scored for a reason other than
+    /// being under [`crate::engine::latency_monitor::LATENCY_MIN_SAMPLES`].
+    #[serde(default)]
+    pub perceptual_latency_ineligible_total: u64,
     #[serde(default)]
     pub perceptual_latency_source: String,
     /// Reserved for direct local HID/browser bridges. None means unmeasured;
@@ -912,6 +986,10 @@ pub struct RuntimeMetrics {
     /// authority that actually stopped it.
     #[serde(default)]
     pub apollo_overhead_policy_speculation_allowed: bool,
+    /// Specific predicate behind an `overhead-budget` denial. `none` when
+    /// speculation is allowed. Does not change the governor thresholds.
+    #[serde(default)]
+    pub apollo_overhead_speculation_denial: String,
     /// Freshness of the physical pressure sample used by Continuity and
     /// speculative accelerators. Stale samples fail closed.
     #[serde(default)]
@@ -1466,6 +1544,11 @@ pub struct RuntimeMetrics {
     pub local_consolidation_system1_updates: u64,
     pub post_wake_throttle_suppressed: u64,
     pub post_wake_freeze_suppressed: u64,
+    /// Physical RAM usage reported by the host collector, distinct from pressure.
+    #[serde(default)]
+    pub ram_used_bytes: u64,
+    #[serde(default)]
+    pub ram_total_bytes: u64,
     pub swap_used_bytes: u64,
     /// Total swap capacity in bytes (dynamic on macOS).
     /// Zero only when sysctl read fails. Consumers computing swap ratios must
@@ -2019,6 +2102,8 @@ pub struct RuntimeMetrics {
     pub preexec_recently_active_drops: u64,
     #[serde(default)]
     pub preexec_thermal_boost_drops: u64,
+    #[serde(default)]
+    pub preexec_resource_interrupt_boost_drops: u64,
     /// Actuation over a window, beside the lifetime totals.
     ///
     /// A lifetime `throttles_applied = 0` cannot distinguish "this broke an
@@ -2319,8 +2404,9 @@ pub struct RuntimeMetrics {
     /// WindowServer CPU usage % — display compositor load. Rising = rendering pressure.
     #[serde(default)]
     pub windowserver_cpu_pct: f32,
-    /// Compression ratio: compressed_bytes / total_memory ∈ [0.0, 1.0].
-    /// Approaches 1.0 = compressor fully loaded, swap I/O imminent.
+    /// Compression occupancy: physical compressor pages / total pages ∈ [0.0, 1.0].
+    /// Distinct from fused `memory_pressure` (jetsam + relieved compressor).
+    /// The dashboard `c=` strip must use this, not the relieved actuation signal.
     #[serde(default)]
     pub compressed_memory_ratio: f64,
     /// Shared memory-evidence regime. Computed every collector generation
@@ -2366,6 +2452,305 @@ pub struct RuntimeMetrics {
     /// Which gate triggered the last freeze decision: "delta" | "committed" | "none".
     #[serde(default)]
     pub freeze_gate_last: String,
+    /// CognitiveCore contract advertised by the running daemon (0 = not published).
+    #[serde(default)]
+    pub cognitive_contract: u32,
+    /// Last unique-producer outcome: no-candidate | proposed | distill-blocked | scorer-blocked.
+    #[serde(default)]
+    pub cognitive_last_decision: String,
+    /// Compact proposed heads for the last tick (`BTFQI`); empty when none.
+    #[serde(default)]
+    pub cognitive_last_heads: String,
+    /// Memory-pressure coordinate of Z(t) at the last Core tick.
+    #[serde(default)]
+    pub cognitive_z_pressure: f32,
+    /// True when the last tick packed a finite JEPA latent into Z(t).
+    #[serde(default)]
+    pub cognitive_z_has_jepa: bool,
+    /// Core ticks that produced a Decision (every decide_tick).
+    #[serde(default)]
+    pub cognitive_ticks_total: u64,
+    /// Ticks that ended NoCandidate (honest idle / nothing worth doing).
+    #[serde(default)]
+    pub cognitive_no_candidate_total: u64,
+    /// Ticks that produced at least one Proposed adaptive head.
+    #[serde(default)]
+    pub cognitive_proposed_total: u64,
+    /// Ticks DistillPrior or PolicyScorer blocked-accepted (no Proposed).
+    /// This is a mutually-exclusive frame outcome, not a count of proposals
+    /// rejected later in the Unified Core funnel.
+    #[serde(default)]
+    pub cognitive_blocked_total: u64,
+    /// Legacy frame ticks blocked by DistillPrior.
+    #[serde(default)]
+    pub cognitive_distill_blocked_total: u64,
+    /// Legacy frame ticks blocked by PolicyScorer.
+    #[serde(default)]
+    pub cognitive_scorer_blocked_total: u64,
+    /// Adaptive RootActions that survived materialize+filter_to_frame this tick.
+    #[serde(default)]
+    pub cognitive_last_materialized: u64,
+    /// Last Unified Core route: apply | recommend | abstain | failed | none.
+    #[serde(default)]
+    pub cognitive_route_last: String,
+    /// Probability attached to the best typed decision/recommendation this tick.
+    #[serde(default)]
+    pub cognitive_probability_last: f32,
+    /// Confidence attached to the best typed decision/recommendation this tick.
+    #[serde(default)]
+    pub cognitive_confidence_last: f32,
+    /// Uncertainty attached to the best typed decision/recommendation this tick.
+    #[serde(default)]
+    pub cognitive_uncertainty_last: f32,
+    /// Bounded RLCD memory records retained by the active cognitive generation.
+    #[serde(default)]
+    pub cognitive_rlcd_records: u64,
+    /// RLCD records with enough local Gold mass to calibrate a nomination.
+    #[serde(default)]
+    pub cognitive_rlcd_mature_records: u64,
+    /// Authoritative local Gold outcomes incorporated into RLCD memory.
+    #[serde(default)]
+    pub cognitive_rlcd_gold_observations: u64,
+    /// Gold outcomes that were both objectively effective and net-positive.
+    #[serde(default)]
+    pub cognitive_rlcd_useful_total: u64,
+    /// Gold outcomes whose counterfactual Apollo utility was negative.
+    #[serde(default)]
+    pub cognitive_rlcd_harmful_total: u64,
+    /// Observation-weighted Brier EMA across RLCD memory records.
+    #[serde(default)]
+    pub cognitive_rlcd_brier: f32,
+    /// Observation-weighted counterfactual Apollo utility EMA.
+    #[serde(default)]
+    pub cognitive_rlcd_utility: f32,
+    /// Nominations actually reduced by an RLCD probability/confidence ceiling.
+    #[serde(default)]
+    pub cognitive_rlcd_recalibrated_total: u64,
+    /// Nominations capped by repeated predictable gate denials, kept separate
+    /// from empirical RLCD calibration so FloorGap sources remain attributable.
+    #[serde(default)]
+    pub cognitive_gate_memory_capped_total: u64,
+    /// Current/cumulative nominations whose exact RLCD stratum had a record.
+    #[serde(default)]
+    pub cognitive_rlcd_matched_total: u64,
+    /// Nominations whose exact RLCD stratum met the existing maturity minima.
+    #[serde(default)]
+    pub cognitive_rlcd_mature_matched_total: u64,
+    #[serde(default)]
+    pub cognitive_rlcd_probability_capped_total: u64,
+    #[serde(default)]
+    pub cognitive_rlcd_confidence_capped_total: u64,
+    /// Cumulative materialized adaptive RootActions (pre-governance/execute).
+    #[serde(default)]
+    pub cognitive_materialized_total: u64,
+    /// Materialized Unified decisions that entered the RootAction governance
+    /// funnel. Unlike `cognitive_materialized_total`, this excludes explicit
+    /// daemon side bridges and is comparable with `cognitive_admitted_total`.
+    #[serde(default)]
+    pub cognitive_root_materialized_total: u64,
+    /// Materialized Unified decisions served by an explicit side bridge
+    /// (currently Markov prewarm), outside RootAction admission.
+    #[serde(default)]
+    pub cognitive_side_bridge_materialized_total: u64,
+    /// Apply decisions presented to the typed-to-actuator projection bridge.
+    /// This is resolution telemetry, not an execution count.
+    #[serde(default)]
+    pub cognitive_bridge_attempted_total: u64,
+    /// Apply decisions projected to a RootAction or an explicit side bridge.
+    #[serde(default)]
+    pub cognitive_bridge_resolved_total: u64,
+    /// Apply decisions that reached projection but had a non-materialized
+    /// disposition. Kept separate from policy/resource blocks downstream.
+    #[serde(default)]
+    pub cognitive_bridge_failed_total: u64,
+    /// Unified actions entering admission: RootActions plus every materialized
+    /// side bridge. Mechanical actions stay out.
+    #[serde(default)]
+    pub cognitive_admission_input_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_admitted_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_total: u64,
+    /// Admission inputs whose terminal could not be attributed to the original
+    /// Unified RootAction. This must stay visible, not be folded into blocked.
+    #[serde(default)]
+    pub cognitive_admission_unattributed_total: u64,
+    /// Admission blocks whose reason is outside the taxonomy. The raw reason
+    /// stays on the decision; this counter must not be folded into admitted.
+    #[serde(default)]
+    pub cognitive_admission_unknown_block_total: u64,
+    /// Named split of `cognitive_admission_blocked_total`. The fifteen
+    /// counters sum to that total. `unknown` is the same quantity as
+    /// `cognitive_admission_unknown_block_total`.
+    #[serde(default)]
+    pub cognitive_admission_blocked_cooldown_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_survival_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_safety_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_budget_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_authority_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_conflict_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_ownership_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_interaction_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_thermal_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_pressure_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_stale_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_rate_limit_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_concurrency_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_policy_total: u64,
+    /// Release-visible funnel breaks. Debug asserts cover the same equations
+    /// in test builds; this counter is what remains after they are stripped.
+    #[serde(default)]
+    pub cognitive_funnel_mismatch_total: u64,
+    /// Typed nominations observed by the Unified Core. This is deliberately
+    /// separate from legacy frame-level `cognitive_proposed_total`.
+    #[serde(default)]
+    pub cognitive_nominations_seen_total: u64,
+    /// Typed decisions selected by the Unified Core before materialization.
+    /// Compatibility total: includes both Apply decisions and recommendations.
+    #[serde(default)]
+    pub cognitive_decisions_proposed_total: u64,
+    /// Apply-route decisions selected by the Unified Core. This is the correct
+    /// denominator for selected -> materialized reconciliation.
+    #[serde(default)]
+    pub cognitive_apply_selected_total: u64,
+    /// Cumulative typed recommendations withheld from automatic actuation.
+    #[serde(default)]
+    pub cognitive_recommended_total: u64,
+    /// Recommendations that would otherwise have been Apply but have no live
+    /// safe actuator/materialization bridge in the current capability set.
+    #[serde(default)]
+    pub cognitive_unsupported_recommended_total: u64,
+    /// Recommendations that already have a live bridge but remain below the
+    /// apply probability/confidence floor. Not a resource block.
+    #[serde(default)]
+    pub cognitive_recommend_below_apply_floor_total: u64,
+    /// Recommendations whose family can be bridged, but not for this source.
+    #[serde(default)]
+    pub cognitive_recommend_no_bridge_total: u64,
+    /// Recommendations whose intent family has no materializer.
+    #[serde(default)]
+    pub cognitive_recommend_unsupported_family_total: u64,
+    /// Nominations that cleared the apply floor and then lost the cycle slot.
+    /// They stay recommendations. They are not execution attempts.
+    #[serde(default)]
+    pub cognitive_recommend_action_budget_total: u64,
+    /// Nominations dropped because their cognitive identity was stale.
+    #[serde(default)]
+    pub cognitive_stale_target_total: u64,
+    /// Binding cause and relative distance of below-floor recommendations.
+    /// Recording this does not change the apply floors.
+    #[serde(default)]
+    pub cognitive_apply_floor_gap: ApplyFloorGap,
+    /// Apply decisions intentionally withheld because rollout does not grant
+    /// materialization authority (shadow/canary without eligibility).
+    #[serde(default)]
+    pub cognitive_rollout_withheld_total: u64,
+    /// Apply decisions that had materialization authority and a supported bridge
+    /// but still failed to produce an action/special bridge projection.
+    #[serde(default)]
+    pub cognitive_materialization_error_total: u64,
+    /// Defensive count: an Apply reached materialization even though the
+    /// CURRENT capability set has no actuator bridge for its typed intent.
+    /// Normally zero because selection demotes these to Recommend.
+    #[serde(default)]
+    pub cognitive_materialization_unsupported_total: u64,
+    /// Contract-violation catch-all for selected Apply decisions that arrived
+    /// at materialization in an unexpected route/state. Kept separate from
+    /// true projection errors so neither bucket hides the other.
+    #[serde(default)]
+    pub cognitive_materialization_other_total: u64,
+    /// Every non-materialized Apply disposition. Equals the named disposition
+    /// counters, including equivalent, already-satisfied, cooldown, resource,
+    /// insufficient-evidence and budget. `unclassified` stays zero because
+    /// every projector disposition has a counter. Pending materialization is
+    /// zero because projection is synchronous in the cycle that selected the Apply.
+    #[serde(default)]
+    pub cognitive_materialization_terminal_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_stale_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_invalid_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_duplicate_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_expired_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_policy_total: u64,
+    /// Projector dispositions that have no named counter. Must stay zero.
+    #[serde(default)]
+    pub cognitive_materialization_unclassified_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_equivalent_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_already_satisfied_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_cooldown_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_resource_unavailable_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_insufficient_evidence_total: u64,
+    #[serde(default)]
+    pub cognitive_materialization_budget_block_total: u64,
+    /// Cumulative Unified Core cycles that explicitly abstained.
+    #[serde(default)]
+    pub cognitive_abstained_total: u64,
+    /// Cumulative Unified Core cycles that failed contract/runtime validation.
+    #[serde(default)]
+    pub cognitive_failed_total: u64,
+    /// Adaptive proposals rejected at the bounded cognitive ingress ceiling.
+    #[serde(default)]
+    pub cognitive_nomination_capacity_drops_total: u64,
+    /// Apply decisions that did not become a materialized action: rollout
+    /// withhold plus every non-materialized disposition.
+    #[serde(default)]
+    pub cognitive_filter_dropped_total: u64,
+    /// Boosts dropped by per-PID cooldown after materialize (governance, not Core).
+    #[serde(default)]
+    pub cognitive_cooldown_dropped_total: u64,
+    /// Unified RootActions admitted past governance, prefilter, and budget.
+    /// Mechanical adaptive actions are excluded; see `cognitive_admission_*`
+    /// for the complete conservation equation.
+    #[serde(default)]
+    pub cognitive_admitted_total: u64,
+    /// Execute attempts that reached the actuator and did not mutate (already at tier / SIP).
+    #[serde(default)]
+    pub cognitive_execute_noop_total: u64,
+    /// Admitted cognitive actions still in the action queue after this cycle's
+    /// drain. Gauge, not a cumulative total. Restart expires this set.
+    #[serde(default)]
+    pub cognitive_execution_pending: u64,
+    /// Admitted actions that were waiting to execute when this process started.
+    /// They were closed as Expired and were not run.
+    #[serde(default)]
+    pub cognitive_execution_restart_expired_total: u64,
+    /// Admitted actions that never reached the queue. Not an execution failure.
+    #[serde(default)]
+    pub cognitive_execution_revoked_queue_total: u64,
+    /// Admitted actions dropped by action-queue backpressure.
+    #[serde(default)]
+    pub cognitive_execution_revoked_backpressure_total: u64,
+    /// Admitted actions whose process identity changed before dispatch.
+    #[serde(default)]
+    pub cognitive_execution_revoked_identity_total: u64,
+    /// Admitted actions accepted for dispatch that produced no actuator event.
+    #[serde(default)]
+    pub cognitive_execution_revoked_dispatch_total: u64,
+    /// Session totals from the shared actuator receipt stream, before ledger ingestion.
+    #[serde(default)]
+    pub actuation: crate::engine::actuation_metrics::ActuationMetrics,
 
     // ── Fluidity Intelligence ────────────────────────────────────────────────
     /// Composite fluidity score 0–1 (1 = perfectly fluid, Kalman-smoothed).
@@ -2672,6 +3057,14 @@ pub struct RuntimeMetrics {
     pub ais_evidence_coverage: f64,
     #[serde(default)]
     pub ais_operational_health: f64,
+    /// Daemon cycle that produced the currently published AIS snapshot.
+    /// Zero means legacy/unknown freshness.
+    #[serde(default)]
+    pub ais_updated_cycle: u64,
+    /// Daemon epoch of the evidence used by the currently published AIS.
+    /// Core metacognition requires this to match the live WorldIdentity.
+    #[serde(default)]
+    pub ais_updated_epoch: u64,
     /// Medallion learning telemetry. Bronze counts raw resolved outcomes;
     /// Silver passed structural validation; Gold is the only tier admitted to
     /// long-lived learners.
@@ -2746,6 +3139,54 @@ pub struct RuntimeMetrics {
     pub world_model_actuator_silver_total: u64,
     #[serde(default)]
     pub world_model_actuator_gold_total: u64,
+    /// Local measured actuator windows that qualified as raw Gold before
+    /// distillation. Separate from predictor-calibration Gold.
+    #[serde(default)]
+    pub world_model_actuator_gold_candidates_total: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_quality_pass_total: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_non_finite: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_confounded: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_insufficient_quality: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_non_local: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_distill_confounded: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_distill_idle_qos: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_distill_unused: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_distill_failed: u64,
+    #[serde(default)]
+    pub world_model_actuator_gold_fail_pending_capacity: u64,
+    #[serde(default)]
+    pub world_model_actuator_positive_outcomes_total: u64,
+    #[serde(default)]
+    pub world_model_actuator_negative_outcomes_total: u64,
+    #[serde(default)]
+    pub world_model_actuator_recovery_outcomes_total: u64,
+    #[serde(default)]
+    pub world_model_performance_samples_eligible_total: u64,
+    #[serde(default)]
+    pub world_model_performance_samples_consumed_total: u64,
+    /// Off-cycle TypeSafe attempts that returned to the medallion for already
+    /// admitted Gold (the recent/episodic buffer). Does not count toward AIS.
+    #[serde(default)]
+    pub world_model_gold_distill_labeled_total: u64,
+    #[serde(default)]
+    pub world_model_gold_distill_demoted_total: u64,
+    #[serde(default)]
+    pub world_model_gold_distill_failed_total: u64,
+    /// Unlabeled Gold still in recent/episodic memory, waiting for idle distill.
+    #[serde(default)]
+    pub world_model_gold_distill_unlabeled_stored: u64,
+    /// Newly closed Gold held until TypeSafe returns.
+    #[serde(default)]
+    pub world_model_gold_distill_pending: u64,
     #[serde(default)]
     pub world_model_actuator_effective_total: u64,
     #[serde(default)]
@@ -3652,11 +4093,14 @@ pub struct RuntimeMetrics {
     pub markov_prewarm_admission: String,
     #[serde(default)]
     pub markov_prewarm_blocker: String,
-    /// Exact authority behind the compatible umbrella `resource-gate`.
+    /// Exact authority behind a Markov prewarm block. `resource-pressure` is a
+    /// measured pressure breach. `resource-unknown` is a missing sample.
     #[serde(default)]
     pub markov_resource_gate_detail: String,
     #[serde(default)]
     pub markov_resource_pressure_blocked_total: u64,
+    #[serde(default)]
+    pub markov_resource_unknown_blocked_total: u64,
     #[serde(default)]
     pub markov_resource_continuity_blocked_total: u64,
     #[serde(default)]
@@ -3817,6 +4261,14 @@ pub struct RuntimeMetrics {
     /// does not move AIS.
     #[serde(default)]
     pub rsi: super::rsi::RsiStatus,
+    /// C6 promotions available to satisfy RSI's external evidence guard.
+    /// This is the durable promotion-store accepted total, not candidate
+    /// activity, cycles, or syscall success.
+    #[serde(default)]
+    pub rsi_evidence_eligible_total: u64,
+    /// Accepted C6 promotions already consumed by committed generations.
+    #[serde(default)]
+    pub rsi_evidence_consumed_total: u64,
     /// JEPA representation status. Residuals never enter AIS.
     #[serde(default)]
     pub jepa: super::jepa::JepaStatus,
@@ -3951,6 +4403,28 @@ impl RuntimeMetrics {
     pub fn ever_entered_survival_mode(&self) -> bool {
         self.survival_mode_entry_count > 0
     }
+
+    /// True when the live "Did" strip may show this episode.
+    ///
+    /// Cycle 0 with a positive id is treated as a test/legacy fixture.
+    /// A resolved_cycle past the current boot clock is a previous generation
+    /// leaking through persistence and must not look like this boot's last act.
+    pub fn live_episode_visible(&self) -> bool {
+        self.last_episode_id > 0 && self.last_episode_resolved_cycle <= self.cycles
+    }
+
+    /// Drop a persisted episode that resolved on another daemon generation.
+    pub fn suppress_foreign_generation_episode(&mut self) {
+        if self.last_episode_resolved_cycle > self.cycles {
+            self.last_episode_id = 0;
+        }
+    }
+}
+
+/// An actuator episode may be copied into the live metrics strip only when it
+/// resolved on this boot's cycle clock.
+pub fn episode_belongs_to_current_generation(resolved_cycle: u64, current_cycles: u64) -> bool {
+    resolved_cycle > 0 && resolved_cycle <= current_cycles
 }
 
 /// Serializable foreground app info for the protocol/dashboard.
@@ -4052,6 +4526,29 @@ pub struct HealthReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ram_panel_foreign_generation_episodes_are_not_live() {
+        assert!(!episode_belongs_to_current_generation(56_880, 1_169));
+        assert!(!episode_belongs_to_current_generation(0, 10));
+        assert!(episode_belongs_to_current_generation(100, 1_169));
+
+        let mut metrics = RuntimeMetrics {
+            cycles: 1_169,
+            last_episode_id: 4_444_992,
+            last_episode_resolved_cycle: 56_880,
+            last_episode_action: "interaction_qos:task_qos".into(),
+            ..RuntimeMetrics::default()
+        };
+        assert!(!metrics.live_episode_visible());
+        metrics.suppress_foreign_generation_episode();
+        assert_eq!(metrics.last_episode_id, 0);
+
+        metrics.cycles = 200;
+        metrics.last_episode_id = 7;
+        metrics.last_episode_resolved_cycle = 100;
+        assert!(metrics.live_episode_visible());
+    }
 
     /// Telemetry-death guard (2026-06-18 audit): the dedup_drops_* counters had
     /// a live producer but no RuntimeMetrics field, so they never reached
@@ -4512,8 +5009,7 @@ mod tests {
         // Externally tagged variant: top-level object {"SetSysctl": ...}.
         assert!(
             json.starts_with("{\"SetSysctl\":{\""),
-            "expected externally-tagged shape, got: {}",
-            json
+            "expected externally-tagged shape, got: {json}"
         );
         // Inner fields are visible at the inner object level.
         assert!(json.contains("\"key\":\"net.inet.tcp.delayed_ack\""));
@@ -4565,8 +5061,10 @@ mod tests {
 
     #[test]
     fn ever_entered_survival_mode_true_after_one_entry() {
-        let mut m = RuntimeMetrics::default();
-        m.survival_mode_entry_count = 1;
+        let mut m = RuntimeMetrics {
+            survival_mode_entry_count: 1,
+            ..Default::default()
+        };
         assert!(m.ever_entered_survival_mode());
         m.survival_mode_entry_count = 42;
         assert!(m.ever_entered_survival_mode());
@@ -4578,8 +5076,10 @@ mod tests {
         // deserialize the resulting JSON back, count survives. This proves
         // serde rename is bidirectional — runtime_metrics.json round trips
         // without losing the survival counter.
-        let mut m = RuntimeMetrics::default();
-        m.survival_mode_entry_count = 7;
+        let m = RuntimeMetrics {
+            survival_mode_entry_count: 7,
+            ..Default::default()
+        };
         let json = serde_json::to_string(&m).unwrap();
         assert!(json.contains("\"survival_mode_activations\":7"));
         let parsed: RuntimeMetrics = serde_json::from_str(&json).unwrap();
@@ -4592,13 +5092,14 @@ mod tests {
         // Producer side: writers (runtime_metrics.json, ctl status JSON)
         // emit the legacy key so existing tools (rm_u lookups in
         // intelligence_score.rs, dashboards, external scripts) keep working.
-        let mut m = RuntimeMetrics::default();
-        m.survival_mode_entry_count = 5;
+        let m = RuntimeMetrics {
+            survival_mode_entry_count: 5,
+            ..Default::default()
+        };
         let json = serde_json::to_string(&m).unwrap();
         assert!(
             json.contains("\"survival_mode_activations\":5"),
-            "expected legacy key in serialization, got: {}",
-            json
+            "expected legacy key in serialization, got: {json}"
         );
         assert!(
             !json.contains("\"survival_mode_entry_count\":"),

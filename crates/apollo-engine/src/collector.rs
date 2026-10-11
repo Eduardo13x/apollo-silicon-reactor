@@ -54,6 +54,11 @@ pub struct PressureStats {
     /// to total physical pages, scaled by 0.85. Used by the RL threshold agent.
     #[serde(default)]
     pub compressor_pressure: f64,
+    /// Physical compressor occupancy: `compressor_page_count / total_pages`.
+    /// No free/inactive relief. Dashboard `c=` reads this so compressor RAM
+    /// cannot render as `c=0%` while still occupying pages.
+    #[serde(default)]
+    pub compressor_occupancy: f64,
     /// Composite VM flow score from `VmRate::thrashing_score()`. 0 = quiet,
     /// 5_000+ = actively thrashing the compressor. Distinguishes a sleepy
     /// 70% pressure system from a thrashing 70% pressure system.
@@ -257,6 +262,7 @@ impl SystemCollector {
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
+            compressor_occupancy,
         ) = collect_pressure_facts();
         // EMA smoothing on compressor_pressure (α=0.25) to remove single-sample noise
         // before MAX fusion. Kalman in signal_intelligence still smooths the fused value,
@@ -324,6 +330,7 @@ impl SystemCollector {
                     swap_delta_bytes_per_sec: swap_delta_bps,
                     thermal_level: "unknown".to_string(),
                     compressor_pressure,
+                    compressor_occupancy,
                     thrashing_score: 0.0, // populated by daemon from pressure collector
                     refault_delta_per_sec: refault_delta_bps,
                 },
@@ -384,6 +391,7 @@ impl SystemCollector {
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
+            compressor_occupancy,
         ) = collect_pressure_facts();
         let compressor_pressure =
             smooth_compressor_pressure(self.compressor_ema, compressor_pressure_raw);
@@ -443,6 +451,7 @@ impl SystemCollector {
                     swap_delta_bytes_per_sec: swap_delta_bps,
                     thermal_level: "unknown".to_string(),
                     compressor_pressure,
+                    compressor_occupancy,
                     thrashing_score: 0.0, // populated by daemon from pressure collector
                     refault_delta_per_sec: refault_delta_bps,
                 },
@@ -484,6 +493,7 @@ impl SystemCollector {
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
+            compressor_occupancy,
         ) = collect_pressure_facts();
         let compressor_pressure =
             smooth_compressor_pressure(self.compressor_ema, compressor_pressure_raw);
@@ -540,6 +550,7 @@ impl SystemCollector {
                     swap_delta_bytes_per_sec: swap_delta_bps,
                     thermal_level: "unknown".to_string(),
                     compressor_pressure,
+                    compressor_occupancy,
                     thrashing_score: 0.0,
                     refault_delta_per_sec: refault_delta_bps,
                 },
@@ -581,10 +592,41 @@ fn smooth_compressor_pressure(previous: f64, raw: f64) -> f64 {
     }
 }
 
-/// Returns (memory_pressure_fused, swap_used_bytes, swap_total_bytes, compressor_pressure_raw, kernel_pressure).
+/// Physical compressor occupancy: pages the compressor holds / total RAM pages.
+/// Relief must not touch this — occupancy is what the operator sees as `c=`.
+pub(crate) fn compressor_occupancy_ratio(phys_pages: f64, total_pages: f64) -> f64 {
+    if !phys_pages.is_finite() || !total_pages.is_finite() || total_pages <= 0.0 {
+        return 0.0;
+    }
+    (phys_pages.max(0.0) / total_pages).clamp(0.0, 1.0)
+}
+
+/// Relieved compressor pressure used for fused `memory_pressure`.
+/// Free/inactive/purgeable pages can drive this to 0 even when occupancy > 0.
+pub(crate) fn compressor_pressure_relieved(
+    phys_pages: f64,
+    logical_pages: f64,
+    free_count: f64,
+    soft_available: f64,
+    total_pages: f64,
+) -> f64 {
+    if !total_pages.is_finite() || total_pages <= 0.0 {
+        return 0.0;
+    }
+    let phys = phys_pages.max(0.0);
+    let logical = logical_pages.max(0.0);
+    let blended = phys * 0.65 + logical * 0.35;
+    let raw = (blended / total_pages).clamp(0.0, 1.0) * 0.85;
+    let free_relief = (free_count.max(0.0) / total_pages) * 0.65;
+    let soft_relief = (soft_available.max(0.0) / total_pages) * 0.45;
+    let relief = (free_relief + soft_relief).min(0.40);
+    (raw - relief).max(0.0)
+}
+
+/// Returns (fused, swap_used, swap_total, compressor_pressure_raw, kernel, refault, occupancy).
 /// `memory_pressure_fused` = MAX(kernel_pressure, compressor_pressure_raw) — callers that want
 /// EMA-smoothed compressor should recompute the fusion with the smoothed value.
-fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64) {
+fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64, f64) {
     // Cumulative fault-in counter (pageins+swapins+decompressions). Filled from
     // the same host_statistics64 read used for compressor pressure. Pure: the
     // per-cycle derivative is computed by the stateful collector.
@@ -600,7 +642,7 @@ fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64) {
     // We read raw VM stats via host_statistics64 to get the logical uncompressed size
     // held in the compressor.  Blend: MAX(kernel_pressure, compressor_ratio × 0.85)
     // so Apollo acts early when the compressor is thrashing even if jetsam hasn't fired.
-    let compressor_pressure: f64 = {
+    let (compressor_pressure, compressor_occupancy): (f64, f64) = {
         use std::ffi::c_uint;
         extern "C" {
             fn host_statistics64(
@@ -681,26 +723,21 @@ fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64) {
             // pressure when compressor had high compression ratio (common on M1).
             let phys_pages = s.compressor_page_count as f64;
             let logical_pages = s.total_uncompressed_pages_in_compressor as f64;
-            let blended = phys_pages * 0.65 + logical_pages * 0.35;
-            let raw = (blended / total_pages as f64).clamp(0.0, 1.0) * 0.85;
-
-            // Free + inactive + purgeable pages are available: the kernel can
-            // reclaim them without I/O. Free pages are immediately available;
-            // inactive/purgeable need a page-table update but no disk I/O.
-            // Free pages get full weight (0.65) since they're truly free;
-            // soft-available (inactive/purgeable/speculative) get 0.45.
-            // Combined relief capped at 0.40 — previous cap of 0.30 was too
-            // conservative: on 8GB M1 with ~30% inactive pages, the cap
-            // truncated legitimate relief, keeping compressor_pressure above
-            // kernel_pressure even when the kernel itself reported low pressure.
-            let soft_available =
-                s.inactive_count as u64 + s.purgeable_count as u64 + s.speculative_count as u64;
-            let free_relief = (s.free_count as f64 / total_pages as f64) * 0.65;
-            let soft_relief = (soft_available as f64 / total_pages as f64) * 0.45;
-            let relief = (free_relief + soft_relief).min(0.40);
-            (raw - relief).max(0.0)
+            let total = total_pages as f64;
+            let occupancy = compressor_occupancy_ratio(phys_pages, total);
+            let soft_available = (s.inactive_count as u64
+                + s.purgeable_count as u64
+                + s.speculative_count as u64) as f64;
+            let pressure = compressor_pressure_relieved(
+                phys_pages,
+                logical_pages,
+                s.free_count as f64,
+                soft_available,
+                total,
+            );
+            (pressure, occupancy)
         } else {
-            0.0
+            (0.0, 0.0)
         }
     };
 
@@ -734,6 +771,7 @@ fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64) {
         compressor_pressure,
         kernel_pressure,
         refault_cumulative,
+        compressor_occupancy,
     )
 }
 
@@ -778,6 +816,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 1_000_000.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: 0.30,
+                compressor_occupancy: 0.12,
                 thrashing_score: 0.0,
                 refault_delta_per_sec: 0.0,
             },
@@ -809,6 +848,26 @@ mod tests {
     fn compressor_ema_flushes_operational_zero() {
         assert_eq!(smooth_compressor_pressure(1e-323, 0.0), 0.0);
         assert!((smooth_compressor_pressure(0.4, 0.2) - 0.35).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ram_panel_occupancy_survives_relief_that_zeros_actuation_pressure() {
+        // Live 16 GB host numbers from 2026-09-17: ~30k compressor pages,
+        // lots of inactive, relief cancelled the blended signal.
+        let total = 1_048_576.0;
+        let phys = 30_233.0;
+        let occupancy = compressor_occupancy_ratio(phys, total);
+        let relieved = compressor_pressure_relieved(phys, 173_417.0, 12_194.0, 420_060.0, total);
+        assert!(
+            relieved < 1e-9,
+            "relief still zeros actuation pressure: {relieved}"
+        );
+        assert!(
+            occupancy > 0.02 && occupancy < 0.04,
+            "physical occupancy must remain visible, got {occupancy}"
+        );
+        assert_eq!(compressor_occupancy_ratio(0.0, total), 0.0);
+        assert_eq!(compressor_occupancy_ratio(phys, 0.0), 0.0);
     }
 
     #[test]
@@ -863,8 +922,14 @@ mod tests {
     #[test]
     fn pressure_fusion_clamped_to_unit_interval() {
         // Even with extreme raw values, fused result should be in [0, 1].
-        for (k, c) in [(0.0, 0.0), (1.0, 1.0), (0.5, 0.5), (1.0, 0.0), (0.0, 1.0)] {
-            let fused = (k as f64).max(c as f64);
+        for (k, c) in [
+            (0.0_f64, 0.0_f64),
+            (1.0, 1.0),
+            (0.5, 0.5),
+            (1.0, 0.0),
+            (0.0, 1.0),
+        ] {
+            let fused = k.max(c);
             assert!((0.0..=1.0).contains(&fused));
         }
     }
@@ -873,7 +938,8 @@ mod tests {
 
     #[test]
     fn collect_pressure_facts_returns_valid_range() {
-        let (fused, swap_used, swap_total, comp_raw, kernel, refault) = collect_pressure_facts();
+        let (fused, swap_used, swap_total, comp_raw, kernel, refault, occupancy) =
+            collect_pressure_facts();
         assert!(refault < u64::MAX, "refault cumulative sane: {refault}");
         // refault_rate: monotonic delta / dt; counter reset or no-prev → 0.
         assert_eq!(refault_rate(1000, Some(900), 1.0), 100.0);
@@ -892,6 +958,7 @@ mod tests {
         assert!((0.0..=1.0).contains(&fused), "fused={fused}");
         assert!((0.0..=1.0).contains(&comp_raw), "comp_raw={comp_raw}");
         assert!((0.0..=1.0).contains(&kernel), "kernel={kernel}");
+        assert!((0.0..=1.0).contains(&occupancy), "occupancy={occupancy}");
         // Swap values must be non-negative.
         assert!(
             swap_used <= swap_total || swap_total == 0,

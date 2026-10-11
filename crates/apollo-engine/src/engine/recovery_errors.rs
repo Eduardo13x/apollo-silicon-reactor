@@ -39,7 +39,10 @@ pub fn classify(native_error: &str, stage: &str, capability: &str) -> ExecutionE
     let lower = native_error.to_ascii_lowercase();
     let (class, code) = if lower.contains("permission") || lower.contains("eperm") {
         (ErrorClass::PermissionDenied, "EPERM")
-    } else if lower.contains("esrch") || lower.contains("process gone") || lower.contains("no such process") {
+    } else if lower.contains("esrch")
+        || lower.contains("process gone")
+        || lower.contains("no such process")
+    {
         (ErrorClass::ProcessGone, "ESRCH")
     } else if lower.contains("identity") || lower.contains("pid recycled") {
         (ErrorClass::IdentityChanged, "IDENTITY")
@@ -69,7 +72,11 @@ pub fn classify(native_error: &str, stage: &str, capability: &str) -> ExecutionE
     }
 }
 
-pub fn retry_policy(error: &ExecutionError, attempt: u32, deadline_remaining_ms: u64) -> RetryDecision {
+pub fn retry_policy(
+    error: &ExecutionError,
+    attempt: u32,
+    deadline_remaining_ms: u64,
+) -> RetryDecision {
     match error.class {
         ErrorClass::Unsupported
         | ErrorClass::PermissionDenied

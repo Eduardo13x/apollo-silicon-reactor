@@ -17,6 +17,8 @@
 //! let predicted = kf.predict_ahead(5.0); // ¿dónde estará en 5s?
 //! ```
 
+#![allow(clippy::needless_range_loop)] // MV8 Q/R diagonals stay index-addressed.
+
 use serde::{Deserialize, Serialize};
 
 /// Filtro de Kalman 1D: estado = [posición, velocidad].
@@ -685,9 +687,7 @@ mod tests {
         // Filtered should have less total deviation than raw.
         assert!(
             filt_devs < raw_devs,
-            "filtered {} should be < raw {}",
-            filt_devs,
-            raw_devs
+            "filtered {filt_devs} should be < raw {raw_devs}"
         );
     }
 
@@ -910,11 +910,7 @@ mod tests {
         }
         // 100 update cycles → α = 0.5.
         let alpha = kf.blend_alpha();
-        assert!(
-            (alpha - 0.5).abs() < 0.01,
-            "expected α≈0.5, got {:.3}",
-            alpha
-        );
+        assert!((alpha - 0.5).abs() < 0.01, "expected α≈0.5, got {alpha:.3}");
     }
 
     #[test]

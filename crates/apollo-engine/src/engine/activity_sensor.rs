@@ -278,8 +278,7 @@ mod tests {
             let result = pids_with_active_children(&processes, threshold);
             assert!(
                 result.is_empty(),
-                "threshold={}: empty system → empty result",
-                threshold
+                "threshold={threshold}: empty system → empty result"
             );
         }
     }

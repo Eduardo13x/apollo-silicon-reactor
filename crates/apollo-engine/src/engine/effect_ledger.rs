@@ -35,13 +35,18 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+
+use crate::engine::decision_ledger::{
+    DecisionId, DecisionLifecycle, ReceiptAttribution, ResolvedDecisionEpisode,
+};
 use crate::engine::lock_ext::LockRecover;
 use crate::engine::mach_qos::{MachQoSManager, SchedulingTier};
 
 /// What was mutated and how to undo it. Each variant carries the prior
 /// state when it is cheaply capturable; otherwise the undo restores the
 /// kernel-default rest state (documented per variant).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum AppliedEffect {
     /// `setpriority(PRIO_PROCESS, pid, -N)` boost. Undo: restore the exact
     /// prior nice value so Apollo never overwrites another scheduler owner.
@@ -94,6 +99,42 @@ impl AppliedEffect {
     }
 }
 
+fn target_pid(target: &str) -> Option<u32> {
+    target
+        .rsplit_once(":pid:")
+        .and_then(|(_, pid)| pid.parse().ok())
+        .or_else(|| target.strip_prefix("pid:").and_then(|pid| pid.parse().ok()))
+}
+
+fn effect_action_matches(effect: AppliedEffect, justification: &str, action_key: &str) -> bool {
+    let family = action_key
+        .split_once(':')
+        .map_or(action_key, |(prefix, _)| prefix);
+    match effect {
+        AppliedEffect::Nice { .. } => {
+            (family == "boost" && justification == "boost: renice -10")
+                || (family == "thread_qos" && justification == "thread-qos fallback: nice -2")
+        }
+        AppliedEffect::MachTier { .. } => {
+            (family == "boost" && justification == "boost: Foreground tier")
+                || (action_key == "thermal_interrupt:mach_tier_background"
+                    && justification == "thermal: E-core migration")
+        }
+        AppliedEffect::TaskQoS { .. } => {
+            family == "boost" && justification == "boost: interactive task QoS"
+        }
+        AppliedEffect::JetsamPriority { .. } | AppliedEffect::Memlimit { .. } => {
+            family == "memorystatus"
+        }
+        AppliedEffect::AppNap { .. } => family == "throttle",
+        AppliedEffect::DarwinBg { .. } => {
+            (family == "throttle")
+                || (action_key == "thermal_interrupt:darwin_bg_enable"
+                    && justification == "thermal: E-core migration")
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LedgerEntry {
     effect: AppliedEffect,
@@ -102,10 +143,14 @@ struct LedgerEntry {
     /// PID-identity guard: live start_sec must match at undo time.
     start_sec: u64,
     /// Why the effect was applied — for the revert log line.
-    justification: &'static str,
+    justification: String,
     /// Number of consecutive undo failures for this applied effect. Retries
     /// remain enabled, but repeated attempts are not reported as new failures.
     revert_failures: u8,
+    /// Decision that most recently established/refreshed this reversible
+    /// effect. It lives with the effect so bounded DecisionLedger history cannot
+    /// erase apply -> rollback lineage before the effect's TTL is reconciled.
+    decision_id: Option<DecisionId>,
 }
 
 /// Default TTL when a producer has no domain-specific lifetime. 10 min
@@ -116,6 +161,33 @@ pub const DEFAULT_TTL: Duration = Duration::from_secs(600);
 const REVERT_RETRY_TTL: Duration = Duration::from_secs(30);
 const REVERT_SLOW_RETRY_TTL: Duration = Duration::from_secs(300);
 const MAX_RECONCILE_RECEIPTS: usize = 640;
+const MAX_EFFECT_LEDGER_ENTRIES: usize = crate::engine::contention_tracker::MAX_TRACKED_PIDS * 7;
+const MAX_JUSTIFICATION_CHARS: usize = 160;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct EffectLedgerPersisted {
+    entries: Vec<PersistedLedgerEntry>,
+    pub capacity_lost_total: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedLedgerEntry {
+    effect: AppliedEffect,
+    remaining_ttl_millis: u64,
+    start_sec: u64,
+    justification: String,
+    revert_failures: u8,
+    #[serde(default)]
+    decision_id: Option<DecisionId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EffectLedgerRestoreStats {
+    pub restored: u64,
+    pub rejected: u64,
+    pub capacity_lost: u64,
+}
 
 fn schedule_revert_retry(entry: &mut LedgerEntry) -> bool {
     let first_failure = entry.revert_failures == 0;
@@ -140,6 +212,7 @@ pub enum ReconcileDisposition {
 pub struct ReconcileReceipt {
     pub effect: AppliedEffect,
     pub disposition: ReconcileDisposition,
+    pub parent_decision_id: Option<DecisionId>,
 }
 
 impl ReconcileReceipt {
@@ -208,10 +281,60 @@ impl EffectLedger {
                 applied_at: Instant::now(),
                 ttl,
                 start_sec,
-                justification,
+                justification: justification.to_string(),
                 revert_failures: 0,
+                decision_id: None,
             },
         );
+    }
+
+    /// Bind the stable DecisionId only after the daemon has ingested the cycle's
+    /// terminal actuator events. The effect entry already exists at this point;
+    /// carrying the id here keeps rollback lineage alive for exactly as long as
+    /// the reversible kernel effect itself remains live.
+    pub fn bind_decision_lineage(
+        &mut self,
+        action_key: &str,
+        target: &str,
+        decision_id: DecisionId,
+    ) -> usize {
+        if decision_id.0 == 0 {
+            return 0;
+        }
+        let Some(pid) = target_pid(target) else {
+            return 0;
+        };
+        let mut bound = 0;
+        for entry in self.entries.values_mut().filter(|entry| {
+            entry.effect.pid() == pid
+                && effect_action_matches(entry.effect, &entry.justification, action_key)
+        }) {
+            entry.decision_id = Some(decision_id);
+            bound += 1;
+        }
+        bound
+    }
+
+    fn bind_resolved_decision_lineage(&mut self, episodes: &[ResolvedDecisionEpisode]) -> usize {
+        let mut bound = 0;
+        for episode in episodes {
+            if episode.envelope.lifecycle != DecisionLifecycle::Applied
+                || !episode
+                    .envelope
+                    .receipt
+                    .as_ref()
+                    .and_then(|receipt| receipt.attribution.as_ref())
+                    .is_some_and(ReceiptAttribution::grants_local_authority)
+            {
+                continue;
+            }
+            bound += self.bind_decision_lineage(
+                &episode.envelope.action_key,
+                &episode.envelope.target,
+                episode.id,
+            );
+        }
+        bound
     }
 
     /// Remove an entry without undoing (the producer reverted it itself,
@@ -240,6 +363,12 @@ impl EffectLedger {
 
     fn contains(&self, effect: &AppliedEffect) -> bool {
         self.entries.contains_key(&(effect.pid(), effect.kind()))
+    }
+
+    fn contains_identity(&self, effect: &AppliedEffect, start_sec: u64) -> bool {
+        self.entries
+            .get(&(effect.pid(), effect.kind()))
+            .is_some_and(|entry| start_sec != 0 && entry.start_sec == start_sec)
     }
 
     fn is_owned_by(&self, effect: &AppliedEffect, justification: &'static str) -> bool {
@@ -299,6 +428,88 @@ impl EffectLedger {
         self.entries.is_empty()
     }
 
+    pub fn persisted(&self) -> EffectLedgerPersisted {
+        let now = Instant::now();
+        let mut entries: Vec<_> = self
+            .entries
+            .values()
+            .map(|entry| {
+                let remaining = entry
+                    .ttl
+                    .saturating_sub(now.saturating_duration_since(entry.applied_at));
+                PersistedLedgerEntry {
+                    effect: entry.effect,
+                    remaining_ttl_millis: remaining.as_millis().min(u128::from(u64::MAX)) as u64,
+                    start_sec: entry.start_sec,
+                    justification: entry
+                        .justification
+                        .chars()
+                        .take(MAX_JUSTIFICATION_CHARS)
+                        .collect(),
+                    revert_failures: entry.revert_failures,
+                    decision_id: entry.decision_id,
+                }
+            })
+            .collect();
+        // If an impossible process-table explosion exceeds the bounded durable
+        // envelope, keep effects whose rollback is due soonest and publish the
+        // exact loss count. Never silently retain a random HashMap subset.
+        entries.sort_by_key(|entry| {
+            (
+                entry.remaining_ttl_millis,
+                entry.effect.pid(),
+                entry.effect.kind(),
+            )
+        });
+        let capacity_lost_total = entries.len().saturating_sub(MAX_EFFECT_LEDGER_ENTRIES) as u64;
+        entries.truncate(MAX_EFFECT_LEDGER_ENTRIES);
+        EffectLedgerPersisted {
+            entries,
+            capacity_lost_total,
+        }
+    }
+
+    pub fn restore(persisted: EffectLedgerPersisted) -> (Self, EffectLedgerRestoreStats) {
+        let mut ledger = Self::new();
+        let mut stats = EffectLedgerRestoreStats {
+            capacity_lost: persisted.capacity_lost_total,
+            ..EffectLedgerRestoreStats::default()
+        };
+        if persisted.entries.len() > MAX_EFFECT_LEDGER_ENTRIES {
+            stats.rejected = persisted.entries.len() as u64;
+            return (ledger, stats);
+        }
+        let now = Instant::now();
+        for entry in persisted.entries {
+            if entry.effect.pid() == 0
+                || entry.justification.is_empty()
+                || entry.justification.chars().count() > MAX_JUSTIFICATION_CHARS
+            {
+                stats.rejected = stats.rejected.saturating_add(1);
+                continue;
+            }
+            let key = (entry.effect.pid(), entry.effect.kind());
+            if ledger.entries.contains_key(&key) {
+                stats.rejected = stats.rejected.saturating_add(1);
+                continue;
+            }
+            ledger.entries.insert(
+                key,
+                LedgerEntry {
+                    effect: entry.effect,
+                    applied_at: now,
+                    ttl: Duration::from_millis(entry.remaining_ttl_millis),
+                    start_sec: entry.start_sec,
+                    justification: entry.justification,
+                    revert_failures: entry.revert_failures,
+                    decision_id: entry.decision_id.filter(|id| id.0 > 0),
+                },
+            );
+            stats.restored = stats.restored.saturating_add(1);
+        }
+        (ledger, stats)
+    }
+
     fn refresh_nice(&mut self, pid: u32, ttl: Duration) -> bool {
         let Some(entry) = self.entries.get_mut(&(pid, 0)) else {
             return false;
@@ -334,6 +545,18 @@ pub fn record_global(
     with_global(|l| l.record(effect, ttl, start_sec, justification));
 }
 
+pub fn bind_decision_lineage_global(
+    action_key: &str,
+    target: &str,
+    decision_id: DecisionId,
+) -> usize {
+    with_global(|ledger| ledger.bind_decision_lineage(action_key, target, decision_id))
+}
+
+pub fn bind_resolved_decision_lineage_global(episodes: &[ResolvedDecisionEpisode]) -> usize {
+    with_global(|ledger| ledger.bind_resolved_decision_lineage(episodes))
+}
+
 /// Refresh a nice effect already owned by Apollo without replacing its saved
 /// prior value. Returns false when no owned nice effect exists.
 pub fn refresh_nice_global(pid: u32, ttl: Duration) -> bool {
@@ -362,6 +585,10 @@ pub fn is_global_tracked(effect: &AppliedEffect) -> bool {
     with_global(|ledger| ledger.contains(effect))
 }
 
+pub fn is_global_tracked_identity(effect: &AppliedEffect, start_sec: u64) -> bool {
+    with_global(|ledger| ledger.contains_identity(effect, start_sec))
+}
+
 pub fn refresh_global_if_justification(
     effect: &AppliedEffect,
     ttl: Duration,
@@ -374,6 +601,16 @@ pub fn refresh_global_if_justification(
 /// Observability: current ledger size.
 pub fn len_global() -> usize {
     with_global(|l| l.len())
+}
+
+pub fn snapshot_global() -> EffectLedgerPersisted {
+    with_global(|ledger| ledger.persisted())
+}
+
+pub fn restore_global(persisted: EffectLedgerPersisted) -> EffectLedgerRestoreStats {
+    let (restored, stats) = EffectLedger::restore(persisted);
+    with_global(|ledger| *ledger = restored);
+    stats
 }
 
 /// Drop entries for exited PIDs.
@@ -407,6 +644,7 @@ pub fn reconcile_global(
             outcome.push_receipt(ReconcileReceipt {
                 effect: entry.effect,
                 disposition: ReconcileDisposition::NoOp,
+                parent_decision_id: entry.decision_id,
             });
             continue;
         }
@@ -450,6 +688,7 @@ pub fn reconcile_global(
             outcome.push_receipt(ReconcileReceipt {
                 effect: entry.effect,
                 disposition: ReconcileDisposition::Failed,
+                parent_decision_id: entry.decision_id,
             });
             let first_failure = schedule_revert_retry(&mut entry);
             outcome.failed += u64::from(first_failure);
@@ -468,6 +707,7 @@ pub fn reconcile_global(
         outcome.push_receipt(ReconcileReceipt {
             effect: entry.effect,
             disposition: ReconcileDisposition::Reverted,
+            parent_decision_id: entry.decision_id,
         });
         tracing::debug!(
             pid,
@@ -531,10 +771,158 @@ mod tests {
         let receipt = ReconcileReceipt {
             effect: AppliedEffect::Memlimit { pid: 42 },
             disposition: ReconcileDisposition::Reverted,
+            parent_decision_id: Some(DecisionId(7)),
         };
 
         assert_eq!(receipt.action_key(), "memorystatus:effect_reconcile");
         assert_eq!(receipt.target(), "pid:42");
+        assert_eq!(receipt.parent_decision_id, Some(DecisionId(7)));
+    }
+
+    #[test]
+    fn reversible_effect_keeps_decision_lineage_across_checkpoint() {
+        let mut ledger = EffectLedger::new();
+        ledger.record(
+            nice(901_011),
+            Duration::from_secs(60),
+            42,
+            "boost: renice -10",
+        );
+        assert_eq!(
+            ledger.bind_decision_lineage("boost:Editor", "Editor:pid:901011", DecisionId(777),),
+            1
+        );
+
+        let persisted = ledger.persisted();
+        let (restored, stats) = EffectLedger::restore(persisted);
+        assert_eq!(stats.restored, 1);
+        assert_eq!(
+            restored
+                .entries
+                .get(&(901_011, 0))
+                .and_then(|entry| entry.decision_id),
+            Some(DecisionId(777)),
+            "bounded DecisionLedger history may roll over while the reversible effect is still live"
+        );
+    }
+
+    #[test]
+    fn boost_binds_every_effect_it_created_without_stealing_other_owners() {
+        let pid = 901_012;
+        let mut ledger = EffectLedger::new();
+        ledger.record(
+            AppliedEffect::Nice { pid, prior: 0 },
+            Duration::from_secs(60),
+            42,
+            "boost: renice -10",
+        );
+        ledger.record(
+            AppliedEffect::MachTier { pid },
+            Duration::from_secs(60),
+            42,
+            "boost: Foreground tier",
+        );
+        ledger.record(
+            AppliedEffect::TaskQoS { pid },
+            Duration::from_secs(60),
+            42,
+            "boost: interactive task QoS",
+        );
+        ledger.record(
+            AppliedEffect::AppNap { pid },
+            Duration::from_secs(60),
+            42,
+            "another-owner",
+        );
+
+        assert_eq!(
+            ledger.bind_decision_lineage("boost:Editor", "Editor:pid:901012", DecisionId(778)),
+            3
+        );
+        for kind in 0..=2 {
+            assert_eq!(
+                ledger
+                    .entries
+                    .get(&(pid, kind))
+                    .and_then(|entry| entry.decision_id),
+                Some(DecisionId(778))
+            );
+        }
+        assert_eq!(
+            ledger
+                .entries
+                .get(&(pid, 4))
+                .and_then(|entry| entry.decision_id),
+            None,
+            "an unrelated reversible effect for the same PID keeps its own lineage"
+        );
+        assert_eq!(
+            ledger.bind_decision_lineage(
+                "thread_qos:Editor:interactive",
+                "Editor:pid:901012",
+                DecisionId(779),
+            ),
+            0,
+            "a later ThreadQoS decision must not steal Boost-owned effects"
+        );
+    }
+
+    #[test]
+    fn thermal_interrupt_terminal_episode_binds_lineage_through_the_common_resolved_path() {
+        let pid = 901_013;
+        let mut effects = EffectLedger::new();
+        effects.record(
+            AppliedEffect::MachTier { pid },
+            Duration::from_secs(60),
+            42,
+            "thermal: E-core migration",
+        );
+        effects.record(
+            AppliedEffect::TaskQoS { pid },
+            Duration::from_secs(60),
+            42,
+            "another-owner",
+        );
+
+        let mut cycle = crate::engine::decision_ledger::CycleDecisionEvents::default();
+        cycle.push(
+            crate::engine::decision_ledger::ActuatorDecisionEvent::local(
+                "thermal_interrupt:mach_tier_background",
+                format!("Worker:pid:{pid}"),
+                7,
+                crate::engine::decision_ledger::ActuatorDecisionOutcome::Applied,
+                "resource-interrupt",
+                "Mach background tier applied",
+            ),
+        );
+        let mut decisions = crate::engine::decision_ledger::DecisionLedger::new();
+        let resolved = decisions.ingest_cycle_events(&mut cycle);
+        let decision_id = resolved[0].id;
+
+        assert_eq!(effects.bind_resolved_decision_lineage(&resolved), 1);
+        assert_eq!(
+            effects
+                .entries
+                .get(&(pid, AppliedEffect::MachTier { pid }.kind()))
+                .and_then(|entry| entry.decision_id),
+            Some(decision_id)
+        );
+        assert_eq!(
+            effects
+                .entries
+                .get(&(pid, AppliedEffect::TaskQoS { pid }.kind()))
+                .and_then(|entry| entry.decision_id),
+            None
+        );
+
+        let (restored, _) = EffectLedger::restore(effects.persisted());
+        assert_eq!(
+            restored
+                .entries
+                .get(&(pid, AppliedEffect::MachTier { pid }.kind()))
+                .and_then(|entry| entry.decision_id),
+            Some(decision_id)
+        );
     }
 
     #[test]
@@ -558,8 +946,9 @@ mod tests {
             applied_at: Instant::now(),
             ttl: DEFAULT_TTL,
             start_sec: 42,
-            justification: "test",
+            justification: "test".to_string(),
             revert_failures: 0,
+            decision_id: None,
         };
 
         assert!(schedule_revert_retry(&mut entry));
@@ -593,6 +982,78 @@ mod tests {
             }
         );
         assert_eq!(entry.ttl, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn persisted_round_trip_preserves_all_effect_variants_ttl_identity_and_retry_state() {
+        let mut ledger = EffectLedger::new();
+        let effects = [
+            AppliedEffect::Nice {
+                pid: 910_001,
+                prior: 4,
+            },
+            AppliedEffect::MachTier { pid: 910_002 },
+            AppliedEffect::TaskQoS { pid: 910_003 },
+            AppliedEffect::JetsamPriority {
+                pid: 910_004,
+                prior: 9,
+            },
+            AppliedEffect::AppNap { pid: 910_005 },
+            AppliedEffect::Memlimit { pid: 910_006 },
+            AppliedEffect::DarwinBg { pid: 910_007 },
+        ];
+        for (index, effect) in effects.into_iter().enumerate() {
+            ledger.record(
+                effect,
+                Duration::from_secs(120 + index as u64),
+                1_000 + index as u64,
+                "persist-test-owner",
+            );
+        }
+        let retry_key = (910_003, AppliedEffect::TaskQoS { pid: 910_003 }.kind());
+        let retry = ledger.entries.get_mut(&retry_key).unwrap();
+        retry.revert_failures = 2;
+        retry.applied_at = Instant::now() - Duration::from_secs(10);
+
+        let encoded = serde_json::to_vec(&ledger.persisted()).unwrap();
+        let persisted: EffectLedgerPersisted = serde_json::from_slice(&encoded).unwrap();
+        let (restored, stats) = EffectLedger::restore(persisted);
+
+        assert_eq!(stats.restored, 7);
+        assert_eq!(stats.rejected, 0);
+        assert_eq!(restored.len(), 7);
+        for (index, effect) in effects.into_iter().enumerate() {
+            let entry = restored
+                .entries
+                .get(&(effect.pid(), effect.kind()))
+                .expect("effect survives restart");
+            assert_eq!(entry.effect, effect);
+            assert_eq!(entry.start_sec, 1_000 + index as u64);
+            assert_eq!(entry.justification, "persist-test-owner");
+        }
+        let retry = restored.entries.get(&retry_key).unwrap();
+        assert_eq!(retry.revert_failures, 2);
+        assert!(retry.ttl <= Duration::from_secs(113));
+        assert!(retry.ttl >= Duration::from_secs(108));
+    }
+
+    #[test]
+    fn expired_effect_restores_due_instead_of_refreshing_full_ttl() {
+        let mut ledger = EffectLedger::new();
+        let effect = AppliedEffect::Memlimit { pid: 920_001 };
+        ledger.record(effect, Duration::from_secs(1), 77, "expired-owner");
+        ledger
+            .entries
+            .get_mut(&(920_001, effect.kind()))
+            .unwrap()
+            .applied_at = Instant::now() - Duration::from_secs(5);
+
+        let (mut restored, stats) = EffectLedger::restore(ledger.persisted());
+        assert_eq!(stats.restored, 1);
+        let drained = restored.drain_expired(None);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].effect, effect);
+        assert_eq!(drained[0].start_sec, 77);
     }
 
     #[test]
@@ -798,8 +1259,10 @@ mod tests {
         );
 
         // And a populated value survives a full re-serialize round trip.
-        let mut m2 = crate::engine::types::RuntimeMetrics::default();
-        m2.effect_ledger_reverts_total = 7;
+        let m2 = crate::engine::types::RuntimeMetrics {
+            effect_ledger_reverts_total: 7,
+            ..Default::default()
+        };
         let json = serde_json::to_string(&m2).expect("serialize");
         let back: crate::engine::types::RuntimeMetrics =
             serde_json::from_str(&json).expect("deserialize");

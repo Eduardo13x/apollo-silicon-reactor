@@ -80,6 +80,47 @@ export APOLLO_MINIMUM_MACOS
 # `native` in the caller's RUSTFLAGS cannot produce an M4-only binary.
 export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C target-cpu=$APOLLO_RUST_TARGET_CPU"
 
+apollo_acquire_build_lock() {
+    local lock_dir owner
+    lock_dir="${APOLLO_BUILD_LOCK_DIR:-/private/tmp/apollo-build-${UID:-$(id -u)}-$APOLLO_BUILD_PROFILE.lock}"
+    if mkdir "$lock_dir" 2>/dev/null; then
+        printf '%s\n' "$$" > "$lock_dir/pid"
+        APOLLO_BUILD_LOCK_DIR="$lock_dir"
+        APOLLO_BUILD_LOCK_HELD=1
+        export APOLLO_BUILD_LOCK_DIR APOLLO_BUILD_LOCK_HELD
+        return 0
+    fi
+
+    owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+        echo "Apollo build already running for profile=$APOLLO_BUILD_PROFILE (pid=$owner)" >&2
+        return 1
+    fi
+
+    rm -f "$lock_dir/pid" 2>/dev/null || true
+    rmdir "$lock_dir" 2>/dev/null || {
+        echo "stale Apollo build lock could not be removed: $lock_dir" >&2
+        return 1
+    }
+    mkdir "$lock_dir" 2>/dev/null || return 1
+    printf '%s\n' "$$" > "$lock_dir/pid"
+    APOLLO_BUILD_LOCK_DIR="$lock_dir"
+    APOLLO_BUILD_LOCK_HELD=1
+    export APOLLO_BUILD_LOCK_DIR APOLLO_BUILD_LOCK_HELD
+}
+
+apollo_release_build_lock() {
+    [ "${APOLLO_BUILD_LOCK_HELD:-0}" = 1 ] || return 0
+    local owner
+    owner="$(cat "$APOLLO_BUILD_LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ "$owner" = "$$" ]; then
+        rm -f "$APOLLO_BUILD_LOCK_DIR/pid"
+        rmdir "$APOLLO_BUILD_LOCK_DIR" 2>/dev/null || true
+    fi
+    APOLLO_BUILD_LOCK_HELD=0
+    export APOLLO_BUILD_LOCK_HELD
+}
+
 apollo_sha256_file() {
     /usr/bin/shasum -a 256 "$1" | /usr/bin/awk '{print $1}'
 }

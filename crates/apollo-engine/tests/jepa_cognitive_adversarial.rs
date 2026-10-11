@@ -4,7 +4,9 @@ use apollo_engine::engine::assistant_api::{CognitiveCore, CognitiveRequest};
 use apollo_engine::engine::evolvable::EvolvableSurface;
 use apollo_engine::engine::jepa::{JepaObservation, JepaRuntime, PredictionKind};
 use apollo_engine::engine::prediction_ledger::{PredictionLedger, PredictionRecord};
-use apollo_engine::engine::rsi::{MutationAuthority, ProposalOrigin, RsiClock, RsiRuntime};
+use apollo_engine::engine::rsi::{
+    MutationAuthority, PromotionGuards, ProposalOrigin, RsiClock, RsiRuntime,
+};
 use apollo_engine::engine::world_model::{Imagined, WorldModel};
 
 fn clock(cycle: u64) -> RsiClock {
@@ -106,7 +108,14 @@ fn jepa_proposal_stays_unpromoted_without_mutation_authority() {
     assert_eq!(proposal.surface, EvolvableSurface::PredictionCalibration);
     assert!(proposal.rust_source.is_none());
     let id = runtime.ingest_proposal(proposal, clock(40)).unwrap();
-    assert!(MutationAuthority::consider(&mut runtime, id, 1, clock(40)).is_err());
+    assert!(MutationAuthority::consider(
+        &mut runtime,
+        id,
+        1,
+        clock(40),
+        PromotionGuards::nominal(),
+    )
+    .is_err());
 }
 
 #[test]
@@ -259,4 +268,20 @@ fn sysctl_consent_verb_is_rejected() {
         CognitiveReply::Error { message } => assert_eq!(message, "unknown-consent-verb"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn non_finite_observation_abstains_fail_closed_with_a_named_reason() {
+    let mut jepa = JepaRuntime::new();
+    let mut observation = obs(1);
+    observation.cpu = f64::NAN;
+    let prediction = jepa.step(observation, "noop", PredictionKind::Observational);
+    let status = jepa.status();
+    assert_eq!(prediction.verdict.as_str(), "abstain");
+    assert_eq!(status.verdict, "abstain");
+    assert_eq!(status.abstain_reason, "non-finite");
+    assert_eq!(status.inferences_attempted, 1);
+    assert_eq!(status.inferences_accepted, 0);
+    assert_eq!(status.last_success_cycle, 0);
+    assert!(status.intent_abstain);
 }

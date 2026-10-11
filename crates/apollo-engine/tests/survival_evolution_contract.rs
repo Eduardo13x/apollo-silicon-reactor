@@ -1,3 +1,5 @@
+#![allow(clippy::too_many_arguments)]
+
 use apollo_engine::engine::decision_ledger::{DecisionId, SurvivalSupportTag};
 use apollo_engine::engine::exploration_scheduler::ActionClass;
 use apollo_engine::engine::installation_identity::InstallationId;
@@ -2246,6 +2248,7 @@ fn persisted_component_evidence_is_revalidated_bounded_and_private() {
         strategy_id: 9,
         action_class: SafeActionClass::InteractionQos,
         pair_id: 1,
+        replication_fingerprint: 1_001,
         treatment_decision_id: DecisionId(901),
         source_episode_id: 101,
         recurrence_episode_id: 202,
@@ -2286,6 +2289,7 @@ fn descriptive_restore_never_keeps_component_gold_but_contextual_restore_require
         strategy_id: 9,
         action_class: SafeActionClass::InteractionQos,
         pair_id: 73,
+        replication_fingerprint: 1_073,
         treatment_decision_id: DecisionId(901),
         source_episode_id: 101,
         recurrence_episode_id: 202,
@@ -2373,6 +2377,7 @@ fn persisted_duplicate_ids_invalidate_authority_support_and_component_gold() {
                 strategy_id: 9,
                 action_class: SafeActionClass::InteractionQos,
                 pair_id,
+                replication_fingerprint: 1_000 + pair_id as u128,
                 treatment_decision_id: DecisionId(901),
                 source_episode_id: 101,
                 recurrence_episode_id: 202,
@@ -2401,6 +2406,7 @@ fn persisted_duplicate_ids_invalidate_authority_support_and_component_gold() {
             strategy_id: 9,
             action_class: SafeActionClass::InteractionQos,
             pair_id: 90,
+            replication_fingerprint: 1_090,
             treatment_decision_id: DecisionId(901),
             source_episode_id: 101,
             recurrence_episode_id: 202,
@@ -2455,6 +2461,7 @@ fn persisted_duplicate_ids_invalidate_authority_support_and_component_gold() {
             strategy_id: 9,
             action_class: SafeActionClass::InteractionQos,
             pair_id: 91,
+            replication_fingerprint: 1_091,
             treatment_decision_id: original.decision_id,
             source_episode_id: 101,
             recurrence_episode_id: 202,
@@ -2497,6 +2504,7 @@ fn persisted_component_gold_requires_a_treatment_that_precedes_validation() {
             strategy_id: 9,
             action_class: SafeActionClass::InteractionQos,
             pair_id: 100,
+            replication_fingerprint: 1_100,
             treatment_decision_id: DecisionId(901),
             source_episode_id: 101,
             recurrence_episode_id: 202,
@@ -2540,6 +2548,7 @@ fn persisted_component_evidence_is_capped_without_trusting_serialized_whole_gold
                 strategy_id: 9,
                 action_class: SafeActionClass::InteractionQos,
                 pair_id: offset as u128 + 1,
+                replication_fingerprint: 2_000 + offset as u128,
                 treatment_decision_id: decision_id,
                 source_episode_id: 101,
                 recurrence_episode_id: 202,
@@ -2566,6 +2575,7 @@ fn persisted_reverted_treatment_evidence_roundtrips_but_failed_or_blocked_is_rej
         strategy_id: 9,
         action_class: SafeActionClass::InteractionQos,
         pair_id: 91,
+        replication_fingerprint: 1_091,
         treatment_decision_id: DecisionId(901),
         source_episode_id: 101,
         recurrence_episode_id: 202,

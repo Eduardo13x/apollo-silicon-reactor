@@ -16,11 +16,10 @@
 //! - **F4 Post-Wake Suppression**: if the inter-cycle gap jumps > 30s, the
 //!   daemon assumes the system slept; opens a 60s grace window so foreground
 //!   apps can restore state before background apps get CPU.
-//! - **F5 Wakeup Budget**: graduated response to wake-storms — Critical/High
-//!   → App Nap, Medium → Background tier, Low → monitor-only.
-//! - **F2+F4 App-Nap Scheduling**: while LLM inference is active *or* we're
-//!   inside the post-wake grace, aggressively App-Nap every non-protected
-//!   non-foreground process.
+//! - **F5 Wakeup Budget**: detect wake-storms and retain their evidence for the
+//!   typed Cognitive Core; this module only performs stale-effect release.
+//! - **F2+F4 App-Nap Scheduling**: protection/recovery bookkeeping remains
+//!   here, while new adaptive App-Nap authority belongs to the Cognitive Core.
 //!
 //! ## Inter-feature invariants (peer-review 2026-04-18)
 //!
@@ -32,12 +31,13 @@
 //! - **LLM Mode respects freeze_protected**: App-Nap is applied only through
 //!   `classify_protection`, which already honours OS/infra/user-interactive
 //!   protection tiers.
-//! - **Graduated wake-storm response**: StormSeverity::Medium routes to
-//!   Background (E-cores) *without* App-Nap timer suppression.
-//!   [Nygard 2018 "Release It!" Ch.5]
+//! - **Wake-storm authority**: detection feeds cognition; no new adaptive
+//!   App-Nap/tier mutation is originated from this helper.
 //! - **App-Nap release bypasses active storms**: when neither LLM nor wake
 //!   suppression is active, we release every App-Nap *except* PIDs still in
 //!   a wake storm — prevents F5's work from being undone by F2+F4.
+
+#![allow(clippy::too_many_arguments)]
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -62,7 +62,7 @@ use apollo_engine::engine::safety::{
     ProtectionLevel,
 };
 use apollo_engine::engine::thermal_bailout::{CoolingPhase, ThermalAction};
-use apollo_engine::engine::wake_storm_detector::{StormSeverity, WakePattern, WakeStormDetector};
+use apollo_engine::engine::wake_storm_detector::{WakePattern, WakeStormDetector};
 
 /// Result of the Feature 1 per-cycle tick.
 pub struct LlmInferenceOutcome {
@@ -396,14 +396,13 @@ pub fn apply_post_wake_suppression(
 
 /// Feature 5: Wakeup Budget Enforcer.
 ///
-/// Graduated severity response to wake-storms:
-/// - Critical / High → App Nap (timer suppression)
-/// - Medium → SchedulingTier::Background (E-core routing, no suppression)
-/// - Low → monitor-only
+/// Detect wake-storms and mechanically release stale App-Nap state.
 ///
-/// Also releases App-Nap for PIDs that have calmed down (were in a storm
-/// but are no longer). Skips heuristic-critical PIDs and the current
-/// foreground.
+/// Adaptive App-Nap/background-tier application used to happen here. That was
+/// a parallel actuation authority outside the typed CognitiveRuntime, so this
+/// helper is now observation + recovery only. Wake-storm evidence remains
+/// available to the cognitive pipeline; only the Core may originate a new
+/// adaptive scheduling mutation.
 ///
 /// Returns the raw storms vector so F2+F4 can reuse the snapshot for
 /// release filtering (avoids a double scan).
@@ -412,67 +411,13 @@ pub fn apply_post_wake_suppression(
 pub fn enforce_wakeup_budget(
     state: &SharedState,
     wake_storm: &mut WakeStormDetector,
-    heuristic_critical_pids: &HashSet<u32>,
-    foreground_pid: Option<u32>,
-    continuity_guardian: &mut ContinuityGuardian,
+    _heuristic_critical_pids: &HashSet<u32>,
+    _foreground_pid: Option<u32>,
+    _continuity_guardian: &mut ContinuityGuardian,
 ) -> Vec<WakePattern> {
     let storms = wake_storm.detect_storms();
     let storm_pids: HashSet<u32> = storms.iter().map(|s| s.pid).collect();
     let mut qos = state.mach_qos.lock_recover();
-
-    // Apply severity-graduated mitigation.
-    for storm in &storms {
-        if heuristic_critical_pids.contains(&storm.pid) || Some(storm.pid) == foreground_pid {
-            continue;
-        }
-        let severity = wake_storm.get_severity(storm.wakeups_per_second);
-        match severity {
-            StormSeverity::Critical | StormSeverity::High => {
-                let Some(identity) = ProcessIdentity::from_pid(storm.pid) else {
-                    continue;
-                };
-                if continuity_guardian
-                    .authorize_direct_effect(
-                        ActionRisk::Disruptive,
-                        DirectActionTarget {
-                            pid: storm.pid,
-                            start_sec: identity.start_sec,
-                            start_usec: identity.start_usec,
-                        },
-                        AuthorityPurpose::Normal,
-                    )
-                    .is_ok()
-                    && identity.is_still_valid()
-                {
-                    qos.set_app_nap(storm.pid, true);
-                }
-            }
-            StormSeverity::Medium => {
-                // E-core routing without full App Nap suppression.
-                let Some(identity) = ProcessIdentity::from_pid(storm.pid) else {
-                    continue;
-                };
-                if continuity_guardian
-                    .authorize_direct_effect(
-                        ActionRisk::Disruptive,
-                        DirectActionTarget {
-                            pid: storm.pid,
-                            start_sec: identity.start_sec,
-                            start_usec: identity.start_usec,
-                        },
-                        AuthorityPurpose::Normal,
-                    )
-                    .is_ok()
-                    && identity.is_still_valid()
-                {
-                    qos.set_tier(storm.pid, SchedulingTier::Background);
-                }
-            }
-            StormSeverity::Low => {
-                // Below threshold: monitor only, no intervention.
-            }
-        }
-    }
 
     // Release App Nap for pids that are no longer in a storm.
     // (gc_dead_pids handles dead pids; this handles calmed pids)
@@ -512,7 +457,7 @@ pub fn apply_app_nap_scheduling(
     llm_active: bool,
     in_wake_suppression: bool,
     storms: &[WakePattern],
-    continuity_guardian: &mut ContinuityGuardian,
+    _continuity_guardian: &mut ContinuityGuardian,
 ) {
     if llm_active || in_wake_suppression {
         let appnap_policy = state
@@ -560,27 +505,8 @@ pub fn apply_app_nap_scheduling(
                 }
                 continue;
             }
-            // Skip if already app-napped (dedup).
-            if !qos.is_app_napped(pid_u32) {
-                let Some(identity) = ProcessIdentity::from_pid(pid_u32) else {
-                    continue;
-                };
-                if continuity_guardian
-                    .authorize_direct_effect(
-                        ActionRisk::Disruptive,
-                        DirectActionTarget {
-                            pid: pid_u32,
-                            start_sec: identity.start_sec,
-                            start_usec: identity.start_usec,
-                        },
-                        AuthorityPurpose::Normal,
-                    )
-                    .is_ok()
-                    && identity.is_still_valid()
-                {
-                    qos.set_app_nap(pid_u32, true);
-                }
-            }
+            // Observation only. A new App-Nap is an adaptive scheduling
+            // decision and must originate from the typed CognitiveRuntime.
         }
     } else {
         // Neither LLM nor wake: release any LLM/wake App Naps that

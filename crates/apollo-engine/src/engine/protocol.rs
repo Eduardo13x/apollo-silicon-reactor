@@ -323,7 +323,7 @@ mod tests {
                 assert_eq!(profile, OptimizationProfile::BalancedRoot);
                 assert_eq!(ttl_minutes, None);
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
@@ -335,7 +335,7 @@ mod tests {
         let rt = roundtrip(&req);
         match rt {
             DaemonRequest::UsageExplain { name } => assert_eq!(name, "Brave"),
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
@@ -351,7 +351,7 @@ mod tests {
                 assert_eq!(rating, "good");
                 assert_eq!(note, None);
             }
-            other => panic!("unexpected variant: {:?}", other),
+            other => panic!("unexpected variant: {other:?}"),
         }
     }
 
@@ -397,7 +397,7 @@ mod tests {
 
     #[test]
     fn protocol_version_is_positive() {
-        assert!(PROTOCOL_VERSION > 0);
+        const _: () = assert!(PROTOCOL_VERSION > 0);
     }
 
     #[test]

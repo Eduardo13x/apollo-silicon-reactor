@@ -1538,8 +1538,33 @@ pub fn behavioral_protection_score(
     activity / cost
 }
 
-pub fn enforce_limits(actions: Vec<RootAction>, policy: &SafetyPolicy) -> Vec<RootAction> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitDropReason {
+    PerCycleFamilyCap,
+    MinuteBudget,
+}
+
+impl LimitDropReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PerCycleFamilyCap => "budget:per-cycle-family-cap",
+            Self::MinuteBudget => "budget:minute-cap",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct LimitDrop {
+    pub action: RootAction,
+    pub reason: LimitDropReason,
+}
+
+pub fn enforce_limits_with_report(
+    actions: Vec<RootAction>,
+    policy: &SafetyPolicy,
+) -> (Vec<RootAction>, Vec<LimitDrop>) {
     let mut out = Vec::new();
+    let mut dropped = Vec::new();
     let mut boosts = 0usize;
     let mut throttles = 0usize;
     let mut hints = 0usize;
@@ -1578,10 +1603,19 @@ pub fn enforce_limits(actions: Vec<RootAction>, policy: &SafetyPolicy) -> Vec<Ro
 
         if allowed {
             out.push(action);
+        } else {
+            dropped.push(LimitDrop {
+                action,
+                reason: LimitDropReason::PerCycleFamilyCap,
+            });
         }
     }
 
-    out
+    (out, dropped)
+}
+
+pub fn enforce_limits(actions: Vec<RootAction>, policy: &SafetyPolicy) -> Vec<RootAction> {
+    enforce_limits_with_report(actions, policy).0
 }
 
 pub fn enforce_limits_with_budget(
@@ -1590,16 +1624,32 @@ pub fn enforce_limits_with_budget(
     budget: &mut ActionBudgetState,
     minute_budget_cap: usize,
 ) -> Vec<RootAction> {
-    let mut out = Vec::new();
+    enforce_limits_with_budget_report(actions, policy, budget, minute_budget_cap).0
+}
 
-    for action in enforce_limits(actions, policy) {
+pub fn enforce_limits_with_budget_report(
+    actions: Vec<RootAction>,
+    policy: &SafetyPolicy,
+    budget: &mut ActionBudgetState,
+    minute_budget_cap: usize,
+) -> (Vec<RootAction>, Vec<LimitDrop>) {
+    let mut out = Vec::new();
+    let (limited, mut dropped) = enforce_limits_with_report(actions, policy);
+
+    for action in limited {
         // Releasing a process is a safety action, not optimization work.  It
         // must remain reachable even after the normal minute budget is spent,
         // and must not consume that budget itself.  Keep scanning after a
         // denial so a later UnfreezeProcess cannot be hidden behind it.
         let bypasses_minute_budget = matches!(action, RootAction::UnfreezeProcess { .. });
         if !bypasses_minute_budget && budget.minute_actions >= minute_budget_cap {
-            budget.boost_denied_cooldown += 1;
+            if matches!(action, RootAction::BoostProcess { .. }) {
+                budget.boost_denied_cooldown += 1;
+            }
+            dropped.push(LimitDrop {
+                action,
+                reason: LimitDropReason::MinuteBudget,
+            });
             continue;
         }
 
@@ -1619,7 +1669,7 @@ pub fn enforce_limits_with_budget(
         out.push(action);
     }
 
-    out
+    (out, dropped)
 }
 
 /// Check if a pattern could match any protected or critical process name.
@@ -1736,7 +1786,7 @@ mod tests {
     fn infrastructure_has_stateful_services() {
         let infra = infrastructure_processes();
         for name in &["docker", "postgres", "redis-server", "kafka", "qemu-system"] {
-            assert!(infra.contains(name), "'{}' must be in infrastructure", name);
+            assert!(infra.contains(name), "'{name}' must be in infrastructure");
         }
     }
 
@@ -1781,8 +1831,7 @@ mod tests {
         for name in &["python", "node", "java", "go", "nginx"] {
             assert!(
                 !infra.contains(name),
-                "'{}' must NOT be in infrastructure",
-                name
+                "'{name}' must NOT be in infrastructure"
             );
         }
     }
@@ -1793,8 +1842,7 @@ mod tests {
         for name in &["python", "node", "java", "go", "nginx"] {
             assert!(
                 runtimes.contains(name),
-                "'{}' must be in dev_runtime_patterns",
-                name
+                "'{name}' must be in dev_runtime_patterns"
             );
         }
     }
@@ -1805,7 +1853,7 @@ mod tests {
         let infra = infrastructure_processes();
         let runtimes = dev_runtime_patterns();
         for p in infra.iter().chain(runtimes.iter()) {
-            assert!(all.contains(p), "'{}' must be in backward-compat union", p);
+            assert!(all.contains(p), "'{p}' must be in backward-compat union");
         }
     }
 
@@ -1816,11 +1864,7 @@ mod tests {
         // Python web server: CPU active, wakeups, network, recent interaction
         // activity=1.0, cost=1+1.5*sqrt(200M/8G)=1.17 → score≈0.76
         let score = behavioral_protection_score(5.0, 10.0, true, false, 30, 200_000_000, RAM_8GB);
-        assert!(
-            score > 0.7,
-            "active server should have high score: {}",
-            score
-        );
+        assert!(score > 0.7, "active server should have high score: {score}");
     }
 
     #[test]
@@ -1831,8 +1875,7 @@ mod tests {
             behavioral_protection_score(0.0, 0.0, false, false, 14400, 6_800_000_000, RAM_8GB);
         assert!(
             score < 0.01,
-            "6.8GB dormant zombie should have near-zero score: {}",
-            score
+            "6.8GB dormant zombie should have near-zero score: {score}"
         );
     }
 
@@ -1843,8 +1886,7 @@ mod tests {
         let score = behavioral_protection_score(0.0, 0.0, false, false, 600, 50_000_000, RAM_8GB);
         assert!(
             score > 0.2,
-            "small idle process should have moderate score: {}",
-            score
+            "small idle process should have moderate score: {score}"
         );
     }
 
@@ -1860,15 +1902,11 @@ mod tests {
 
         assert!(
             active_score >= pressure,
-            "active process should survive at pressure {}: score={}",
-            pressure,
-            active_score
+            "active process should survive at pressure {pressure}: score={active_score}"
         );
         assert!(
             dormant_score < pressure,
-            "dormant hog should lose protection at pressure {}: score={}",
-            pressure,
-            dormant_score
+            "dormant hog should lose protection at pressure {pressure}: score={dormant_score}"
         );
     }
 
@@ -1879,9 +1917,7 @@ mod tests {
         let big = behavioral_protection_score(0.0, 0.5, false, false, 300, 4_000_000_000, RAM_8GB);
         assert!(
             small > big,
-            "smaller process should have higher score at same activity: small={} big={}",
-            small,
-            big
+            "smaller process should have higher score at same activity: small={small} big={big}"
         );
     }
 
@@ -1891,11 +1927,7 @@ mod tests {
         // gui_signal=0.8, cost=1+1.5*sqrt(1G/8G)=1.53 → score≈0.52
         let score =
             behavioral_protection_score(0.0, 0.0, false, true, 3600, 1_000_000_000, RAM_8GB);
-        assert!(
-            score > 0.4,
-            "GUI process should be well-protected: {}",
-            score
-        );
+        assert!(score > 0.4, "GUI process should be well-protected: {score}");
     }
 
     #[test]
@@ -1907,9 +1939,7 @@ mod tests {
         let pressure = 0.5; // medium pressure
         assert!(
             score < pressure,
-            "idle daemon with only network should lose protection at pressure {}: score={}",
-            pressure,
-            score
+            "idle daemon with only network should lose protection at pressure {pressure}: score={score}"
         );
     }
 
@@ -1920,8 +1950,7 @@ mod tests {
         let score = behavioral_protection_score(0.0, 0.0, true, false, 3600, 0, RAM_8GB);
         assert!(
             score < 0.4,
-            "zero-RSS process with only network should not be over-protected: {}",
-            score,
+            "zero-RSS process with only network should not be over-protected: {score}",
         );
     }
 
@@ -2187,8 +2216,7 @@ mod tests {
         for name in &pipeline {
             assert!(
                 protected.contains(name),
-                "'{}' must be in rendering pipeline protection",
-                name
+                "'{name}' must be in rendering pipeline protection"
             );
         }
     }
@@ -2363,8 +2391,7 @@ mod tests {
         for &name in full.iter() {
             assert!(
                 is_hard_protected(name),
-                "is_hard_protected('{}') must return true",
-                name
+                "is_hard_protected('{name}') must return true"
             );
         }
         // Negative check.
@@ -2407,8 +2434,7 @@ mod tests {
         ] {
             assert!(
                 is_protected_name(name),
-                "is_protected_name('{}') must return true — OS essential",
-                name
+                "is_protected_name('{name}') must return true — OS essential"
             );
         }
     }

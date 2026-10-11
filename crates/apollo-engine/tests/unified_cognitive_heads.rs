@@ -1,15 +1,18 @@
+use apollo_engine::engine::action_accumulator::{ActionPhase, EmitContext};
 use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::capability_graph::CapabilityGraph;
 use apollo_engine::engine::cognitive_contract::{
-    ActionNomination, BoundedProbability, CognitiveProcessTarget, EvidenceOrigin, ExpectedOutcome,
-    ExpertId, IntentRationale, NominationSource, OutcomeDirection, ProcessIntent, SignalFamily,
-    UnifiedIntent,
+    AccumulatedAction, ActionBatch, ActionNomination, BoundedProbability, CognitiveProcessTarget,
+    EvidenceOrigin, ExpectedOutcome, ExpertId, IntentRationale, NominationSource, OutcomeDirection,
+    PrewarmIntent, ProcessIntent, SignalFamily, UnifiedIntent,
 };
-use apollo_engine::engine::cognitive_model::CognitiveCore;
+use apollo_engine::engine::cognitive_model::{CognitiveCore, MaterializationDisposition};
 use apollo_engine::engine::rsi::GenerationId;
 use apollo_engine::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
+use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::unified_cognitive_heads::{
-    FactorPolarity, HeadFactors, PlanRejection, TeacherSignal, UnifiedHeads,
+    DecisionRoute, FactorPolarity, HeadFactors, PlanAbstentionReason, PlanOutcome, PlanRejection,
+    TeacherSignal, UnifiedHeads, WithholdReason, MAX_ACTION_NOMINATIONS,
 };
 use apollo_engine::engine::unified_cognitive_state::{
     RegionInput, UnifiedState, UnifiedStateInputs,
@@ -85,6 +88,17 @@ fn boost(state: &UnifiedState, pid: u32, name: &str) -> ActionNomination {
     .unwrap()
 }
 
+fn freeze_action(pid: u32) -> RootAction {
+    RootAction::FreezeProcess {
+        pid,
+        name: format!("Leaker{pid}"),
+        reason: "memory-leak recovery".to_string(),
+        decision_reason: DecisionReason::PressureContext,
+        start_sec: 10,
+        start_usec: 0,
+    }
+}
+
 fn freeze(state: &UnifiedState, pid: u32, name: &str) -> ActionNomination {
     ActionNomination::try_new(
         state.identity,
@@ -106,6 +120,77 @@ fn freeze(state: &UnifiedState, pid: u32, name: &str) -> ActionNomination {
         EvidenceTier::Bronze,
     )
     .unwrap()
+}
+
+#[test]
+fn measured_leak_probability_reaches_the_unchanged_floor() {
+    let state = state();
+    let scored = ActionBatch {
+        entries: vec![AccumulatedAction::Mechanical {
+            action: freeze_action(41),
+            context: EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery")
+                .with_producer_probability(0.80),
+        }],
+    }
+    .into_planning_inputs(state.identity, 12);
+    assert_eq!(scored.nominations.len(), 1);
+    assert!((scored.nominations[0].probability.get() - 0.80).abs() < 1.0e-4);
+    assert!((scored.nominations[0].uncertainty.get() - 0.20).abs() < 1.0e-4);
+    let planned = UnifiedHeads::new().plan(&state, HeadFactors::empty(), scored.nominations);
+    assert_eq!(planned.decisions.len(), 1);
+    assert!(planned.decisions[0].withhold.is_none());
+
+    let boundary = ActionBatch {
+        entries: vec![AccumulatedAction::Mechanical {
+            action: freeze_action(42),
+            context: EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery")
+                .with_producer_probability(0.75),
+        }],
+    }
+    .into_planning_inputs(state.identity, 12);
+    let at_floor = UnifiedHeads::new().plan(&state, HeadFactors::empty(), boundary.nominations);
+    assert_eq!(at_floor.decisions.len(), 1);
+
+    let short = ActionBatch {
+        entries: vec![AccumulatedAction::Mechanical {
+            action: freeze_action(43),
+            context: EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery")
+                .with_producer_probability(0.74),
+        }],
+    }
+    .into_planning_inputs(state.identity, 12);
+    let below = UnifiedHeads::new().plan(&state, HeadFactors::empty(), short.nominations);
+    assert!(below.decisions.is_empty());
+    assert_eq!(
+        below.recommendations[0].withhold,
+        Some(WithholdReason::BelowApplyFloor)
+    );
+
+    let unscored = ActionBatch {
+        entries: vec![AccumulatedAction::Mechanical {
+            action: freeze_action(44),
+            context: EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery"),
+        }],
+    }
+    .into_planning_inputs(state.identity, 12);
+    assert!((unscored.nominations[0].probability.get() - 0.70).abs() < 1.0e-4);
+    let legacy = UnifiedHeads::new().plan(&state, HeadFactors::empty(), unscored.nominations);
+    assert!(legacy.decisions.is_empty());
+    assert_eq!(legacy.floor_gap.producer, 1);
+    assert_eq!(legacy.floor_gap.score_70, 1);
+
+    assert!(
+        EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery")
+            .with_producer_probability(f32::NAN)
+            .producer_probability
+            .is_none()
+    );
+    assert!(
+        EmitContext::new(ActionPhase::Survival, "test", "memory_leak_recovery")
+            .with_producer_probability(1.5)
+            .producer_probability
+            .is_none()
+    );
 }
 
 #[test]
@@ -141,6 +226,198 @@ fn no_teacher_evidence_does_not_block_a_safe_native_nomination() {
     assert!(matches!(
         plan.decisions.first().map(|decision| &decision.intent),
         Some(UnifiedIntent::ProcessBoost(_))
+    ));
+    assert!(matches!(
+        CognitiveCore::materialize_unified(&plan).as_slice(),
+        [apollo_engine::engine::types::RootAction::BoostProcess { .. }]
+    ));
+    let decision = &plan.decisions[0];
+    assert_eq!(decision.route, DecisionRoute::Apply);
+    assert!(decision.probability.get() >= 0.60);
+    assert!(decision.confidence.get() >= 0.60);
+    assert_eq!(decision.uncertainty.get(), 0.1);
+    assert!(decision
+        .support
+        .origins()
+        .iter()
+        .any(|origin| origin.correlation_group == 112));
+}
+
+#[test]
+fn producer_probability_caps_the_planner_instead_of_being_inflated_by_authority() {
+    let state = state();
+    let mut nomination = boost(&state, 12, "Editor");
+    nomination.probability = BoundedProbability::try_new(0.55).unwrap();
+    nomination.confidence = BoundedProbability::try_new(0.95).unwrap();
+
+    let plan = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![nomination],
+        BoundedProbability::try_new(0.95).unwrap(),
+    );
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 1);
+    assert_eq!(plan.recommendations[0].probability.get(), 0.55);
+}
+
+#[test]
+fn planner_ranks_best_calibrated_actions_before_semantic_tiebreaks() {
+    let state = state();
+    let mut low = boost(&state, 30, "Alpha");
+    low.probability = BoundedProbability::try_new(0.65).unwrap();
+    let mut best = boost(&state, 20, "Zulu");
+    best.probability = BoundedProbability::try_new(0.90).unwrap();
+    let mut middle = boost(&state, 10, "Beta");
+    middle.probability = BoundedProbability::try_new(0.75).unwrap();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), vec![low, best, middle]);
+
+    assert_eq!(plan.decisions.len(), 2);
+    let names: Vec<_> = plan
+        .decisions
+        .iter()
+        .filter_map(|decision| match &decision.intent {
+            UnifiedIntent::ProcessBoost(process) => Some(process.target.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(names, vec!["Zulu", "Beta"]);
+}
+
+#[test]
+fn planner_bounds_nomination_work_and_reports_capacity_pressure() {
+    let state = state();
+    let nominations = (0..=MAX_ACTION_NOMINATIONS)
+        .map(|index| boost(&state, (index + 1) as u32, &format!("Process-{index:03}")))
+        .collect();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), nominations);
+
+    assert!(plan.rejections.contains(&PlanRejection::NominationCapacity));
+    assert!(plan.decisions.len() <= 2);
+}
+
+#[test]
+fn scored_nomination_rejects_forged_zero_origin_before_planning() {
+    let state = state();
+    let nomination = boost(&state, 12, "Editor");
+    let invalid_origin = EvidenceOrigin {
+        episode: 0,
+        signal_family: SignalFamily::Causal,
+        producer: ExpertId::Native,
+        correlation_group: 0,
+    };
+
+    let result = ActionNomination::try_new_scored(
+        nomination.identity,
+        nomination.source,
+        invalid_origin,
+        nomination.intent,
+        nomination.expected,
+        nomination.probability,
+        nomination.confidence,
+        nomination.uncertainty,
+        nomination.tier,
+    );
+
+    assert_eq!(result.unwrap_err(), "invalid evidence origin");
+}
+
+#[test]
+fn duplicate_intent_winner_is_independent_of_arrival_order() {
+    let state = state();
+    let native = boost(&state, 12, "Editor");
+    let mut learned = native.clone();
+    learned.source = NominationSource::LearnedPolicy;
+    learned.origin = origin(999, ExpertId::LearnedPolicy);
+
+    let first = UnifiedHeads::new().plan(
+        &state,
+        HeadFactors::empty(),
+        vec![learned.clone(), native.clone()],
+    );
+    let second = UnifiedHeads::new().plan(&state, HeadFactors::empty(), vec![native, learned]);
+
+    assert_eq!(first.decisions.len(), 1);
+    assert_eq!(second.decisions.len(), 1);
+    assert_eq!(first.decisions[0].source, second.decisions[0].source);
+    assert_eq!(first.decisions[0].intent, second.decisions[0].intent);
+    assert_eq!(first.decisions[0].support, second.decisions[0].support);
+}
+
+#[test]
+fn risky_action_is_recommended_when_probability_or_confidence_is_not_high_enough() {
+    let state = state();
+    let mut nomination = freeze(&state, 12, "Editor");
+    nomination.uncertainty = BoundedProbability::try_new(0.3).unwrap();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), vec![nomination]);
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 1);
+    assert_eq!(plan.recommendations[0].route, DecisionRoute::Recommend);
+    assert!(matches!(plan.outcome, PlanOutcome::Decided));
+    assert!(CognitiveCore::materialize_unified(&plan).is_empty());
+}
+
+#[test]
+fn learned_authority_can_move_a_clear_risky_action_from_recommend_to_apply() {
+    let state = state();
+    let mut nomination = freeze(&state, 12, "Editor");
+    nomination.uncertainty = BoundedProbability::try_new(0.2).unwrap();
+
+    let low = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![nomination.clone()],
+        BoundedProbability::try_new(0.1).unwrap(),
+    );
+    assert!(low.decisions.is_empty());
+    assert_eq!(low.recommendations.len(), 1);
+
+    let high = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![nomination],
+        BoundedProbability::try_new(0.9).unwrap(),
+    );
+    assert_eq!(high.decisions.len(), 1);
+    assert!(high.recommendations.is_empty());
+    assert_eq!(high.decisions[0].route, DecisionRoute::Apply);
+    assert!(high.decisions[0].probability.get() > low.recommendations[0].probability.get());
+}
+
+#[test]
+fn low_confidence_keeps_a_typed_abstention_instead_of_guessing() {
+    let state = state();
+    let mut nomination = boost(&state, 12, "Editor");
+    nomination.uncertainty = BoundedProbability::try_new(0.6).unwrap();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), vec![nomination]);
+
+    assert!(plan.decisions.is_empty());
+    assert!(plan.recommendations.is_empty());
+    assert_eq!(plan.abstentions.len(), 1);
+    assert!(matches!(
+        plan.outcome,
+        PlanOutcome::Abstained(PlanAbstentionReason::LowConfidence)
+    ));
+    assert!(matches!(
+        plan.abstentions[0].intent,
+        UnifiedIntent::ProcessBoost(_)
+    ));
+}
+
+#[test]
+fn no_candidates_is_an_explicit_abstention() {
+    let state = state();
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), Vec::new());
+
+    assert!(matches!(
+        plan.outcome,
+        PlanOutcome::Abstained(PlanAbstentionReason::NoCandidate)
     ));
 }
 
@@ -185,10 +462,11 @@ fn planner_abstains_when_the_action_relevant_sensor_is_unavailable() {
 #[test]
 fn planner_allows_only_one_disruptive_action_per_cycle() {
     let state = state();
-    let plan = UnifiedHeads::new().plan(
+    let plan = UnifiedHeads::new().plan_with_authority(
         &state,
         HeadFactors::empty(),
         vec![freeze(&state, 30, "Zulu"), freeze(&state, 10, "Alpha")],
+        BoundedProbability::try_new(0.9).unwrap(),
     );
 
     assert_eq!(plan.decisions.len(), 1);
@@ -197,4 +475,167 @@ fn planner_allows_only_one_disruptive_action_per_cycle() {
         UnifiedIntent::ProcessFreeze(_)
     ));
     assert!(plan.rejections.contains(&PlanRejection::ActionBudget));
+    assert_eq!(plan.recommendations.len(), 1);
+    assert_eq!(plan.recommendations[0].route, DecisionRoute::Recommend);
+    assert_eq!(
+        plan.recommendations[0].withhold,
+        Some(WithholdReason::ActionBudget)
+    );
+    assert!(plan.terminals_account_for(2));
+    assert!(CognitiveCore::materialize_unified(&plan).len() <= 1);
+}
+
+#[test]
+fn below_floor_overflow_stays_in_the_floor_distribution() {
+    let state = state();
+    let mut nominations = Vec::new();
+    for pid in [11_u32, 12, 13] {
+        let mut nomination = freeze(&state, pid, "Idle");
+        let prior = BoundedProbability::try_new(0.70).unwrap();
+        nomination.probability = prior;
+        nomination.producer_probability = prior;
+        nomination.confidence = prior;
+        nomination.producer_confidence = prior;
+        nomination.uncertainty = BoundedProbability::try_new(0.30).unwrap();
+        nominations.push(nomination);
+    }
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), nominations);
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 2);
+    assert!(plan
+        .recommendations
+        .iter()
+        .all(|decision| decision.withhold == Some(WithholdReason::BelowApplyFloor)));
+    assert_eq!(plan.budget_withheld, 1);
+    assert_eq!(plan.floor_gap.producer, 3);
+    assert!(plan.terminals_account_for(3));
+}
+
+#[test]
+fn a_soft_apply_displaced_by_a_disruptive_apply_keeps_a_budget_reason() {
+    let state = state();
+    let plan = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![freeze(&state, 30, "Zulu"), boost(&state, 12, "Editor")],
+        BoundedProbability::try_new(0.9).unwrap(),
+    );
+    assert_eq!(plan.decisions.len(), 1);
+    assert!(matches!(
+        plan.decisions[0].intent,
+        UnifiedIntent::ProcessFreeze(_)
+    ));
+    assert_eq!(plan.recommendations.len(), 1);
+    assert!(matches!(
+        plan.recommendations[0].intent,
+        UnifiedIntent::ProcessBoost(_)
+    ));
+    assert_eq!(
+        plan.recommendations[0].withhold,
+        Some(WithholdReason::ActionBudget)
+    );
+    assert_eq!(plan.floor_gap.binding_total(), 0);
+    assert!(plan.terminals_account_for(2));
+}
+
+#[test]
+fn selected_apply_has_exactly_one_terminal_materialization_result() {
+    let state = state();
+    let plan = UnifiedHeads::new().plan(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 12, "Editor")],
+    );
+    assert_eq!(plan.decisions.len(), 1);
+
+    let report = CognitiveCore::materialize_unified_report(&plan);
+
+    assert!(report.reconciles(plan.decisions.len()));
+    assert_eq!(report.materialized_count(), 1);
+    assert_eq!(report.count(MaterializationDisposition::Materialized), 1);
+    assert_eq!(report.actions.len(), 1);
+}
+
+#[test]
+fn unsupported_high_confidence_intent_is_recommended_before_materialization() {
+    let state = state();
+    let nomination = ActionNomination::try_new_scored(
+        state.identity,
+        NominationSource::SysctlGovernor,
+        origin(991, ExpertId::Native),
+        UnifiedIntent::NetworkPolicy(
+            apollo_engine::engine::cognitive_contract::NetworkPolicyIntent {
+                policy:
+                    apollo_engine::engine::cognitive_contract::NetworkPolicyKind::BackgroundTransfer,
+                ttl_cycles: 2,
+            },
+        ),
+        ExpectedOutcome {
+            objective: ActuatorObjective::PressureRelief,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 2,
+        },
+        BoundedProbability::try_new(0.95).unwrap(),
+        BoundedProbability::try_new(0.95).unwrap(),
+        BoundedProbability::try_new(0.05).unwrap(),
+        EvidenceTier::Gold,
+    )
+    .unwrap();
+
+    let plan = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![nomination],
+        BoundedProbability::try_new(0.95).unwrap(),
+    );
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 1);
+    assert!(plan
+        .rejections
+        .contains(&PlanRejection::UnsupportedActuator));
+    let report = CognitiveCore::materialize_unified_report(&plan);
+    assert!(report.reconciles(0));
+    assert!(report.outcomes.is_empty());
+}
+
+#[test]
+fn markov_prewarm_is_an_explicit_external_materialization_bridge() {
+    let state = state();
+    let nomination = ActionNomination::try_new_scored(
+        state.identity,
+        NominationSource::Markov,
+        origin(992, ExpertId::Markov),
+        UnifiedIntent::Prewarm(PrewarmIntent {
+            application_class: "editor".into(),
+            target: Some(CognitiveProcessTarget::try_new(12, "Editor".into(), 10, 0).unwrap()),
+            ttl_cycles: 2,
+        }),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 2,
+        },
+        BoundedProbability::try_new(0.95).unwrap(),
+        BoundedProbability::try_new(0.95).unwrap(),
+        BoundedProbability::try_new(0.05).unwrap(),
+        EvidenceTier::Gold,
+    )
+    .unwrap();
+    let plan = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![nomination],
+        BoundedProbability::try_new(0.95).unwrap(),
+    );
+    assert_eq!(plan.decisions.len(), 1);
+
+    let report = CognitiveCore::materialize_unified_report(&plan);
+
+    assert!(report.reconciles(1));
+    assert_eq!(report.materialized_count(), 1);
+    assert!(
+        report.actions.is_empty(),
+        "prewarm is materialized by the daemon side bridge"
+    );
 }

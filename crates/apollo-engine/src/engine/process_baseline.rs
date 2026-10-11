@@ -292,8 +292,7 @@ mod tests {
         let score = b.score(1.0);
         assert!(
             score < 0.5,
-            "stable signal should score near 0, got {}",
-            score
+            "stable signal should score near 0, got {score}"
         );
     }
 
@@ -308,9 +307,7 @@ mod tests {
         let score = b.score(100.0);
         assert!(
             score > ANOMALY_THRESHOLD,
-            "spike should score >{}, got {}",
-            ANOMALY_THRESHOLD,
-            score
+            "spike should score >{ANOMALY_THRESHOLD}, got {score}"
         );
     }
 
@@ -345,8 +342,7 @@ mod tests {
         let anomalous = map.anomaly_score("Safari", 2.0, 50.0, 200.0);
         assert!(
             anomalous >= ANOMALY_THRESHOLD,
-            "disk burst should be anomalous, got {}",
-            anomalous
+            "disk burst should be anomalous, got {anomalous}"
         );
     }
 
@@ -430,12 +426,11 @@ mod tests {
         let burst_score = map.anomaly_score("Spotlight", 1.5, 20.0, 80.0);
         assert!(
             burst_score >= ANOMALY_THRESHOLD,
-            "disk burst should trigger anomaly, got {}",
-            burst_score
+            "disk burst should trigger anomaly, got {burst_score}"
         );
 
         // Step 4: build_anomaly_hints filters correctly
-        let results = vec![ProcessEnergyDelta {
+        let results = [ProcessEnergyDelta {
             pid: 42,
             name: "Spotlight".into(),
             delta_nj: 0,
@@ -465,8 +460,7 @@ mod tests {
         let t = effective_threshold(0);
         assert!(
             (t - ANOMALY_THRESHOLD * 1.5).abs() < 1e-9,
-            "cold start should raise threshold 50%, got {}",
-            t
+            "cold start should raise threshold 50%, got {t}"
         );
     }
 

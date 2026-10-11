@@ -817,8 +817,7 @@ mod tests {
         }
         assert!(
             last_ema > 0.3,
-            "switch EMA should be elevated, got {}",
-            last_ema
+            "switch EMA should be elevated, got {last_ema}"
         );
     }
 }

@@ -85,6 +85,9 @@ pub unsafe fn read_rndr() -> Option<u64> {
 
 /// Versión reseed: RNDRRS fuerza reseed del generador antes de leer.
 /// RNDRRS = s3_3_c2_c4_1
+///
+/// # Safety
+/// Puede generar SIGILL en chips que no soporten FEAT_RNG en EL0.
 pub unsafe fn read_rndrrs() -> Option<u64> {
     let val: u64;
     let nzcv: u64;
@@ -425,9 +428,9 @@ mod tests {
         let result = unsafe { read_rndr() };
         let result2 = unsafe { read_rndr() };
         let result_rs = unsafe { read_rndrrs() };
-        println!("RNDR  #1: {:?}", result.map(|v| format!("{:#018x}", v)));
-        println!("RNDR  #2: {:?}", result2.map(|v| format!("{:#018x}", v)));
-        println!("RNDRRS:   {:?}", result_rs.map(|v| format!("{:#018x}", v)));
+        println!("RNDR  #1: {:?}", result.map(|v| format!("{v:#018x}")));
+        println!("RNDR  #2: {:?}", result2.map(|v| format!("{v:#018x}")));
+        println!("RNDRRS:   {:?}", result_rs.map(|v| format!("{v:#018x}")));
         // Si llegamos aquí sin SIGILL, RNDR funciona en EL0 en este macOS
         if let (Some(a), Some(b)) = (result, result2) {
             assert_ne!(a, b, "dos lecturas de RNDR deben ser distintas");
@@ -449,7 +452,7 @@ mod tests {
             std::hint::spin_loop();
             t2 = read_cntvct_el0();
         }
-        println!("cntvct_el0 #1: {:#018x}  ({} ticks)", t1, t1);
+        println!("cntvct_el0 #1: {t1:#018x}  ({t1} ticks)");
         println!(
             "cntvct_el0 #2: {:#018x}  (delta: {} ticks, ~{}ns)",
             t2,
@@ -472,9 +475,9 @@ mod tests {
         }
         let e3 = fast_entropy(pid ^ 0xdead_beef);
         println!("\nfast_entropy:");
-        println!("  fast_entropy(pid)      = {:#018x}", e1);
-        println!("  fast_entropy(pid) x2   = {:#018x}", e2);
-        println!("  fast_entropy(pid^seed) = {:#018x}", e3);
+        println!("  fast_entropy(pid)      = {e1:#018x}");
+        println!("  fast_entropy(pid) x2   = {e2:#018x}");
+        println!("  fast_entropy(pid^seed) = {e3:#018x}");
         assert_ne!(
             e1, e2,
             "fast_entropy debe diferir entre llamadas (cntvct avanza)"
@@ -485,8 +488,8 @@ mod tests {
         let base = 0x1234_5678_9abc_def0_u64;
         let mixed = xorshift64(base);
         println!("\nxorshift64:");
-        println!("  input:  {:#018x}", base);
-        println!("  output: {:#018x}", mixed);
+        println!("  input:  {base:#018x}");
+        println!("  output: {mixed:#018x}");
         assert_ne!(base, mixed, "xorshift64 no debe ser identidad");
         assert_ne!(
             mixed, 0,
@@ -502,7 +505,7 @@ mod tests {
         let raw = commpage_raw_dump(0x000, 0x060);
         println!("Commpage raw dump (bytes 0x000-0x05F):");
         for (i, chunk) in raw.chunks(16).enumerate() {
-            let hex: Vec<String> = chunk.iter().map(|b| format!("{:02x}", b)).collect();
+            let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
             let ascii: String = chunk
                 .iter()
                 .map(|b| {
@@ -547,21 +550,21 @@ mod tests {
         // Llamar al kernel Mach directamente sin libc
         let task_port_raw = mach_task_self_raw();
         let task_port_libc = unsafe { libc::mach_task_self() };
-        println!("mach_task_self via SVC directo:  {}", task_port_raw);
-        println!("mach_task_self via libc:         {}", task_port_libc);
+        println!("mach_task_self via SVC directo:  {task_port_raw}");
+        println!("mach_task_self via libc:         {task_port_libc}");
         assert_eq!(
             task_port_raw, task_port_libc,
             "SVC directo y libc deben retornar el mismo task port"
         );
 
         let thread_raw = mach_thread_self_raw();
-        println!("mach_thread_self via SVC directo: {}", thread_raw);
+        println!("mach_thread_self via SVC directo: {thread_raw}");
         assert!(thread_raw > 0, "thread port debe ser válido");
 
         let mat_raw = mach_absolute_time_raw();
         let mat_libc = unsafe { libc::mach_absolute_time() };
-        println!("mach_absolute_time SVC:  {}", mat_raw);
-        println!("mach_absolute_time libc: {}", mat_libc);
+        println!("mach_absolute_time SVC:  {mat_raw}");
+        println!("mach_absolute_time libc: {mat_libc}");
         // Deben ser muy cercanos (medidos con nanosegundos de diferencia)
         let delta = mat_libc.saturating_sub(mat_raw);
         println!(
@@ -569,11 +572,7 @@ mod tests {
             delta,
             delta * 1000 / 24_000
         );
-        assert!(
-            delta < 100_000,
-            "delta debe ser <100µs, fue {} ticks",
-            delta
-        );
+        assert!(delta < 100_000, "delta debe ser <100µs, fue {delta} ticks");
     }
 
     #[test]

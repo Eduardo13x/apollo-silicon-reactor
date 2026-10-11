@@ -220,7 +220,7 @@ mod tests {
         let tracker = CoalitionTracker::new();
         // Fake processes all in the same coalition by using the same PID.
         let own_pid = std::process::id();
-        let procs = vec![
+        let procs = [
             (own_pid, "main", 5.0f32, 100u64),
             (own_pid, "helper", 2.0, 50),
         ];
@@ -253,7 +253,7 @@ mod tests {
     fn snapshot_single_process_has_correct_stats() {
         let tracker = CoalitionTracker::new();
         let own_pid = std::process::id();
-        let procs = vec![(own_pid, "myapp", 12.5f32, 1024u64)];
+        let procs = [(own_pid, "myapp", 12.5f32, 1024u64)];
         let map = tracker.snapshot(procs.iter().map(|(p, n, c, r)| (*p, *n, *c, *r)));
         assert_eq!(map.len(), 1);
         let stats = map.values().next().unwrap();
@@ -270,7 +270,7 @@ mod tests {
         let tracker = CoalitionTracker::new();
         let own_pid = std::process::id();
         // Three processes, same coalition (same PID), different RSS values.
-        let procs = vec![
+        let procs = [
             (own_pid, "proc_a", 0.0f32, 1_000_000u64),
             (own_pid, "proc_b", 0.0, 2_000_000),
             (own_pid, "proc_c", 0.0, 500_000),
@@ -285,7 +285,7 @@ mod tests {
     fn snapshot_dead_pid_gets_zero_coalition() {
         let tracker = CoalitionTracker::new();
         // Dead PID → coalition 0.  Two dead PIDs → both end up in coalition 0 group.
-        let procs = vec![
+        let procs = [
             (999_991u32, "ghost_a", 1.0f32, 100u64),
             (999_992u32, "ghost_b", 2.0, 200),
         ];
@@ -303,7 +303,7 @@ mod tests {
     fn snapshot_coalition_id_matches_key() {
         let tracker = CoalitionTracker::new();
         let own_pid = std::process::id();
-        let procs = vec![(own_pid, "app", 5.0f32, 512u64)];
+        let procs = [(own_pid, "app", 5.0f32, 512u64)];
         let map = tracker.snapshot(procs.iter().map(|(p, n, c, r)| (*p, *n, *c, *r)));
         for (key, stats) in &map {
             assert_eq!(*key, stats.coalition_id);
@@ -314,7 +314,7 @@ mod tests {
     fn snapshot_pids_list_contains_all_members() {
         let tracker = CoalitionTracker::new();
         let own_pid = std::process::id();
-        let procs = vec![
+        let procs = [
             (own_pid, "worker_1", 1.0f32, 100u64),
             (own_pid, "worker_2", 1.0, 200),
             (own_pid, "worker_3", 1.0, 300),
@@ -330,7 +330,7 @@ mod tests {
     fn snapshot_zero_cpu_processes_accumulate() {
         let tracker = CoalitionTracker::new();
         let own_pid = std::process::id();
-        let procs = vec![
+        let procs = [
             (own_pid, "idle_a", 0.0f32, 4096u64),
             (own_pid, "idle_b", 0.0, 8192),
         ];
@@ -354,7 +354,7 @@ mod tests {
     fn coalition_tracker_default_same_as_new() {
         // Default and new() should produce identical behaviour.
         let _t1 = CoalitionTracker::new();
-        let _t2 = CoalitionTracker::default();
+        let _t2 = CoalitionTracker;
         // Both should handle own PID without panicking.
         let id1 = _t1.get_coalition_id(std::process::id());
         let id2 = _t2.get_coalition_id(std::process::id());
@@ -397,7 +397,7 @@ mod tests {
         let own_pid = std::process::id();
         // Near u64::MAX / 2 to check accumulation doesn't overflow.
         let big: u64 = 8 * 1024 * 1024 * 1024; // 8 GB
-        let procs = vec![
+        let procs = [
             (own_pid, "big_a", 0.0f32, big),
             (own_pid, "big_b", 0.0, big),
         ];

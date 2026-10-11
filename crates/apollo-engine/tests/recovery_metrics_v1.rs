@@ -1,8 +1,8 @@
 //! C04 — scoped metric projection / reconciliation.
 
 use apollo_engine::engine::recovery_metrics::{
-    EventKind, MetricEvent, ScopeWindowSpec, ScopedMetrics, explain_candidate_pass_fail, project,
-    reconcile_projection,
+    explain_candidate_pass_fail, project, reconcile_projection, EventKind, MetricEvent,
+    ScopeWindowSpec, ScopedMetrics,
 };
 use std::collections::BTreeMap;
 use std::fs;

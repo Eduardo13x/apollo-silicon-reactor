@@ -211,6 +211,7 @@ mod ffi {
         pub timeshare: u32, // boolean_t
     }
 
+    #[allow(dead_code)] // FFI layout; kernel fills these on get.
     pub struct ThreadTimeConstraintPolicy {
         pub period: u32,              // nanoseconds between periods
         pub computation: u32,         // nanoseconds of CPU per period
@@ -636,6 +637,8 @@ pub struct ThreadSnapshot {
 /// with external mutations (app self-QoS, runningboard).
 const CURRENT_TIER_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+type LastThreadQoSOutcome = (u64, u32, u32, ThreadTier, ThreadQoSOutcome);
+
 pub struct MachQoSManager {
     /// Current tier per PID — we only issue a syscall when it changes.
     /// pid → (last tier Apollo applied, when). Fight-hunt fix (2026-06-10):
@@ -664,8 +667,7 @@ pub struct MachQoSManager {
     /// Last synchronous per-thread receipt and its request identity. The
     /// identity prevents a concurrent caller from consuming another PID's
     /// diagnostic in the gap after the mediator releases the outer lock.
-    last_thread_qos_outcome:
-        std::sync::Mutex<Option<(u64, u32, u32, ThreadTier, ThreadQoSOutcome)>>,
+    last_thread_qos_outcome: std::sync::Mutex<Option<LastThreadQoSOutcome>>,
     thread_qos_generation: std::sync::atomic::AtomicU64,
 }
 
@@ -777,6 +779,10 @@ impl MachQoSManager {
             self.permanently_blocked_since
                 .insert(pid, std::time::Instant::now());
         }
+    }
+
+    pub fn is_permanently_blocked(&self, pid: u32) -> bool {
+        self.permanently_blocked.contains(&pid)
     }
 
     /// Apply `tier` to `pid`.  Skips the syscall if already at that tier
@@ -2493,6 +2499,8 @@ mod tests {
         // should silently succeed (return true) without attempting the FFI call.
         let mut mgr = MachQoSManager::new();
         mgr.permanently_blocked.insert(0); // PID 0 is kernel_task — always blocked
+        assert!(mgr.is_permanently_blocked(0));
+        assert!(!mgr.is_permanently_blocked(1));
         assert!(
             mgr.set_thread_affinity_tag(0, 0, mach_sys::AFFINITY_TAG_P_CLUSTER),
             "blocked PIDs return true to silence callers"
@@ -2674,8 +2682,7 @@ mod tests {
         for h in &a.hot {
             assert!(
                 !a.cold.contains(h),
-                "thread {} appears in both hot and cold",
-                h
+                "thread {h} appears in both hot and cold"
             );
         }
     }

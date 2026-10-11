@@ -871,10 +871,10 @@ mod tests {
     fn planner_prearm_pins_fast_floor_over_idle_tiers() {
         // Deep idle on battery would normally relax to 5000ms…
         let mut i = ci(true, 700, 0.30);
-        assert_eq!(adaptive_cycle_floor_ms(i.clone()), 5000);
+        assert_eq!(adaptive_cycle_floor_ms(i), 5000);
         // …but a forecast spike pins 300ms: prepare BEFORE the storm.
         i.planner_spike_imminent = true;
-        assert_eq!(adaptive_cycle_floor_ms(i.clone()), 300);
+        assert_eq!(adaptive_cycle_floor_ms(i), 300);
         // Crisis-now tiers still outrank the pre-arm (already throttling).
         i.high_pressure = true;
         assert_eq!(adaptive_cycle_floor_ms(i), 1000);

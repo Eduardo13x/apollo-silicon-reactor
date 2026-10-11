@@ -275,8 +275,7 @@ mod tests {
             // reasons no diff caused. This one still catches what matters — an
             // algorithmic regression shows up orders of magnitude away.
             elapsed < std::time::Duration::from_millis(250),
-            "emit_async blocked hot path for {:?}",
-            elapsed
+            "emit_async blocked hot path for {elapsed:?}"
         );
 
         // Poll up to 2s for the async writer to flush.

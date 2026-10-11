@@ -27,6 +27,8 @@
 //! [ARM NEON Programmer's Guide §4 — vfmaq_f32 latency 3cy, throughput 1cy on Firestorm]
 //! [Fog 2022 "Optimizing software in C++"] vectorize small fixed-size loops first.
 
+#![allow(clippy::needless_range_loop)] // 4-lane NEON EMA; the index is the lane.
+
 /// Update 4 EMA values simultaneously using NEON vfmaq_f32.
 ///
 /// `ema[i] = alpha * sample[i] + (1 - alpha) * ema[i]` for i in 0..4.
@@ -192,8 +194,8 @@ mod tests {
         ema_update_8(&mut ema8, &samples8, alpha);
 
         for i in 0..4 {
-            assert!((ema8[i] - ref_lo[i]).abs() < EPS, "lo[{}]", i);
-            assert!((ema8[i + 4] - ref_hi[i]).abs() < EPS, "hi[{}]", i);
+            assert!((ema8[i] - ref_lo[i]).abs() < EPS, "lo[{i}]");
+            assert!((ema8[i + 4] - ref_hi[i]).abs() < EPS, "hi[{i}]");
         }
     }
 

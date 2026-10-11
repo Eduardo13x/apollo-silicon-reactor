@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::decision_ledger::{DecisionId, DecisionLedger};
-use crate::engine::evidence::EvidenceCandidate;
+use crate::engine::evidence::{EvidenceCandidate, EvidenceReplicationKey};
 use crate::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin,
 };
@@ -81,6 +81,7 @@ impl LabPhase {
 
 #[derive(Debug, Clone, Copy)]
 struct LabRolloutConfig {
+    #[allow(dead_code)]
     shadow_min_opportunities: u64,
     shadow_min_measurements: u64,
     shadow_min_duration_ms: u64,
@@ -752,11 +753,12 @@ pub struct PairClosure {
     pub harmful: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct AwaitingComparison {
     pair_id: PairId,
     control_decision_id: DecisionId,
     treatment_decision_id: DecisionId,
+    replication_key: EvidenceReplicationKey,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -896,6 +898,12 @@ pub struct MicroexperimentLabPersisted {
     consumed_experiments: VecDeque<ExperimentId>,
     completed: VecDeque<CompletedPairSummary>,
     gold_dedup: VecDeque<PairId>,
+    #[serde(default)]
+    pending_gold: VecDeque<PairGoldRecord>,
+    #[serde(default)]
+    awaiting_comparison: VecDeque<AwaitingComparison>,
+    #[serde(default)]
+    pending_candidates: VecDeque<EvidenceCandidate>,
     metrics: PersistedMetrics,
     rollout: PersistedRollout,
     reserved: String,
@@ -1032,6 +1040,9 @@ impl Default for MicroexperimentLabPersisted {
             consumed_experiments: VecDeque::new(),
             completed: VecDeque::new(),
             gold_dedup: VecDeque::new(),
+            pending_gold: VecDeque::new(),
+            awaiting_comparison: VecDeque::new(),
+            pending_candidates: VecDeque::new(),
             metrics: PersistedMetrics::default(),
             rollout: PersistedRollout::default(),
             reserved: String::new(),
@@ -1914,6 +1925,12 @@ impl MicroexperimentLab {
         };
 
         if evidence == EvidenceClosure::PairGold {
+            let replication_key = EvidenceReplicationKey::try_new(
+                record.candidate.family,
+                record.candidate.action_key.clone(),
+                record.candidate.stratum_hash,
+            )
+            .expect("validated PairCandidate has a causal replication identity");
             let gold = PairGoldRecord {
                 id: pair_id,
                 origin: record.candidate.origin,
@@ -1935,6 +1952,7 @@ impl MicroexperimentLab {
                     pair_id,
                     control_decision_id: DecisionId(control.decision_id),
                     treatment_decision_id: DecisionId(treatment.decision_id),
+                    replication_key,
                 },
                 MAX_GOLD_DEDUP,
             );
@@ -2001,7 +2019,11 @@ impl MicroexperimentLab {
                         treatment,
                         control,
                     ) {
-                        push_bounded(&mut self.pending_candidates, candidate, MAX_GOLD_DEDUP);
+                        push_bounded(
+                            &mut self.pending_candidates,
+                            candidate.with_replication_key(awaiting.replication_key),
+                            MAX_GOLD_DEDUP,
+                        );
                     }
                 }
                 _ => push_bounded(&mut self.awaiting_comparison, awaiting, MAX_GOLD_DEDUP),
@@ -2088,6 +2110,9 @@ impl MicroexperimentLab {
             consumed_experiments: self.consumed_experiments.clone(),
             completed: self.completed.clone(),
             gold_dedup: self.gold_dedup.clone(),
+            pending_gold: self.pending_gold.clone(),
+            awaiting_comparison: self.awaiting_comparison.clone(),
+            pending_candidates: self.pending_candidates.clone(),
             metrics: self.metrics,
             rollout: self.rollout,
             reserved: String::new(),
@@ -2123,9 +2148,9 @@ impl MicroexperimentLab {
             shadow_terminal: VecDeque::new(),
             completed: persisted.completed,
             gold_dedup: persisted.gold_dedup,
-            pending_gold: VecDeque::with_capacity(MAX_GOLD_DEDUP),
-            awaiting_comparison: VecDeque::with_capacity(MAX_GOLD_DEDUP),
-            pending_candidates: VecDeque::with_capacity(MAX_GOLD_DEDUP),
+            pending_gold: persisted.pending_gold,
+            awaiting_comparison: persisted.awaiting_comparison,
+            pending_candidates: persisted.pending_candidates,
             metrics: persisted.metrics,
             rollout: persisted.rollout,
             rollout_config: LabRolloutConfig::default(),
@@ -2565,6 +2590,9 @@ fn valid_persisted(persisted: &MicroexperimentLabPersisted) -> bool {
         || persisted.open.len() > MAX_OPEN_PAIRS
         || persisted.completed.len() > MAX_COMPLETED_PAIRS
         || persisted.gold_dedup.len() > MAX_GOLD_DEDUP
+        || persisted.pending_gold.len() > MAX_GOLD_DEDUP
+        || persisted.awaiting_comparison.len() > MAX_GOLD_DEDUP
+        || persisted.pending_candidates.len() > MAX_GOLD_DEDUP
         || !persisted.reserved.is_empty()
         || serde_json::to_vec(persisted).map_or(true, |bytes| bytes.len() > MAX_SERIALIZED_BYTES)
     {
@@ -2604,7 +2632,15 @@ fn valid_persisted(persisted: &MicroexperimentLabPersisted) -> bool {
             })
             && (record.washout_started_cycle.is_none()
                 || record.progress == PersistedPairProgress::Washout)
-    })
+    }) && persisted.awaiting_comparison.iter().all(|awaiting| {
+        awaiting.pair_id.0 != 0
+            && awaiting.control_decision_id.0 != 0
+            && awaiting.treatment_decision_id.0 != 0
+            && awaiting.replication_key.structurally_valid()
+    }) && persisted
+        .pending_candidates
+        .iter()
+        .all(EvidenceCandidate::structurally_valid)
 }
 
 #[cfg(test)]
@@ -3272,6 +3308,55 @@ mod rollout_tests {
         // — the evidence requirement was already met before the restart.
         restored.advance_cycle(9, 511_000, PairGates::healthy_enabled());
         assert_eq!(restored.phase(), LabPhase::Canary);
+    }
+
+    #[test]
+    fn closed_pair_learning_handoffs_survive_restart() {
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        lab.rollout.phase = LabPhase::Canary;
+        lab.rollout_config.canary_percent = 100;
+        let pair_candidate = candidate(41);
+        let assignment = lab
+            .propose(pair_candidate.clone(), PairGates::healthy_enabled())
+            .expect("pair opens");
+        let first = lab
+            .issue_ready_arms(10, PairGates::healthy_enabled())
+            .pop()
+            .expect("first arm");
+        let first_utility = if first.arm == ArmKind::Control {
+            1_000
+        } else {
+            2_000
+        };
+        lab.record_timed_endpoint(endpoint(&pair_candidate, &first, first_utility))
+            .expect("first endpoint");
+        let second_cycle = first
+            .complete_not_before_cycle
+            .saturating_add(u64::from(pair_candidate.washout_cycles));
+        lab.advance_cycle(second_cycle, 20, PairGates::healthy_enabled());
+        let second = lab
+            .issue_ready_arms(second_cycle, PairGates::healthy_enabled())
+            .pop()
+            .expect("second arm");
+        let second_utility = if second.arm == ArmKind::Control {
+            1_000
+        } else {
+            2_000
+        };
+        lab.record_timed_endpoint(endpoint(&pair_candidate, &second, second_utility))
+            .expect("second endpoint");
+        lab.close_pair(assignment.id).expect("pair closes");
+        assert_eq!(lab.pending_gold.len(), 1);
+        assert_eq!(lab.awaiting_comparison.len(), 1);
+
+        let encoded = serde_json::to_vec(&lab.persisted()).expect("persist handoffs");
+        let decoded: MicroexperimentLabPersisted =
+            serde_json::from_slice(&encoded).expect("restore handoffs");
+        let (restored, disposition) = MicroexperimentLab::restore(decoded, origin());
+        assert_eq!(disposition, RestoreDisposition::Restored);
+        assert_eq!(restored.pending_gold.len(), 1);
+        assert_eq!(restored.awaiting_comparison.len(), 1);
+        assert_eq!(restored.awaiting_comparison[0].pair_id, assignment.id);
     }
 
     /// The in-memory restore path is covered above. Production does not use

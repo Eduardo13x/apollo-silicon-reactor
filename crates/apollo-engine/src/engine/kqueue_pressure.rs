@@ -319,9 +319,7 @@ mod tests {
 
         assert!(
             events.contains(&PressureEvent::TimerTick),
-            "timer never fired, got {:?} after {}ms",
-            events,
-            elapsed,
+            "timer never fired, got {events:?} after {elapsed}ms",
         );
         // No upper bound here. The previous commit replaced the single
         // 200 ms window with a poll and left this line behind, so the retry
@@ -350,8 +348,7 @@ mod tests {
         let events = reactor.wait_events(2000);
         assert!(
             events.contains(&PressureEvent::ProcessExited(pid)),
-            "should detect child exit, got {:?}",
-            events,
+            "should detect child exit, got {events:?}",
         );
         assert_eq!(reactor.watched_pid_count(), 0, "pid should auto-remove");
         child.wait().expect("test child should be reaped");

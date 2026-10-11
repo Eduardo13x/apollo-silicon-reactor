@@ -884,7 +884,7 @@ mod tests {
         // execution (cargo test runs tests in parallel on a thread pool).
         // The register is always valid when called from a real pthread.
         let tp = read_thread_ptr();
-        println!("tpidr_el0={:#x}", tp);
+        println!("tpidr_el0={tp:#x}");
         if tp == 0 {
             println!("WARN: tpidr_el0=0 (expected under concurrent test execution)");
         }
@@ -895,15 +895,14 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         let t1 = read_vct();
         let elapsed_us = ticks_to_us(t1 - t0, freq);
-        println!("cntfrq_el0={}Hz  10ms medidos={}us", freq, elapsed_us);
+        println!("cntfrq_el0={freq}Hz  10ms medidos={elapsed_us}us");
         // Physical Apple Silicon commonly reports 24 MHz, while newer hosts
         // and virtualized M4 environments may expose a 1 GHz counter. The
         // conversion code is frequency-aware, so validate the architectural
         // contract and measured duration instead of pinning one chip value.
         assert!(
             (1_000_000..=10_000_000_000).contains(&freq),
-            "CNTFRQ_EL0 fuera de rango razonable: {}Hz",
-            freq
+            "CNTFRQ_EL0 fuera de rango razonable: {freq}Hz"
         );
         // Only the lower bound is a contract: a 10 ms sleep must not return
         // early, which is what would expose a broken CNTFRQ_EL0 conversion.
@@ -914,14 +913,10 @@ mod tests {
         // does not guarantee only ever produces false failures.
         assert!(
             elapsed_us >= 5_000,
-            "10ms sleep returned early ({}us) — CNTFRQ_EL0 conversion is wrong",
-            elapsed_us
+            "10ms sleep returned early ({elapsed_us}us) — CNTFRQ_EL0 conversion is wrong"
         );
         if elapsed_us > 100_000 {
-            println!(
-                "  (sleep inflado a {}us — máquina cargada, no un fallo)",
-                elapsed_us
-            );
+            println!("  (sleep inflado a {elapsed_us}us — máquina cargada, no un fallo)");
         }
     }
 }

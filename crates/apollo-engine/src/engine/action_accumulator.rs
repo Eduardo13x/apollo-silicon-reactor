@@ -29,6 +29,10 @@ use crate::engine::lse_counters::LockFreeMetrics;
 use crate::engine::types::RootAction;
 use std::sync::atomic::Ordering;
 
+/// Hard per-cycle ceiling for adaptive proposals entering the cognitive path.
+/// Mechanical restore/recovery actions are intentionally outside this budget.
+pub const MAX_ADAPTIVE_ENTRIES_PER_CYCLE: usize = 64;
+
 /// Telemetry phase tag — typed enum, telemetry only, no enforcement.
 ///
 /// Each emit site picks the phase that best describes what subsystem decided
@@ -66,6 +70,8 @@ pub struct EmitContext {
     pub site: &'static str,
     /// Short why, e.g. `"revert"`, `"confirmed"`, `"profile-tcp-tune"`.
     pub reason: &'static str,
+    /// Probability the producer already measured. `None` keeps the legacy prior.
+    pub producer_probability: Option<f32>,
 }
 
 impl EmitContext {
@@ -74,7 +80,17 @@ impl EmitContext {
             phase,
             site,
             reason,
+            producer_probability: None,
         }
+    }
+
+    /// Attaches a measured producer probability. Non-finite or out-of-range
+    /// values are dropped, so a missing measurement stays the legacy prior.
+    pub fn with_producer_probability(mut self, probability: f32) -> Self {
+        if probability.is_finite() && (0.0..=1.0).contains(&probability) {
+            self.producer_probability = Some(probability);
+        }
+        self
     }
 }
 
@@ -102,6 +118,8 @@ pub struct ActionAccumulator {
     push_count_quarantine_daemon: u64,
     push_count_raw: u64,
     rejected_shape: u64,
+    adaptive_entry_count: usize,
+    adaptive_capacity_drops: u64,
     phase_counts: PhaseCounters,
 }
 
@@ -188,7 +206,28 @@ impl ActionAccumulator {
             correlation_group = nomination.origin.correlation_group,
             "adaptive_nomination_recorded"
         );
-        self.entries.push(AccumulatedAction::Adaptive(nomination));
+        self.push_typed_entry(AccumulatedAction::Adaptive(nomination));
+    }
+
+    fn push_typed_entry(&mut self, entry: AccumulatedAction) {
+        let adaptive = match &entry {
+            AccumulatedAction::Adaptive(_) => true,
+            AccumulatedAction::Mechanical { action, .. } => matches!(
+                action,
+                RootAction::BoostProcess { .. }
+                    | RootAction::ThrottleProcess { .. }
+                    | RootAction::FreezeProcess { .. }
+                    | RootAction::SetThreadQoS { .. }
+            ),
+        };
+        if adaptive {
+            if self.adaptive_entry_count >= MAX_ADAPTIVE_ENTRIES_PER_CYCLE {
+                self.adaptive_capacity_drops = self.adaptive_capacity_drops.saturating_add(1);
+                return;
+            }
+            self.adaptive_entry_count += 1;
+        }
+        self.entries.push(entry);
     }
 
     /// Retain a mechanically authorized action with its original emit context.
@@ -286,7 +325,7 @@ impl ActionAccumulator {
             .actions_pushed_throttle_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
-        self.entries.push(AccumulatedAction::Mechanical {
+        self.push_typed_entry(AccumulatedAction::Mechanical {
             action: action.clone(),
             context: ctx,
         });
@@ -347,7 +386,7 @@ impl ActionAccumulator {
             .actions_pushed_freeze_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
-        self.entries.push(AccumulatedAction::Mechanical {
+        self.push_typed_entry(AccumulatedAction::Mechanical {
             action: action.clone(),
             context: ctx,
         });
@@ -395,7 +434,7 @@ impl ActionAccumulator {
             .actions_pushed_set_sysctl_total
             .fetch_add(1, Ordering::Relaxed);
         self.bump_phase_counter(ctx.phase);
-        self.entries.push(AccumulatedAction::Mechanical {
+        self.push_typed_entry(AccumulatedAction::Mechanical {
             action: action.clone(),
             context: ctx,
         });
@@ -487,7 +526,7 @@ impl ActionAccumulator {
             }
         }
         self.bump_phase_counter(ctx.phase);
-        self.entries.push(AccumulatedAction::Mechanical {
+        self.push_typed_entry(AccumulatedAction::Mechanical {
             action: action.clone(),
             context: ctx,
         });
@@ -522,6 +561,7 @@ impl ActionAccumulator {
             quarantine_daemon: self.push_count_quarantine_daemon,
             raw: self.push_count_raw,
             rejected_shape: self.rejected_shape,
+            adaptive_capacity_drops: self.adaptive_capacity_drops,
             total_pushed: self.actions.len() as u64,
             phase_decide: self.phase_counts.decide,
             phase_learned_policy: self.phase_counts.learned_policy,
@@ -566,6 +606,7 @@ pub struct AccumulatorTelemetry {
     pub quarantine_daemon: u64,
     pub raw: u64,
     pub rejected_shape: u64,
+    pub adaptive_capacity_drops: u64,
     pub total_pushed: u64,
     // Per-`ActionPhase` totals (Fase 5 reviewer fix #5). Each push
     // increments exactly one of these — sum equals `total_pushed`.
@@ -729,6 +770,21 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn adaptive_ingress_is_bounded_before_planning_inputs_are_built() {
+        let lf = LockFreeMetrics::new();
+        let mut acc = ActionAccumulator::new();
+        for _ in 0..=MAX_ADAPTIVE_ENTRIES_PER_CYCLE {
+            acc.nominate(nomination(), &lf);
+        }
+
+        let telemetry = acc.telemetry();
+        let batch = acc.finalize_typed();
+
+        assert_eq!(batch.adaptive().count(), MAX_ADAPTIVE_ENTRIES_PER_CYCLE);
+        assert_eq!(telemetry.adaptive_capacity_drops, 1);
     }
 
     #[test]

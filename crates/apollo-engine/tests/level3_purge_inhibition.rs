@@ -98,10 +98,12 @@ fn purge_inhibition_counter_silent_outside_window() {
         .purge_inhibition_skips_total
         .load(std::sync::atomic::Ordering::Relaxed);
 
-    let mut maintenance = MaintenanceState::default();
-    // Place the last_any_purge_at strictly outside the 5s window.
-    maintenance.last_any_purge_at =
-        Some(SystemTime::now() - Duration::from_secs(PURGE_INHIBITION_WINDOW_SECS + 1));
+    let maintenance = MaintenanceState {
+        last_any_purge_at: Some(
+            SystemTime::now() - Duration::from_secs(PURGE_INHIBITION_WINDOW_SECS + 1),
+        ),
+        ..Default::default()
+    };
     assert!(
         !maintenance.is_in_purge_inhibition_window(),
         "precondition: stale purge → not in window"

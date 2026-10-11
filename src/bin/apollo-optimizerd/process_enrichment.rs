@@ -1,7 +1,7 @@
 //! Process Enrichment — pure helper functions extracted from daemon monolith.
 //!
 //! Contains:
-//! - `filter_boost_cooldown()` — dedup boost actions with per-PID cooldowns
+//! - `filter_boost_cooldown()` — drop Boost only after a confirmed apply cooldown
 //! - `apply_post_wake_grace_policy()` — suppress freeze/throttle during post-wake grace
 //! - `context_to_thermal()` — interactive context → thermal string
 //! - `build_foreground_family()` — compute foreground PID set from process tree
@@ -45,14 +45,31 @@ pub struct HeuristicStats {
 
 // ── Action Filters ─────────────────────────────────────────────────────────
 
-pub fn filter_boost_cooldown(
+#[derive(Debug)]
+pub struct CooldownFilterReport {
+    pub actions: Vec<RootAction>,
+    pub dropped: Vec<RootAction>,
+}
+
+#[derive(Debug)]
+pub struct PostWakeGraceReport {
+    pub actions: Vec<RootAction>,
+    /// Aggressive throttles are downgraded, not dropped. Keep this count for
+    /// the existing operational metric while preserving dropped RootActions
+    /// separately for terminal funnel accounting.
+    pub throttle_suppressed: u64,
+    pub freeze_dropped: Vec<RootAction>,
+}
+
+pub fn filter_boost_cooldown_with_report(
     actions: Vec<RootAction>,
     policy: &SafetyPolicy,
     thrash: &mut ThrashState,
-) -> Vec<RootAction> {
+) -> CooldownFilterReport {
     let now = Instant::now();
     let cooldown = Duration::from_secs(policy.cooldown_seconds);
     let mut out = Vec::new();
+    let mut dropped = Vec::new();
 
     thrash
         .cooldowns
@@ -63,35 +80,71 @@ pub fn filter_boost_cooldown(
             RootAction::BoostProcess { pid, .. } => {
                 if let Some(last) = thrash.cooldowns.get(pid) {
                     if now.duration_since(*last) < cooldown {
+                        dropped.push(action);
                         continue;
                     }
                 }
-                thrash.cooldowns.insert(*pid, now);
+                // Stamp only after a confirmed apply (`note_applied_boost`).
                 out.push(action);
             }
             _ => out.push(action),
         }
     }
 
-    out
+    CooldownFilterReport {
+        actions: out,
+        dropped,
+    }
 }
 
+#[cfg(test)]
+pub fn filter_boost_cooldown(
+    actions: Vec<RootAction>,
+    policy: &SafetyPolicy,
+    thrash: &mut ThrashState,
+) -> (Vec<RootAction>, u64) {
+    let report = filter_boost_cooldown_with_report(actions, policy, thrash);
+    let dropped = report.dropped.len().min(u64::MAX as usize) as u64;
+    (report.actions, dropped)
+}
+
+pub fn note_applied_boost(thrash: &mut ThrashState, pid: u32) {
+    thrash.cooldowns.insert(pid, Instant::now());
+}
+
+#[cfg(test)]
 pub fn apply_post_wake_grace_policy(
     actions: Vec<RootAction>,
     grace_active: bool,
 ) -> (Vec<RootAction>, u64, u64) {
+    let report = apply_post_wake_grace_policy_with_report(actions, grace_active);
+    (
+        report.actions,
+        report.throttle_suppressed,
+        report.freeze_dropped.len().min(u64::MAX as usize) as u64,
+    )
+}
+
+pub fn apply_post_wake_grace_policy_with_report(
+    actions: Vec<RootAction>,
+    grace_active: bool,
+) -> PostWakeGraceReport {
     if !grace_active {
-        return (actions, 0, 0);
+        return PostWakeGraceReport {
+            actions,
+            throttle_suppressed: 0,
+            freeze_dropped: Vec::new(),
+        };
     }
 
     let mut out = Vec::with_capacity(actions.len());
-    let mut freeze_suppressed = 0_u64;
     let mut throttle_suppressed = 0_u64;
+    let mut freeze_dropped = Vec::new();
 
     for action in actions {
         match action {
-            RootAction::FreezeProcess { .. } | RootAction::QuarantineDaemon { .. } => {
-                freeze_suppressed += 1;
+            action @ (RootAction::FreezeProcess { .. } | RootAction::QuarantineDaemon { .. }) => {
+                freeze_dropped.push(action);
             }
             RootAction::ThrottleProcess {
                 pid,
@@ -117,7 +170,11 @@ pub fn apply_post_wake_grace_policy(
         }
     }
 
-    (out, throttle_suppressed, freeze_suppressed)
+    PostWakeGraceReport {
+        actions: out,
+        throttle_suppressed,
+        freeze_dropped,
+    }
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────────
@@ -819,7 +876,7 @@ mod tests {
             tier: ProcessTier::SilentDaemon,
             utility_score: 0.1,
             waste_score: 0.5,
-            reason: format!("test {:?}", kind),
+            reason: format!("test {kind:?}"),
         }
     }
 
@@ -1320,5 +1377,68 @@ mod tests {
 
         assert!(should_refresh_taskinfo(101, 0, PERIOD, true, true));
         assert!(should_refresh_taskinfo(101, 0, PERIOD, false, false));
+    }
+
+    fn boost_action(pid: u32) -> RootAction {
+        RootAction::BoostProcess {
+            pid,
+            name: format!("p{pid}"),
+            reason: "test".to_string(),
+            decision_reason: DecisionReason::PressureContext,
+            start_sec: 0,
+            start_usec: 0,
+        }
+    }
+
+    fn throttle_action(pid: u32) -> RootAction {
+        RootAction::ThrottleProcess {
+            pid,
+            name: format!("p{pid}"),
+            aggressive: false,
+            reason: "test".to_string(),
+            decision_reason: DecisionReason::PressureContext,
+            start_sec: 0,
+            start_usec: 0,
+        }
+    }
+
+    #[test]
+    fn boost_cooldown_does_not_seal_unapplied_pids() {
+        let policy = SafetyPolicy::for_profile(
+            apollo_engine::engine::types::OptimizationProfile::BalancedRoot,
+        );
+        let mut thrash = ThrashState::default();
+        let (first, dropped) = filter_boost_cooldown(
+            vec![boost_action(42), throttle_action(7)],
+            &policy,
+            &mut thrash,
+        );
+        assert_eq!(dropped, 0);
+        assert_eq!(first.len(), 2);
+        assert!(thrash.cooldowns.is_empty());
+
+        let (second, dropped) = filter_boost_cooldown(vec![boost_action(42)], &policy, &mut thrash);
+        assert_eq!(dropped, 0);
+        assert_eq!(second.len(), 1);
+    }
+
+    #[test]
+    fn boost_cooldown_stamps_only_after_apply() {
+        let policy = SafetyPolicy::for_profile(
+            apollo_engine::engine::types::OptimizationProfile::BalancedRoot,
+        );
+        let mut thrash = ThrashState::default();
+        let (first, dropped) = filter_boost_cooldown(vec![boost_action(42)], &policy, &mut thrash);
+        assert_eq!(dropped, 0);
+        assert_eq!(first.len(), 1);
+
+        note_applied_boost(&mut thrash, 42);
+        let (second, dropped) = filter_boost_cooldown(vec![boost_action(42)], &policy, &mut thrash);
+        assert_eq!(dropped, 1);
+        assert!(second.is_empty());
+
+        let (other, dropped) = filter_boost_cooldown(vec![boost_action(99)], &policy, &mut thrash);
+        assert_eq!(dropped, 0);
+        assert_eq!(other.len(), 1);
     }
 }

@@ -554,7 +554,7 @@ mod tests {
         for i in 1..depth {
             let pid = 1000 + i as u32;
             let ppid = pid - 1;
-            entries.push(entry(pid, ppid, &format!("deep_{}", i), 0.1, 10));
+            entries.push(entry(pid, ppid, &format!("deep_{i}"), 0.1, 10));
         }
 
         let tree = ProcessTree::build(&entries);

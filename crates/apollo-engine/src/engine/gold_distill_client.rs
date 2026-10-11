@@ -1,8 +1,10 @@
-//! Offline TypeSafe HTTP client for Gold distill.
+//! Optional cloud labeler for Gold distill (TypeSafe System One).
 //!
-//! Uses platform `curl` so the engine stays free of reqwest. The daemon tick
-//! never calls this: a worker thread or `apollo-optimizerctl distill-gold`
-//! does. The API key is never logged and never placed on the curl argv.
+//! This is the only module that names the vendor, the model, or the HTTP
+//! endpoint. Distillation itself lives in `gold_distill`. Unplug this
+//! provider (delete the key, `/var/run/apollo.gold-distill.disable`, or
+//! `APOLLO_GOLD_DISTILL=off`) and the worker falls back to
+//! `gold_distill::local_features`. The daemon tick never calls this.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -10,16 +12,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
-use super::gold_distill::{
-    parse_answers, typesafe_request, DistillEpisodeState, DistillParseError, GoldDistillFeatures,
-};
+use super::gold_distill::{DistillEpisodeState, GoldDistillFeatures, CONFIDENCE_USE};
 
 const ENDPOINT: &str = "https://api.typesafe.ai/v1/systemone";
+const MODEL: &str = "jev-latest";
 const CURL_TIMEOUT_SECS: &str = "8";
 const ENV_KEY: &str = "TYPESAFE_API_KEY";
 const ENV_KEY_FILE: &str = "APOLLO_TYPESAFE_KEY_FILE";
+const ENV_DISTILL: &str = "APOLLO_GOLD_DISTILL";
+const DISABLE_FILE: &str = "/var/run/apollo.gold-distill.disable";
+
+const REGIME_IDLE: &str = "idle";
+const REGIME_BROWSER: &str = "occupancy-browser";
+const REGIME_MODEL: &str = "occupancy-model";
+const REGIME_JETSAM: &str = "jetsam";
+const REGIME_MEDIA: &str = "media";
+const REGIME_BUILD: &str = "build";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DistillClientError {
@@ -28,6 +38,13 @@ pub enum DistillClientError {
     Http(u16),
     Transport,
     Parse(DistillParseError),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DistillParseError {
+    MissingAnswers,
+    BadType,
+    NonFinite,
 }
 
 impl DistillClientError {
@@ -68,8 +85,23 @@ pub fn load_key() -> Option<String> {
     None
 }
 
+/// Cloud labeler is on unless the disable file exists or `APOLLO_GOLD_DISTILL`
+/// is `off`/`0`/`false`. Distillation stays; this only unplugs the vendor.
+pub fn provider_enabled() -> bool {
+    if Path::new(DISABLE_FILE).exists() {
+        return false;
+    }
+    match std::env::var(ENV_DISTILL) {
+        Ok(value) => {
+            let v = value.trim().to_ascii_lowercase();
+            !matches!(v.as_str(), "0" | "off" | "false" | "disable" | "disabled")
+        }
+        Err(_) => true,
+    }
+}
+
 pub fn key_available() -> bool {
-    load_key().is_some()
+    provider_enabled() && load_key().is_some()
 }
 
 pub fn persist_key(key: &str) -> io::Result<PathBuf> {
@@ -85,10 +117,162 @@ pub fn persist_key(key: &str) -> io::Result<PathBuf> {
 pub fn label_episode(
     state: &DistillEpisodeState,
 ) -> Result<GoldDistillFeatures, DistillClientError> {
+    if !provider_enabled() {
+        return Err(DistillClientError::NoKey);
+    }
     let key = load_key().ok_or(DistillClientError::NoKey)?;
     let body = typesafe_request(state);
     let raw = post_systemone(&key, &body)?;
     parse_answers(&raw).map_err(DistillClientError::Parse)
+}
+
+fn typesafe_request(state: &DistillEpisodeState) -> Value {
+    json!({
+        "state": state,
+        "model": MODEL,
+        "questions": typesafe_questions(),
+    })
+}
+
+fn typesafe_questions() -> Value {
+    json!({
+        "regime": {
+            "type": "choice",
+            "instructions": "Which memory/workload regime best describes this closed Apollo episode? Use occupancy-browser when Helium/Chromium/Cursor hold RAM, occupancy-model when a local inference process holds RAM, jetsam when swap/compressor is the story, media when audio/video blocked reclaim, build when compilers dominate, idle when nothing worth acting on happened.",
+            "criteria": {
+                (REGIME_IDLE): "No meaningful occupancy or pressure change; action was a no-op or leftover.",
+                (REGIME_BROWSER): "Browser/Electron helpers dominate mapped RAM.",
+                (REGIME_MODEL): "A local model/python/inference process dominates mapped RAM.",
+                (REGIME_JETSAM): "Swap or compressor pressure is the dominant story.",
+                (REGIME_MEDIA): "Audio/video/call is active and reclaim was correctly blocked.",
+                (REGIME_BUILD): "Compiler/toolchain is the dominant actor."
+            }
+        },
+        "target_visible": {
+            "type": "noul",
+            "instructions": "Was the actuated target the user-visible foreground process (or a member of that app family)?",
+            "criteria": {
+                "true": "Target name/pid matches foreground or its helpers.",
+                "false": "Target is a different process (e.g. python3 while Helium is foreground)."
+            }
+        },
+        "outcome_confounded": {
+            "type": "noul",
+            "instructions": "Is the measured utility likely caused by the user or the environment rather than the Apollo action (app quit, model unloaded, tab closed, reboot)?",
+            "criteria": {
+                "true": "An external event explains the before/after delta.",
+                "false": "The delta is attributable to the recorded action."
+            }
+        },
+        "ux_visible": {
+            "type": "score",
+            "instructions": "How visible was the effect to interactive UX (stutter, latency, foreground jank)?",
+            "criteria": ["none", "faint", "clear"]
+        },
+        "who_agrees": {
+            "type": "noul",
+            "instructions": "Does matcher_who name the same process family as target? noop or empty who is disagreement.",
+            "criteria": {
+                "true": "who and target refer to the same app/process family.",
+                "false": "who and target disagree or who is empty/noop."
+            }
+        }
+    })
+}
+
+fn parse_answers(body: &Value) -> Result<GoldDistillFeatures, DistillParseError> {
+    let answers = body
+        .get("answers")
+        .and_then(Value::as_object)
+        .ok_or(DistillParseError::MissingAnswers)?;
+    Ok(GoldDistillFeatures {
+        regime: choice_used(answers, "regime")?.unwrap_or_default(),
+        regime_confidence: choice_confidence(answers, "regime")?,
+        target_visible: noul(answers, "target_visible")?,
+        outcome_confounded: noul(answers, "outcome_confounded")?,
+        ux_visible: score_value(answers, "ux_visible")?,
+        ux_confidence: score_confidence(answers, "ux_visible")?,
+        who_agrees: noul(answers, "who_agrees")?,
+    })
+}
+
+fn choice_used(
+    answers: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, DistillParseError> {
+    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
+    if answer.get("type").and_then(Value::as_str) != Some("choice") {
+        return Err(DistillParseError::BadType);
+    }
+    let confidence = answer
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .ok_or(DistillParseError::BadType)?;
+    if !confidence.is_finite() {
+        return Err(DistillParseError::NonFinite);
+    }
+    if confidence < CONFIDENCE_USE {
+        return Ok(None);
+    }
+    let choice = answer
+        .get("choice")
+        .and_then(Value::as_str)
+        .ok_or(DistillParseError::BadType)?;
+    Ok(Some(choice.to_string()))
+}
+
+fn choice_confidence(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
+    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
+    let confidence = answer
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .ok_or(DistillParseError::BadType)?;
+    if !confidence.is_finite() {
+        return Err(DistillParseError::NonFinite);
+    }
+    Ok(confidence.clamp(0.0, 1.0))
+}
+
+fn noul(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
+    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
+    if answer.get("type").and_then(Value::as_str) != Some("noul") {
+        return Err(DistillParseError::BadType);
+    }
+    let value = answer
+        .get("noul")
+        .and_then(Value::as_f64)
+        .ok_or(DistillParseError::BadType)?;
+    if !value.is_finite() {
+        return Err(DistillParseError::NonFinite);
+    }
+    Ok(value.clamp(0.0, 1.0))
+}
+
+fn score_value(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
+    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
+    if answer.get("type").and_then(Value::as_str) != Some("score") {
+        return Err(DistillParseError::BadType);
+    }
+    let value = answer
+        .get("score")
+        .and_then(Value::as_f64)
+        .ok_or(DistillParseError::BadType)?;
+    if !value.is_finite() {
+        return Err(DistillParseError::NonFinite);
+    }
+    Ok(value)
+}
+
+fn score_confidence(answers: &Map<String, Value>, key: &str) -> Result<f64, DistillParseError> {
+    let answer = answers.get(key).ok_or(DistillParseError::MissingAnswers)?;
+    let confidence = answer
+        .get("confidence")
+        .and_then(Value::as_f64)
+        .ok_or(DistillParseError::BadType)?;
+    if !confidence.is_finite() {
+        return Err(DistillParseError::NonFinite);
+    }
+    Ok(confidence.clamp(0.0, 1.0))
 }
 
 fn read_key_file(path: &Path) -> Option<String> {
@@ -205,10 +389,47 @@ mod tests {
     fn production_keeps_the_key_off_argv_and_logs() {
         let production = production_half(include_str!("gold_distill_client.rs"));
         assert!(production.contains("--config"));
+        assert!(production.contains(ENDPOINT));
+        assert!(production.contains(MODEL));
         assert!(!production.contains("println!"));
         assert!(!production.contains("tracing::"));
         assert!(!production.contains("Jevlike"));
         assert!(!production.contains("jevlike"));
+    }
+
+    #[test]
+    fn env_off_unplugs_the_provider_without_deleting_the_key() {
+        let prev = std::env::var(ENV_DISTILL).ok();
+        std::env::set_var(ENV_DISTILL, "off");
+        assert!(!provider_enabled());
+        let err = label_episode(&DistillEpisodeState::default()).unwrap_err();
+        assert_eq!(err, DistillClientError::NoKey);
+        match prev {
+            Some(value) => std::env::set_var(ENV_DISTILL, value),
+            None => std::env::remove_var(ENV_DISTILL),
+        }
+    }
+
+    #[test]
+    fn request_asks_five_isolated_questions() {
+        let request = typesafe_request(&DistillEpisodeState {
+            action_key: "interaction_qos:task_qos".to_string(),
+            target: "python3:pid:9".to_string(),
+            foreground: "Helium".to_string(),
+            ..DistillEpisodeState::default()
+        });
+        let questions = request["questions"].as_object().unwrap();
+        assert_eq!(questions.len(), 5);
+        assert_eq!(request["model"], MODEL);
+        for key in [
+            "regime",
+            "target_visible",
+            "outcome_confounded",
+            "ux_visible",
+            "who_agrees",
+        ] {
+            assert!(questions.contains_key(key), "{key}");
+        }
     }
 
     #[test]

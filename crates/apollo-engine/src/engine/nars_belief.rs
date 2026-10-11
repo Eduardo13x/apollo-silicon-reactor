@@ -772,10 +772,10 @@ impl DriftDetector {
         } else {
             0.0
         };
-        let adjusted = if a < 0.30 {
-            base_factor // Idle / Calm
-        } else if a < 0.60 {
-            base_factor // Optimal — Yerkes-Dodson peak zone
+        let adjusted = if a < 0.60 {
+            // Idle / Calm and Optimal share the same multiplier — Yerkes-Dodson
+            // peak zone does not accelerate forgetting relative to calm.
+            base_factor
         } else if a < 0.80 {
             base_factor - 0.05 // Stressed
         } else {
@@ -1686,9 +1686,7 @@ mod tests {
         let crisis_drop = 1.0 - tv_crisis.frequency;
         assert!(
             crisis_drop > normal_drop,
-            "high-arousal failure should update belief faster: normal_drop={:.3} crisis_drop={:.3}",
-            normal_drop,
-            crisis_drop
+            "high-arousal failure should update belief faster: normal_drop={normal_drop:.3} crisis_drop={crisis_drop:.3}"
         );
     }
 
@@ -1719,9 +1717,7 @@ mod tests {
         let normal_conf = tv_normal.map(|tv| tv.confidence).unwrap_or(0.0);
         assert!(
             crisis_conf > normal_conf,
-            "LTI-protected belief should decay slower: crisis={:.3} normal={:.3}",
-            crisis_conf,
-            normal_conf
+            "LTI-protected belief should decay slower: crisis={crisis_conf:.3} normal={normal_conf:.3}"
         );
     }
 
@@ -1809,8 +1805,7 @@ mod tests {
         let t_low = a.adjusted_drift_threshold(base);
         assert!(
             t_low > base,
-            "low arousal should raise threshold: {:.4}",
-            t_low
+            "low arousal should raise threshold: {t_low:.4}"
         );
 
         // High arousal → threshold lowered (aggressive)
@@ -1822,8 +1817,7 @@ mod tests {
         let t_high = b.adjusted_drift_threshold(base);
         assert!(
             t_high < base,
-            "high arousal should lower threshold: {:.4}",
-            t_high
+            "high arousal should lower threshold: {t_high:.4}"
         );
 
         // High arousal is more aggressive than low arousal
@@ -2140,7 +2134,7 @@ mod tests {
         let mut dd = DriftDetector::new();
         // Create 210 unique contextual entries
         for i in 0..210 {
-            let key = format!("proc_{}", i);
+            let key = format!("proc_{i}");
             dd.observe_contextual(&key, true, Salience::neutral(), 0.80);
         }
         assert!(

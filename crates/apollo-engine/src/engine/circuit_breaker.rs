@@ -235,7 +235,7 @@ pub enum CircuitError<E> {
 mod tests {
     use super::*;
 
-    /// Helpers ─────────────────────────────────────────────────────────────────
+    // Helpers ─────────────────────────────────────────────────────────────────
 
     fn ok_call(cb: &mut CircuitBreaker) -> bool {
         cb.call(|| -> Result<(), &str> { Ok(()) }).is_ok()

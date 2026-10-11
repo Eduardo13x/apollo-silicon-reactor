@@ -226,9 +226,7 @@ mod tests {
         let evening = hw.seasonal_factor(20);
         assert!(
             morning > evening,
-            "morning factor {} should be > evening {}",
-            morning,
-            evening,
+            "morning factor {morning} should be > evening {evening}",
         );
     }
 
@@ -241,8 +239,7 @@ mod tests {
         let (forecast, confidence) = hw.forecast(10, 2);
         assert!(
             forecast > 0.0 && forecast < 1.0,
-            "forecast {} should be in (0,1)",
-            forecast
+            "forecast {forecast} should be in (0,1)"
         );
         assert!(confidence > 0.0, "confidence should be > 0 after 24 obs");
     }
@@ -258,12 +255,7 @@ mod tests {
         }
         let (_, c48) = hw.forecast(0, 1);
 
-        assert!(
-            c48 > c1,
-            "confidence after 48h ({}) > after 1h ({})",
-            c48,
-            c1
-        );
+        assert!(c48 > c1, "confidence after 48h ({c48}) > after 1h ({c1})");
         assert!((c48 - 1.0).abs() < 0.01, "48h should reach full confidence");
     }
 

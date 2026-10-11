@@ -64,7 +64,6 @@ const LIBC_KILL_ALLOWLIST: &[&str] = &[
     "src/bin/apollo-optimizerd/daemon_process_collector.rs",
     "src/bin/apollo-optimizerd/main.rs",
     "src/bin/apollo-optimizerd/daemon_thermal_freeze.rs",
-    "src/bin/apollo-optimizerd/daemon_turbo_manager.rs",
 ];
 
 /// Files allowed to call `sysctlbyname` directly. Same migration semantics.

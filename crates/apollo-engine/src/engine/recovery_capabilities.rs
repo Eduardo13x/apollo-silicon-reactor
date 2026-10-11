@@ -1,7 +1,7 @@
 //! Capability discovery and feasibility before planning (plan C06).
 
 use crate::engine::recovery_telemetry::{
-    FreshnessProfile, RecoverySnapshot, SignalFreshness, freshness,
+    freshness, FreshnessProfile, RecoverySnapshot, SignalFreshness,
 };
 use std::collections::BTreeMap;
 
@@ -49,21 +49,56 @@ pub struct ProcessRole {
 
 pub fn discover_capabilities(os_version: &str, privileged: bool) -> CapabilityCatalog {
     let mut caps = BTreeMap::new();
-    let add = |m: &mut BTreeMap<String, Capability>, kind: &str, support: Support, reason: Option<&str>| {
+    let add = |m: &mut BTreeMap<String, Capability>,
+               kind: &str,
+               support: Support,
+               reason: Option<&str>| {
         m.insert(
             kind.into(),
             Capability {
                 action_kind: kind.into(),
                 support,
-                privilege: if privileged { "root".into() } else { "user".into() },
+                privilege: if privileged {
+                    "root".into()
+                } else {
+                    "user".into()
+                },
                 reason_if_not: reason.map(str::to_string),
             },
         );
     };
-    add(&mut caps, "boost", if privileged { Support::Supported } else { Support::Unsupported }, None);
-    add(&mut caps, "chromium_ecore", if privileged { Support::Supported } else { Support::Unsupported }, None);
-    add(&mut caps, "freeze_windowserver", Support::Unsupported, Some("critical role excluded"));
-    add(&mut caps, "mystery_actuator", Support::Unknown, Some("unknown capability"));
+    add(
+        &mut caps,
+        "boost",
+        if privileged {
+            Support::Supported
+        } else {
+            Support::Unsupported
+        },
+        None,
+    );
+    add(
+        &mut caps,
+        "chromium_ecore",
+        if privileged {
+            Support::Supported
+        } else {
+            Support::Unsupported
+        },
+        None,
+    );
+    add(
+        &mut caps,
+        "freeze_windowserver",
+        Support::Unsupported,
+        Some("critical role excluded"),
+    );
+    add(
+        &mut caps,
+        "mystery_actuator",
+        Support::Unknown,
+        Some("unknown capability"),
+    );
     if !privileged {
         caps.get_mut("boost").unwrap().reason_if_not = Some("permission absent".into());
     }
@@ -104,7 +139,9 @@ pub fn feasible(
             }),
             Support::Supported => {
                 if kind.contains("windowserver")
-                    || critical.iter().any(|c| is_critical_role(c) && kind.contains("freeze"))
+                    || critical
+                        .iter()
+                        .any(|c| is_critical_role(c) && kind.contains("freeze"))
                 {
                     excluded.push(Exclusion {
                         action_kind: kind.clone(),
@@ -112,7 +149,11 @@ pub fn feasible(
                     });
                     continue;
                 }
-                if let Some(m) = snapshot.metrics.iter().find(|m| m.metric_id == media_metric_id) {
+                if let Some(m) = snapshot
+                    .metrics
+                    .iter()
+                    .find(|m| m.metric_id == media_metric_id)
+                {
                     let st = freshness(m, snapshot.monotonic_ns, media_profile);
                     if matches!(
                         st,

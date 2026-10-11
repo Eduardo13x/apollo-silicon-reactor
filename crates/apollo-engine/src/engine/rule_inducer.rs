@@ -391,8 +391,7 @@ mod tests {
         let batch = skills.iter().find(|s| s.name.starts_with("batch:"));
         assert!(
             batch.is_some(),
-            "batch detector should find coincident pairs after {} events",
-            BATCH_MIN_EVENTS
+            "batch detector should find coincident pairs after {BATCH_MIN_EVENTS} events"
         );
         let b = batch.unwrap();
         assert!(b.throttle_targets.contains(&"corespeechd".to_string()));

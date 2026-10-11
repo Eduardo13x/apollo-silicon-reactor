@@ -2,10 +2,9 @@
 
 use apollo_engine::engine::recovery_contracts::{MetricState, MetricUnit};
 use apollo_engine::engine::recovery_telemetry::{
-    Attribution, CpuDenominator, EnergySample, FreshnessProfile, RecoverySnapshot,
-    ScopedProcessIdentity, SignalFreshness, SnapshotReject, attribute_ranking_consumer,
-    energy_from_samples, freshness, metric, normalize_cpu, same_process,
-    validate_snapshot_for_action,
+    attribute_ranking_consumer, energy_from_samples, freshness, metric, normalize_cpu,
+    same_process, validate_snapshot_for_action, Attribution, CpuDenominator, EnergySample,
+    FreshnessProfile, RecoverySnapshot, ScopedProcessIdentity, SignalFreshness, SnapshotReject,
 };
 
 #[test]
@@ -53,9 +52,7 @@ fn utc_jump_or_future_stamp_is_not_valid_freshness() {
         10_000,
         MetricUnit::Celsius,
     );
-    let profile = FreshnessProfile {
-        max_age_ns: 5_000,
-    };
+    let profile = FreshnessProfile { max_age_ns: 5_000 };
     // now behind stamp → error (clock jump / bad stamp)
     assert_eq!(freshness(&m, 1_000, &profile), SignalFreshness::Error);
     // aged beyond profile → stale
@@ -73,13 +70,7 @@ fn absent_thermal_is_unsupported_not_zero() {
     );
     assert!(m.as_display_number().is_none());
     assert_eq!(
-        freshness(
-            &m,
-            1,
-            &FreshnessProfile {
-                max_age_ns: 1_000
-            }
-        ),
+        freshness(&m, 1, &FreshnessProfile { max_age_ns: 1_000 }),
         SignalFreshness::Unsupported
     );
 }
@@ -112,17 +103,10 @@ fn stale_audio_blocks_action_despite_fresh_snapshot_clock() {
     };
     let profiles = vec![(
         "audio_active".into(),
-        FreshnessProfile {
-            max_age_ns: 10_000,
-        },
+        FreshnessProfile { max_age_ns: 10_000 },
     )];
-    let err = validate_snapshot_for_action(
-        &snap,
-        &["audio_active"],
-        &profiles,
-        "boot-a",
-    )
-    .expect_err("stale required audio must reject");
+    let err = validate_snapshot_for_action(&snap, &["audio_active"], &profiles, "boot-a")
+        .expect_err("stale required audio must reject");
     match err {
         SnapshotReject::RequiredSignalNotValid { metric_id, state } => {
             assert_eq!(metric_id, "audio_active");

@@ -42,8 +42,10 @@ fn companion_affinity_alignment_counter_increments_via_helper() {
 #[test]
 fn companion_affinity_alignment_field_round_trips_through_runtime_metrics_json() {
     let _g = COUNTER_GUARD.lock().unwrap();
-    let mut m = RuntimeMetrics::default();
-    m.companion_affinity_alignments_total = 42;
+    let m = RuntimeMetrics {
+        companion_affinity_alignments_total: 42,
+        ..Default::default()
+    };
     let s = serde_json::to_string(&m).expect("serialize");
     assert!(
         s.contains("\"companion_affinity_alignments_total\":42"),

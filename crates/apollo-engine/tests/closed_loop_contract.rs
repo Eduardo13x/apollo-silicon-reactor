@@ -4,6 +4,8 @@
 //! In-process, injected snapshot clock, no live daemon. Drives the C1–C9
 //! production seams rather than minting a trusted edge.
 
+#![allow(clippy::too_many_arguments)]
+
 use apollo_engine::collector::{CpuStats, MemoryStats, PressureStats, SystemSnapshot};
 use apollo_engine::engine::action_types::RootAction;
 use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
@@ -12,6 +14,7 @@ use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId,
     DecisionLedger, SurvivalSupportTag,
 };
+use apollo_engine::engine::evidence::{EvidenceCandidate, EvidenceReplicationKey};
 use apollo_engine::engine::execute_actions::ExecuteOutcomes;
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin, HardwareIdentity,
@@ -127,6 +130,7 @@ fn snapshot_at(_cycle: u64, memory_pressure: f64, _now_unix: i64) -> SystemSnaps
             swap_delta_bytes_per_sec: 0.0,
             thermal_level: "nominal".to_string(),
             compressor_pressure: 0.1,
+            compressor_occupancy: 0.0,
             thrashing_score: 0.0,
             memory_pressure_raw: memory_pressure,
             refault_delta_per_sec: 0.0,
@@ -732,9 +736,31 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
 
     // Survival(Promote) → EvidencePromotion → CausalEdge
     let world_snap = world_snapshot();
-    let mut survival = SurvivalEvolutionEngine::from_persisted(gold_state(&world_snap))
-        .expect("valid gold fixture");
+    let mut survival_state = gold_state(&world_snap);
+    let mut replica_decision = survival_state.episodes[1].decisions[0].clone();
+    replica_decision.decision_id = DecisionId(902);
+    survival_state.episodes[1].decisions.push(replica_decision);
+    let mut survival =
+        SurvivalEvolutionEngine::from_persisted(survival_state).expect("valid gold fixture");
     survival.observe_at_cycle(&world_snap, 1_300, 1_300, &[], 30.0);
+    let replica_pair_id = evidence.experiment_id().saturating_add(1);
+    let replica = EvidenceCandidate::from_attributed_pair(replica_pair_id, treatment, control)
+        .expect("the independent local comparison is eligible")
+        .with_replication_key(
+            EvidenceReplicationKey::try_new(
+                ActuatorFamily::InteractionQos,
+                "interaction_qos:foreground@standard",
+                0x51,
+            )
+            .expect("replication key is valid"),
+        );
+    assert_eq!(
+        evidence.replication_fingerprint(),
+        replica.replication_fingerprint(),
+        "independent experiments of the same arm share the replication identity"
+    );
+    assert!(survival.enqueue_evidence_candidate(evidence.clone(), world_snap.identity, 4));
+    assert!(survival.enqueue_evidence_candidate(replica.clone(), world_snap.identity, 5));
     assert_eq!(
         survival.join_pair_gold(
             InstallationId(77),
@@ -754,19 +780,37 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
         SurvivalGoldJoinOutcome::Validated,
         "Survival scar must corroborate the Lab pair before Promote"
     );
-    assert!(
-        survival.enqueue_evidence_candidate(evidence.clone(), world_snap.identity, 4),
-        "a structurally valid local candidate enters Survival"
+    assert_eq!(
+        survival.join_pair_gold(
+            InstallationId(77),
+            1_300,
+            SurvivalPairGoldObservation {
+                pair_id: replica.experiment_id(),
+                origin_installation_id: 77,
+                family: ActuatorFamily::InteractionQos,
+                action_class: ActionClass::InteractionForeground,
+                treatment_decision_id: DecisionId(902),
+                effect_micros: 24,
+                effective: true,
+                harmful: false,
+                observed_cycle: 1_300,
+            },
+        ),
+        SurvivalGoldJoinOutcome::Validated,
+        "the second independent experiment corroborates the same arm"
     );
     let decisions = survival.evaluate_pending_evidence(&world_snap);
-    assert_eq!(decisions.len(), 1, "Survival can produce Promote");
-    assert_eq!(
-        decisions[0].verdict.verdict,
-        SurvivalEvidenceVerdictKind::Promote
-    );
-    assert_eq!(decisions[0].verdict.evidence_id, evidence.evidence_id());
+    assert_eq!(decisions.len(), 2, "Survival can produce Promote");
+    assert!(decisions.iter().all(|decision| {
+        decision.verdict.verdict == SurvivalEvidenceVerdictKind::Promote
+            && decision.verdict.independent_replications == 2
+    }));
+    let promoted_decision = decisions
+        .iter()
+        .find(|decision| decision.verdict.evidence_id == evidence.evidence_id())
+        .expect("the original candidate receives the replicated verdict");
 
-    let promoted = medallion.consider_survival_evidence(&decisions[0]);
+    let promoted = medallion.consider_survival_evidence(promoted_decision);
     assert!(
         promoted.accepted_new,
         "Promote produces an EvidenceCandidate promotion"

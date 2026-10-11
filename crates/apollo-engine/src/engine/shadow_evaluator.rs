@@ -129,6 +129,7 @@ impl Default for ShadowEvaluator {
             // cutover mandate; inline gates keep authority.
             .feature(crate::engine::policy_feature_learned::LearnedYieldFeature)
             .feature(crate::engine::policy_feature_learned::WorldModelFeature)
+            .feature(crate::engine::policy_feature_learned::DistillPriorFeature)
             .build();
         Self { scorer }
     }
@@ -324,6 +325,7 @@ mod tests {
             is_on_battery: None,
             wakeups_per_sec: None,
             ctx_switches_per_sec: None,
+            distill_tick_scale: None,
         }
     }
 
@@ -410,14 +412,13 @@ mod tests {
         assert_eq!(ev.target_pid, Some(4242));
         match &ev.blocker {
             BlockerKind::Other(s) => {
-                assert!(s.contains("shadow-disagree"), "reason tag missing: {}", s);
+                assert!(s.contains("shadow-disagree"), "reason tag missing: {s}");
                 assert!(
                     s.contains("UserContextAssertion"),
-                    "gate verdict not recorded: {}",
-                    s
+                    "gate verdict not recorded: {s}"
                 );
             }
-            other => panic!("expected Other(...) blocker, got {:?}", other),
+            other => panic!("expected Other(...) blocker, got {other:?}"),
         }
 
         let _ = std::fs::remove_file(&path);
@@ -475,10 +476,9 @@ mod tests {
         match &ev.blocker {
             BlockerKind::Other(s) => assert!(
                 s.contains("accepted-but-scorer-rejects"),
-                "unexpected reason: {}",
-                s
+                "unexpected reason: {s}"
             ),
-            other => panic!("expected Other(...) blocker, got {:?}", other),
+            other => panic!("expected Other(...) blocker, got {other:?}"),
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -534,7 +534,7 @@ mod tests {
             OverrideDecision::OverrideReject { composite } => {
                 assert!((composite - -1.90).abs() < 1e-9);
             }
-            other => panic!("expected OverrideReject, got {:?}", other),
+            other => panic!("expected OverrideReject, got {other:?}"),
         }
     }
 
@@ -563,7 +563,7 @@ mod tests {
             OverrideDecision::LogStrongAccept { composite } => {
                 assert!((composite - 2.5).abs() < 1e-9);
             }
-            other => panic!("expected LogStrongAccept, got {:?}", other),
+            other => panic!("expected LogStrongAccept, got {other:?}"),
         }
     }
 
@@ -741,10 +741,7 @@ mod tests {
             OverrideDecision::OverrideReject { composite } => {
                 assert!(composite < SCORER_STRONG_REJECT);
             }
-            other => panic!(
-                "expected OverrideReject (gate-accept + strong-reject), got {:?}",
-                other
-            ),
+            other => panic!("expected OverrideReject (gate-accept + strong-reject), got {other:?}"),
         }
 
         // 2. Counter incremented exactly once.
@@ -766,12 +763,11 @@ mod tests {
             BlockerKind::Other(s) => {
                 assert!(
                     s.contains("scorer-override-accept-to-reject"),
-                    "missing override tag: {}",
-                    s
+                    "missing override tag: {s}"
                 );
-                assert!(s.contains("composite="), "composite missing: {}", s);
+                assert!(s.contains("composite="), "composite missing: {s}");
             }
-            other => panic!("expected Other(...) blocker, got {:?}", other),
+            other => panic!("expected Other(...) blocker, got {other:?}"),
         }
 
         let _ = std::fs::remove_file(&path);
@@ -809,7 +805,7 @@ mod tests {
             OverrideDecision::LogStrongAccept { composite } => {
                 assert!(composite > SCORER_STRONG_ACCEPT);
             }
-            other => panic!("expected LogStrongAccept, got {:?}", other),
+            other => panic!("expected LogStrongAccept, got {other:?}"),
         }
 
         let after = LSE_COUNTERS
@@ -829,10 +825,9 @@ mod tests {
         match &ev.blocker {
             BlockerKind::Other(s) => assert!(
                 s.contains("scorer-disagreement-strong-accept"),
-                "missing strong-accept tag: {}",
-                s
+                "missing strong-accept tag: {s}"
             ),
-            other => panic!("expected Other(...) blocker, got {:?}", other),
+            other => panic!("expected Other(...) blocker, got {other:?}"),
         }
 
         let _ = std::fs::remove_file(&path);

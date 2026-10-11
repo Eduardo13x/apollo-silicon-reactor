@@ -19,7 +19,6 @@ use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::collector::SystemSnapshot;
-use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::optimization_skills::SkillRegistry;
@@ -59,7 +58,9 @@ pub fn run_skill_tick(
     pending_trial_skill: &mut Option<(String, f64)>,
     world_model: &apollo_engine::engine::world_model::WorldModel,
 ) -> Vec<RootAction> {
-    let mut new_actions: Vec<RootAction> = Vec::new();
+    let new_actions: Vec<RootAction> = Vec::new();
+    let mut nominations: Vec<apollo_engine::engine::shadow_signals::ThrottleNomination> =
+        Vec::new();
 
     // ── Apply learned skills ─────────────────────────────────────────────────
     // Throttle processes with solid causal links (confidence × avg_delta).
@@ -124,13 +125,13 @@ pub fn run_skill_tick(
                     .find(|s| s.throttle_targets.iter().any(|target| target == name))
                     .map(|s| s.name.as_str())
                     .unwrap_or("skill");
-                new_actions.push(RootAction::throttle(
-                    pid_u32,
-                    name.to_string(),
-                    false,
-                    format!("skill:{skill_name}"),
-                    DecisionReason::MLWorkload,
-                ));
+                let start_sec = process.start_time();
+                nominations.push(apollo_engine::engine::shadow_signals::ThrottleNomination {
+                    pid: pid_u32,
+                    name: name.to_string(),
+                    start_sec,
+                    source: format!("skill:{skill_name}"),
+                });
             }
         }
     }
@@ -200,13 +201,14 @@ pub fn run_skill_tick(
                         targets_found_but_skipped = true;
                     } else {
                         if !already_actioned.contains(target) {
-                            new_actions.push(RootAction::throttle(
-                                pid_u32,
-                                target.clone(),
-                                false,
-                                format!("trial:{skill_name}"),
-                                DecisionReason::MLWorkload,
-                            ));
+                            nominations.push(
+                                apollo_engine::engine::shadow_signals::ThrottleNomination {
+                                    pid: pid_u32,
+                                    name: target.clone(),
+                                    start_sec: 0,
+                                    source: format!("trial:{skill_name}"),
+                                },
+                            );
                         }
                         trialed = true;
                     }
@@ -228,6 +230,7 @@ pub fn run_skill_tick(
         }
     }
 
+    apollo_engine::engine::shadow_signals::publish_throttle_nominations(nominations);
     new_actions
 }
 

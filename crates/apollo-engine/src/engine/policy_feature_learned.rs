@@ -92,6 +92,40 @@ impl PolicyFeature for WorldModelFeature {
     }
 }
 
+/// DistillPrior as a block-accept-only head. Mature low `tick_scale` adds
+/// cost on freeze/throttle. Never benefit, never hard_veto, never imagine.
+pub struct DistillPriorFeature;
+
+impl PolicyFeature for DistillPriorFeature {
+    fn name(&self) -> &'static str {
+        "distill_prior"
+    }
+
+    fn contribute(&self, action: &RootAction, ctx: &ActionContext) -> Contribution {
+        let relevant = matches!(
+            action,
+            RootAction::FreezeProcess { .. } | RootAction::ThrottleProcess { .. }
+        );
+        if !relevant {
+            return Contribution::zero();
+        }
+        let Some(scale) = ctx.distill_tick_scale.filter(|s| s.is_finite()) else {
+            return Contribution::zero();
+        };
+        if scale >= crate::engine::gold_distill::TICK_ABSTAIN {
+            return Contribution::zero();
+        }
+        let cost = ((crate::engine::gold_distill::TICK_ABSTAIN - scale) * 0.8).min(0.30);
+        Contribution {
+            benefit: 0.0,
+            cost,
+            uncertainty: 0.05,
+            hard_veto: false,
+            ..Contribution::zero()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +157,7 @@ mod tests {
             is_on_battery: None,
             wakeups_per_sec: None,
             ctx_switches_per_sec: None,
+            distill_tick_scale: None,
         }
     }
 
@@ -159,5 +194,82 @@ mod tests {
         let lose = f.contribute(&freeze(), &c);
         assert_eq!(lose.cost, 0.30, "dominated priced flat");
         assert_eq!(lose.benefit, 0.0);
+    }
+
+    #[test]
+    fn distill_prior_none_or_good_scale_is_zero() {
+        let f = DistillPriorFeature;
+        assert_eq!(f.contribute(&freeze(), &ctx()).cost, 0.0);
+        let mut c = ctx();
+        c.distill_tick_scale = Some(0.40);
+        assert_eq!(f.contribute(&freeze(), &c).cost, 0.0);
+        c.distill_tick_scale = Some(1.0);
+        assert_eq!(f.contribute(&freeze(), &c).cost, 0.0);
+        assert!(!f.contribute(&freeze(), &c).hard_veto);
+        assert_eq!(f.contribute(&freeze(), &c).benefit, 0.0);
+    }
+
+    #[test]
+    fn distill_prior_mature_confound_adds_cost_not_benefit() {
+        let f = DistillPriorFeature;
+        let mut c = ctx();
+        c.distill_tick_scale = Some(0.25);
+        let contrib = f.contribute(&freeze(), &c);
+        assert!((contrib.cost - 0.12).abs() < 1e-9);
+        assert_eq!(contrib.benefit, 0.0);
+        assert!(!contrib.hard_veto);
+        assert_eq!(contrib.uncertainty, 0.05);
+        let boost = RootAction::BoostProcess {
+            pid: 1,
+            name: "e".into(),
+            reason: "t".into(),
+            decision_reason: DecisionReason::PressureContext,
+            start_sec: 0,
+            start_usec: 0,
+        };
+        assert_eq!(f.contribute(&boost, &c).cost, 0.0);
+    }
+
+    struct FlatCostFeature(f64);
+
+    impl PolicyFeature for FlatCostFeature {
+        fn name(&self) -> &'static str {
+            "flat_cost"
+        }
+
+        fn contribute(&self, _action: &RootAction, _ctx: &ActionContext) -> Contribution {
+            Contribution {
+                cost: self.0,
+                ..Contribution::zero()
+            }
+        }
+    }
+
+    #[test]
+    fn mature_bad_prior_can_override_reject_a_gate_accept() {
+        use crate::engine::action_policy::PolicyScorer;
+        use crate::engine::shadow_evaluator::{decide_override, OverrideDecision};
+
+        let scorer = PolicyScorer::builder()
+            .feature(DistillPriorFeature)
+            .feature(FlatCostFeature(0.25))
+            .build();
+        let mut c = ctx();
+        let without = scorer.score(&freeze(), &c);
+        assert!(
+            matches!(decide_override(true, &without), OverrideDecision::NoChange),
+            "immature prior must not flip a gate accept"
+        );
+
+        c.distill_tick_scale = Some(0.25);
+        let with = scorer.score(&freeze(), &c);
+        assert!(matches!(
+            decide_override(true, &with),
+            OverrideDecision::OverrideReject { .. }
+        ));
+        assert!(
+            matches!(decide_override(false, &with), OverrideDecision::NoChange),
+            "gate reject stays reject"
+        );
     }
 }

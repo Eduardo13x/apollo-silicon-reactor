@@ -780,6 +780,7 @@ impl MicroCanary {
     /// it as the effect of the action. The 2026-09-09 audit produced this by
     /// offering the same canonical key twice across a version bump and getting
     /// the pending complement handed back.
+    #[allow(clippy::too_many_arguments)]
     fn serve_pending_complement(
         &mut self,
         family: ActuatorFamily,

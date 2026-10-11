@@ -849,7 +849,7 @@ mod tests {
 
         // Add enough dummy entries to trigger decay (threshold is 50).
         for i in 0..55 {
-            let name = format!("Proc{}", i);
+            let name = format!("Proc{i}");
             tracker.accumulators.insert(
                 name,
                 EnergyAccumulator {
@@ -885,7 +885,7 @@ mod tests {
             };
             let last_seen = now.checked_sub(age).unwrap_or(now);
             tracker.accumulators.insert(
-                format!("Proc{}", i),
+                format!("Proc{i}"),
                 EnergyAccumulator {
                     current_watts: 0.0,
                     cumulative_wh: 0.0,
@@ -946,8 +946,7 @@ mod tests {
         // 5 * 10/3600 = 0.01389 Wh
         assert!(
             (savings - 5.0 * 10.0 / 3600.0).abs() < 0.001,
-            "Savings: {}",
-            savings
+            "Savings: {savings}"
         );
     }
 
@@ -988,7 +987,7 @@ mod tests {
 
         let mut procs = Vec::new();
         for i in 0..20 {
-            procs.push(make_proc(&format!("App{}", i), 50.0));
+            procs.push(make_proc(&format!("App{i}"), 50.0));
         }
 
         tracker.update(&procs, &hw, 1.0);
@@ -1129,19 +1128,15 @@ mod tests {
         let p_mid = battery_aware_cost_penalty(true, 250.0, 2_500.0, 0.10);
         let p_high = battery_aware_cost_penalty(true, 500.0, 5_000.0, 0.10);
 
-        assert_eq!(p_idle, 0.0, "battery idle ⇒ 0.0, got {}", p_idle);
-        assert!(p_low > 0.0, "battery + light wakeups ⇒ >0, got {}", p_low);
+        assert_eq!(p_idle, 0.0, "battery idle ⇒ 0.0, got {p_idle}");
+        assert!(p_low > 0.0, "battery + light wakeups ⇒ >0, got {p_low}");
         assert!(
             p_mid > p_low,
-            "penalty must scale up: p_low={} p_mid={}",
-            p_low,
-            p_mid
+            "penalty must scale up: p_low={p_low} p_mid={p_mid}"
         );
         assert!(
             p_high >= p_mid,
-            "penalty must keep scaling: p_mid={} p_high={}",
-            p_mid,
-            p_high
+            "penalty must keep scaling: p_mid={p_mid} p_high={p_high}"
         );
     }
 
@@ -1153,16 +1148,14 @@ mod tests {
         let p = battery_aware_cost_penalty(true, 10_000.0, 100_000.0, 0.10);
         assert!(
             (p - 0.20).abs() < 1e-9,
-            "saturated penalty must equal 0.20, got {}",
-            p
+            "saturated penalty must equal 0.20, got {p}"
         );
 
         // Sanity: at exactly the saturation point, also 0.20.
         let p_sat = battery_aware_cost_penalty(true, 500.0, 5_000.0, 0.10);
         assert!(
             (p_sat - 0.20).abs() < 1e-9,
-            "exact saturation must equal 0.20, got {}",
-            p_sat
+            "exact saturation must equal 0.20, got {p_sat}"
         );
     }
 
@@ -1174,23 +1167,20 @@ mod tests {
         let p_storm = battery_aware_cost_penalty(true, 10_000.0, 100_000.0, 0.80);
         assert!(
             (p_storm - 0.02).abs() < 1e-9,
-            "high-pressure storm penalty must equal 0.02, got {}",
-            p_storm
+            "high-pressure storm penalty must equal 0.02, got {p_storm}"
         );
 
         let p_mid = battery_aware_cost_penalty(true, 250.0, 2_500.0, 0.55);
         assert!(
             p_mid <= 0.02 + 1e-9,
-            "high-pressure mid penalty must be ≤0.02, got {}",
-            p_mid
+            "high-pressure mid penalty must be ≤0.02, got {p_mid}"
         );
 
         // At the boundary (pressure == 0.50), behave as high-pressure regime.
         let p_boundary = battery_aware_cost_penalty(true, 10_000.0, 100_000.0, 0.50);
         assert!(
             p_boundary <= 0.02 + 1e-9,
-            "boundary pressure must be ≤0.02, got {}",
-            p_boundary
+            "boundary pressure must be ≤0.02, got {p_boundary}"
         );
     }
 
@@ -1206,16 +1196,12 @@ mod tests {
                 let p = battery_aware_cost_penalty(true, w, 0.0, pressure);
                 assert!(
                     p >= prev - 1e-12,
-                    "penalty must be monotone in wakeups at pressure={}, \
-                     w={} ⇒ p={} prev={}",
-                    pressure,
-                    w,
-                    p,
-                    prev
+                    "penalty must be monotone in wakeups at pressure={pressure}, \
+                     w={w} ⇒ p={p} prev={prev}"
                 );
-                assert!(p.is_finite(), "penalty must be finite, got {}", p);
-                assert!(p >= 0.0, "penalty must be ≥0, got {}", p);
-                assert!(p <= 0.20 + 1e-9, "penalty must be ≤0.20, got {}", p);
+                assert!(p.is_finite(), "penalty must be finite, got {p}");
+                assert!(p >= 0.0, "penalty must be ≥0, got {p}");
+                assert!(p <= 0.20 + 1e-9, "penalty must be ≤0.20, got {p}");
                 prev = p;
             }
         }
@@ -1228,20 +1214,18 @@ mod tests {
         let p_nan_w = battery_aware_cost_penalty(true, f64::NAN, 1_000.0, 0.10);
         assert!(
             p_nan_w.is_finite(),
-            "NaN wakeups must yield finite, got {}",
-            p_nan_w
+            "NaN wakeups must yield finite, got {p_nan_w}"
         );
         assert!((0.0..=0.20).contains(&p_nan_w));
 
         let p_inf_c = battery_aware_cost_penalty(true, 100.0, f64::INFINITY, 0.10);
         assert!(
             p_inf_c.is_finite(),
-            "Inf ctx must yield finite, got {}",
-            p_inf_c
+            "Inf ctx must yield finite, got {p_inf_c}"
         );
         assert!((0.0..=0.20).contains(&p_inf_c));
 
         let p_neg = battery_aware_cost_penalty(true, -50.0, -500.0, 0.10);
-        assert_eq!(p_neg, 0.0, "negative rates ⇒ 0.0, got {}", p_neg);
+        assert_eq!(p_neg, 0.0, "negative rates ⇒ 0.0, got {p_neg}");
     }
 }

@@ -8,12 +8,12 @@
 //!    re-implemented in a test.
 //! 2. `decide_actions` and the struct observe the *same* `ActionContext` /
 //!    `WorldIdentity` for one candidate. The load-bearing part is
-//!    `learned_yield`: that field exists only on the per-candidate context
-//!    built inside the freeze-candidate loop, is `None` on both class-level
-//!    probes, and is derived from `hop_groups` — an input no re-derivation
-//!    from the snapshot alone could reach. If a later change rebuilds a
-//!    context inside the Janelia module instead of borrowing the one the call
-//!    site already built, `learned_yield` comes back `None` and this fails.
+//!    `learned_yield`: that field is packed onto the per-candidate
+//!    `ProcessObservation` from `hop_groups`, is `None` on the class-level
+//!    probe, and is an input no re-derivation from the snapshot alone could
+//!    reach. If a later change rebuilds a context inside the Janelia module
+//!    instead of attaching the observation the call site already packed,
+//!    `learned_yield` comes back `None` and this fails.
 //!
 //! Determinism: this runs in its own test binary, so the process-global
 //! `shadow_signals` statics (`memory_regime_corroborated`, jetsam kill clock)
@@ -70,6 +70,7 @@ fn gate_b_snapshot() -> SystemSnapshot {
             swap_delta_bytes_per_sec: 0.0,
             thermal_level: "nominal".to_string(),
             compressor_pressure: 0.0,
+            compressor_occupancy: 0.0,
             thrashing_score: 0.0,
             memory_pressure_raw: PRESSURE,
             refault_delta_per_sec: 0.0,
@@ -262,9 +263,9 @@ fn opportunity_carries_the_context_the_call_site_built_not_a_rederivation() {
         .expect("the gate B fixture produces one opportunity");
     let ctx = opportunity.context();
 
-    // Per-candidate fields. `learned_yield` is populated only inside the
-    // freeze-candidate loop, from `hop_groups`; both class-level probes leave
-    // it `None`, and nothing derivable from `SystemSnapshot` alone produces it.
+    // Per-candidate fields. `learned_yield` is packed from `hop_groups` onto
+    // the observation Janelia sees; the class-level probe leaves it `None`,
+    // and nothing derivable from `SystemSnapshot` alone produces it.
     let learned_yield = ctx
         .learned_yield
         .expect("per-candidate context must carry learned_yield, not the class probe's None");

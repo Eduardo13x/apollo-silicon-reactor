@@ -17,6 +17,8 @@
 //! if detector.anomaly_score() > 0.5 { /* workload changed significantly */ }
 //! ```
 
+#![allow(clippy::needless_range_loop)] // NEON vld1q indexed pairs; iterators hide the load.
+
 use std::collections::{HashMap, VecDeque};
 
 // ── NEON-accelerated f64 reductions ─────────────────────────────────────────
@@ -329,7 +331,7 @@ mod tests {
         // 8 procesos iguales → H = log₂(8) = 3.0
         let values = vec![1.0; 8];
         let h = EntropyDetector::shannon_entropy(&values);
-        assert!((h - 3.0).abs() < 0.01, "uniform 8 → H={} (expected 3.0)", h);
+        assert!((h - 3.0).abs() < 0.01, "uniform 8 → H={h} (expected 3.0)");
     }
 
     #[test]
@@ -338,7 +340,7 @@ mod tests {
         let mut values = vec![0.01; 10];
         values[0] = 99.0;
         let h = EntropyDetector::shannon_entropy(&values);
-        assert!(h < 0.5, "single dominant → H={} (expected <0.5)", h);
+        assert!(h < 0.5, "single dominant → H={h} (expected <0.5)");
     }
 
     #[test]
@@ -416,8 +418,7 @@ mod tests {
         // Stable pattern → anomaly near 0.
         assert!(
             avg_anomaly.abs() < 1.5,
-            "stable pattern anomaly should be low: {}",
-            avg_anomaly
+            "stable pattern anomaly should be low: {avg_anomaly}"
         );
         assert!(confidence > 0.0, "should have some confidence");
     }
@@ -444,9 +445,7 @@ mod tests {
 
         assert!(
             count_after_b > count_after_a,
-            "different workloads should produce different fingerprints: {} > {}",
-            count_after_b,
-            count_after_a
+            "different workloads should produce different fingerprints: {count_after_b} > {count_after_a}"
         );
     }
 
@@ -476,9 +475,7 @@ mod tests {
         let neon_result = neon_sum(&data);
         assert!(
             (scalar_sum - neon_result).abs() < 1e-10,
-            "neon_sum({}) != scalar_sum({})",
-            neon_result,
-            scalar_sum
+            "neon_sum({neon_result}) != scalar_sum({scalar_sum})"
         );
     }
 
@@ -490,9 +487,7 @@ mod tests {
         let neon_result = neon_sum_sq_dev(&data, mean);
         assert!(
             (scalar - neon_result).abs() < 1e-8,
-            "neon_sq_dev({}) != scalar({})",
-            neon_result,
-            scalar
+            "neon_sq_dev({neon_result}) != scalar({scalar})"
         );
     }
 

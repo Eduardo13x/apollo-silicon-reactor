@@ -178,7 +178,7 @@ mod tests {
         let path = pid_exe_path(pid);
         assert!(path.is_some(), "should resolve own exe path");
         let path = path.unwrap();
-        assert!(path.exists(), "exe path should exist: {:?}", path);
+        assert!(path.exists(), "exe path should exist: {path:?}");
     }
 
     #[test]

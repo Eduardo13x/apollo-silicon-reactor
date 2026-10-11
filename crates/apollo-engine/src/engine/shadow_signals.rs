@@ -16,7 +16,8 @@
 //! All atomics are `Relaxed` — these are best-effort observability inputs,
 //! not synchronization primitives.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static P_OOM_30S_BITS: AtomicU64 = AtomicU64::new(0);
 static P_JANK_60S_BITS: AtomicU64 = AtomicU64::new(0);
@@ -317,6 +318,19 @@ static RSI_POLICY_THRESHOLD_ADD: AtomicU64 = AtomicU64::new(0);
 static RSI_THRESHOLD_TIGHTEN: AtomicU64 = AtomicU64::new(0);
 static RSI_REJECT_RELAX: AtomicU64 = AtomicU64::new(0);
 static RSI_PREDICTION_DISCOUNT: AtomicU64 = AtomicU64::new(0);
+static DISTILL_TICK_SCALE_FREEZE_BITS: AtomicU64 = AtomicU64::new(0);
+static DISTILL_TICK_SCALE_THROTTLE_BITS: AtomicU64 = AtomicU64::new(0);
+static DISTILL_TICK_SCALE_FREEZE_WRITTEN: AtomicBool = AtomicBool::new(false);
+static DISTILL_TICK_SCALE_THROTTLE_WRITTEN: AtomicBool = AtomicBool::new(false);
+static RSI_GENERATION_ID: AtomicU64 = AtomicU64::new(0);
+static MARKOV_CONFIDENCE_BITS: AtomicU64 = AtomicU64::new(0);
+static MARKOV_CONFIDENCE_WRITTEN: AtomicBool = AtomicBool::new(false);
+static QOS_TEACHER: AtomicBool = AtomicBool::new(false);
+static QOS_PID: AtomicU32 = AtomicU32::new(0);
+static PREWARM_TEACHER: AtomicBool = AtomicBool::new(false);
+static PREWARM_PID: AtomicU32 = AtomicU32::new(0);
+static PREWARM_APP: OnceLock<Mutex<String>> = OnceLock::new();
+static JEPA_USABLE: AtomicBool = AtomicBool::new(false);
 
 fn store_unit(slot: &AtomicU64, value: f64, max: f64) {
     let clamped = if value.is_finite() {
@@ -374,6 +388,189 @@ pub fn rsi_reject_relax() -> f64 {
 
 pub fn rsi_prediction_discount() -> f64 {
     load_unit(&RSI_PREDICTION_DISCOUNT, 0.15)
+}
+
+pub fn set_distill_tick_scale_freeze(scale: f64) {
+    if scale.is_finite() {
+        DISTILL_TICK_SCALE_FREEZE_BITS.store(scale.clamp(0.25, 1.0).to_bits(), Ordering::Relaxed);
+        DISTILL_TICK_SCALE_FREEZE_WRITTEN.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn get_distill_tick_scale_freeze() -> Option<f64> {
+    if !DISTILL_TICK_SCALE_FREEZE_WRITTEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let raw = f64::from_bits(DISTILL_TICK_SCALE_FREEZE_BITS.load(Ordering::Relaxed));
+    if raw.is_finite() {
+        Some(raw.clamp(0.25, 1.0))
+    } else {
+        None
+    }
+}
+
+pub fn set_distill_tick_scale_throttle(scale: f64) {
+    if scale.is_finite() {
+        DISTILL_TICK_SCALE_THROTTLE_BITS.store(scale.clamp(0.25, 1.0).to_bits(), Ordering::Relaxed);
+        DISTILL_TICK_SCALE_THROTTLE_WRITTEN.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn get_distill_tick_scale_throttle() -> Option<f64> {
+    if !DISTILL_TICK_SCALE_THROTTLE_WRITTEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let raw = f64::from_bits(DISTILL_TICK_SCALE_THROTTLE_BITS.load(Ordering::Relaxed));
+    if raw.is_finite() {
+        Some(raw.clamp(0.25, 1.0))
+    } else {
+        None
+    }
+}
+
+pub fn set_rsi_generation_id(id: u64) {
+    RSI_GENERATION_ID.store(id, Ordering::Relaxed);
+}
+
+pub fn get_rsi_generation_id() -> u64 {
+    RSI_GENERATION_ID.load(Ordering::Relaxed)
+}
+
+pub fn set_markov_confidence(confidence: f64) {
+    if confidence.is_finite() {
+        MARKOV_CONFIDENCE_BITS.store(confidence.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        MARKOV_CONFIDENCE_WRITTEN.store(true, Ordering::Relaxed);
+    } else {
+        MARKOV_CONFIDENCE_WRITTEN.store(false, Ordering::Relaxed);
+    }
+}
+
+pub fn get_markov_confidence() -> Option<f64> {
+    if !MARKOV_CONFIDENCE_WRITTEN.load(Ordering::Relaxed) {
+        return None;
+    }
+    let raw = f64::from_bits(MARKOV_CONFIDENCE_BITS.load(Ordering::Relaxed));
+    if raw.is_finite() {
+        Some(raw.clamp(0.0, 1.0))
+    } else {
+        None
+    }
+}
+
+pub fn set_qos_teacher(active: bool) {
+    QOS_TEACHER.store(active, Ordering::Relaxed);
+}
+
+pub fn get_qos_teacher() -> bool {
+    QOS_TEACHER.load(Ordering::Relaxed)
+}
+
+pub fn set_qos_pid(pid: Option<u32>) {
+    QOS_PID.store(pid.unwrap_or(0), Ordering::Relaxed);
+}
+
+pub fn get_qos_pid() -> Option<u32> {
+    match QOS_PID.load(Ordering::Relaxed) {
+        0 => None,
+        pid => Some(pid),
+    }
+}
+
+pub fn set_prewarm_teacher(active: bool) {
+    PREWARM_TEACHER.store(active, Ordering::Relaxed);
+}
+
+pub fn get_prewarm_teacher() -> bool {
+    PREWARM_TEACHER.load(Ordering::Relaxed)
+}
+
+pub fn set_prewarm_target(pid: Option<u32>, app: Option<&str>) {
+    PREWARM_PID.store(pid.unwrap_or(0), Ordering::Relaxed);
+    let slot = PREWARM_APP.get_or_init(|| Mutex::new(String::new()));
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    match app {
+        Some(name) => {
+            guard.clear();
+            guard.push_str(name);
+        }
+        None => guard.clear(),
+    }
+}
+
+pub fn get_prewarm_pid() -> Option<u32> {
+    match PREWARM_PID.load(Ordering::Relaxed) {
+        0 => None,
+        pid => Some(pid),
+    }
+}
+
+pub fn get_prewarm_app() -> Option<String> {
+    let slot = PREWARM_APP.get()?;
+    let guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_empty() {
+        None
+    } else {
+        Some(guard.clone())
+    }
+}
+
+fn jepa_slots() -> &'static [AtomicU64; 16] {
+    static SLOTS: std::sync::OnceLock<[AtomicU64; 16]> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| std::array::from_fn(|_| AtomicU64::new(0)))
+}
+
+pub fn set_jepa_latent(z: Option<[f64; 16]>) {
+    match z {
+        Some(values) if values.iter().all(|c| c.is_finite()) => {
+            for (i, value) in values.iter().enumerate() {
+                jepa_slots()[i].store(value.to_bits(), Ordering::Relaxed);
+            }
+            JEPA_USABLE.store(true, Ordering::Relaxed);
+        }
+        _ => JEPA_USABLE.store(false, Ordering::Relaxed),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThrottleNomination {
+    pub pid: u32,
+    pub name: String,
+    pub start_sec: u64,
+    pub source: String,
+}
+
+fn throttle_nominations() -> &'static Mutex<Vec<ThrottleNomination>> {
+    static SLOT: OnceLock<Mutex<Vec<ThrottleNomination>>> = OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn publish_throttle_nominations(items: Vec<ThrottleNomination>) {
+    let mut guard = throttle_nominations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    guard.extend(items);
+}
+
+pub fn take_throttle_nominations() -> Vec<ThrottleNomination> {
+    let mut guard = throttle_nominations()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut *guard)
+}
+
+pub fn get_jepa_latent() -> Option<[f64; 16]> {
+    if !JEPA_USABLE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut out = [0.0f64; 16];
+    for (i, slot) in jepa_slots().iter().enumerate() {
+        let raw = f64::from_bits(slot.load(Ordering::Relaxed));
+        if !raw.is_finite() {
+            return None;
+        }
+        out[i] = raw;
+    }
+    Some(out)
 }
 
 #[cfg(test)]

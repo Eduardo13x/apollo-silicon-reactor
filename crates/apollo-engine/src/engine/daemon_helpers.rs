@@ -692,7 +692,7 @@ pub fn system_boot_session() -> Option<(u64, u64)> {
     let mut size = std::mem::size_of::<libc::timeval>();
     let boot_status = unsafe {
         libc::sysctlbyname(
-            b"kern.boottime\0".as_ptr() as *const libc::c_char,
+            c"kern.boottime".as_ptr(),
             &mut tv as *mut _ as *mut libc::c_void,
             &mut size,
             std::ptr::null_mut(),
@@ -1517,6 +1517,7 @@ impl AsyncCommandQueue {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_purge(
         &self,
         authority: PurgeAuthority,

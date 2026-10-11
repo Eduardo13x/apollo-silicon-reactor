@@ -719,6 +719,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: 0.0,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.0,
                 refault_delta_per_sec: 0.0,

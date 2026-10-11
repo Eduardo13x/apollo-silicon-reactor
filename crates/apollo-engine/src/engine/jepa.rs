@@ -17,6 +17,8 @@
 //! telemetry + [`CapabilityGraph`] summaries. This module never calls
 //! macOS sysctls.
 
+#![allow(clippy::needless_range_loop)] // Indexed matmul over fixed LATENT_DIM.
+
 use serde::{Deserialize, Serialize};
 
 pub const LATENT_DIM: usize = 16;
@@ -261,6 +263,15 @@ pub struct JepaStatus {
     pub last_insight: String,
     pub intent_class: String,
     pub intent_abstain: bool,
+    /// Why the last `step` refused a usable inference. Empty when Ready.
+    #[serde(default)]
+    pub abstain_reason: String,
+    #[serde(default)]
+    pub inferences_attempted: u64,
+    #[serde(default)]
+    pub inferences_accepted: u64,
+    #[serde(default)]
+    pub last_success_cycle: u64,
 }
 
 impl Default for JepaStatus {
@@ -283,6 +294,10 @@ impl Default for JepaStatus {
             last_insight: String::new(),
             intent_class: String::new(),
             intent_abstain: true,
+            abstain_reason: String::new(),
+            inferences_attempted: 0,
+            inferences_accepted: 0,
+            last_success_cycle: 0,
         }
     }
 }
@@ -427,6 +442,14 @@ pub struct JepaRuntime {
     last_ood: bool,
     generation: u64,
     last_inference_us: u64,
+    #[serde(default)]
+    last_abstain_reason: String,
+    #[serde(default)]
+    inferences_attempted: u64,
+    #[serde(default)]
+    inferences_accepted: u64,
+    #[serde(default)]
+    last_success_cycle: u64,
 }
 
 impl Default for JepaRuntime {
@@ -458,6 +481,10 @@ impl JepaRuntime {
             last_ood: false,
             generation: 0,
             last_inference_us: 0,
+            last_abstain_reason: String::new(),
+            inferences_attempted: 0,
+            inferences_accepted: 0,
+            last_success_cycle: 0,
         }
     }
 
@@ -517,8 +544,27 @@ impl JepaRuntime {
             preferred_compute: String::new(),
             last_insight: String::new(),
             intent_class: String::new(),
+            // This object has no intent model. CognitiveCore overwrites these
+            // two fields from the companion plane when a report exists.
             intent_abstain: true,
+            abstain_reason: self.last_abstain_reason.clone(),
+            inferences_attempted: self.inferences_attempted,
+            inferences_accepted: self.inferences_accepted,
+            last_success_cycle: self.last_success_cycle,
         }
+    }
+
+    fn abstain_step(
+        &mut self,
+        kind: PredictionKind,
+        cycle: u64,
+        verdict: JepaVerdict,
+        reason: &'static str,
+    ) -> JepaPrediction {
+        self.inferences_attempted = self.inferences_attempted.saturating_add(1);
+        self.last_verdict = verdict;
+        self.last_abstain_reason = reason.to_string();
+        JepaPrediction::abstain(kind, self.horizon, cycle, verdict)
     }
 
     /// Encode + predict + (when a pending horizon matures) learn. One SGD
@@ -534,65 +580,49 @@ impl JepaRuntime {
             || !self.predictor.is_finite()
             || !self.predictor_out.is_finite()
         {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
+            return self.abstain_step(
                 kind,
-                self.horizon,
                 observation.cycle,
                 JepaVerdict::Abstain,
+                "dirty-weights",
             );
         }
         if !observation.is_finite() {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
-                kind,
-                self.horizon,
-                observation.cycle,
-                JepaVerdict::Abstain,
-            );
+            return self.abstain_step(kind, observation.cycle, JepaVerdict::Abstain, "non-finite");
         }
         if self.last_unix_ms > 0 && observation.unix_ms < self.last_unix_ms {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
+            return self.abstain_step(
                 kind,
-                self.horizon,
                 observation.cycle,
                 JepaVerdict::Abstain,
+                "clock-went-backwards",
             );
         }
         if self.last_cycle > 0 && observation.cycle < self.last_cycle {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
+            return self.abstain_step(
                 kind,
-                self.horizon,
                 observation.cycle,
                 JepaVerdict::Abstain,
+                "clock-went-backwards",
             );
         }
         if self.last_cycle > 0
             && observation.cycle.saturating_sub(self.last_cycle) > MAX_STALE_CYCLES
         {
-            self.last_verdict = JepaVerdict::Stale;
+            // Drop the unpaired pending window so we do not learn across the
+            // gap. Advance the clock: leaving last_cycle frozen made every
+            // later tick look stale too.
             self.pending.clear();
-            return JepaPrediction::abstain(
-                kind,
-                self.horizon,
-                observation.cycle,
-                JepaVerdict::Stale,
-            );
+            self.last_cycle = observation.cycle;
+            self.last_unix_ms = observation.unix_ms;
+            return self.abstain_step(kind, observation.cycle, JepaVerdict::Stale, "stale");
         }
 
         let x = observation.features();
         let z = self.context.apply(&x);
         let Some(latent) = LatentState::from_vector(observation.cycle, observation.unix_ms, z)
         else {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
-                kind,
-                self.horizon,
-                observation.cycle,
-                JepaVerdict::Abstain,
-            );
+            return self.abstain_step(kind, observation.cycle, JepaVerdict::Abstain, "non-finite");
         };
 
         let novelty = match self.last_z {
@@ -611,14 +641,14 @@ impl JepaRuntime {
         let z_hat = self.predict_latent(&z, candidate, self.horizon);
         self.last_inference_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         if u128::from(self.last_inference_us) > INFERENCE_BUDGET_US {
-            self.last_verdict = JepaVerdict::Abstain;
-            return JepaPrediction::abstain(
+            return self.abstain_step(
                 kind,
-                self.horizon,
                 observation.cycle,
                 JepaVerdict::Abstain,
+                "inference-budget",
             );
         }
+        self.inferences_attempted = self.inferences_attempted.saturating_add(1);
         let residual = match self.last_z {
             Some(_) if self.ticks > 0 => self.residual_ema,
             _ => 0.5,
@@ -626,10 +656,15 @@ impl JepaRuntime {
         let uncertainty = (0.35 * self.novelty_ema + 0.65 * residual).clamp(0.0, 1.0);
         let confidence = ((1.0 - uncertainty) * (-residual).exp()).clamp(0.0, 1.0);
         let verdict = if ood {
+            self.last_abstain_reason = "ood".to_string();
             JepaVerdict::Ood
         } else if self.ticks < 4 {
+            self.last_abstain_reason = "warmup".to_string();
             JepaVerdict::Unknown
         } else {
+            self.last_abstain_reason.clear();
+            self.inferences_accepted = self.inferences_accepted.saturating_add(1);
+            self.last_success_cycle = observation.cycle;
             JepaVerdict::Ready
         };
         self.last_verdict = verdict;
@@ -955,6 +990,8 @@ mod tests {
         let prediction = runtime.step(obs(20, 0.9), "noop", PredictionKind::Observational);
         assert_eq!(prediction.verdict, JepaVerdict::Stale);
         assert_eq!(runtime.encoder_hash(), before);
+        let next = runtime.step(obs(21, 0.3), "noop", PredictionKind::Observational);
+        assert_ne!(next.verdict, JepaVerdict::Stale);
     }
 
     #[test]

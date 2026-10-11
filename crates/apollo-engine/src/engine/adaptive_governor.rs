@@ -364,6 +364,7 @@ impl AdaptiveGovernor {
 
     // ── Per-process decision ──────────────────────────────────────────────
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_one(
         &self,
         snap: &ProcessSnapshot,
@@ -905,6 +906,22 @@ fn is_render_pipeline(name: &str) -> bool {
         "mediaserverd",       // AV render pipeline
     ];
     RENDER_NAMES.iter().any(|r| name.contains(r))
+}
+
+/// Calibra los thresholds del governor según el hardware real del chip.
+///
+/// Leído una sola vez al inicio via sysctl (sin root, sin entitlement).
+/// Evita hardcodear valores que asuman M1 cuando corre en M3 Max.
+fn calibrate_config_for_hardware(hw: &SiliconInfo) -> GovernorConfig {
+    let mut cfg = GovernorConfig::default();
+    let ram_gb = hw.memory_bytes / 1024 / 1024 / 1024;
+
+    // Con poca RAM (8GB), lower waste threshold to act sooner on bloat.
+    if ram_gb <= 8 {
+        cfg.waste_override_threshold = 0.80;
+    }
+
+    cfg
 }
 
 #[cfg(test)]
@@ -1453,7 +1470,7 @@ mod tests {
             .map(|i| ProcessSnapshot {
                 cpu_percent: 0.2,
                 secs_since_foreground: 3600,
-                ..base_proc(1000 + i as u32, &format!("bg_{}", i))
+                ..base_proc(1000 + i as u32, &format!("bg_{i}"))
             })
             .collect();
         // Add a translated daemon — in swarm + is_translated → Freeze
@@ -1710,20 +1727,4 @@ mod tests {
             decisions[0].reason
         );
     }
-}
-
-/// Calibra los thresholds del governor según el hardware real del chip.
-///
-/// Leído una sola vez al inicio via sysctl (sin root, sin entitlement).
-/// Evita hardcodear valores que asuman M1 cuando corre en M3 Max.
-fn calibrate_config_for_hardware(hw: &SiliconInfo) -> GovernorConfig {
-    let mut cfg = GovernorConfig::default();
-    let ram_gb = hw.memory_bytes / 1024 / 1024 / 1024;
-
-    // Con poca RAM (8GB), lower waste threshold to act sooner on bloat.
-    if ram_gb <= 8 {
-        cfg.waste_override_threshold = 0.80;
-    }
-
-    cfg
 }

@@ -4,6 +4,7 @@
 //! 1. Add a field to [`LearnedState`] with `#[serde(default)]`
 //! 2. Populate it in [`LearnedState::collect`]
 //! 3. Restore it in [`LearnedState::apply`]
+//!
 //! That's it. No daemon wiring changes needed.
 //!
 //! ## Self-improvement
@@ -12,6 +13,7 @@
 //! The `RestoreQualityMonitor` tracks whether restored state helps or hurts,
 //! and can trigger partial resets if the restored state is stale.
 
+use std::io::Read;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,7 @@ use crate::engine::causal_graph::{CausalEdge, CausalGraph};
 use crate::engine::companion_graph::CompanionGraph;
 use crate::engine::data_medallion::DataMedallionPersisted;
 use crate::engine::decision_ledger::DecisionLedger;
+use crate::engine::effect_ledger::EffectLedgerPersisted;
 use crate::engine::effectiveness_tracker::{EffectivenessTracker, ProcessEffectiveness};
 use crate::engine::exploration_scheduler::ExplorationSchedulerPersisted;
 use crate::engine::local_consolidation::LocalConsolidator;
@@ -167,7 +170,7 @@ pub struct LearnableParams {
 
     /// Phase 4.3 WIRED (Sprint 10, 2026-05-16) — guard recording every
     /// learnable-parameter shift produced by `self_improve`, with cooldown
-    /// + recency-window logic to decide when restore-quality justifies a
+    /// plus recency-window logic to decide when restore-quality justifies a
     /// rollback. Lives next to the params it guards. Persisted so the
     /// recent-shifts ring buffer + cooldown survive a daemon restart.
     /// `Option<>` for backward-compat with old learned_state.json files.
@@ -538,6 +541,17 @@ pub struct LearnedState {
     /// Absence (old files) is an empty ledger — do not bump schema version.
     #[serde(default)]
     pub decision_ledger: Option<DecisionLedger>,
+    /// Durable rollback ownership for kernel effects. `Instant` is never
+    /// serialized; the EffectLedger stores only remaining TTL plus PID/start
+    /// identity, so a restart cannot silently discard reversal responsibility.
+    #[serde(default)]
+    pub effect_ledger: Option<EffectLedgerPersisted>,
+
+    /// Live Unified Core learning overlay tied to one authenticated cognitive
+    /// generation. The immutable generation bundle remains the baseline; this
+    /// checkpoint carries post-activation learning and exact-once IDs.
+    #[serde(default)]
+    pub cognitive_runtime: Option<crate::engine::cognitive_runtime::CognitiveRuntimeCheckpoint>,
 
     /// Per-process hardware counter baselines for behavioral anomaly detection.
     /// EMA + EMA-MAD per {ipc, wakeup_rate, disk_mbps} per process name.
@@ -671,6 +685,8 @@ pub struct LearnedStateSupplement {
     pub medallion_state: Option<DataMedallionPersisted>,
     pub telemetry_medallion_state: Option<TelemetryMedallionPersisted>,
     pub decision_ledger: Option<DecisionLedger>,
+    pub effect_ledger: Option<EffectLedgerPersisted>,
+    pub cognitive_runtime: Option<crate::engine::cognitive_runtime::CognitiveRuntimeCheckpoint>,
     pub exploration_scheduler: Option<ExplorationSchedulerPersisted>,
     pub microexperiment_lab: Option<MicroexperimentLabPersisted>,
     pub perceptual_store: Option<crate::engine::perceptual::store::PerceptualStorePersisted>,
@@ -688,8 +704,28 @@ pub struct LearnedStateSupplement {
 /// - 0: implicit (files written before versioning was added — no `version` key)
 /// - 1: first versioned baseline; no structural changes from v0
 /// - 2: KalmanMV8 slot 3 semantics changed (pressure proxy → lyapunov_norm);
-///       kf_mv is reset to None so the filter reconverges cleanly [Wolf 1985 FTLE]
+///   kf_mv is reset to None so the filter reconverges cleanly [Wolf 1985 FTLE]
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+/// Hard cap for the unified checkpoint before JSON deserialization. Component
+/// visitors impose tighter collection bounds; this outer cap prevents a corrupt
+/// or hostile checkpoint from forcing an unbounded String allocation first.
+const MAX_LEARNED_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+fn read_learned_state_bounded(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_LEARNED_STATE_BYTES as u64 {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::with_capacity((metadata.len() as usize).min(MAX_LEARNED_STATE_BYTES));
+    file.take(MAX_LEARNED_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_LEARNED_STATE_BYTES {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
 
 fn default_version() -> u32 {
     // Files that pre-date schema versioning have no `version` key.
@@ -767,6 +803,15 @@ fn bound_outcome_totals(ot: &mut OutcomeTrackerPersisted) {
     ot.total_resolved = OUTCOME_TOTAL_EVIDENCE_CAP;
 }
 
+type ApplyRestored = (
+    Option<OverflowHistory>,
+    Option<FrozenStatePersisted>,
+    Option<ArousalState>,
+    Option<ProcessBaselineMap>,
+    LearnableParams,
+    Option<NestedLearner>,
+);
+
 impl LearnedState {
     fn preserve_uncollected_fields(&mut self, previous: Self) {
         if self.process_baselines.is_none() {
@@ -795,6 +840,12 @@ impl LearnedState {
         }
         if self.decision_ledger.is_none() {
             self.decision_ledger = previous.decision_ledger;
+        }
+        if self.effect_ledger.is_none() {
+            self.effect_ledger = previous.effect_ledger;
+        }
+        if self.cognitive_runtime.is_none() {
+            self.cognitive_runtime = previous.cognitive_runtime;
         }
         if self.policy_aggregator_mode.is_none() {
             self.policy_aggregator_mode = previous.policy_aggregator_mode;
@@ -867,6 +918,8 @@ impl LearnedState {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         }
     }
@@ -880,6 +933,7 @@ impl LearnedState {
     /// state map respectively.  Returning `None` in either slot means the
     /// field was absent in the file (old format or cold start); the caller
     /// should fall back to the legacy single-purpose file.
+    #[allow(clippy::too_many_arguments)]
     pub fn apply(
         mut self,
         signal_intel: &mut SignalIntelligence,
@@ -889,14 +943,7 @@ impl LearnedState {
         effectiveness_tracker: &mut EffectivenessTracker,
         causal_graph: Option<&mut CausalGraph>,
         maintenance_state: &mut MaintenanceState,
-    ) -> (
-        Option<OverflowHistory>,
-        Option<FrozenStatePersisted>,
-        Option<ArousalState>,
-        Option<ProcessBaselineMap>,
-        LearnableParams,
-        Option<NestedLearner>,
-    ) {
+    ) -> ApplyRestored {
         self.validate();
         // Restore purge timestamps so rate-limit survives crash.
         // swap_delta_window NOT restored — warms up in ~90s post-restart.
@@ -1193,6 +1240,14 @@ impl LearnedState {
         if let Some(lp) = &mut self.learnable_params {
             lp.validate();
         }
+
+        if self
+            .cognitive_runtime
+            .as_ref()
+            .is_some_and(|checkpoint| checkpoint.learning.validate().is_err())
+        {
+            self.cognitive_runtime = None;
+        }
     }
 
     // ── Persist with self-improvement ───────────────────────────────────
@@ -1246,6 +1301,8 @@ impl LearnedState {
         state.medallion_state = supplement.medallion_state;
         state.telemetry_medallion_state = supplement.telemetry_medallion_state;
         state.decision_ledger = supplement.decision_ledger;
+        state.effect_ledger = supplement.effect_ledger;
+        state.cognitive_runtime = supplement.cognitive_runtime;
         state.exploration_scheduler = supplement.exploration_scheduler;
         state.microexperiment_lab = supplement.microexperiment_lab;
         state.perceptual_store = supplement.perceptual_store;
@@ -1271,8 +1328,7 @@ impl LearnedState {
     /// [Gray & Reuter 1992] §10 — WAL/atomic-replace: the previous
     /// committed state must survive any single-point failure.
     pub fn persist(&self, path: &Path) {
-        if std::fs::read_to_string(path)
-            .ok()
+        if read_learned_state_bounded(path)
             .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
             .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
             .is_some_and(|version| version > CURRENT_SCHEMA_VERSION as u64)
@@ -1430,7 +1486,7 @@ impl LearnedState {
             Ok(try_migrate(state.version, state))
         }
 
-        if let Ok(data) = std::fs::read_to_string(path) {
+        if let Some(data) = read_learned_state_bounded(path) {
             match parse_supported(&data) {
                 Ok(state) => return Some(state),
                 // Never hide an incompatible future checkpoint behind an old
@@ -1445,7 +1501,7 @@ impl LearnedState {
 
         let file_name = path.file_name()?.to_str()?;
         let previous = path.parent()?.join(format!("{file_name}.previous"));
-        let data = std::fs::read_to_string(&previous).ok()?;
+        let data = read_learned_state_bounded(&previous)?;
         match parse_supported(&data) {
             Ok(state) => {
                 tracing::warn!(path = %path.display(), backup = %previous.display(), "restored learned state from previous checkpoint");
@@ -2073,6 +2129,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         state.self_improve();
@@ -2116,6 +2174,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         state.self_improve();
@@ -2157,6 +2217,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         assert_eq!(
@@ -2217,6 +2279,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         state.self_improve();
@@ -2274,6 +2338,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         state.validate();
@@ -2332,6 +2398,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         state.validate();
@@ -2434,7 +2502,7 @@ mod tests {
         for i in 0..(WARMUP_CYCLES + QUALITY_WINDOW) {
             // Only 10 resolved outcomes total in the observation window —
             // below MIN_RESOLVED = 30.
-            let resolved = if i >= WARMUP_CYCLES && i < WARMUP_CYCLES + 10 {
+            let resolved = if (WARMUP_CYCLES..WARMUP_CYCLES + 10).contains(&i) {
                 1
             } else {
                 0
@@ -2716,6 +2784,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         seed.persist(&tmp);
@@ -2792,6 +2862,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         let migrated = try_migrate(0, state);
@@ -2840,6 +2912,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         let migrated = try_migrate(1, state);
@@ -3016,6 +3090,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         blank.persist(&path);
@@ -3127,15 +3203,13 @@ mod tests {
         assert_eq!(
             guard.recent_shifts_len(),
             POLICY_ROLLBACK_RING_CAP,
-            "ring buffer must cap at {}",
-            POLICY_ROLLBACK_RING_CAP
+            "ring buffer must cap at {POLICY_ROLLBACK_RING_CAP}"
         );
         // Oldest evicted: first remaining entry is shift #10 (index 10).
         let oldest = guard.oldest_pre_value().expect("ring not empty");
         assert!(
             (oldest - 0.001 * 10.0).abs() < f64::EPSILON,
-            "oldest pre_value should be from shift #10, got {}",
-            oldest
+            "oldest pre_value should be from shift #10, got {oldest}"
         );
     }
 
@@ -3182,6 +3256,8 @@ mod tests {
             exploration_scheduler: None,
             microexperiment_lab: None,
             decision_ledger: None,
+            effect_ledger: None,
+            cognitive_runtime: None,
             reflex_matcher: None,
         };
         let mut lp = LearnableParams::default();

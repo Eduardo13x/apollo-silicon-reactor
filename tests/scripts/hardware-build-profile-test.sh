@@ -34,6 +34,27 @@ assert_eq() {
 
 (
     export APOLLO_REPO_ROOT="$TEST_ROOT"
+    export APOLLO_BUILD_LOCK_DIR="$TEST_ROOT/build.lock"
+    export APOLLO_UNAME_OVERRIDE=Darwin
+    export APOLLO_HW_CORES_OVERRIDE=10
+    export APOLLO_P_CORES_OVERRIDE=4
+    export APOLLO_E_CORES_OVERRIDE=6
+    source "$PROFILE_SCRIPT"
+
+    apollo_acquire_build_lock
+    if (
+        unset APOLLO_BUILD_LOCK_HELD
+        apollo_acquire_build_lock >/dev/null 2>&1
+    ); then
+        fail "concurrent build acquired an already-held profile lock"
+    fi
+    apollo_release_build_lock
+    apollo_acquire_build_lock
+    apollo_release_build_lock
+)
+
+(
+    export APOLLO_REPO_ROOT="$TEST_ROOT"
     export APOLLO_UNAME_OVERRIDE=Darwin
     export APOLLO_HW_CORES_OVERRIDE=8
     export APOLLO_P_CORES_OVERRIDE=4

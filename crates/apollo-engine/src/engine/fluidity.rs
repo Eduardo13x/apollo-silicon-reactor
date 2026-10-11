@@ -901,8 +901,7 @@ mod tests {
             // reasons no diff caused. This one still catches what matters — an
             // algorithmic regression shows up orders of magnitude away.
             elapsed.as_micros() < 10_000,
-            "WS detection too slow: {:?}",
-            elapsed
+            "WS detection too slow: {elapsed:?}"
         );
     }
 
@@ -942,8 +941,7 @@ mod tests {
         let threshold_us = if cfg!(debug_assertions) { 5_000 } else { 200 };
         assert!(
             elapsed.as_micros() < threshold_us,
-            "Launch detection too slow: {:?}",
-            elapsed
+            "Launch detection too slow: {elapsed:?}"
         );
         // Verify protection persists for LAUNCH_PROTECTION_CYCLES if detected
         if state.launch_active {
@@ -970,7 +968,7 @@ mod tests {
             state.update(calm.clone(), 0.0, 2.0, StutterEvidence::default());
         }
         let high_ema = state.fluidity_ema;
-        eprintln!("High fluidity EMA after 20 calm cycles: {:.3}", high_ema);
+        eprintln!("High fluidity EMA after 20 calm cycles: {high_ema:.3}");
         assert!(high_ema > 0.85, "should be near 1.0 with WS=3%");
 
         // Switch to degraded state (WS=50%, spike active)
@@ -982,16 +980,11 @@ mod tests {
         }
         let elapsed = start.elapsed();
         let low_ema = state.fluidity_ema;
-        eprintln!(
-            "Low fluidity EMA after 8 stressed cycles: {:.3} ({:?})",
-            low_ema, elapsed
-        );
+        eprintln!("Low fluidity EMA after 8 stressed cycles: {low_ema:.3} ({elapsed:?})");
         // Should have moved significantly from high_ema toward stressed value
         assert!(
             low_ema < high_ema - 0.20,
-            "EMA should have converged: {:.3} vs {:.3}",
-            low_ema,
-            high_ema
+            "EMA should have converged: {low_ema:.3} vs {high_ema:.3}"
         );
         assert!(
             // Widened 2026-09-06: the old bound measured the machine, not the
@@ -1000,8 +993,7 @@ mod tests {
             // reasons no diff caused. This one still catches what matters — an
             // algorithmic regression shows up orders of magnitude away.
             elapsed.as_millis() < 250,
-            "8 fluidity updates too slow: {:?}",
-            elapsed
+            "8 fluidity updates too slow: {elapsed:?}"
         );
     }
 
@@ -1023,7 +1015,7 @@ mod tests {
             state.update(procs.clone(), gpu, 2.0, StutterEvidence::default());
         }
         let elapsed = start.elapsed();
-        eprintln!("FluidityState 500 updates (6 procs): {:?}", elapsed);
+        eprintln!("FluidityState 500 updates (6 procs): {elapsed:?}");
         assert!(
             // Widened 2026-09-06: the old bound measured the machine, not the
             // code. The gate runs 3071 tests in parallel right after a release
@@ -1031,8 +1023,7 @@ mod tests {
             // reasons no diff caused. This one still catches what matters — an
             // algorithmic regression shows up orders of magnitude away.
             elapsed.as_millis() < 2_000,
-            "500 fluidity updates too slow: {:?}",
-            elapsed
+            "500 fluidity updates too slow: {elapsed:?}"
         );
     }
 
@@ -1089,8 +1080,7 @@ mod tests {
         if let Some((_, _, score)) = hog_entry {
             assert!(
                 *score < 0.35,
-                "HogProcess score should be decaying, got {}",
-                score
+                "HogProcess score should be decaying, got {score}"
             );
         }
         // GoodProcess should have its own entry if CPU > threshold.

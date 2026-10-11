@@ -388,9 +388,7 @@ mod tests {
         let gate = nl.dynamic_l1_gate();
         assert!(
             gate > L1_GATE_THRESHOLD,
-            "gate should rise above {} with high velocity, got {}",
-            L1_GATE_THRESHOLD,
-            gate
+            "gate should rise above {L1_GATE_THRESHOLD} with high velocity, got {gate}"
         );
     }
 
@@ -402,15 +400,11 @@ mod tests {
         let gate = nl.dynamic_l1_gate();
         assert!(
             gate <= L1_GATE_MAX,
-            "gate must not exceed L1_GATE_MAX={}, got {}",
-            L1_GATE_MAX,
-            gate
+            "gate must not exceed L1_GATE_MAX={L1_GATE_MAX}, got {gate}"
         );
         assert!(
             gate >= L1_GATE_THRESHOLD,
-            "gate must not fall below L1_GATE_THRESHOLD={}, got {}",
-            L1_GATE_THRESHOLD,
-            gate
+            "gate must not fall below L1_GATE_THRESHOLD={L1_GATE_THRESHOLD}, got {gate}"
         );
     }
 

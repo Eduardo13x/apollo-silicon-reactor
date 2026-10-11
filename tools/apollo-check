@@ -29,11 +29,6 @@ shift || true
 [[ -f "$CASES_JSON" ]] || fail "missing cases file: $CASES_JSON"
 [[ -f "$PROFILE_SCRIPT" ]] || fail "missing hardware profile: $PROFILE_SCRIPT"
 command -v python3 >/dev/null 2>&1 || fail "python3 required to resolve selectors"
-command -v cargo >/dev/null 2>&1 || fail "missing runner: cargo not on PATH"
-
-# shellcheck disable=SC1090
-source "$PROFILE_SCRIPT"
-export PATH="${HOME}/.cargo/bin:${PATH}"
 
 PLAN_FILE="$(mktemp)"
 trap 'rm -f "$PLAN_FILE"' EXIT
@@ -60,17 +55,42 @@ else:
 
 plan = []
 for name in names:
-    c = cases[name] or {}
+    c = cases[name]
+    if not isinstance(c, dict):
+        print(f"apollo-check: selector {name} must be an object with cargo_args", file=sys.stderr)
+        sys.exit(5)
     required = bool(c.get("required", True))
     args = c.get("cargo_args")
-    if not args:
-        print(f"apollo-check: selector {name} has empty cargo_args", file=sys.stderr)
+    if (not isinstance(args, list) or not args
+            or any(not isinstance(arg, str) or not arg or any(ch in arg for ch in '\n\r\0') for arg in args)):
+        print(f"apollo-check: selector {name} has invalid or empty cargo_args", file=sys.stderr)
         sys.exit(5)
     plan.append({"name": name, "required": required, "cargo_args": args})
 
 with open(os.environ["PLAN_FILE"], "w", encoding="utf-8") as out:
     json.dump(plan, out)
 PY
+
+# Resolve the runner only for a case that will actually execute. Selector
+# errors and skipped-required cases must be diagnosable without Rust installed.
+APOLLO_CHECK_RUNNER=''
+ensure_runner() {
+  [[ -z "$APOLLO_CHECK_RUNNER" ]] || return 0
+  if [[ -n "${APOLLO_CHECK_CARGO:-}" ]]; then
+    APOLLO_CHECK_RUNNER="$(command -v "$APOLLO_CHECK_CARGO" || true)"
+  else
+    APOLLO_CHECK_RUNNER="$(command -v cargo || true)"
+    if [[ -z "$APOLLO_CHECK_RUNNER" && -x "${HOME}/.cargo/bin/cargo" ]]; then
+      APOLLO_CHECK_RUNNER="${HOME}/.cargo/bin/cargo"
+    fi
+  fi
+  [[ -n "$APOLLO_CHECK_RUNNER" && -x "$APOLLO_CHECK_RUNNER" ]] \
+    || fail "missing runner: ${APOLLO_CHECK_CARGO:-cargo not on PATH or in ~/.cargo/bin}"
+  APOLLO_CHECK_RUNNER="$(cd "$(dirname "$APOLLO_CHECK_RUNNER")" && pwd)/$(basename "$APOLLO_CHECK_RUNNER")"
+  export PATH="$(dirname "$APOLLO_CHECK_RUNNER"):${PATH}"
+  # shellcheck disable=SC1090
+  source "$PROFILE_SCRIPT"
+}
 
 ran_json='[]'
 failed_json='[]'
@@ -92,7 +112,8 @@ while IFS= read -r line; do
   fi
 
   # Build argv without mapfile (macOS bash 3.2).
-  cmd=(cargo)
+  ensure_runner
+  cmd=("$APOLLO_CHECK_RUNNER")
   while IFS= read -r arg; do
     [[ -n "$arg" ]] && cmd+=("$arg")
   done < <(python3 -c 'import json,sys; print("\n".join(json.loads(sys.argv[1])))' "$args_json")
@@ -102,7 +123,7 @@ while IFS= read -r line; do
 
   echo "apollo-check: running $name -> ${cmd[*]}"
   set +e
-  "${cmd[@]}"
+  (cd "$ROOT" && "${cmd[@]}")
   rc=$?
   set -e
   ran_json="$(python3 -c 'import json,sys; a=json.loads(sys.argv[1]); a.append(sys.argv[2]); print(json.dumps(a))' "$ran_json" "$name")"

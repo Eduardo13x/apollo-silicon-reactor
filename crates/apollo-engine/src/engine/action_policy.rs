@@ -91,6 +91,10 @@ pub struct ActionContext {
     pub wakeups_per_sec: Option<f64>,
     /// Recent context switches per second. Same wiring/optionality contract.
     pub ctx_switches_per_sec: Option<f64>,
+    /// Mature DistillPrior `tick_scale` for this candidate's family.
+    /// None = unused or n<3. Never a freeze admit; DistillPriorFeature
+    /// may only add cost when Some(scale) < TICK_ABSTAIN.
+    pub distill_tick_scale: Option<f64>,
 }
 
 /// A single feature's contribution to the composite score.
@@ -295,6 +299,7 @@ pub struct PolicyScore {
 /// - [Lakshminarayanan 2017] Simple and Scalable Predictive Uncertainty
 ///   Estimation using Deep Ensembles — RSS aggregation of ensemble
 ///   uncertainty.
+///
 /// Group C Dempster-Shafer (2026-06-06). Aggregation strategy for
 /// composing per-feature contributions into a single decision signal.
 ///
@@ -874,6 +879,7 @@ mod tests {
             is_on_battery: None,
             wakeups_per_sec: None,
             ctx_switches_per_sec: None,
+            distill_tick_scale: None,
         }
     }
 
@@ -1305,7 +1311,7 @@ mod tests {
         for &sat in &[0.0_f64, 0.5, 1.5, 99.0] {
             let scorer = PolicyScorer::builder().uncertainty_saturation(sat).build();
             let s = scorer.score(&freeze(1), &base_ctx());
-            assert_eq!(s.total_uncertainty, 0.0, "sat={}", sat);
+            assert_eq!(s.total_uncertainty, 0.0, "sat={sat}");
         }
     }
 

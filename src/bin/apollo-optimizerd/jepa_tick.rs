@@ -1,4 +1,7 @@
-//! Off-hot-path JEPA tick. Continuity parks it; it never actuates.
+//! Off-hot-path JEPA tick. Continuity parks *forecast attach*, not the
+//! observational encoder. The tick never actuates.
+
+#![allow(clippy::too_many_arguments)]
 
 use apollo_engine::engine::assistant_api::CognitiveCore;
 use apollo_engine::engine::jepa::{JepaObservation, JepaStatus};

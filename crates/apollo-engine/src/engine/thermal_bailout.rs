@@ -473,7 +473,7 @@ mod tests {
             .warm_band_fires
             .load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            after >= before + 1,
+            after > before,
             "positive WarmBand boost must be visible in LSE telemetry"
         );
     }

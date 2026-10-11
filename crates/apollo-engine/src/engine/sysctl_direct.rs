@@ -382,7 +382,7 @@ mod tests {
         let val = read_i32("hw.pagesize");
         assert!(val.is_some());
         let ps = val.unwrap();
-        assert!(ps == 4096 || ps == 16384, "unexpected page size: {}", ps);
+        assert!(ps == 4096 || ps == 16384, "unexpected page size: {ps}");
     }
 
     #[test]

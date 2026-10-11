@@ -85,6 +85,7 @@ fn neutral_ctx() -> ActionContext {
         is_on_battery: Some(false),
         wakeups_per_sec: Some(0.0),
         ctx_switches_per_sec: Some(0.0),
+        distill_tick_scale: None,
     }
 }
 

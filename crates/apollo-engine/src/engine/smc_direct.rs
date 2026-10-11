@@ -63,6 +63,7 @@ const TYPE_FP88: u32 = 0x6670_3838; // 'fp88' — unsigned 8.8 fixed-point
 // ── C bridge FFI ────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "macos")]
+#[allow(clippy::duplicated_attributes)]
 #[link(name = "smc_bridge", kind = "static")]
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {

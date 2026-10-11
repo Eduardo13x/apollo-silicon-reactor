@@ -459,13 +459,7 @@ mod tests {
         let predicted = model.predict_rss("bench", m_0, 15.0);
         let truth = curve(15.0);
         let err = (predicted as f64 - truth as f64).abs() / truth as f64;
-        assert!(
-            err < 0.10,
-            "predicted={} truth={} err={}",
-            predicted,
-            truth,
-            err
-        );
+        assert!(err < 0.10, "predicted={predicted} truth={truth} err={err}");
     }
 
     #[test]
@@ -526,7 +520,7 @@ mod tests {
     fn lru_caps_tau_map_size() {
         let mut model = UnfreezeDecayModel::new();
         for i in 0..(MAX_APPS + 5) {
-            let app = format!("app{}", i);
+            let app = format!("app{i}");
             model
                 .tau_estimates
                 .insert(app, TauEstimate::fresh(1_000, now_epoch() + i as u64));

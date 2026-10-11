@@ -10,14 +10,10 @@
 //! 1. **`update_learning_metrics`** — Write predictive agent + signal intelligence
 //!    fields into the shared `MetricsState` for `GetStatus` consumption.
 //!
-//! 2. **`apply_io_shaping`** — Foreground-aware I/O bandwidth allocation
-//!    (Iyer & Druschel 2001, every 20 cycles). Updates `sysctl_reactive_writes`.
-//!
-//! 3. **`apply_qos_routing`** — MachQoS P-Core / E-Core routing for heuristic
-//!    decisions, with foreground-family cascade and thermal override.
-//!
-//! 4. **`merge_cycle_metrics`** — Phase 3: merge `ExecuteOutcomes` into
+//! 2. **`merge_cycle_metrics`** — Phase 3: merge `ExecuteOutcomes` into
 //!    `MetricsState`, record cycle duration, write to disk.
+
+#![allow(clippy::too_many_arguments)]
 
 use apollo_engine::engine::staleness_ceiling::StalenessCeiling;
 use std::collections::{BTreeMap, HashSet};
@@ -27,33 +23,24 @@ use std::time::Instant;
 
 use chrono::Utc;
 
-use apollo_engine::collector::SystemSnapshot;
-use apollo_engine::engine::adaptive_governor::ProcessDecision;
-use apollo_engine::engine::daemon_helpers::{
-    append_timeline, battery_pressure_boost, compute_p95, write_metrics,
-};
+use apollo_engine::engine::cognitive_runtime::PerformanceAwareness;
+use apollo_engine::engine::daemon_helpers::{append_timeline, compute_p95, write_metrics};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{DecisionLedger, DecisionLifecycle};
 use apollo_engine::engine::execute_actions::ExecuteOutcomes;
 use apollo_engine::engine::exploration_scheduler::ExplorationScheduler;
-use apollo_engine::engine::intelligence_score::AisScore;
-use apollo_engine::engine::io_tiering::IoShaper;
+use apollo_engine::engine::intelligence_score::RuntimeAisSnapshot;
 use apollo_engine::engine::learning_pipeline::LearningPipeline;
 use apollo_engine::engine::local_consolidation::LocalConsolidator;
 use apollo_engine::engine::lock_ext::LockRecover;
-use apollo_engine::engine::mach_qos::{QoSAuditDisposition, QoSOutcome, SchedulingTier};
 use apollo_engine::engine::nars_belief::ArousalState;
 use apollo_engine::engine::network_monitor::NetworkMonitor;
 use apollo_engine::engine::overflow_guard::OverflowThresholds;
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
-use apollo_engine::engine::power_management::PowerManager;
 use apollo_engine::engine::predictive_agent::Intervention;
-use apollo_engine::engine::process_classifier::ProcessTier;
-use apollo_engine::engine::process_tree::ProcessTree;
 use apollo_engine::engine::profile_governor::GovernorDecision;
 use apollo_engine::engine::signal_intelligence::SignalDigest;
 use apollo_engine::engine::telemetry_medallion::{EvidenceTier, TelemetryMedallion};
-use apollo_engine::engine::thermal_bailout::ThermalAction;
 use apollo_engine::engine::types::{BlockerScore, OptimizationProfile, RuntimeMetrics};
 use apollo_engine::engine::unified_learning_health::{
     AdviceRecord, ClosureObservation, ClosureOutcome, ExplorationLearningSnapshot,
@@ -61,8 +48,6 @@ use apollo_engine::engine::unified_learning_health::{
     UnifiedLearningHealthCache, UnifiedLearningInput, UnifiedLearningRevision,
 };
 use apollo_engine::engine::world_model::WorldModel;
-
-use crate::process_enrichment;
 
 pub fn unified_learning_revision(
     ledger: &DecisionLedger,
@@ -334,6 +319,46 @@ fn publish_world_model_metrics(
     metrics.world_model_actuator_bronze_total = context.actuator_bronze_total;
     metrics.world_model_actuator_silver_total = context.actuator_silver_total;
     metrics.world_model_actuator_gold_total = context.actuator_gold_total;
+    metrics.world_model_actuator_gold_candidates_total = context.actuator_gold_candidates_total;
+    metrics.world_model_actuator_gold_quality_pass_total = context.actuator_gold_quality_pass_total;
+    metrics.world_model_actuator_gold_fail_non_finite =
+        context.actuator_gold_quality_fail_by_reason.non_finite;
+    metrics.world_model_actuator_gold_fail_confounded =
+        context.actuator_gold_quality_fail_by_reason.confounded;
+    metrics.world_model_actuator_gold_fail_insufficient_quality = context
+        .actuator_gold_quality_fail_by_reason
+        .insufficient_quality;
+    metrics.world_model_actuator_gold_fail_non_local = context
+        .actuator_gold_quality_fail_by_reason
+        .non_local_provenance;
+    metrics.world_model_actuator_gold_fail_distill_confounded = context
+        .actuator_gold_quality_fail_by_reason
+        .distill_confounded;
+    metrics.world_model_actuator_gold_fail_distill_idle_qos = context
+        .actuator_gold_quality_fail_by_reason
+        .distill_idle_qos;
+    metrics.world_model_actuator_gold_fail_distill_unused =
+        context.actuator_gold_quality_fail_by_reason.distill_unused;
+    metrics.world_model_actuator_gold_fail_distill_failed =
+        context.actuator_gold_quality_fail_by_reason.distill_failed;
+    metrics.world_model_actuator_gold_fail_pending_capacity = context
+        .actuator_gold_quality_fail_by_reason
+        .pending_capacity;
+    metrics.world_model_actuator_positive_outcomes_total = context.actuator_positive_outcomes_total;
+    metrics.world_model_actuator_negative_outcomes_total = context.actuator_negative_outcomes_total;
+    metrics.world_model_actuator_recovery_outcomes_total = context.actuator_recovery_outcomes_total;
+    metrics.world_model_performance_samples_eligible_total =
+        context.performance_samples_eligible_total;
+    metrics.world_model_performance_samples_consumed_total =
+        context.performance_samples_consumed_total;
+    metrics.world_model_gold_distill_labeled_total =
+        telemetry_medallion.gold_distill_labeled_total();
+    metrics.world_model_gold_distill_demoted_total =
+        telemetry_medallion.gold_distill_demoted_total();
+    metrics.world_model_gold_distill_failed_total = telemetry_medallion.gold_distill_failed_total();
+    metrics.world_model_gold_distill_unlabeled_stored =
+        telemetry_medallion.unlabeled_stored_gold_len();
+    metrics.world_model_gold_distill_pending = telemetry_medallion.pending_distill_len() as u64;
     metrics.world_model_actuator_effective_total = context.actuator_effective_total;
     metrics.world_model_actuator_rejected_total = context.actuator_rejected_total;
     metrics.world_model_actuator_expired_total = context.actuator_expired_total;
@@ -357,7 +382,12 @@ fn publish_world_model_metrics(
     metrics.world_model_decision_credit_leader_observations =
         context.decision_credit_leader_observations;
     if let Some(evidence) = telemetry_medallion.recent_actuator_evidence().back() {
-        if evidence.resolved_cycle > metrics.last_episode_resolved_cycle {
+        metrics.suppress_foreign_generation_episode();
+        if apollo_engine::engine::types::episode_belongs_to_current_generation(
+            evidence.resolved_cycle,
+            metrics.cycles,
+        ) && evidence.resolved_cycle > metrics.last_episode_resolved_cycle
+        {
             metrics.last_episode_id = evidence.id;
             metrics.last_episode_resolved_cycle = evidence.resolved_cycle;
             metrics.last_episode_action = evidence.action_key.clone();
@@ -594,220 +624,6 @@ pub fn update_learning_metrics<'a>(
         .collect();
 }
 
-/// I/O Traffic Shaping: foreground-aware disk bandwidth allocation.
-///
-/// Runs every 20 cycles (~10s). Only runs when root (`is_root` is true).
-/// Updates `state.metrics.sysctl_reactive_writes` if changes were made.
-///
-/// Based on Iyer & Druschel 2001 — anticipatory scheduling + I/O priority classes
-/// reduce foreground I/O latency by 50-70% under concurrent background load.
-/// MIN_REAPPLY_SECS=60 means nothing actually reapplies within 60s anyway.
-fn actionable_io_tiers(
-    heuristic_decisions: &[ProcessDecision],
-    heuristic_critical_pids: &HashSet<u32>,
-) -> Vec<(u32, ProcessTier)> {
-    heuristic_decisions
-        .iter()
-        .filter(|d| !heuristic_critical_pids.contains(&d.pid))
-        .map(|d| (d.pid, d.tier))
-        .collect()
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn apply_io_shaping(
-    cycle_count: u64,
-    is_root: bool,
-    snapshot: &SystemSnapshot,
-    foreground_pid: Option<u32>,
-    process_tree: &ProcessTree,
-    heuristic_decisions: &[ProcessDecision],
-    heuristic_critical_pids: &HashSet<u32>,
-    power_mgr: &PowerManager,
-    thermal_pressure_boost: f64,
-    io_shaper: &mut IoShaper,
-    state: &SharedState,
-) {
-    if !cycle_count.is_multiple_of(20) || !is_root {
-        return;
-    }
-    let fg_family_io = process_enrichment::build_foreground_family(foreground_pid, process_tree);
-    let fg_pids: Vec<u32> = fg_family_io.iter().copied().collect();
-    let process_tiers = actionable_io_tiers(heuristic_decisions, heuristic_critical_pids);
-    let under_pressure = snapshot.pressure.memory_pressure
-        + battery_pressure_boost(power_mgr)
-        + thermal_pressure_boost
-        > 0.60;
-    let mut qos = state.mach_qos.lock_recover();
-    let io_changes = io_shaper.shape(&fg_pids, &process_tiers, under_pressure, Some(&mut qos));
-    drop(qos);
-    if io_changes > 0 {
-        state.metrics.lock_recover().metrics.sysctl_reactive_writes += io_changes as u64;
-    }
-}
-
-/// Pure mapping: per-process governor decision + foreground family + thermal
-/// state → target `SchedulingTier` (or `None` to skip the `task_for_pid`
-/// syscall entirely).
-///
-/// Extracted from `apply_qos_routing` so the QoS routing policy can be unit
-/// tested without needing a `SharedState`, `ProcessTree`, or `MachQoSManager`.
-/// Precedence is load-bearing and matches the production behavior:
-///   1. Thermal `force_ecores` demotes every non-foreground PID to Background.
-///   2. Foreground-family membership promotes to Foreground (tree cascade).
-///   3. Heuristic governor decision:
-///      - `Allow` + `ActiveForeground` → Foreground
-///      - `Allow` + other tiers        → None (skip no-op syscall)
-///      - `Throttle`                   → None (QoS not the tool for throttling)
-///      - `Freeze` | `Kill`            → Background
-fn decide_qos_tier(
-    decision: &ProcessDecision,
-    fg_family: &HashSet<u32>,
-    thermal_force_ecores: bool,
-) -> Option<SchedulingTier> {
-    if thermal_force_ecores && !fg_family.contains(&decision.pid) {
-        return Some(SchedulingTier::Background);
-    }
-    if fg_family.contains(&decision.pid) {
-        return Some(SchedulingTier::Foreground);
-    }
-    use apollo_engine::engine::adaptive_governor::GovernorDecision as GovDecision;
-    match decision.decision {
-        GovDecision::Allow => {
-            if decision.tier == ProcessTier::ActiveForeground {
-                Some(SchedulingTier::Foreground)
-            } else {
-                None
-            }
-        }
-        GovDecision::Throttle => None,
-        GovDecision::Freeze | GovDecision::Kill => Some(SchedulingTier::Background),
-    }
-}
-
-/// MachQoS routing: assign P-Cores / E-Cores based on heuristic decisions.
-///
-/// Skips SIGSTOP'd processes and forces E-Cores for all non-foreground processes
-/// during thermal emergency (`thermal_action.force_ecores`). Cascades Foreground
-/// tier to all children of the foreground app via the process tree.
-///
-/// GCs dead PIDs every 30 cycles. Updates qos_foreground_count, qos_background_count,
-/// and qos_errors in `state.metrics`.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_qos_routing(
-    cycle_count: u64,
-    state: &SharedState,
-    foreground_pid: Option<u32>,
-    process_tree: &ProcessTree,
-    heuristic_decisions: &[ProcessDecision],
-    heuristic_critical_pids: &HashSet<u32>,
-    thermal_action: &ThermalAction,
-) {
-    // F5 — MachQoS: route processes to P-Cores / E-Cores based on heuristic decisions.
-    // Skip SIGSTOP'd processes; force E-Cores for all during thermal emergency.
-    let frozen_pids: HashSet<u32> = state.frozen_state.lock_recover().keys().copied().collect();
-
-    // Build the foreground family set from the process tree.
-    let fg_family = process_enrichment::build_foreground_family(foreground_pid, process_tree);
-
-    let interrupt_frozen = state
-        .resource_interrupt
-        .interrupt_frozen_pids
-        .try_lock()
-        .ok()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let mut qos_changes: Vec<(u32, SchedulingTier)> = heuristic_decisions
-        .iter()
-        .filter(|d| {
-            !frozen_pids.contains(&d.pid)
-                && !heuristic_critical_pids.contains(&d.pid)
-                && !interrupt_frozen.contains(&d.pid)
-        })
-        .filter_map(|decision| {
-            decide_qos_tier(decision, &fg_family, thermal_action.force_ecores)
-                .map(|tier| (decision.pid, tier))
-        })
-        .collect();
-
-    // Deduplicate: if a PID appeared in both heuristic decisions and
-    // fg_family cascade, the last entry wins (which is fine since both
-    // would map to Foreground). The MachQoSManager handles dupes internally.
-    let _ = &mut qos_changes; // suppress unused_mut if no further manipulation
-
-    let mut qos = state.mach_qos.lock_recover();
-    // GC dead PIDs every 30 cycles to prevent unbounded growth
-    // and handle PID recycling (recycled PID must be re-evaluated).
-    if cycle_count.is_multiple_of(30) {
-        qos.gc_dead_pids();
-    }
-    let outcomes: Vec<_> = qos_changes
-        .iter()
-        .map(|(pid, tier)| qos.set_tier_audited(*pid, *tier))
-        .collect();
-    let accounting = summarize_qos_route_outcomes(&outcomes);
-    {
-        let mut m = state.metrics.lock_recover();
-        m.metrics.qos_requests_count = m
-            .metrics
-            .qos_requests_count
-            .saturating_add(accounting.requests);
-        m.metrics.qos_foreground_count = m
-            .metrics
-            .qos_foreground_count
-            .saturating_add(accounting.foreground_applied);
-        m.metrics.qos_background_count = m
-            .metrics
-            .qos_background_count
-            .saturating_add(accounting.background_applied);
-        m.metrics.qos_noop_count = m.metrics.qos_noop_count.saturating_add(accounting.no_ops);
-        m.metrics.qos_blocked_count = m
-            .metrics
-            .qos_blocked_count
-            .saturating_add(accounting.blocked);
-        m.metrics.qos_errors = m.metrics.qos_errors.saturating_add(accounting.failed);
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct QosRouteAccounting {
-    requests: u64,
-    foreground_applied: u64,
-    background_applied: u64,
-    no_ops: u64,
-    blocked: u64,
-    failed: u64,
-}
-
-fn summarize_qos_route_outcomes(
-    outcomes: &[(QoSOutcome, QoSAuditDisposition)],
-) -> QosRouteAccounting {
-    let mut accounting = QosRouteAccounting {
-        requests: outcomes.len() as u64,
-        ..QosRouteAccounting::default()
-    };
-    for (outcome, disposition) in outcomes {
-        match disposition {
-            QoSAuditDisposition::Applied if outcome.mutated => match outcome.tier {
-                SchedulingTier::Foreground => {
-                    accounting.foreground_applied = accounting.foreground_applied.saturating_add(1)
-                }
-                SchedulingTier::Background => {
-                    accounting.background_applied = accounting.background_applied.saturating_add(1)
-                }
-                SchedulingTier::Normal => {}
-            },
-            QoSAuditDisposition::Applied | QoSAuditDisposition::NoOp => {
-                accounting.no_ops = accounting.no_ops.saturating_add(1)
-            }
-            QoSAuditDisposition::Blocked => {
-                accounting.blocked = accounting.blocked.saturating_add(1)
-            }
-            QoSAuditDisposition::Failed => accounting.failed = accounting.failed.saturating_add(1),
-        }
-    }
-    accounting
-}
-
 /// How often to flush runtime_metrics.json to disk.
 /// At 300ms/cycle the file would otherwise be written ~3/s (73KB/s with
 /// atomic-write overhead), hitting macOS's daily 2GB write budget in ~8h.
@@ -825,24 +641,88 @@ static METRICS_CEILING: StalenessCeiling = StalenessCeiling::new(7_500, 30_000);
 /// and parses several persisted learning files, so it runs on a dedicated
 /// worker instead of extending the control-loop tail.
 const AIS_COMPUTE_EVERY_N_CYCLES: u64 = 120;
+/// Two missed normal refresh windows makes AIS diagnostic context stale. The
+/// score remains visible in telemetry, but the Unified Core must not treat it
+/// as current metacognition after this age.
+pub const AIS_FRESHNESS_MAX_CYCLES: u64 = AIS_COMPUTE_EVERY_N_CYCLES * 2;
+
+pub fn ais_snapshot_is_fresh(current_cycle: u64, updated_cycle: u64) -> bool {
+    updated_cycle > 0
+        && updated_cycle <= current_cycle
+        && current_cycle.saturating_sub(updated_cycle) <= AIS_FRESHNESS_MAX_CYCLES
+}
+
+pub fn performance_awareness(metrics: &RuntimeMetrics) -> Option<PerformanceAwareness> {
+    let positive_metric = |value: f64| {
+        let value = value as f32;
+        (value.is_finite() && value > 0.0).then_some(value)
+    };
+    let unit_metric = |value: f64| {
+        let value = value as f32;
+        (value.is_finite() && (0.0..=1.0).contains(&value)).then_some(value)
+    };
+    let benchmark_active = metrics.rsi.enabled
+        && metrics.rsi.candidate_id != 0
+        && (metrics.rsi.canary_windows > 0
+            || matches!(
+                metrics.rsi.lifecycle.as_str(),
+                "canary-pending"
+                    | "canary-running"
+                    | "evidence-pending"
+                    | "survival-pending"
+                    | "promotion-pending"
+            ));
+    let completed_window_available = benchmark_active
+        && metrics.rsi.canary_windows > 0
+        && metrics.rsi.canary_control_cycles > 0
+        && metrics.rsi.canary_treatment_cycles > 0;
+    PerformanceAwareness::try_new(
+        positive_metric(metrics.p95_cycle_ms)?,
+        metrics.fluidity_degraded,
+        benchmark_active,
+        completed_window_available
+            .then(|| positive_metric(metrics.rsi.canary_control_p95_ms))
+            .flatten(),
+        completed_window_available
+            .then(|| positive_metric(metrics.rsi.canary_treatment_p95_ms))
+            .flatten(),
+        completed_window_available
+            .then(|| unit_metric(metrics.rsi.canary_control_fluidity))
+            .flatten(),
+        completed_window_available
+            .then(|| unit_metric(metrics.rsi.canary_treatment_fluidity))
+            .flatten(),
+        metrics.rsi.canary_control_cycles,
+        metrics.rsi.canary_treatment_cycles,
+        metrics.rsi.canary_windows,
+        metrics.rsi.canary_windows_needed,
+        metrics.rsi.canary_control_thermal,
+        metrics.rsi.canary_treatment_thermal,
+    )
+    .ok()
+}
+
+fn ais_snapshot_matches_epoch(snapshot: &RuntimeAisSnapshot, daemon_epoch: u64) -> bool {
+    snapshot.source_epoch != 0 && snapshot.source_epoch == daemon_epoch
+}
 
 pub struct AisRuntimeWorker {
     request_tx: SyncSender<()>,
-    result_rx: Receiver<Option<AisScore>>,
+    result_rx: Receiver<Option<RuntimeAisSnapshot>>,
     request_in_flight: bool,
 }
 
 impl AisRuntimeWorker {
     pub fn spawn() -> Self {
-        Self::spawn_with(apollo_engine::engine::intelligence_score::compute_runtime_ais)
+        Self::spawn_with(apollo_engine::engine::intelligence_score::compute_runtime_ais_snapshot)
     }
 
     fn spawn_with<F>(compute: F) -> Self
     where
-        F: Fn() -> Option<AisScore> + Send + 'static,
+        F: Fn() -> Option<RuntimeAisSnapshot> + Send + 'static,
     {
         let (request_tx, request_rx) = mpsc::sync_channel::<()>(1);
-        let (result_tx, result_rx) = mpsc::channel::<Option<AisScore>>();
+        let (result_tx, result_rx) = mpsc::channel::<Option<RuntimeAisSnapshot>>();
         std::thread::Builder::new()
             .name("apollo-ais".to_string())
             .spawn(move || {
@@ -870,7 +750,7 @@ impl AisRuntimeWorker {
         &mut self,
         cycle_count: u64,
         allow_periodic_refresh: bool,
-    ) -> Option<AisScore> {
+    ) -> Option<RuntimeAisSnapshot> {
         let mut latest = None;
         loop {
             match self.result_rx.try_recv() {
@@ -934,6 +814,7 @@ pub fn merge_cycle_metrics<'a>(
     timeline_path: &Path,
     metrics_path: &Path,
     cycle_count: u64,
+    daemon_epoch: u64,
     in_sleep: bool,
     optional_work_allowed: bool,
     persistence_allowed: bool,
@@ -975,6 +856,7 @@ pub fn merge_cycle_metrics<'a>(
     }
 
     let mut metrics = state.metrics.lock_recover();
+    metrics.metrics.daemon_epoch = daemon_epoch;
     metrics.metrics.boosts_applied += exec_outcomes.boosts_applied;
     metrics.metrics.throttles_applied += exec_outcomes.throttles_applied;
     metrics.metrics.freezes_applied += exec_outcomes.freezes_applied;
@@ -1000,6 +882,10 @@ pub fn merge_cycle_metrics<'a>(
     metrics.metrics.thread_qos_applied += exec_outcomes.thread_qos_applied;
     metrics.metrics.thread_qos_hot_routes += exec_outcomes.thread_qos_hot_routes;
     metrics.metrics.thread_qos_cold_routes += exec_outcomes.thread_qos_cold_routes;
+    metrics.metrics.cognitive_execute_noop_total = metrics
+        .metrics
+        .cognitive_execute_noop_total
+        .saturating_add(exec_outcomes.boosts_noop);
     metrics.metrics.journal_rotations += exec_outcomes.journal_rotations;
     metrics.metrics.journal_rotation_failures += exec_outcomes.journal_rotation_failures;
 
@@ -1101,7 +987,10 @@ pub fn merge_cycle_metrics<'a>(
     }
 
     // Populate AIS fields (computed before the lock was taken).
-    if let Some(s) = ais_snapshot {
+    if let Some(snapshot) =
+        ais_snapshot.filter(|snapshot| ais_snapshot_matches_epoch(snapshot, daemon_epoch))
+    {
+        let s = snapshot.score;
         metrics.metrics.ais_score = s.total;
         metrics.metrics.ais_capability = s.capability;
         metrics.metrics.ais_optimization_opportunity = s.optimization_opportunity;
@@ -1116,6 +1005,8 @@ pub fn merge_cycle_metrics<'a>(
         metrics.metrics.ais_evidence_coverage = s.evidence_coverage;
         metrics.metrics.ais_operational_health = s.operational_health;
         metrics.metrics.ais_pareto_balanced = s.pareto_balanced;
+        metrics.metrics.ais_updated_cycle = snapshot.source_cycle;
+        metrics.metrics.ais_updated_epoch = snapshot.source_epoch;
     }
 
     let should_write = should_snapshot_metrics(in_sleep, persistence_allowed);
@@ -1171,9 +1062,75 @@ fn should_snapshot_metrics(in_sleep: bool, persistence_allowed: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use apollo_engine::engine::adaptive_governor::GovernorDecision as GovDecision;
+    use apollo_engine::engine::cognitive_runtime::{PerformanceFocus, RuntimeBenchmarkState};
     use apollo_engine::engine::intelligence_score::{compute_ais, AisInput};
     use std::time::Duration;
+
+    #[test]
+    fn runtime_metrics_project_named_performance_awareness() {
+        assert!(performance_awareness(&RuntimeMetrics::default()).is_none());
+
+        let mut metrics = RuntimeMetrics {
+            p95_cycle_ms: 42.0,
+            ..RuntimeMetrics::default()
+        };
+        let stable = performance_awareness(&metrics).expect("valid c-p95 projects");
+        assert_eq!(stable.focus(), PerformanceFocus::Stable);
+        assert_eq!(stable.benchmark_state(), RuntimeBenchmarkState::Unavailable);
+
+        metrics.rsi.candidate_id = 7;
+        metrics.rsi.lifecycle = "canary-running".to_string();
+        metrics.rsi.canary_windows = 1;
+        metrics.rsi.canary_windows_needed = 2;
+        metrics.rsi.canary_control_cycles = 8;
+        metrics.rsi.canary_treatment_cycles = 8;
+        metrics.rsi.canary_control_p95_ms = 40.0;
+        metrics.rsi.canary_treatment_p95_ms = 41.0;
+        metrics.rsi.canary_control_fluidity = 0.95;
+        metrics.rsi.canary_treatment_fluidity = 0.95;
+        let collecting = performance_awareness(&metrics).expect("benchmark projects");
+        assert_eq!(collecting.focus(), PerformanceFocus::Observe);
+        assert_eq!(
+            collecting.benchmark_state(),
+            RuntimeBenchmarkState::Collecting
+        );
+        assert_eq!(collecting.benchmark_progress(), Some(0.5));
+
+        metrics.rsi.canary_windows = 2;
+        let within_budget = performance_awareness(&metrics).expect("mature benchmark projects");
+        assert_eq!(within_budget.focus(), PerformanceFocus::Stable);
+        assert_eq!(
+            within_budget.benchmark_state(),
+            RuntimeBenchmarkState::WithinBudget
+        );
+
+        metrics.rsi.canary_treatment_p95_ms = 43.0;
+        let regressed = performance_awareness(&metrics).expect("mature regression projects");
+        assert_eq!(regressed.focus(), PerformanceFocus::BenchmarkRegression);
+        assert_eq!(
+            regressed.benchmark_state(),
+            RuntimeBenchmarkState::Regressed
+        );
+
+        metrics.rsi.canary_treatment_p95_ms = 41.0;
+        metrics.rsi.canary_treatment_thermal = true;
+        let confounded = performance_awareness(&metrics).expect("thermal benchmark projects");
+        assert_eq!(confounded.focus(), PerformanceFocus::Observe);
+        assert_eq!(
+            confounded.benchmark_state(),
+            RuntimeBenchmarkState::Confounded
+        );
+
+        metrics.rsi.candidate_id = 0;
+        metrics.rsi.canary_treatment_thermal = false;
+        metrics.p95_cycle_ms = 80.0;
+        let elevated = performance_awareness(&metrics).expect("high live c-p95 projects");
+        assert_eq!(elevated.focus(), PerformanceFocus::ElevatedCost);
+        assert_eq!(
+            elevated.benchmark_state(),
+            RuntimeBenchmarkState::Unavailable
+        );
+    }
 
     #[test]
     fn the_budget_sets_the_cadence_and_the_ceiling_bounds_it() {
@@ -1263,18 +1220,6 @@ mod tests {
         let health = build_unified_learning_health(&ledger, &telemetry, &hierarchy, &scheduler);
         assert!(health.latest_resolved_episode.reverted);
         assert_eq!(health.ledger_closure.closure_coverage, Some(1.0));
-    }
-
-    fn decision(pid: u32, dec: GovDecision, tier: ProcessTier) -> ProcessDecision {
-        ProcessDecision {
-            pid,
-            name: format!("proc-{}", pid),
-            decision: dec,
-            tier,
-            utility_score: 0.5,
-            waste_score: 0.1,
-            reason: String::new(),
-        }
     }
 
     #[test]
@@ -1368,6 +1313,9 @@ mod tests {
         assert!(wire.contains("\"learned_edges_used_in_decision\""));
 
         let loaded: RuntimeMetrics = serde_json::from_str("{}").expect("old metrics load");
+        assert_eq!(loaded.daemon_epoch, 0);
+        assert_eq!(loaded.ais_updated_cycle, 0);
+        assert_eq!(loaded.ais_updated_epoch, 0);
         assert_eq!(
             loaded.closed_loop.learned_edges_used_in_decision.lifetime,
             0
@@ -1382,7 +1330,11 @@ mod tests {
         let mut worker = AisRuntimeWorker::spawn_with(move || {
             started_tx.send(()).unwrap();
             release_rx.recv().unwrap();
-            Some(compute_ais(&AisInput::default()))
+            Some(RuntimeAisSnapshot {
+                source_epoch: 7,
+                source_cycle: 1,
+                score: compute_ais(&AisInput::default()),
+            })
         });
 
         let watchdog = std::thread::spawn(move || {
@@ -1409,7 +1361,9 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(result.total.is_finite());
+        assert!(result.score.total.is_finite());
+        assert_eq!(result.source_epoch, 7);
+        assert_eq!(result.source_cycle, 1);
     }
 
     #[test]
@@ -1417,7 +1371,11 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let mut worker = AisRuntimeWorker::spawn_with(move || {
             started_tx.send(()).unwrap();
-            Some(compute_ais(&AisInput::default()))
+            Some(RuntimeAisSnapshot {
+                source_epoch: 7,
+                source_cycle: 1,
+                score: compute_ais(&AisInput::default()),
+            })
         });
 
         assert!(worker.poll_and_schedule(1, false).is_none());
@@ -1431,7 +1389,11 @@ mod tests {
         let (started_tx, started_rx) = mpsc::channel();
         let mut worker = AisRuntimeWorker::spawn_with(move || {
             started_tx.send(()).unwrap();
-            Some(compute_ais(&AisInput::default()))
+            Some(RuntimeAisSnapshot {
+                source_epoch: 7,
+                source_cycle: 120,
+                score: compute_ais(&AisInput::default()),
+            })
         });
         assert!(worker.poll_and_schedule(120, false).is_none());
         started_rx
@@ -1440,144 +1402,34 @@ mod tests {
     }
 
     #[test]
-    fn thermal_force_ecores_routes_non_fg_to_background() {
-        let fg: HashSet<u32> = HashSet::new();
-        let d = decision(42, GovDecision::Allow, ProcessTier::ActiveForeground);
-        // Even ActiveForeground gets demoted when thermal force_ecores fires
-        // AND the pid is not in the foreground family.
-        assert_eq!(
-            decide_qos_tier(&d, &fg, true),
-            Some(SchedulingTier::Background)
-        );
+    fn ais_freshness_expires_after_two_refresh_windows() {
+        assert!(!ais_snapshot_is_fresh(100, 0));
+        assert!(!ais_snapshot_is_fresh(1, 100));
+        assert!(ais_snapshot_is_fresh(100, 100));
+        assert!(ais_snapshot_is_fresh(100 + AIS_FRESHNESS_MAX_CYCLES, 100));
+        assert!(!ais_snapshot_is_fresh(101 + AIS_FRESHNESS_MAX_CYCLES, 100));
     }
 
     #[test]
-    fn io_tiering_excludes_preprotected_pids() {
-        let decisions = vec![
-            decision(42, GovDecision::Allow, ProcessTier::SystemEssential),
-            decision(43, GovDecision::Throttle, ProcessTier::SilentDaemon),
-        ];
-        let critical = HashSet::from([42]);
-
-        assert_eq!(
-            actionable_io_tiers(&decisions, &critical),
-            vec![(43, ProcessTier::SilentDaemon)]
-        );
-    }
-
-    #[test]
-    fn thermal_force_ecores_keeps_fg_family_foreground() {
-        let mut fg = HashSet::new();
-        fg.insert(42);
-        let d = decision(42, GovDecision::Allow, ProcessTier::SilentDaemon);
-        // Foreground family survives thermal demotion — UI responsiveness wins.
-        assert_eq!(
-            decide_qos_tier(&d, &fg, true),
-            Some(SchedulingTier::Foreground)
-        );
-    }
-
-    #[test]
-    fn fg_family_overrides_governor_decision() {
-        let mut fg = HashSet::new();
-        fg.insert(7);
-        // Even Throttle (which would otherwise map to None) is ignored for
-        // fg-family members; tree cascade promotes to Foreground.
-        let d = decision(7, GovDecision::Throttle, ProcessTier::SilentDaemon);
-        assert_eq!(
-            decide_qos_tier(&d, &fg, false),
-            Some(SchedulingTier::Foreground)
-        );
-    }
-
-    #[test]
-    fn allow_active_foreground_maps_to_foreground() {
-        let fg: HashSet<u32> = HashSet::new();
-        let d = decision(100, GovDecision::Allow, ProcessTier::ActiveForeground);
-        assert_eq!(
-            decide_qos_tier(&d, &fg, false),
-            Some(SchedulingTier::Foreground)
-        );
-    }
-
-    #[test]
-    fn allow_non_active_foreground_is_noop() {
-        let fg: HashSet<u32> = HashSet::new();
-        // Allow + non-ActiveForeground → None (skip task_for_pid syscall that
-        // would otherwise fail SIP-protected and waste ~400 calls/cycle).
-        let d = decision(100, GovDecision::Allow, ProcessTier::SilentDaemon);
-        assert_eq!(decide_qos_tier(&d, &fg, false), None);
-        let d = decision(101, GovDecision::Allow, ProcessTier::SystemEssential);
-        assert_eq!(decide_qos_tier(&d, &fg, false), None);
-    }
-
-    #[test]
-    fn throttle_skips_qos_routing() {
-        let fg: HashSet<u32> = HashSet::new();
-        // Throttle is handled via renice, not QoS tier — return None so the
-        // caller doesn't fight itself by also demoting via MachQoS.
-        let d = decision(200, GovDecision::Throttle, ProcessTier::SilentDaemon);
-        assert_eq!(decide_qos_tier(&d, &fg, false), None);
-    }
-
-    #[test]
-    fn freeze_and_kill_route_to_background() {
-        let fg: HashSet<u32> = HashSet::new();
-        let d = decision(300, GovDecision::Freeze, ProcessTier::SilentDaemon);
-        assert_eq!(
-            decide_qos_tier(&d, &fg, false),
-            Some(SchedulingTier::Background)
-        );
-        let d = decision(301, GovDecision::Kill, ProcessTier::SilentDaemon);
-        assert_eq!(
-            decide_qos_tier(&d, &fg, false),
-            Some(SchedulingTier::Background)
-        );
-    }
-
-    #[test]
-    fn qos_route_accounting_does_not_report_noops_as_applied() {
-        use apollo_engine::engine::mach_qos::{QoSAuditDisposition, QoSOutcome};
-
-        let outcomes = vec![
-            (
-                QoSOutcome {
-                    pid: 10,
-                    tier: SchedulingTier::Foreground,
-                    success: true,
-                    mutated: true,
-                    error: None,
-                },
-                QoSAuditDisposition::Applied,
-            ),
-            (
-                QoSOutcome {
-                    pid: 11,
-                    tier: SchedulingTier::Foreground,
-                    success: true,
-                    mutated: false,
-                    error: None,
-                },
-                QoSAuditDisposition::NoOp,
-            ),
-            (
-                QoSOutcome {
-                    pid: 12,
-                    tier: SchedulingTier::Background,
-                    success: true,
-                    mutated: false,
-                    error: None,
-                },
-                QoSAuditDisposition::Blocked,
-            ),
-        ];
-
-        let accounting = summarize_qos_route_outcomes(&outcomes);
-        assert_eq!(accounting.requests, 3);
-        assert_eq!(accounting.foreground_applied, 1);
-        assert_eq!(accounting.background_applied, 0);
-        assert_eq!(accounting.no_ops, 1);
-        assert_eq!(accounting.blocked, 1);
-        assert_eq!(accounting.failed, 0);
+    fn ais_snapshot_epoch_must_match_current_daemon() {
+        let score = compute_ais(&AisInput::default());
+        let current = RuntimeAisSnapshot {
+            source_epoch: 7,
+            source_cycle: 10,
+            score: score.clone(),
+        };
+        let legacy = RuntimeAisSnapshot {
+            source_epoch: 0,
+            source_cycle: 10,
+            score: score.clone(),
+        };
+        let previous = RuntimeAisSnapshot {
+            source_epoch: 6,
+            source_cycle: 10,
+            score,
+        };
+        assert!(ais_snapshot_matches_epoch(&current, 7));
+        assert!(!ais_snapshot_matches_epoch(&legacy, 7));
+        assert!(!ais_snapshot_matches_epoch(&previous, 7));
     }
 }

@@ -39,7 +39,11 @@ pub struct FreshnessProfile {
     pub max_age_ns: u64,
 }
 
-pub fn freshness(metric: &MetricValue, now_monotonic_ns: u64, profile: &FreshnessProfile) -> SignalFreshness {
+pub fn freshness(
+    metric: &MetricValue,
+    now_monotonic_ns: u64,
+    profile: &FreshnessProfile,
+) -> SignalFreshness {
     match metric.state {
         MetricState::Missing => SignalFreshness::Missing,
         MetricState::Unsupported => SignalFreshness::Unsupported,
@@ -73,7 +77,10 @@ pub struct RecoverySnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotReject {
-    RequiredSignalNotValid { metric_id: String, state: SignalFreshness },
+    RequiredSignalNotValid {
+        metric_id: String,
+        state: SignalFreshness,
+    },
     BootMismatch,
     EmptySnapshotId,
 }
@@ -130,7 +137,11 @@ pub struct NormalizedCpu {
     pub core_count_used: u32,
 }
 
-pub fn normalize_cpu(raw_percent_sum: f64, cores: u32, denominator: CpuDenominator) -> Option<NormalizedCpu> {
+pub fn normalize_cpu(
+    raw_percent_sum: f64,
+    cores: u32,
+    denominator: CpuDenominator,
+) -> Option<NormalizedCpu> {
     if cores == 0 || !raw_percent_sum.is_finite() || raw_percent_sum < 0.0 {
         return None;
     }
@@ -147,11 +158,19 @@ pub fn normalize_cpu(raw_percent_sum: f64, cores: u32, denominator: CpuDenominat
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Attribution {
-    Process { pid: u32 },
-    Application { application_id: String },
-    Coalition { coalition_id: String },
+    Process {
+        pid: u32,
+    },
+    Application {
+        application_id: String,
+    },
+    Coalition {
+        coalition_id: String,
+    },
     /// Ranking consumer not in the application inventory — never fuzzy-matched.
-    Uncovered { consumer_name: String },
+    Uncovered {
+        consumer_name: String,
+    },
 }
 
 pub fn attribute_ranking_consumer(

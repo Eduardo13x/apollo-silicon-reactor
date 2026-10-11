@@ -11,6 +11,11 @@
         <string>--profile</string>
         <string>balanced-root</string>
     </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>APOLLO_GOLD_DISTILL</key>
+        <string>off</string>
+    </dict>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>

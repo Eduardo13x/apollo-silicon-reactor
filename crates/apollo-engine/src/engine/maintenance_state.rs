@@ -340,8 +340,10 @@ mod tests {
 
     #[test]
     fn secs_since_any_purge_clock_backwards_returns_zero() {
-        let mut s = MaintenanceState::default();
-        s.last_any_purge_at = Some(SystemTime::now() + Duration::from_secs(60));
+        let s = MaintenanceState {
+            last_any_purge_at: Some(SystemTime::now() + Duration::from_secs(60)),
+            ..Default::default()
+        };
         assert_eq!(s.secs_since_any_purge(), 0);
     }
 
@@ -434,8 +436,7 @@ mod tests {
             }
             assert!(
                 !s.compressor_still_flushing,
-                "after {} positive ticks the latch should be cleared",
-                n
+                "after {n} positive ticks the latch should be cleared"
             );
         }
     }

@@ -21,6 +21,7 @@ const CF_NUMBER_S_INT64: i64 = 4;
 // kCFStringEncodingUTF8 = 0x08000100
 const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
+#[allow(clippy::duplicated_attributes)]
 #[cfg_attr(target_os = "macos", link(name = "CoreFoundation", kind = "framework"))]
 #[cfg_attr(target_os = "macos", link(name = "CoreGraphics", kind = "framework"))]
 #[cfg(target_os = "macos")]

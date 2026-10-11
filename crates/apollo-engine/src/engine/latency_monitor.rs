@@ -18,10 +18,32 @@
 //! When score > 0.5, Apollo should immediately boost the foreground app
 //! and throttle background noise more aggressively.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 /// Minimum number of valid observations required for a measured assessment.
 pub const LATENCY_MIN_SAMPLES: u64 = 3;
+
+/// Record one hardware-probe jitter observation.
+///
+/// A completed probe is a sample even when the measured jitter is zero.
+/// `None` means the probe did not run and must not become a zero sample.
+/// The minimum in [`LATENCY_MIN_SAMPLES`] is unchanged.
+pub fn push_schedule_jitter_sample(
+    samples: &mut VecDeque<u64>,
+    probe_jitter_us: Option<u64>,
+    capacity: usize,
+) -> bool {
+    let Some(jitter_us) = probe_jitter_us else {
+        return false;
+    };
+    samples.push_back(jitter_us);
+    let capacity = capacity.max(1);
+    while samples.len() > capacity {
+        samples.pop_front();
+    }
+    true
+}
 /// Maximum accepted age of the newest observation.
 pub const LATENCY_MAX_SAMPLE_AGE: Duration = Duration::from_secs(15);
 
@@ -211,6 +233,74 @@ pub fn compute_latency(signals: &LatencySignals) -> LatencyScore {
     }
 }
 
+/// Why an observation cannot be scored. `None` means the minimum and the
+/// sensors are all present. The minimum in [`LATENCY_MIN_SAMPLES`] is unchanged.
+pub fn latency_withhold_reason(observation: &LatencyObservation) -> Option<&'static str> {
+    if !observation.has_foreground {
+        return Some("no-foreground");
+    }
+    if observation.sample_count < LATENCY_MIN_SAMPLES {
+        return Some("below-minimum");
+    }
+    match observation.sample_age {
+        None => return Some("no-timestamp"),
+        Some(age) if age > LATENCY_MAX_SAMPLE_AGE => return Some("stale"),
+        Some(_) => {}
+    }
+    if observation.jitter_us.is_none() {
+        return Some("no-jitter");
+    }
+    if observation.windowserver_cpu.is_none() {
+        return Some("no-windowserver");
+    }
+    if observation.foreground_cpu.is_none() {
+        return Some("no-foreground-cpu");
+    }
+    if observation.foreground_csw_per_sec.is_none() {
+        return Some("no-context-switches");
+    }
+    let finite = [
+        observation.jitter_us,
+        observation.windowserver_cpu,
+        observation.foreground_cpu,
+        observation.foreground_csw_per_sec,
+    ]
+    .into_iter()
+    .flatten()
+    .all(|value| value.is_finite());
+    if !finite {
+        return Some("non-finite");
+    }
+    None
+}
+
+/// What this cycle contributed to the unchanged minimum of [`LATENCY_MIN_SAMPLES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencySampleDisposition {
+    /// The hardware probe did not finish this cycle.
+    ProbeAbsent,
+    /// A probe was stored and the count is still under the minimum.
+    Accumulating,
+    /// The observation can be scored.
+    Eligible,
+    /// A completed probe cannot be scored. The reason is not "too few samples".
+    Ineligible(&'static str),
+}
+
+pub fn latency_sample_disposition(
+    probe_completed: bool,
+    observation: &LatencyObservation,
+) -> LatencySampleDisposition {
+    if !probe_completed {
+        return LatencySampleDisposition::ProbeAbsent;
+    }
+    match latency_withhold_reason(observation) {
+        None => LatencySampleDisposition::Eligible,
+        Some("below-minimum") => LatencySampleDisposition::Accumulating,
+        Some(reason) => LatencySampleDisposition::Ineligible(reason),
+    }
+}
+
 /// Assess perceptual latency only when the observation is complete and fresh.
 ///
 /// This is additive to [`compute_latency`], which retains its legacy contract.
@@ -393,6 +483,62 @@ mod tests {
     }
 
     #[test]
+    fn withhold_names_the_gap_without_lowering_the_minimum() {
+        let mut observation = fresh_observation();
+        assert_eq!(latency_withhold_reason(&observation), None);
+        assert_eq!(LATENCY_MIN_SAMPLES, 3);
+
+        observation.sample_count = 2;
+        assert_eq!(latency_withhold_reason(&observation), Some("below-minimum"));
+        assert_eq!(
+            assess_latency(&observation).health,
+            LatencyHealth::InsufficientSamples
+        );
+
+        observation.sample_count = LATENCY_MIN_SAMPLES;
+        observation.foreground_csw_per_sec = None;
+        assert_eq!(
+            latency_withhold_reason(&observation),
+            Some("no-context-switches")
+        );
+        assert_eq!(assess_latency(&observation).health, LatencyHealth::Unknown);
+
+        observation.foreground_csw_per_sec = Some(200.0);
+        observation.sample_age = Some(Duration::from_secs(16));
+        assert_eq!(latency_withhold_reason(&observation), Some("stale"));
+        assert_eq!(assess_latency(&observation).health, LatencyHealth::Unknown);
+
+        observation.has_foreground = false;
+        assert_eq!(latency_withhold_reason(&observation), Some("no-foreground"));
+    }
+
+    #[test]
+    fn sample_disposition_names_a_missing_probe_without_lowering_the_minimum() {
+        let ready = fresh_observation();
+        assert_eq!(LATENCY_MIN_SAMPLES, 3);
+        assert_eq!(
+            latency_sample_disposition(false, &ready),
+            LatencySampleDisposition::ProbeAbsent
+        );
+        let mut accumulating = ready.clone();
+        accumulating.sample_count = 2;
+        assert_eq!(
+            latency_sample_disposition(true, &accumulating),
+            LatencySampleDisposition::Accumulating
+        );
+        assert_eq!(
+            latency_sample_disposition(true, &ready),
+            LatencySampleDisposition::Eligible
+        );
+        let mut missing = ready.clone();
+        missing.foreground_csw_per_sec = None;
+        assert_eq!(
+            latency_sample_disposition(true, &missing),
+            LatencySampleDisposition::Ineligible("no-context-switches")
+        );
+    }
+
+    #[test]
     fn zero_samples_are_insufficient() {
         let mut observation = fresh_observation();
         observation.sample_count = 0;
@@ -403,6 +549,32 @@ mod tests {
         assert_eq!(assessment.health, LatencyHealth::InsufficientSamples);
         assert_eq!(assessment.score, None);
         assert!(!assessment.needs_boost);
+    }
+
+    #[test]
+    fn a_measured_zero_jitter_counts_toward_the_unchanged_minimum() {
+        let mut samples = VecDeque::new();
+        assert!(!push_schedule_jitter_sample(&mut samples, None, 120));
+        assert!(samples.is_empty());
+        assert!(push_schedule_jitter_sample(&mut samples, Some(0), 120));
+        assert!(push_schedule_jitter_sample(&mut samples, Some(0), 120));
+        assert_eq!(samples.len() as u64, LATENCY_MIN_SAMPLES - 1);
+        let mut short = fresh_observation();
+        short.jitter_us = Some(0.0);
+        short.sample_count = samples.len() as u64;
+        assert_eq!(
+            assess_latency(&short).health,
+            LatencyHealth::InsufficientSamples
+        );
+
+        assert!(push_schedule_jitter_sample(&mut samples, Some(0), 120));
+        assert_eq!(samples.len() as u64, LATENCY_MIN_SAMPLES);
+        let mut ready = fresh_observation();
+        ready.jitter_us = Some(0.0);
+        ready.sample_count = samples.len() as u64;
+        let assessment = assess_latency(&ready);
+        assert_ne!(assessment.health, LatencyHealth::InsufficientSamples);
+        assert!(assessment.score.is_some());
     }
 
     #[test]

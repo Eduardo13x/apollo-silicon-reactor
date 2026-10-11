@@ -1,9 +1,11 @@
-//! Off-cycle TypeSafe Gold distill. Never runs on the decision/actuation path.
+//! Off-cycle Gold distill worker. Never runs on the decision/actuation path.
+//! Cloud labels if a key is present. Otherwise [`gold_distill::local_features`]
+//! fills the same compose-in-code surface. HTTP failure stays unlabeled.
 
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::thread::{self, JoinHandle};
 
-use apollo_engine::engine::gold_distill::DistillEpisodeState;
+use apollo_engine::engine::gold_distill::{self, DistillEpisodeState};
 use apollo_engine::engine::gold_distill_client::{self, DistillClientError};
 use apollo_engine::engine::telemetry_medallion::{ResolvedActuatorEvidence, TelemetryMedallion};
 use apollo_engine::engine::types::RuntimeMetrics;
@@ -11,11 +13,13 @@ use apollo_engine::engine::types::RuntimeMetrics;
 struct DistillJob {
     evidence: ResolvedActuatorEvidence,
     state: DistillEpisodeState,
+    persisted: bool,
 }
 
 struct DistillDone {
     evidence: ResolvedActuatorEvidence,
     features: Result<apollo_engine::engine::gold_distill::GoldDistillFeatures, DistillClientError>,
+    persisted: bool,
 }
 
 pub(super) struct GoldDistillRuntime {
@@ -38,6 +42,7 @@ impl GoldDistillRuntime {
                         .send(DistillDone {
                             evidence: job.evidence,
                             features,
+                            persisted: job.persisted,
                         })
                         .is_err()
                     {
@@ -55,24 +60,19 @@ impl GoldDistillRuntime {
     }
 
     pub(super) fn prepare(&mut self, medallion: &mut TelemetryMedallion) {
-        if gold_distill_client::key_available() {
-            medallion.arm_gold_distill();
-        } else {
-            medallion.disarm_gold_distill();
-            self.in_flight = false;
-        }
+        medallion.arm_gold_distill();
     }
 
-    pub(super) fn tick(&mut self, medallion: &mut TelemetryMedallion, metrics: &RuntimeMetrics) {
-        if !gold_distill_client::key_available() {
-            return;
-        }
-
+    pub(super) fn tick(&mut self, medallion: &mut TelemetryMedallion, _metrics: &RuntimeMetrics) {
         match self.done_rx.try_recv() {
             Ok(done) => {
                 self.in_flight = false;
                 let features = done.features.ok();
-                medallion.admit_labeled(done.evidence, features);
+                if done.persisted {
+                    medallion.admit_persisted_label(done.evidence.id, features);
+                } else {
+                    medallion.admit_labeled(done.evidence, features);
+                }
             }
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => {
@@ -83,55 +83,78 @@ impl GoldDistillRuntime {
         if self.in_flight {
             return;
         }
-        let Some(tx) = self.job_tx.as_ref() else {
+        let (evidence, persisted) = if let Some(evidence) = medallion.take_pending_distill() {
+            (evidence, false)
+        } else if let Some(evidence) = medallion.take_unlabeled_stored_gold() {
+            (evidence, true)
+        } else {
             return;
         };
-        let Some(evidence) = medallion.take_pending_distill() else {
+        let state = episode_state(&evidence);
+        if !gold_distill_client::key_available() {
+            let features = gold_distill::local_features(&state);
+            if persisted {
+                medallion.admit_persisted_label(evidence.id, Some(features));
+            } else {
+                medallion.admit_labeled(evidence, Some(features));
+            }
+            return;
+        }
+        let Some(tx) = self.job_tx.as_ref() else {
+            if persisted {
+                medallion.forget_gold_distill_seen(evidence.id);
+            } else {
+                medallion.admit_labeled(evidence, None);
+            }
             return;
         };
         let job = DistillJob {
-            state: episode_state(&evidence, metrics),
+            state,
             evidence,
+            persisted,
         };
         match tx.try_send(job) {
             Ok(()) => self.in_flight = true,
             Err(TrySendError::Full(job)) => {
-                medallion.admit_labeled(job.evidence, None);
+                if job.persisted {
+                    medallion.forget_gold_distill_seen(job.evidence.id);
+                } else {
+                    medallion.admit_labeled(job.evidence, None);
+                }
             }
             Err(TrySendError::Disconnected(job)) => {
-                medallion.admit_labeled(job.evidence, None);
+                if job.persisted {
+                    medallion.forget_gold_distill_seen(job.evidence.id);
+                } else {
+                    medallion.admit_labeled(job.evidence, None);
+                }
                 self.job_tx = None;
             }
         }
     }
 }
 
-fn episode_state(
-    evidence: &ResolvedActuatorEvidence,
-    metrics: &RuntimeMetrics,
-) -> DistillEpisodeState {
-    let ram_occupancy = if metrics.ram_total_bytes == 0 {
-        evidence.context_before.used_ram_fraction
-    } else {
-        metrics.ram_used_bytes as f64 / metrics.ram_total_bytes as f64
-    };
+fn episode_state(evidence: &ResolvedActuatorEvidence) -> DistillEpisodeState {
+    // Distill runs after the empirical window has closed, sometimes after a
+    // daemon restart. Its label must therefore be a pure function of the
+    // captured episode. Reading live RuntimeMetrics here used to let a later
+    // foreground app, pressure change or swap state relabel old Gold.
+    // Foreground/matcher names are intentionally left unused until they are
+    // captured at the causal boundary; a missing historical name is safer than
+    // inventing agreement from the current user session.
     DistillEpisodeState {
         action_key: evidence.action_key.clone(),
         target: evidence.target.clone(),
-        foreground: metrics
-            .foreground_app
-            .as_ref()
-            .map(|app| app.name.clone())
-            .unwrap_or_default(),
-        matcher_who: metrics.reflex_match.who.clone(),
-        matcher_kind: metrics.reflex_match.act.clone(),
-        matcher_lane: metrics.reflex_match.lane.clone(),
-        expected_utility: Some(metrics.last_episode_predicted_gain),
+        foreground: String::new(),
+        matcher_who: String::new(),
+        matcher_kind: String::new(),
+        matcher_lane: String::new(),
+        expected_utility: Some(evidence.attribution.predicted_gain),
         measured_utility: Some(evidence.net_utility_delta),
-        memory_pressure: metrics.memory_pressure,
-        ram_occupancy,
-        compressor_occupancy: metrics.compressed_memory_ratio,
-        swap_bytes: metrics.swap_used_bytes,
+        memory_pressure: evidence.context_before.memory_pressure,
+        ram_occupancy: evidence.context_before.used_ram_fraction,
+        compressor_occupancy: evidence.context_before.compressor_pressure,
+        swap_bytes: evidence.context_before.swap_used_bytes.unwrap_or(u64::MAX),
         media_active: evidence.context_before.user_audio_active
             || evidence.context_before.user_call_in_progress,
         target_present_after: evidence.target_present_after,

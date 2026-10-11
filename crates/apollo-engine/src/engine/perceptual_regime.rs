@@ -1396,7 +1396,7 @@ impl ObservationalAssociation {
     }
 }
 
-fn median_of(values: &mut Vec<u32>) -> Option<u32> {
+fn median_of(values: &mut [u32]) -> Option<u32> {
     if values.is_empty() {
         return None;
     }

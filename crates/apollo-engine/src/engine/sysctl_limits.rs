@@ -44,7 +44,7 @@ mod tests {
         if let Some(r) = ranges.first() {
             // Pick a value in the middle of the range
             let mid = (r.min + r.max) / 2;
-            let v = clamp_to_allowed_range(&r.key, mid);
+            let v = clamp_to_allowed_range(r.key, mid);
             assert_eq!(v, mid, "value within range must pass through unchanged");
         }
     }
@@ -53,7 +53,7 @@ mod tests {
     fn clamp_value_above_max_clamps_to_max() {
         let ranges = crate::engine::safety::allowlisted_sysctls_with_ranges();
         if let Some(r) = ranges.first() {
-            let v = clamp_to_allowed_range(&r.key, r.max + 999_999);
+            let v = clamp_to_allowed_range(r.key, r.max + 999_999);
             assert_eq!(v, r.max, "out-of-range high must clamp to max");
         }
     }
@@ -62,7 +62,7 @@ mod tests {
     fn clamp_value_below_min_clamps_to_min() {
         let ranges = crate::engine::safety::allowlisted_sysctls_with_ranges();
         if let Some(r) = ranges.first() {
-            let v = clamp_to_allowed_range(&r.key, r.min - 1);
+            let v = clamp_to_allowed_range(r.key, r.min - 1);
             assert_eq!(v, r.min, "out-of-range low must clamp to min");
         }
     }

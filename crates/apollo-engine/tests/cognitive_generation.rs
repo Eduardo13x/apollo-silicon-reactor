@@ -64,10 +64,17 @@ fn active_bundle_restores_the_complete_learned_checkpoint() {
         decision_id: DecisionId(1),
         proposed: intent(),
         gate: GateOutcome::Blocked,
+        terminal_reason: String::new(),
         evidence: BoundedSupportSet::new(),
         tier: EvidenceTier::Bronze,
         attribution: AttributionQuality::ImportedOrUnknown,
         effect: None,
+        predicted_effectiveness: None,
+        rlcd_feedback: None,
+        materialization_id: None,
+        admission_id: None,
+        execution_id: None,
+        execution_result: String::new(),
     };
     UnifiedLearner::default()
         .apply(&mut state, episode)
@@ -95,6 +102,92 @@ fn active_bundle_rechecks_the_manifest_digest_before_loading() {
         store.load_active().unwrap_err(),
         GenerationError::CorruptManifest
     );
+}
+
+#[test]
+fn rollback_reactivates_an_existing_generation_without_rewriting_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store.activate(generation(1)).unwrap();
+    store.activate(generation(2)).unwrap();
+    let generation_two = std::fs::read(dir.path().join("generation-2.json")).unwrap();
+
+    store.activate_committed(GenerationId(1)).unwrap();
+
+    assert_eq!(store.active_generation(), GenerationId(1));
+    assert_eq!(store.load_active().unwrap().unwrap().id, GenerationId(1));
+    assert_eq!(
+        std::fs::read(dir.path().join("generation-2.json")).unwrap(),
+        generation_two
+    );
+}
+
+#[test]
+fn activated_historical_generation_cannot_be_overwritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store.activate(generation(1)).unwrap();
+    store.activate(generation(2)).unwrap();
+    store.activate_committed(GenerationId(1)).unwrap();
+
+    let mut conflicting = generation(2);
+    conflicting.head_authority[0] = 0.9;
+    assert_eq!(
+        store.stage(conflicting).unwrap_err(),
+        GenerationError::InvalidBundle
+    );
+}
+
+#[test]
+fn uncommitted_stage_can_be_discarded_and_reprepared() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store.activate(generation(1)).unwrap();
+    store.stage(generation(2)).unwrap();
+    store.discard_staged(GenerationId(2)).unwrap();
+
+    let mut replacement = generation(2);
+    replacement.head_authority[0] = 0.7;
+    store.stage(replacement.clone()).unwrap();
+    assert_eq!(store.load_generation(GenerationId(2)).unwrap(), replacement);
+}
+
+#[test]
+fn committed_historical_generation_rechecks_its_retained_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store.activate(generation(1)).unwrap();
+    store.activate(generation(2)).unwrap();
+
+    let parent_path = dir.path().join("generation-1.json");
+    let mut bytes = std::fs::read(&parent_path).unwrap();
+    bytes.push(b'\n'); // Still valid JSON, but no longer the committed artifact.
+    std::fs::write(parent_path, bytes).unwrap();
+
+    assert_eq!(
+        store
+            .load_committed_generation(GenerationId(1))
+            .unwrap_err(),
+        GenerationError::CorruptManifest
+    );
+    assert_eq!(
+        store.activate_committed(GenerationId(1)).unwrap_err(),
+        GenerationError::CorruptManifest
+    );
+}
+
+#[test]
+fn committed_historical_generation_cannot_be_discarded_as_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = GenerationStore::open(dir.path()).unwrap();
+    store.activate(generation(1)).unwrap();
+    store.activate(generation(2)).unwrap();
+
+    assert_eq!(
+        store.discard_staged(GenerationId(1)).unwrap_err(),
+        GenerationError::InvalidBundle
+    );
+    assert!(dir.path().join("generation-1.json").exists());
 }
 
 fn identity() -> CognitiveIdentity {

@@ -7,9 +7,9 @@ use apollo_engine::engine::coreml_predictor::{
 #[test]
 fn temporal_schema_is_versioned_bounded_and_finite() {
     assert_eq!(SCHEMA_VERSION, 1);
-    assert!(TEMPORAL_FEATURE_COUNT <= MAX_TEMPORAL_FEATURES);
-    assert!(TEMPORAL_SCHEMA_HASH != 0);
-    assert!(MODEL_HASH != 0);
+    const _: () = assert!(TEMPORAL_FEATURE_COUNT <= MAX_TEMPORAL_FEATURES);
+    const _: () = assert!(TEMPORAL_SCHEMA_HASH != 0);
+    const _: () = assert!(MODEL_HASH != 0);
 
     let mut values = [0.0_f32; TEMPORAL_FEATURE_COUNT];
     values[0] = f32::NAN;

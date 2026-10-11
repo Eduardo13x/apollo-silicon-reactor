@@ -187,11 +187,7 @@ mod tests {
     fn page_size_is_16k_on_arm64() {
         let ps = page_size();
         // Apple Silicon uses 16KB pages
-        assert_eq!(
-            ps, 16384,
-            "ARM64 macOS page size should be 16KB, got {}",
-            ps
-        );
+        assert_eq!(ps, 16384, "ARM64 macOS page size should be 16KB, got {ps}");
     }
 
     #[test]
@@ -249,8 +245,7 @@ mod tests {
         let ratio = resident.iter().filter(|&&r| r).count() as f64 / resident.len() as f64;
         assert!(
             ratio > 0.5,
-            "touched pages should mostly be resident, ratio={}",
-            ratio,
+            "touched pages should mostly be resident, ratio={ratio}",
         );
 
         unsafe { free_aligned(ptr, len) };
@@ -278,8 +273,7 @@ mod tests {
         let ratio = resident_ratio(ptr, len);
         assert!(
             (0.0..=1.0).contains(&ratio),
-            "ratio must be in [0,1], got {}",
-            ratio,
+            "ratio must be in [0,1], got {ratio}",
         );
 
         unsafe { free_aligned(ptr, len) };

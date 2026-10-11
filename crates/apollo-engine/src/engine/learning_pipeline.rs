@@ -837,8 +837,7 @@ mod tests {
         let rate_before = sr.success_rate("throttle:Safari").unwrap();
         assert!(
             rate_before < 0.3,
-            "setup: initial rate should be low (got {})",
-            rate_before
+            "setup: initial rate should be low (got {rate_before})"
         );
 
         // Push one observation for Safari — triggers cross-feed at flush.
@@ -849,9 +848,7 @@ mod tests {
         let rate_after = sr.success_rate("throttle:Safari").unwrap();
         assert!(
             rate_after > rate_before,
-            "cross-feed should boost skill success_rate (was {}, now {})",
-            rate_before,
-            rate_after
+            "cross-feed should boost skill success_rate (was {rate_before}, now {rate_after})"
         );
     }
 
@@ -877,12 +874,11 @@ mod tests {
         let rate = sr.success_rate("throttle:Dropbox").unwrap();
         assert!(
             rate > 0.8,
-            "setup: skill should have >0.8 rate (got {})",
-            rate
+            "setup: skill should have >0.8 rate (got {rate})"
         );
 
         // OutcomeTracker has no data for Dropbox yet.
-        assert!(ot.weights.get("Dropbox").is_none());
+        assert!(!ot.weights.contains_key("Dropbox"));
 
         let obs = make_obs("Dropbox", 0.75, 0.68, 0);
         pipeline.push(obs, &mut ot, &mut cg, &mut sr, &mut eff);

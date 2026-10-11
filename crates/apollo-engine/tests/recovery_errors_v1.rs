@@ -1,7 +1,7 @@
 //! C07 — error classification / retry.
 
 use apollo_engine::engine::recovery_errors::{
-    ErrorClass, RetryDecision, classify, classify_chromium_ecore_detail, retry_policy,
+    classify, classify_chromium_ecore_detail, retry_policy, ErrorClass, RetryDecision,
 };
 
 #[test]

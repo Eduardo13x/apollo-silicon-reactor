@@ -508,11 +508,7 @@ mod tests {
             tp.observe("rustc", 11, 2);
         }
         let h = tp.pressure_headroom_for_incoming(11, 2);
-        assert!(
-            h <= HEADROOM_CAP,
-            "headroom must not exceed {}",
-            HEADROOM_CAP
-        );
+        assert!(h <= HEADROOM_CAP, "headroom must not exceed {HEADROOM_CAP}");
     }
 
     #[test]
@@ -528,7 +524,7 @@ mod tests {
 
         // Fill up to MAX_TRACKED_APPS
         for i in 0..MAX_TRACKED_APPS {
-            let name = format!("App{}", i);
+            let name = format!("App{i}");
             tp.observe(&name, 12, 3);
         }
 

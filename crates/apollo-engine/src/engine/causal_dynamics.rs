@@ -1768,6 +1768,7 @@ mod tests {
         EvidencePromotion {
             evidence_id: EvidenceId(evidence_id),
             candidate,
+            acceptance_sequence: 1,
             confidence: 0.92,
             repetitions: 3,
             contradiction_count: 0,

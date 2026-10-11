@@ -81,21 +81,35 @@ fn thermal_turbo_and_chromium_tick_ask_the_chokepoint_before_sigstop() {
     let thermal =
         fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_thermal_freeze.rs"))
             .expect("thermal");
+    let kill_at = thermal
+        .find("libc::kill")
+        .expect("thermal must still contain libc::kill");
+    let permit_at = thermal
+        .find("freeze_is_permitted")
+        .expect("thermal must call freeze_is_permitted");
+    assert!(
+        permit_at < kill_at,
+        "thermal: freeze_is_permitted must appear before libc::kill"
+    );
+
+    // Display turbo used to SIGSTOP; CognitiveCore is now the unique freeze
+    // producer. Turbo may still consult the chokepoint to skip candidates,
+    // but it must not issue kill.
     let turbo =
         fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_turbo_manager.rs"))
             .expect("turbo");
-    for (label, src) in [("thermal", thermal.as_str()), ("turbo", turbo.as_str())] {
-        let kill_at = src
-            .find("libc::kill")
-            .unwrap_or_else(|| panic!("{label} must still contain libc::kill"));
-        let permit_at = src
-            .find("freeze_is_permitted")
-            .unwrap_or_else(|| panic!("{label} must call freeze_is_permitted"));
-        assert!(
-            permit_at < kill_at,
-            "{label}: freeze_is_permitted must appear before libc::kill"
-        );
-    }
+    assert!(
+        !turbo.contains("libc::kill"),
+        "turbo must not SIGSTOP; CognitiveCore is the unique freeze producer"
+    );
+    assert!(
+        turbo.contains("freeze_is_permitted"),
+        "turbo must still consult freeze_is_permitted when skipping candidates"
+    );
+    assert!(
+        turbo.contains("CognitiveCore is the unique freeze producer"),
+        "turbo must refuse freeze actuation at the unique-producer seam"
+    );
 
     let tick =
         fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_chromium_tick.rs"))

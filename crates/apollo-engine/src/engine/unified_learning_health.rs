@@ -457,10 +457,17 @@ impl UnifiedLearningHealth {
         metrics.unified_learning_advice_overflow_total = self.advice_overflow_total;
         metrics.ais_local_learning_maturity = self.ais.local_learning_maturity;
         metrics.ais_unified_learning_evidence = self.ais.unified_learning_evidence;
-        metrics.ais_learning = self.ais.learning;
-        metrics.ais_wisdom = self.ais.wisdom;
+        // Composite AIS dimensions are owned by AisRuntimeWorker /
+        // merge_cycle_metrics. Publishing the namespaced learning projection
+        // here must not overwrite a different AIS snapshot between refreshes.
         metrics.unified_learning_ais = self.ais.clone();
-        if self.latest_resolved_episode.present {
+        metrics.suppress_foreign_generation_episode();
+        if self.latest_resolved_episode.present
+            && crate::engine::types::episode_belongs_to_current_generation(
+                self.latest_resolved_episode.resolved_cycle,
+                metrics.cycles,
+            )
+        {
             metrics.last_episode_id = self.latest_resolved_episode.id;
             metrics.last_episode_resolved_cycle = self.latest_resolved_episode.resolved_cycle;
             metrics.last_episode_action = self.latest_resolved_episode.action.clone();

@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(warn_limit_mb(500 * mb, false), 400, "80% of 500 MiB");
         assert_eq!(warn_limit_mb(500 * mb, true), 300, "60% under Rosetta");
         assert_eq!(
-            warn_limit_mb(1 * mb, false),
+            warn_limit_mb(mb, false),
             MIN_WARN_LIMIT_MB,
             "a tiny process still gets a floor, not a zero"
         );

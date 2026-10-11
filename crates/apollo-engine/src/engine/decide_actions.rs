@@ -8,13 +8,15 @@ use crate::collector::SystemSnapshot;
 use crate::engine::action_policy::ActionContext;
 use crate::engine::amx_detector;
 use crate::engine::audit_types::DecisionReason;
-use crate::engine::blocked_action_journal::BlockerKind;
+use crate::engine::cognitive_model::{
+    AdaptivePerception, CognitiveCore, ProcessObservation, SharedZ, TeacherEvidence,
+};
+use crate::engine::cognitive_targeting::ThreadObservation;
 use crate::engine::janelia_opportunity::{in_janelia_scope, JaneliaOpportunity};
 use crate::engine::outcome_tracker::{HopGroupWeight, PatternWeight, WorkloadHop};
 use crate::engine::overflow_guard::OverflowThresholds;
 use crate::engine::safety::ProtectionLevel;
 use crate::engine::shadow_evaluator::ShadowEvaluator;
-use crate::engine::thread_selfcounts::IpcClass;
 use crate::engine::types::{
     BlockerScore, InteractiveContext, LatencyTarget, OptimizationProfile, RootAction,
 };
@@ -30,11 +32,13 @@ use crate::engine::world_state::WorldIdentity;
 //
 // Paper: [Nygard 2018 §8.5] adaptive capacity limits via shadowing.
 
+#[allow(dead_code)]
 fn shadow_evaluator_cell() -> &'static ShadowEvaluator {
     static CELL: OnceLock<ShadowEvaluator> = OnceLock::new();
     CELL.get_or_init(ShadowEvaluator::default)
 }
 
+#[allow(dead_code)]
 fn shadow_disagreements_path() -> &'static Path {
     static CELL: OnceLock<PathBuf> = OnceLock::new();
     CELL.get_or_init(|| {
@@ -142,6 +146,10 @@ pub struct DecisionOutput {
     /// field, summed across cycles; it is the half of the divergence check
     /// that has no dependency on anything downstream ever running.
     pub janelia_opportunities_seen: u64,
+    /// Cognitive identity for this cycle. Produced only by
+    /// [`crate::engine::cognitive_model::CognitiveCore`]. `actions` is the
+    /// materialization of Proposed heads plus mechanical families.
+    pub cognitive_frame: crate::engine::cognitive_model::ApolloDecisionFrame,
 }
 
 /// Returns true if the process name contains a known interactive app pattern.
@@ -168,6 +176,18 @@ pub fn is_interactive_app_name(name: &str) -> bool {
 
 fn is_interactive_base(name: &str) -> bool {
     is_interactive_app_name(name)
+}
+
+fn distill_tick_scale_for_action(
+    action: &RootAction,
+    freeze_scale: Option<f64>,
+    throttle_scale: Option<f64>,
+) -> Option<f64> {
+    match action {
+        RootAction::FreezeProcess { .. } => freeze_scale,
+        RootAction::ThrottleProcess { .. } => throttle_scale,
+        _ => None,
+    }
 }
 
 /// Match a learned-policy pattern against a (possibly macOS-truncated)
@@ -346,6 +366,7 @@ fn top_blockers(
 /// gate_d zombifies on M1 8GB (slow swap growth defeats hazard model).
 ///
 /// `swap_total_bytes == 0` returns `false` (no swap configured / pre-init).
+#[allow(dead_code)]
 pub(crate) fn evaluate_gate_e(
     swap_used_bytes: u64,
     swap_total_bytes: u64,
@@ -360,6 +381,7 @@ pub(crate) fn evaluate_gate_e(
 }
 
 #[inline]
+#[allow(dead_code)]
 fn corroborate_memory_action_gate(gates_fired: bool, corroborated: Option<bool>) -> bool {
     gates_fired && corroborated.unwrap_or(true)
 }
@@ -535,12 +557,10 @@ pub fn decide_actions(
         is_background_noise_base(name) || noise_lc.iter().any(|p| name_lc.contains(p.as_str()))
     };
 
-    let mut actions = Vec::new();
+    let mut other_actions: Vec<RootAction> = Vec::new();
     let mut janelia_opportunities: Vec<JaneliaOpportunity> = Vec::new();
     let mut janelia_opportunities_seen: u64 = 0;
     let mut low_value_skipped: Vec<String> = Vec::new();
-    // Observability counters for enriched telemetry.
-    let mut display_boosts_emitted: usize = 0;
     let mut freeze_gate = "none".to_string();
 
     // Dev-first: protect critical background workloads and their children.
@@ -639,1201 +659,247 @@ pub fn decide_actions(
             context
         };
 
-    // 1) Wait-graph practical: temporary boost for top blockers.
-    let blocker_boost_count = match latency_target {
-        LatencyTarget::Max => 3,
-        LatencyTarget::Low => 1,
-        LatencyTarget::Normal => 2,
-    };
-    for blocker in blockers.iter().take(blocker_boost_count) {
-        // APPROACH 1 — BOOST-path complete-mediation guard. Hard-protected
-        // names (Brave/Chromium, WindowServer outside the display-pipeline
-        // carve-out, configd, …) take cooperative paths in execute_actions
-        // (PRIO_DARWIN_BG + jetsam BACKGROUND demote). Emitting a wait-graph
-        // Boost for them feeds the Brave RAM loop documented 2026-06-07.
-        // [Saltzer & Kaashoek 2009 §3.3] complete mediation invariant.
-        if !crate::engine::safety::acceleration_permitted(&blocker.name) {
-            crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
-            low_value_skipped.push(format!("hard-protected-boost-skip:{}", blocker.name));
-            continue;
-        }
-        // Inv#11: PID-only context here; look up start_sec via daemon_helpers.
-        let (start_sec, start_usec) = crate::engine::daemon_helpers::pid_start_time(blocker.pid);
-        actions.push(RootAction::BoostProcess {
-            pid: blocker.pid,
-            name: blocker.name.clone(),
-            reason: format!("wait-graph blocker score {:.2}", blocker.score),
-            decision_reason: DecisionReason::WaitGraphBlocker,
-            start_sec,
-            start_usec,
-        });
-    }
-
-    // 2) Context-aware scheduling.
-    for (pid, process) in sys.processes() {
-        let name = process.name();
-        let pid = pid.as_u32();
-
-        if critical_pids.contains(&pid) {
-            continue;
-        }
-
-        // Habituation: skip processes whose state hasn't changed in N cycles.
-        // Their previous throttle/boost action is maintained by the executor.
-        // Dishabituation occurs when CPU or RSS bucket changes (daemon side).
-        if habituated_pids.contains(&pid) {
-            continue;
-        }
-
-        // Compute name_lc once after early-skips. Reused by both is_interactive
-        // and is_background_noise closures below. Owned only when needed for
-        // action push (lazy String alloc on hot path).
-        let name_lc = name.to_ascii_lowercase();
-
-        if is_interactive(name, &name_lc, pid) {
-            // APPROACH 1 — primary BOOST-path guard. INTERACTIVE_APPS
-            // contains "Brave" (line 79) which is *also* hard-protected
-            // against SIGSTOP (CLAUDE.md "Chromium SIGSTOP never"). Before
-            // this guard, a Brave Browser Helper hitting pressure 0.74
-            // was promoted via is_interactive → BoostProcess, raising QoS
-            // and feeding the very pressure the daemon was trying to
-            // relieve (2026-06-07T19:35Z prod loop: 110/200 boosts on
-            // Brave). Cooperative throttle paths in execute_actions
-            // remain the right answer for these names; `continue` here
-            // routes them to the next decision arm without a Boost.
-            if !crate::engine::safety::acceleration_permitted(name) {
-                crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
-                low_value_skipped.push(format!("hard-protected-boost-skip:{name}"));
-                continue;
-            }
-            actions.push(RootAction::BoostProcess {
-                pid,
-                name: name.to_string(),
-                reason: "interactive focus boost".to_string(),
-                decision_reason: DecisionReason::InteractiveFocus,
-                start_sec: process.start_time(),
-                start_usec: 0,
-            });
-            continue;
-        }
-
-        if is_background_noise(name, &name_lc) {
-            // User active at low pressure: defer background throttling — jank isn't worth it.
-            if skip_bg_throttle_user_active {
-                low_value_skipped.push(format!("user-active-skip:{name}"));
-                continue;
-            }
-            // Outcome-tracker feedback: skip processes whose effectiveness is
-            // not meaningfully above the natural baseline fluctuation rate.
-            // Uses calibrated threshold (90% of baseline) to avoid false positives
-            // from correlated pressure drops. Requires ≥20 throttle observations.
-            if pattern_weights
-                .get(name)
-                .map(|w| w.is_low_value_vs_baseline(outcome_baseline))
-                .unwrap_or(false)
-            {
-                low_value_skipped.push(name.to_string());
-                continue;
-            }
-
-            // HRPO group-level intelligence (Dr. Zero):
-            // 1. Hard-skip: groups throttled ≥15x with effectiveness <12%
-            // 2. Graded-skip: groups 12-50% effectiveness throttled proportionally
-            //    (anti-paralysis floor at 25% per NotebookLM "Subnormal Lockout")
-            // 3. Explore: groups with high prediction error get tested regardless
-            //
-            // 2026-05-12: was binary cliff at <12%. Now graded so 80%-wasted
-            // groups (Browser eff 19%) get fewer throttles per cycle without
-            // exploration starvation. [Sutton & Barto 2018 §2.6] ε-greedy
-            // exploration floor; effective_count + predicted_effectiveness
-            // EMA (α=0.1, ~10-sample memory) ensures fast recovery if the
-            // workload changes (e.g., Brave update).
-            {
-                let hop = WorkloadHop::from_process_name(name);
-                if let Some(group) = hop_groups.get(&hop) {
-                    if !group.needs_exploration() {
-                        // Hard skip retained for genuinely bad groups.
-                        if group.throttle_count >= 15
-                            && group.effectiveness() < 0.12
-                            && !matches!(context, InteractiveContext::ThermalConstrained)
-                        {
-                            low_value_skipped.push(format!("hrpo-skip:{name}"));
-                            continue;
-                        }
-                        // Graded skip via deterministic name hash, fractional
-                        // admission proportional to group health.
-                        if group.throttle_count >= 15
-                            && !matches!(context, InteractiveContext::ThermalConstrained)
-                        {
-                            // 2026-05-12: floor raised 0.25 → 0.50 per user
-                            // feedback ("Apollo se siente como que hace nada
-                            // ahora"). The 25% floor was correctly defensive
-                            // (anti subnormal-lockout per NotebookLM) but
-                            // dropped Browser throttle volume so far below
-                            // the prior baseline that the daemon felt
-                            // quiescent. 50% floor preserves exploration
-                            // recovery (predicted_effectiveness EMA α=0.1
-                            // still drives the upper half of the band) while
-                            // bringing throttle volume back to a perceptible
-                            // level. Browser at eff=0.19 → mult = clamp(0.195,
-                            // 0.50, 1.0) = 0.50 → ~50% of candidates admitted
-                            // instead of ~25%.
-                            let mult = (0.5 * group.effectiveness()
-                                + 0.5 * group.predicted_effectiveness)
-                                .clamp(0.50, 1.0);
-                            if mult < 1.0 {
-                                let hash = name
-                                    .bytes()
-                                    .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
-                                let admit_threshold = (mult * 1024.0) as u32;
-                                if (hash % 1024) >= admit_threshold {
-                                    low_value_skipped.push(format!("hrpo-graded:{name}"));
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Causal graph: skip processes proven causally ineffective.
-            // If "throttle:X → pressure_drop" confidence < 0.20 with ≥5 observations,
-            // throttling X doesn't actually reduce pressure — skip it.
-            // Thermal emergencies bypass this (safety first).
-            if !matches!(context, InteractiveContext::ThermalConstrained) {
-                let causal_key = format!("throttle:{name}");
-                if let Some(&conf) = causal_confidence.get(&causal_key) {
-                    if conf < 0.20 {
-                        low_value_skipped.push(format!("causal-skip:{name}"));
-                        continue;
-                    }
-                }
-                // World-model Mode-2 gate (2026-06-11, extended from the
-                // freeze path same day): imagine the throttle through the
-                // calibrated causal model. Solid evidence that the predicted
-                // drop loses to the do-nothing drift → skip. Unknown admits;
-                // thermal emergencies bypass (same exemption as above).
-                if let crate::engine::world_model::Imagined::DoNothingDominates { .. } =
-                    world_model.imagine(&causal_key)
-                {
-                    crate::engine::lse_counters::LSE_COUNTERS.inc_world_model_dominance_skip();
-                    low_value_skipped.push(format!("world-model-skip:{name}"));
-                    continue;
-                }
-            }
-
-            // IPC-aware throttling: use per-process IPC to modulate aggressiveness.
-            // Low IPC = memory-bound (stalled on cache misses) → throttle won't slow it down.
-            // High IPC = compute-efficient → throttling directly hurts throughput.
-            let ipc_class = ipc_hints
-                .get(&pid)
-                .map(|&ipc| IpcClass::from_ipc(ipc))
-                .unwrap_or(IpcClass::Mixed);
-
-            // Skip throttling for highly optimized compute-bound processes
-            // unless we're in thermal emergency OR the system is highly memory-stalled.
-            // [Hennessy & Patterson 2017] when system-wide DRAM bandwidth is saturated
-            // (>80%), even "compute-bound" processes are sharing a memory bottleneck —
-            // IPC protection is less meaningful in that regime.
-            let system_memory_stressed = dram_bandwidth_pct >= 0.80;
-            if !ipc_class.safe_to_throttle()
-                && !matches!(effective_context, InteractiveContext::ThermalConstrained)
-                && !system_memory_stressed
-            {
-                low_value_skipped.push(format!("ipc-protected:{name}"));
-                continue;
-            }
-
-            // B.6 Chromium non-invasive containment: never hard-throttle Chromium family.
-            if !crate::engine::safety::can_hard_throttle(name) {
-                low_value_skipped.push(format!("chromium-no-throttle:{name}"));
-                continue;
-            }
-
-            // B.6 macOS cooperation: when the kernel is already handling pressure
-            // (compressor active, swap growing), Apollo steps back from throttle.
-            // Throttling adds latency to processes already under kernel pressure.
-            let macos_coop = crate::engine::safety::MacOSCooperationMode::from_pressure_signals(
-                snapshot.pressure.compressor_pressure,
-                snapshot.pressure.swap_delta_bytes_per_sec,
-                0,
-            );
-            if macos_coop.should_step_back() {
-                low_value_skipped.push(format!("macos-handling-skip:{name}"));
-                continue;
-            }
-
-            let aggressive = match effective_context {
-                InteractiveContext::ThermalConstrained => true,
-                InteractiveContext::BackgroundPressure => {
-                    // Memory-bound processes: always throttle aggressively
-                    // (throttling won't make them slower).
-                    // Mixed/other: aggressive only if profile says so.
-                    ipc_class.safe_to_throttle_aggressive()
-                        || matches!(profile, OptimizationProfile::AggressiveRoot)
-                }
-                InteractiveContext::InteractiveFocus => {
-                    ipc_class.safe_to_throttle_aggressive()
-                        && matches!(profile, OptimizationProfile::AggressiveRoot)
-                }
-            };
-            // Per-process signals for reason string and aggressive override.
-            let wakeup_rate = wakeup_hints.get(&pid).copied().unwrap_or(0.0);
-            let footprint_mb = footprint_hints.get(&pid).copied().unwrap_or(0.0);
-            let disk_mbps = io_burst_hints.get(&pid).copied().unwrap_or(0.0);
-            let anomaly_score = anomaly_hints.get(&pid).copied().unwrap_or(0.0);
-            let is_wakeup_vampire = wakeup_rate >= 100.0;
-            let is_io_burst = disk_mbps >= 5.0;
-            let is_anomalous = anomaly_score >= crate::engine::process_baseline::ANOMALY_THRESHOLD;
-            // DRAM bandwidth: prefer throttling high-footprint processes when bus is saturated.
-            // [Intel Memory Bandwidth Allocation / IOReport AMC]
-            let bandwidth_priority = dram_bandwidth_pct >= 0.80 && footprint_mb > 100.0;
-            // Aggressive modifiers: stall, vampire, I/O-burst, anomaly all escalate to aggressive.
-            // [Apple Energy Diagnostics; Bhagwan & Savage 2002; Chandola 2009]
-            let aggressive = aggressive
-                || system_cpu_stalled
-                || is_wakeup_vampire
-                || is_io_burst
-                || is_anomalous;
-
-            let ipc = ipc_hints.get(&pid).copied().unwrap_or(0.0);
-            let (reason, decision_reason) = if is_anomalous {
-                (
-                    format!("anomaly throttle (score={anomaly_score:.1}x baseline, ipc={ipc:.2})"),
-                    DecisionReason::AnomalyDetected,
-                )
-            } else if is_io_burst {
-                (
-                    format!("io-burst throttle ({disk_mbps:.1} MB/s writes, ipc={ipc:.2})"),
-                    DecisionReason::IoBurst,
-                )
-            } else if is_wakeup_vampire {
-                (
-                    format!("wakeup-vampire throttle ({wakeup_rate:.0}/s wakeups, ipc={ipc:.2})"),
-                    DecisionReason::WakeupVampire,
-                )
-            } else if bandwidth_priority {
-                (
-                    format!(
-                        "dram-bw throttle (bw={:.0}%, footprint={:.0}MB, ipc={:.2})",
-                        dram_bandwidth_pct * 100.0,
-                        footprint_mb,
-                        ipc
-                    ),
-                    DecisionReason::DramBandwidth,
-                )
-            } else {
-                (
-                    format!("ipc-aware throttle ({context:?}, ipc={ipc:.2})"),
-                    DecisionReason::PressureContext,
-                )
-            };
-
-            actions.push(RootAction::ThrottleProcess {
-                pid,
-                name: name.to_string(),
-                aggressive,
-                reason,
-                decision_reason,
-                start_sec: process.start_time(),
-                start_usec: 0,
-            });
-        }
-    }
-
-    // 3) ML workload boost: route AMX/ML inference processes to P-cores.
-    // These are user-initiated, expensive to restart, and need maximum bandwidth.
-    for &ml_pid in &ml_protected {
-        if let Some(process) = sys.process(sysinfo::Pid::from_u32(ml_pid)) {
-            let name = process.name();
-            // APPROACH 1 — same complete-mediation guard. AMX detection is
-            // name-derived; a hard-protected ML adjacent process (e.g. a
-            // language server doing ML inference) must still route via the
-            // cooperative path, not gain P-core priority via Boost.
-            if !crate::engine::safety::acceleration_permitted(name) {
-                crate::engine::lse_counters::LSE_COUNTERS.inc_hard_protected_boost_skipped();
-                low_value_skipped.push(format!("hard-protected-boost-skip:{name}"));
-                continue;
-            }
-            actions.push(RootAction::BoostProcess {
-                pid: ml_pid,
-                name: name.to_string(),
-                reason: "ML/AMX workload — P-core routing".to_string(),
-                decision_reason: DecisionReason::MLWorkload,
-                start_sec: process.start_time(),
-                start_usec: 0,
-            });
-        }
-    }
-
-    // 3b) Display pipeline proactive boost — when swap starts growing, promote
-    // display-critical daemons to P-cores BEFORE throttling background processes.
-    // This prevents the display pipeline from losing P-core access during the
-    // scheduler rebalance that follows background E-core routing.
-    // [WWDC 2021 "Tune CPU job scheduling with QoS"; Anderson & Dahlin 2014 "OS Fundamentals"]
-    //
-    // APPROACH 1 carve-out: WindowServer/Dock/SystemUIServer ARE hard-protected
-    // but the display-pipeline boost IS the cooperative path for them. Do NOT
-    // add a `hard_protected_contains` guard here — the exact-name list at
-    // `safety::display_pipeline_boost_targets()` is the intended chokepoint
-    // for this site, and the reflex broker authorises from the same list.
-    {
-        let swap_delta_mb = snapshot.pressure.swap_delta_bytes_per_sec / (1024.0 * 1024.0);
-        // Trigger when swap grows ≥ 0.5 MB/s — early pressure signal, not crisis.
-        if swap_delta_mb >= 0.5 {
-            let mut display_boosts: Vec<RootAction> = Vec::new();
-            for (pid, process) in sys.processes() {
-                let name = process.name().to_string();
-                if crate::engine::safety::is_display_pipeline_boost_target(&name) {
-                    display_boosts.push(RootAction::BoostProcess {
-                        pid: pid.as_u32(),
-                        name,
-                        reason: format!("display pipeline — swap +{swap_delta_mb:.1} MB/s"),
-                        decision_reason: DecisionReason::DisplayPipeline,
-                        start_sec: process.start_time(),
-                        start_usec: 0,
-                    });
-                }
-            }
-            // Prepend so display boosts run before any throttle/freeze actions.
-            display_boosts_emitted = display_boosts.len();
-            display_boosts.append(&mut actions);
-            actions = display_boosts;
-        }
-    }
-
-    // 3c) WindowServer high-CPU boost: when the display compositor is using >20% CPU,
-    // explicitly boost it to P-cores to prevent jank from scheduler preemption.
-    // WindowServer is already in protected_processes() so it won't be frozen/throttled,
-    // but a proactive BoostProcess ensures the scheduler keeps it on a P-core.
-    // [WWDC 2021] "Tune CPU job scheduling with QoS" — compositor must stay on P-cores
-    // under load; explicit QoS boost guarantees scheduling priority.
-    //
-    // APPROACH 1 carve-out: WindowServer is hard-protected AND we explicitly
-    // WANT to boost it under high CPU. Do NOT add a `hard_protected_contains`
-    // guard here; the exact-name `== "WindowServer"` predicate is the
-    // intended chokepoint and overlaps with hard-protected by design.
-    {
-        const WS_CPU_BOOST_THRESHOLD: f32 = 20.0;
-        for (pid, process) in sys.processes() {
-            if process.name() == "WindowServer" && process.cpu_usage() > WS_CPU_BOOST_THRESHOLD {
-                actions.push(RootAction::BoostProcess {
-                    pid: pid.as_u32(),
-                    name: "WindowServer".to_string(),
-                    reason: format!(
-                        "display compositor high CPU ({:.0}%) — P-core priority",
-                        process.cpu_usage()
-                    ),
-                    decision_reason: DecisionReason::CompositorPriority,
-                    start_sec: process.start_time(),
-                    start_usec: 0,
-                });
-                break; // Only one WindowServer process
-            }
-        }
-    }
-
-    // 4) Phase 1: Thread-level scheduling for multi-threaded processes.
-    // For non-interactive, non-critical processes using >15% CPU with multiple threads,
-    // route hot threads to P-cores and cold threads to E-cores.
-    // S4 cutover: lock once at the head of this read-mostly block (enumerate_threads
-    // + analyze_threads are non-mutating queries on the shared MachQoSManager).
-    // Guard drops at the close of the block (line ~1095).
-    if let Some(arc) = qos_mgr.as_ref() {
-        let mut mgr_guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let mgr = &mut *mgr_guard;
-        let thread_cpu_threshold = 15.0;
-        let mut thread_actions_emitted = 0usize;
-        let max_thread_actions = match profile {
-            OptimizationProfile::AggressiveRoot => 20,
-            OptimizationProfile::SafeRoot => 4,
-            OptimizationProfile::BalancedRoot => 10,
-        };
-
-        for (pid, process) in sys.processes() {
-            if thread_actions_emitted >= max_thread_actions {
-                break;
-            }
-            let pid_u32 = pid.as_u32();
-            let cpu = process.cpu_usage();
-
-            // Most processes are below the CPU threshold. Reject them before
-            // allocating and lowercasing their names for interactive matching.
-            if critical_pids.contains(&pid_u32) || cpu < thread_cpu_threshold {
-                continue;
-            }
-            let name = process.name().to_string();
-            let name_lc = name.to_ascii_lowercase();
-            if is_interactive(&name, &name_lc, pid_u32) {
-                continue;
-            }
-
-            // Enumerate threads and analyze patterns.
-            if let Some(threads) = mgr.enumerate_threads(pid_u32) {
-                if threads.len() < 2 {
-                    continue; // Single-threaded: task-level scheduling is sufficient.
-                }
-
-                let analysis = mgr.analyze_threads(pid_u32, &threads);
-
-                // Inv#11 (2026-06-06): hoist start_sec/start_usec once for all 5
-                // SetThreadQoS emit sites below — closes the A-B-A window at
-                // execute_actions.rs SetThreadQoS arm.
-                let start_sec = process.start_time();
-                let start_usec: u64 = 0;
-
-                // Pattern-aware scheduling:
-                match analysis.pattern {
-                    crate::engine::mach_qos::ThreadPattern::Runaway => {
-                        // Runaway thread: throttle only the hot thread(s),
-                        // don't penalize the whole process.
-                        for &idx in &analysis.hot {
-                            if thread_actions_emitted >= max_thread_actions {
-                                break;
-                            }
-                            actions.push(RootAction::SetThreadQoS {
-                                pid: pid_u32,
-                                name: name.clone(),
-                                thread_index: idx,
-                                tier: "utility".to_string(),
-                                reason: format!(
-                                    "runaway thread #{} in {} (1 hot / {} threads)",
-                                    idx, name, analysis.thread_count
-                                ),
-                                decision_reason: DecisionReason::AnomalyDetected,
-                                // Utility QoS is the scheduler-supported demotion.
-                                // Mach affinity tags group related threads; they do
-                                // not select an E-core cluster.
-                                affinity_tag: None,
-                                start_sec,
-                                start_usec,
-                            });
-                            thread_actions_emitted += 1;
-                        }
-                    }
-                    crate::engine::mach_qos::ThreadPattern::Saturated => {
-                        // CPU-bound saturation: legitimate workload (build, render).
-                        // Don't interfere — the process needs all its threads on P-cores.
-                        // Only route truly idle threads to E-cores.
-                        for &idx in &analysis.cold {
-                            if thread_actions_emitted >= max_thread_actions {
-                                break;
-                            }
-                            actions.push(RootAction::SetThreadQoS {
-                                pid: pid_u32,
-                                name: name.clone(),
-                                thread_index: idx,
-                                tier: "background".to_string(),
-                                reason: format!(
-                                    "cold thread #{} in saturated {} ({}/{} active)",
-                                    idx, name, analysis.active_count, analysis.thread_count
-                                ),
-                                decision_reason: DecisionReason::ThreadQoSRouting,
-                                affinity_tag: None,
-                                start_sec,
-                                start_usec,
-                            });
-                            thread_actions_emitted += 1;
-                        }
-                    }
-                    crate::engine::mach_qos::ThreadPattern::IoBound => {
-                        // I/O-bound: most threads waiting. Move entire process
-                        // to E-cores aggressively — it's not using CPU anyway.
-                        for &idx in &analysis.cold {
-                            if thread_actions_emitted >= max_thread_actions {
-                                break;
-                            }
-                            actions.push(RootAction::SetThreadQoS {
-                                pid: pid_u32,
-                                name: name.clone(),
-                                thread_index: idx,
-                                tier: "background".to_string(),
-                                reason: format!(
-                                    "I/O-bound thread #{} in {} ({}/{} waiting)",
-                                    idx,
-                                    name,
-                                    analysis.cold.len(),
-                                    analysis.thread_count,
-                                ),
-                                decision_reason: DecisionReason::ThreadQoSRouting,
-                                // I/O-bound: kernel handles I/O wait better than user-space hint.
-                                // Leave tag=None to let kernel keep default scheduling.
-                                affinity_tag: None,
-                                start_sec,
-                                start_usec,
-                            });
-                            thread_actions_emitted += 1;
-                        }
-                    }
-                    crate::engine::mach_qos::ThreadPattern::Normal => {
-                        // Normal mixed pattern: original hot→P-core, cold→E-core logic.
-                        for &idx in &analysis.hot {
-                            if thread_actions_emitted >= max_thread_actions {
-                                break;
-                            }
-                            actions.push(RootAction::SetThreadQoS {
-                                pid: pid_u32,
-                                name: name.clone(),
-                                thread_index: idx,
-                                tier: "interactive".to_string(),
-                                reason: format!("hot thread #{idx} in {name} (cpu={cpu:.1}%)"),
-                                decision_reason: DecisionReason::ThreadQoSRouting,
-                                // Interactive QoS communicates latency intent to
-                                // the heterogeneous scheduler directly.
-                                affinity_tag: None,
-                                start_sec,
-                                start_usec,
-                            });
-                            thread_actions_emitted += 1;
-                        }
-                        for &idx in &analysis.cold {
-                            if thread_actions_emitted >= max_thread_actions {
-                                break;
-                            }
-                            actions.push(RootAction::SetThreadQoS {
-                                pid: pid_u32,
-                                name: name.clone(),
-                                thread_index: idx,
-                                tier: "background".to_string(),
-                                reason: format!("cold thread #{idx} in {name} (waiting)"),
-                                decision_reason: DecisionReason::ThreadQoSRouting,
-                                affinity_tag: None,
-                                start_sec,
-                                start_usec,
-                            });
-                            thread_actions_emitted += 1;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 4b) REMOVED 2026-09-05 — deferrable ML-daemon throttle.
-    //
-    // The block emitted a soft throttle for nine Apple intelligence daemons
-    // under memory pressure. It could not actuate, at three independent
-    // layers, and the journal agrees: 0 emissions across 1535 throttles and
-    // three weeks (2026-08-16 → 09-06), while the same swap trigger produced
-    // 444 DisplayPipeline boosts and `ml_throttle_source` read "pressure".
-    //
-    //   decide   `critical_pids` holds 7 of 11 live instances — the parent
-    //            walk seeds from launchd (pid 1, hard-protected) and marks
-    //            every child of it critical.
-    //   execute  `classify_protection_canonical` blocks four of the names,
-    //            which the seed policy also lists as protected_patterns.
-    //   execute  `is_apple_platform_process` blocks all eleven, always.
-    //
-    // The third is absolute, so no amount of tuning at the first two would
-    // have made it fire. Reinstating it means deciding, with evidence, that
-    // Apollo should throttle Apple platform binaries — a different question
-    // than the one this block silently claimed to have answered.
-
-    // 5) Pressure actions with hysteresis-ish behavior by context.
-    //
-    // User context gates (applied before freeze logic):
-    // - call_in_progress or has_sleep_assertion → skip freeze entirely (user is in a call
-    //   or watching media; SIGSTOP would cause visible jank / dropped frames / audio glitch)
-    // - idle_long (>120s) → relax gate thresholds (-10pp pressure, -30% swap commit)
-    //   User is away; aggressive optimization causes zero jank.
-    // - recently_active (<15s) → tighten gate thresholds (+5pp pressure, +30% swap commit)
-    //   User is actively present; conserve fluidity headroom.
-    // [Riva & Mantovani 2014] "User context awareness for mobile computing"
-    // Pass current memory pressure so a high-pressure crisis (≥0.75) overrides
-    // background-task sleep assertions. Without this, a single Electron renderer
-    // holding PreventUserIdleSleep blocks every freeze even when swap is climbing.
+    // Perception only: candidates + features. Ranking is CognitiveCore::rank.
     let freeze_skip_by_user = user_ctx.freeze_protected(
         snapshot.pressure.memory_pressure,
         snapshot.pressure.thrashing_score,
         crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0),
     );
     let gate_offset = user_ctx.pressure_gate_offset();
-
-    // macOS cooperation: when the kernel is already handling memory pressure
-    // (compressor active, swap growing, jetsam fired), Apollo should step back
-    // from direct interventions and let macOS manage. Apollo supplements with
-    // hints (jetsam tier, purgeable hints) rather than overriding the kernel.
     let cooperation = crate::engine::safety::MacOSCooperationMode::from_pressure_signals(
         snapshot.pressure.compressor_pressure,
         snapshot.pressure.swap_delta_bytes_per_sec,
-        // B.6 gap fix (2026-06-10): real signal via shadow_signals. Producer
-        // is learning_tick's OomKill arm (SystemLogIngester poll). Holds 1
-        // for 300s after a kernel kill so JetsamFired observation mode
-        // actually engages instead of being permanently unreachable.
         crate::engine::shadow_signals::recent_jetsam_kills(),
     );
     let macos_is_handling = cooperation.should_step_back();
-    match context {
-        InteractiveContext::BackgroundPressure | InteractiveContext::ThermalConstrained => {
-            // Dev-first: no-freeze by default. Only consider freeze under extreme memory pressure
+    let survival_mode = crate::engine::safety::survival_mode_active_capacity(
+        snapshot.pressure.memory_pressure,
+        snapshot.pressure.swap_used_bytes,
+        snapshot.pressure.swap_total_bytes,
+        snapshot.memory.total_ram,
+    );
 
-            // B.6 macOS cooperation: when the kernel is already handling pressure,
-            // Apollo steps back from freeze/throttle and focuses on hints only.
-            if macos_is_handling {
-                // Still emit jetsam tier hints and purgeable hints, but skip freeze/throttle.
-                // Apollo is a cooperator, not a director.
-            }
-            // AND swap growth, and never for protected/critical workloads.
-            // Secondary gate: on memory-constrained systems (≥1.5 GB swap in use) the classic
-            // swap_delta trigger fires too late — RAM is already thrashing before delta rises.
-            // Allow freezing once memory_pressure ≥ 0.75 with significant swap already committed.
-            let swap_committed_gb =
-                snapshot.pressure.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-            // Two-gate early-warning: act before compressor becomes bottleneck.
-            // Gate A: extreme_pressure + swap growing ≥ 2 MB/s (lowered from 5 MB/s)
-            // Gate B: moderate pressure (≥0.75) + swap committed ≥ 1.0 GB (lowered from 1.5)
-            // On 8 GB M1, 1.0 GB swap = compressor already stressed; 1.5 GB = already stuttering.
-            // [Dulloor 2016 "Data tiering in heterogeneous memory" EuroSys;
-            //  macOS UCS compressor — compression triggers ~62% of physical RAM used]
-            //
-            // User context offsets applied to gate thresholds (gate_offset from UserContext):
-            //   idle long  → gate_offset = -0.10 → lower gate = earlier, more aggressive freeze
-            //   active     → gate_offset = +0.05 → raise gate = freeze only at higher pressure
-            let gate_b_pressure = 0.75 + gate_offset;
-            let gate_b_swap_gb = if gate_offset < 0.0 {
-                0.7
-            } else if gate_offset > 0.0 {
-                1.3
-            } else {
-                1.0
-            };
-            let gate_a = snapshot.pressure.memory_pressure >= thresholds.extreme_pressure
-                && snapshot.pressure.swap_delta_bytes_per_sec > (2.0 * 1024.0 * 1024.0);
-            let gate_b = snapshot.pressure.memory_pressure >= gate_b_pressure
-                && swap_committed_gb >= gate_b_swap_gb;
-            // Gate C: VM flow gate. Activates when the compressor is churning
-            // hard (thrashing_score > 5_000 events/s weighted) even if the
-            // absolute pressure percentage hasn't crossed the extreme gate.
-            // Rationale: a system at 0.68 pressure with 10k compressions/s is
-            // thrashing; a system at 0.80 pressure with 0 compressions/s is
-            // resting. The flow signal catches the first case earlier than
-            // the level-based gates A and B.
-            //
-            // Requires the gate_a pressure floor so we don't freeze under
-            // transient compressor spikes at truly healthy pressure (<55%).
-            // [Denning 1968 "Working Set Model"] — fault rate, not residency,
-            // defines working-set quality.
-            let gate_c = snapshot.pressure.thrashing_score > 5_000.0
-                && snapshot.pressure.memory_pressure >= 0.55;
+    let mut perception = AdaptivePerception::empty();
+    perception.blockers = blockers.clone();
+    perception.context = context;
+    perception.effective_context = effective_context;
+    perception.latency_target = latency_target;
+    perception.profile = profile;
+    perception.skip_bg_throttle_user_active = skip_bg_throttle_user_active;
+    perception.freeze_skip_by_user = freeze_skip_by_user;
+    perception.macos_handling = macos_is_handling;
+    perception.macos_emit_jetsam_hints = cooperation.should_emit_jetsam_hints();
+    perception.memory_pressure = snapshot.pressure.memory_pressure;
+    perception.extreme_pressure = thresholds.extreme_pressure;
+    perception.swap_delta_bps = snapshot.pressure.swap_delta_bytes_per_sec;
+    perception.swap_used_bytes = snapshot.pressure.swap_used_bytes;
+    perception.swap_total_bytes = snapshot.pressure.swap_total_bytes;
+    perception.ram_total = snapshot.memory.total_ram;
+    perception.thrashing_score = snapshot.pressure.thrashing_score;
+    perception.compressor_pressure = snapshot.pressure.compressor_pressure;
+    perception.dram_bandwidth_pct = dram_bandwidth_pct;
+    perception.system_cpu_stalled = system_cpu_stalled;
+    perception.gate_offset = gate_offset;
+    perception.p_oom_30s = crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0);
+    perception.memory_regime_corroborated =
+        crate::engine::shadow_signals::get_memory_regime_corroborated();
+    perception.survival_mode = survival_mode;
 
-            // Gate D: high swap ratio + hazard model OOM risk + sustained pressure.
-            // Fires when swap is >70% full and p_oom_30s signals real risk, even
-            // without active swap growth (M1 swap is "sticky" — pages don't return
-            // freely; delta stays near zero while system is actually under threat).
-            // Prevents the freezer from being zombified in the common case of
-            // sustained-but-stable high swap with moderate memory pressure.
-            // [Camacho 2007] predictive control outperforms reactive snapshots.
-            let swap_ratio_d = if snapshot.pressure.swap_total_bytes > 0 {
-                snapshot.pressure.swap_used_bytes as f64 / snapshot.pressure.swap_total_bytes as f64
-            } else {
-                0.0
-            };
-            let p_oom_d = crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0);
-            let gate_d = swap_ratio_d >= 0.70
-                && p_oom_d >= 0.35
-                && snapshot.pressure.memory_pressure >= 0.60;
-
-            // Gate E: relative swap floor + pressure — last-resort when gate_d zombified.
-            //
-            // Problem: gate_d uses swap_ratio >= 0.70 + p_oom_30s >= 0.35. M1 8GB hazard model
-            // has weak signal under slow swap growth (no spike → no delta → low p_oom), and
-            // macOS swap_total expansion can keep ratio below 0.70 for hours of real stress.
-            // Production observation: 4GB swap used, pressure=0.70, ratio stuck at ~0.50
-            // because swap_total grew to 8GB+. Result: 0 freezes in thousands of cycles.
-            //
-            // Solution: physical signals trump probabilistic ones at high absolute swap
-            // utilization. swap_pct >= 0.85 means the kernel is at its practical compressor
-            // limit regardless of swap_total magnitude.
-            //
-            // Cooldown: per-process MAX_FROZEN_CYCLES=150 (planner) is the load-bearing
-            // anti-flap mechanism at the individual-PID level. Gate-level cooldown is
-            // unnecessary because the per-process guard already prevents oscillation on
-            // the candidate that was just thawed. Precedent: commit 8155755 added
-            // hysteresis to log_ingester for the same reason on M1 8GB.
-            //
-            // Rejected absolute-GB version (per NotebookLM peer review citing commit
-            // 602c993): swap_used_gb >= 3.5 would trip on healthy 3-4GB workloads with
-            // fluidity 0.968. Relative swap_pct preserves headroom semantics across
-            // dynamic swap_total expansion.
-            //
-            // [Denning 1968] Working Set Model — physical page absence is binary failure;
-            // no probability needed when no page room remains.
-            // [Camacho 2007] predictive control must ground in platform topology, not
-            // abstract ratios.
-            let gate_e = evaluate_gate_e(
-                snapshot.pressure.swap_used_bytes,
-                snapshot.pressure.swap_total_bytes,
-                snapshot.pressure.memory_pressure,
-            );
-
-            // User in call / media playing: skip freeze — jank is worse than memory pressure.
-            if freeze_skip_by_user {
-                freeze_gate = "user-protected".to_string();
-                // SHADOW: let the scorer evaluate the class of blocked freeze
-                // actions. Never gates — just logs disagreement for offline
-                // analysis. Uses a synthetic probe candidate (pid=0) because
-                // the gate blocks the entire class; individual PIDs are not
-                // yet enumerated at this branch. [Nygard 2018 §8.5]
-                let probe = RootAction::freeze_full(
-                    0,
-                    "<shadow-probe>",
-                    "shadow-probe",
-                    0,
-                    0,
-                    DecisionReason::PressureContext,
-                );
-                let ctx = ActionContext {
-                    pressure: snapshot.pressure.memory_pressure,
-                    swap_gb: snapshot.pressure.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                    thrashing_score: snapshot.pressure.thrashing_score,
-                    // F6 predictive signals — populated by main loop via
-                    // shadow_signals::set_p_oom_30s after signal_intel.tick().
-                    // None until first tick (cold start) or producer absent (tests).
-                    p_oom_30s: crate::engine::shadow_signals::get_p_oom_30s(),
-                    p_jank_60s: crate::engine::shadow_signals::get_p_jank_60s(),
-                    has_sleep_assertion: user_ctx.has_sleep_assertion,
-                    call_in_progress: user_ctx.call_in_progress,
-                    idle_secs: user_ctx.idle_secs,
-                    // Foreground PID published by main loop via ForegroundDetector.
-                    foreground_pid: crate::engine::shadow_signals::get_foreground_pid(),
-                    // Class-level probe has no candidate PID; family is set on
-                    // the per-candidate clone below.
-                    is_foreground_family: false,
-                    is_recently_active: user_ctx.is_recently_active(),
-                    thermal_emergency: crate::engine::shadow_signals::get_thermal_emergency(),
-                    interrupt_phase: crate::engine::shadow_signals::get_interrupt_phase(),
-                    // Class-level probe — per-name protection handled by gate tower.
-                    protection_level: ProtectionLevel::Unprotected,
-                    // F5 deep scan: MAX hot-page fraction / WSS across last-cycle's
-                    // freeze candidates (published after main.rs deep scan loop).
-                    hot_page_fraction: crate::engine::shadow_signals::get_max_hot_page_fraction(),
-                    wss_mb: crate::engine::shadow_signals::get_max_wss_mb(),
-                    // F7 sensor age — computed from snapshot timestamp. Clamped to
-                    // u64 range; huge ages (clock skew) saturate harmlessly.
-                    sensor_age_ms: {
-                        let age = (chrono::Utc::now() - snapshot.timestamp).num_milliseconds();
-                        if age < 0 {
-                            Some(0u64)
-                        } else {
-                            Some(age as u64)
-                        }
-                    },
-                    epistemic_uncertainty: crate::engine::shadow_signals::get_epistemic_uncertainty(
-                    ),
-                    // Phase 5.2 wiring (Sprint 10) — shadow-mode probe path:
-                    // populate from shadow_signals if main loop publishes them;
-                    // else None (no penalty, no false-positive in shadow mode).
-                    learned_yield: None,
-                    imagined_margin: None,
-                    is_on_battery: crate::engine::shadow_signals::get_is_on_battery(),
-                    wakeups_per_sec: crate::engine::shadow_signals::get_wakeups_per_sec(),
-                    ctx_switches_per_sec: crate::engine::shadow_signals::get_ctx_switches_per_sec(),
-                };
-                shadow_evaluator_cell().evaluate_blocked(
-                    &probe,
-                    &ctx,
-                    BlockerKind::UserContextAssertion,
-                    shadow_disagreements_path(),
-                );
-            }
-            let gates_fired = corroborate_memory_action_gate(
-                gate_a || gate_b || gate_c || gate_d || gate_e,
-                crate::engine::shadow_signals::get_memory_regime_corroborated(),
-            );
-            let mut extreme_freeze_ok = gates_fired && !freeze_skip_by_user;
-
-            // B.6 macOS cooperation: when the kernel is already handling memory
-            // pressure (compressor active, swap growing), Apollo steps back from
-            // direct freeze interventions. The kernel is already compressing pages —
-            // Apollo freezing adds latency without reducing compressor load.
-            //
-            // B.6 gap fix (2026-06-10): stepping back is NOT going silent. When
-            // the gates fired but cooperation says hands-off, Apollo emits jetsam
-            // tier HINTS (SetMemorystatus priority -1 = idle band) for the same
-            // candidates it would have frozen — marking them sacrificable so the
-            // kernel's own jetsam picks the right victims. Previously this block
-            // zeroed extreme_freeze_ok and emitted NOTHING, leaving
-            // should_emit_jetsam_hints() as dead code and the kernel without
-            // Apollo's candidate knowledge.
-            let emit_jetsam_hints_instead = macos_is_handling
-                && cooperation.should_emit_jetsam_hints()
-                && gates_fired
-                && !freeze_skip_by_user;
-            if macos_is_handling {
-                extreme_freeze_ok = false;
-            }
-
-            // Phase C SCORER-OVERRIDE (Sprint 11 finale, 2026-05-16):
-            // asymmetric partial cutover. When the gate tower has just
-            // ACCEPTED the freeze class (`extreme_freeze_ok = true`), let
-            // the PolicyScorer cross-check the SAME class-level probe. If
-            // it composes a strongly-negative score (< -0.30 = strong
-            // reject), DEFER to the scorer and flip the class verdict to
-            // reject — bumping `scorer_override_rejects_total` and
-            // emitting a `BlockedActionEvent` with reason
-            // `scorer-override-accept-to-reject` so offline correlation
-            // can validate the override against t+30s outcomes.
-            //
-            // Asymmetry rationale (NotebookLM 2026-05-16, Candidate-C
-            // verdict): the scorer is ALLOWED to block in the safe
-            // direction (catches gate over-aggression) but NEVER to
-            // override a gate block (which would be unsafe before the
-            // shadow-mode population threshold is met). Symmetric cutover
-            // is a Sprint 12 candidate after N≥500 events.
-            //
-            // The scorer-rejects-strongly path on `gate REJECTS` (the
-            // `freeze_skip_by_user` branch above) is covered by the
-            // existing `shadow_evaluator_cell().evaluate_blocked(...)`
-            // call site at lines 1226-1231 — the override gate here
-            // adds the gate-ACCEPT-flip path.
-            //
-            // [Nygard 2018 §8.5] adaptive capacity limits via shadowing.
-            // Class-level probe context, shared by the Phase C override
-            // below and the per-candidate shadow scoring in the freeze
-            // candidate loop (clone + per-candidate overrides). All reads
-            // are atomic getters — negligible per-cycle cost.
-            let ctx_probe = ActionContext {
-                pressure: snapshot.pressure.memory_pressure,
-                swap_gb: snapshot.pressure.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
-                thrashing_score: snapshot.pressure.thrashing_score,
-                p_oom_30s: crate::engine::shadow_signals::get_p_oom_30s(),
-                p_jank_60s: crate::engine::shadow_signals::get_p_jank_60s(),
-                has_sleep_assertion: user_ctx.has_sleep_assertion,
-                call_in_progress: user_ctx.call_in_progress,
-                idle_secs: user_ctx.idle_secs,
-                foreground_pid: crate::engine::shadow_signals::get_foreground_pid(),
-                is_foreground_family: false,
-                is_recently_active: user_ctx.is_recently_active(),
-                thermal_emergency: crate::engine::shadow_signals::get_thermal_emergency(),
-                interrupt_phase: crate::engine::shadow_signals::get_interrupt_phase(),
-                protection_level: ProtectionLevel::Unprotected,
-                hot_page_fraction: crate::engine::shadow_signals::get_max_hot_page_fraction(),
-                wss_mb: crate::engine::shadow_signals::get_max_wss_mb(),
-                sensor_age_ms: {
-                    let age = (chrono::Utc::now() - snapshot.timestamp).num_milliseconds();
-                    if age < 0 {
-                        Some(0u64)
-                    } else {
-                        Some(age as u64)
-                    }
-                },
-                epistemic_uncertainty: crate::engine::shadow_signals::get_epistemic_uncertainty(),
-                learned_yield: None,
-                imagined_margin: None,
-                is_on_battery: crate::engine::shadow_signals::get_is_on_battery(),
-                wakeups_per_sec: crate::engine::shadow_signals::get_wakeups_per_sec(),
-                ctx_switches_per_sec: crate::engine::shadow_signals::get_ctx_switches_per_sec(),
-            };
-            if extreme_freeze_ok {
-                let probe = RootAction::freeze_full(
-                    0,
-                    "<scorer-override-probe>",
-                    "scorer-override-probe",
-                    0,
-                    0,
-                    DecisionReason::PressureContext,
-                );
-                let decision = shadow_evaluator_cell().evaluate_with_override(
-                    &probe,
-                    &ctx_probe,
-                    /* gate_accept */ true,
-                    shadow_disagreements_path(),
-                );
-                if matches!(
-                    decision,
-                    crate::engine::shadow_evaluator::OverrideDecision::OverrideReject { .. }
-                ) {
-                    // Defer to scorer — flip the class verdict.
-                    extreme_freeze_ok = false;
-                    freeze_gate = "scorer-override".to_string();
-                }
-            }
-
-            if extreme_freeze_ok || emit_jetsam_hints_instead {
-                // Severity cascade: gate_d ("swap-oom" with p_oom_30s evidence) wins
-                // over gate_e ("swap-pct" pure-physical) when both fire, preserving
-                // existing journal semantics. gate_e fires only when gate_d zombified.
-                freeze_gate = if gate_a {
-                    "delta".to_string()
-                } else if gate_b {
-                    "committed".to_string()
-                } else if gate_c {
-                    "thrashing".to_string()
-                } else if gate_d {
-                    "swap-oom".to_string()
-                } else {
-                    "swap-pct".to_string()
-                };
-                // RSS-rank selection: freeze/throttle the largest-RSS background
-                // processes first — maximum pressure relief per action.
-                // [Android LMK: terminate by OOM-adj score (RSS proxy);
-                //  Facebook HHVM: "evict by cost, not name"]
-                //
-                // Replaced hardcoded ["Slack","Discord","Spotify","Teams"]: any
-                // memory-heavy background app (zoom.us, Figma, Electron apps)
-                // now qualifies. Protection stack in execute_actions still applies.
-                let survival_mode = crate::engine::safety::survival_mode_active_capacity(
-                    snapshot.pressure.memory_pressure,
-                    snapshot.pressure.swap_used_bytes,
-                    snapshot.pressure.swap_total_bytes,
-                    snapshot.memory.total_ram,
-                );
-                let mut freeze_candidates: Vec<(u32, String, u64, f32, u64)> = sys
-                    .processes()
-                    .iter()
-                    .filter_map(|(pid, process)| {
-                        let pid_u32 = pid.as_u32();
-                        if critical_pids.contains(&pid_u32) {
-                            return None;
-                        }
-                        let name = process.name().to_string();
-                        // Single AC walk instead of HashSet alloc + N×contains.
-                        // hard_protected_contains exists since 5675527; softly mirror
-                        // added in this commit.
-                        if crate::engine::safety::hard_protected_contains(&name) {
-                            return None;
-                        }
-                        if !survival_mode && crate::engine::safety::softly_protected_contains(&name)
-                        {
-                            return None;
-                        }
-                        // B.6 Chromium non-invasive containment: Chromium family
-                        // processes are never frozen — SIGSTOP breaks their IPC
-                        // async message loop (Permanent Scar #1 / 26eac06).
-                        if !crate::engine::safety::can_freeze(&name) {
-                            return None;
-                        }
-                        if is_interactive(&name, &name.to_ascii_lowercase(), pid_u32) {
-                            return None;
-                        }
-                        // Learned-yield gate (2026-06-11): the THROTTLE path has
-                        // consulted HRPO group effectiveness since 2026-05-12;
-                        // the FREEZE path ranked by RSS alone, blind to the
-                        // tracker's evidence that actions on some process
-                        // classes barely move pressure (prod: Browser 0.27,
-                        // Media 0.20 vs General 0.89). Same yield_admits gate,
-                        // same evidence pool (freeze outcomes enroll in the
-                        // same hop_groups). Survival mode bypasses — yield
-                        // politeness never outranks survival.
-                        if !survival_mode {
-                            let hop = WorkloadHop::from_process_name(&name);
-                            if let Some(group) = hop_groups.get(&hop) {
-                                if !group.yield_admits(&name) {
-                                    low_value_skipped.push(format!("hrpo-freeze-skip:{name}"));
-                                    return None;
-                                }
-                            }
-                            // World-model Mode-2 gate (2026-06-11): imagine the
-                            // freeze through the learned causal model BEFORE
-                            // emitting it. If the model has mature Gold evidence
-                            // (>=10 outcomes, medallion quality >=0.90) that this action's
-                            // predicted pressure drop loses to the do-nothing
-                            // drift, skip — acting would be side-effects for
-                            // nothing. Unknown/immature predictions admit
-                            // (exploration produces the evidence). Survival
-                            // bypasses the whole block. [LeCun 2022 §4.2;
-                            // Sutton Dyna 1991; Rubin 1974]
-                            if let crate::engine::world_model::Imagined::DoNothingDominates {
-                                ..
-                            } = world_model.imagine(&format!("freeze:{name}"))
-                            {
-                                crate::engine::lse_counters::LSE_COUNTERS
-                                    .inc_world_model_dominance_skip();
-                                low_value_skipped.push(format!("world-model-skip:{name}"));
-                                return None;
-                            }
-                        }
-                        Some((
-                            pid_u32,
-                            name,
-                            process.memory(), // RSS bytes
-                            process.cpu_usage(),
-                            process.start_time(),
-                        ))
-                    })
-                    .collect();
-                // Rank by physical footprint when available (more accurate than RSS),
-                // else fall back to RSS. phys_footprint excludes shared pages so it
-                // better reflects actual memory pressure contribution per process.
-                // [XNU proc_pid_rusage ri_phys_footprint] = true owned pages.
-                freeze_candidates.sort_unstable_by(|a, b| {
-                    let fa = footprint_hints
-                        .get(&a.0)
-                        .copied()
-                        .unwrap_or(a.2 as f64 / (1024.0 * 1024.0));
-                    let fb = footprint_hints
-                        .get(&b.0)
-                        .copied()
-                        .unwrap_or(b.2 as f64 / (1024.0 * 1024.0));
-                    fb.partial_cmp(&fa).unwrap_or(std::cmp::Ordering::Equal)
-                });
-                // gate_e anti-flap: when gate_e is the load-bearing gate
-                // ("swap-pct"), filter out PIDs in post-thaw cooldown.
-                // Other gates (a/b/c/d) reflect different physical triggers
-                // (delta, committed, thrashing, swap-oom) where cooldown
-                // would be too conservative.
-                // [Nygard 2018] §8.5 circuit-breaker hold-down.
-                if freeze_gate == "swap-pct" {
-                    freeze_candidates.retain(|(pid, _name, _rss, _cpu, _start_sec)| {
-                        !freeze_cooldown.is_in_cooldown(*pid)
-                    });
-                }
-                // Cap at 3 per cycle — avoid SIGSTOP burst overhead on display pipeline.
-                for (pid, name, rss, cpu, start_sec) in freeze_candidates.into_iter().take(3) {
-                    // B.6 cooperation hints: kernel is handling pressure — mark
-                    // the candidate sacrificable (jetsam idle band, priority -1)
-                    // and let the kernel's jetsam decide. No freeze, no throttle:
-                    // Apollo contributes its candidate ranking, macOS keeps the
-                    // kill authority. [Saltzer & Kaashoek 2009 §3.3 — cooperate
-                    // through the kernel's own mechanism, don't duplicate it.]
-                    if emit_jetsam_hints_instead {
-                        crate::engine::lse_counters::LSE_COUNTERS.inc_cooperation_jetsam_hint();
-                        actions.push(RootAction::set_memorystatus(
-                            pid,
-                            -1,
-                            format!(
-                                "B.6 cooperation hint ({:?}, gate={}): {} ({}MB)",
-                                cooperation,
-                                freeze_gate,
-                                name,
-                                rss / 1024 / 1024,
-                            ),
-                            DecisionReason::PressureContext,
-                        ));
-                        continue;
-                    }
-                    // Unification scaffold SHADOW (2026-06-11): run the
-                    // per-candidate scorer with the SAME yield + imagination
-                    // evidence the inline gates consult, via the long-waiting
-                    // evaluate_accepted hook. Log-only — disagreements stream
-                    // to the shadow journal and build the N>=500 evidence the
-                    // per-candidate cutover mandate requires. Bounded: <=3
-                    // candidates per cycle.
-                    //
-                    // `cctx` outlives that block because the Janelia seam
-                    // below observes the emitted action against this exact
-                    // context — the same value, not a second one built from
-                    // the same inputs.
-                    let mut cctx = ctx_probe.clone();
-                    {
-                        cctx.is_foreground_family =
-                            crate::engine::protection_lineage::is_foreground_family(
-                                pid,
-                                cctx.foreground_pid,
-                                &lineage_samples,
-                            );
-                        cctx.learned_yield =
-                            learned_yield_for_candidate(&name, effectiveness, hop_groups);
-                        cctx.imagined_margin = match world_model.imagine(&format!("freeze:{name}"))
-                        {
-                            crate::engine::world_model::Imagined::ActWins { margin } => {
-                                Some(margin)
-                            }
-                            crate::engine::world_model::Imagined::DoNothingDominates {
-                                predicted_drop,
-                                natural_drift,
-                            } => Some(predicted_drop - natural_drift),
-                            crate::engine::world_model::Imagined::Unknown => None,
-                        };
-                        let probe = RootAction::freeze_full(
-                            pid,
-                            &name,
-                            "shadow-candidate",
-                            start_sec,
-                            0,
-                            DecisionReason::PressureContext,
-                        );
-                        shadow_evaluator_cell().evaluate_accepted(
-                            &probe,
-                            &cctx,
-                            shadow_disagreements_path(),
-                        );
-                    }
-                    // CPU-active guard: under gate_a / gate_b (pressure-based) the
-                    // pressure is often transient and we'd rather throttle than
-                    // drop in-flight work. Under gate_c (flow-based, sustained
-                    // compressor thrashing) the in-flight work is what's CAUSING
-                    // the thrashing — pausing it briefly is exactly the remedy.
-                    // Throttling alone leaves memory unreclaimed and the
-                    // thrashing_score keeps climbing cycle after cycle (observed
-                    // in production: 720 throttles, 0 freezes, thrashing_score
-                    // = 19_890 with the gate firing every cycle but never
-                    // emitting a freeze action).
-                    let force_freeze_under_thrashing = gate_c;
-                    if cpu > 10.0 && !force_freeze_under_thrashing {
-                        actions.push(RootAction::ThrottleProcess {
-                            pid,
-                            name,
-                            aggressive: true,
-                            reason: format!(
-                                "extreme pressure RSS-rank cpu-active ({cpu:.0}%) — throttle"
-                            ),
-                            start_sec,
-                            start_usec: 0,
-                            decision_reason: DecisionReason::PressureContext,
-                        });
-                    } else {
-                        let reason = if gate_c && cpu > 10.0 {
-                            format!(
-                                "thrashing-flow freeze (cpu-active {cpu:.0}%) under {context:?}"
-                            )
-                        } else {
-                            format!("extreme pressure RSS-rank under {context:?}")
-                        };
-                        actions.push(RootAction::FreezeProcess {
-                            pid,
-                            name,
-                            reason,
-                            start_sec,
-                            start_usec: 0,
-                            decision_reason: DecisionReason::PressureContext,
+    let mut qos_guard = qos_mgr.map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()));
+    for (pid, process) in sys.processes() {
+        let pid_u32 = pid.as_u32();
+        let name = process.name().to_string();
+        let name_lc = name.to_ascii_lowercase();
+        let hop = WorkloadHop::from_process_name(&name);
+        let hop_group = hop_groups.get(&hop);
+        let mut obs = ProcessObservation {
+            pid: pid_u32,
+            name: name.clone(),
+            cpu: process.cpu_usage(),
+            rss: process.memory(),
+            start_sec: process.start_time(),
+            critical: critical_pids.contains(&pid_u32),
+            habituated: habituated_pids.contains(&pid_u32),
+            interactive: is_interactive(&name, &name_lc, pid_u32),
+            background_noise: is_background_noise(&name, &name_lc),
+            acceleration_permitted: crate::engine::safety::acceleration_permitted(&name),
+            can_hard_throttle: crate::engine::safety::can_hard_throttle(&name),
+            can_freeze: crate::engine::safety::can_freeze(&name),
+            hard_protected: crate::engine::safety::hard_protected_contains(&name),
+            softly_protected: crate::engine::safety::softly_protected_contains(&name),
+            display_pipeline: crate::engine::safety::is_display_pipeline_boost_target(&name),
+            window_server: name == "WindowServer",
+            ml_protected: ml_protected.contains(&pid_u32),
+            ipc: ipc_hints.get(&pid_u32).copied().unwrap_or(0.0),
+            wakeup_rate: wakeup_hints.get(&pid_u32).copied().unwrap_or(0.0),
+            footprint_mb: footprint_hints.get(&pid_u32).copied().unwrap_or(0.0),
+            disk_mbps: io_burst_hints.get(&pid_u32).copied().unwrap_or(0.0),
+            anomaly_score: anomaly_hints.get(&pid_u32).copied().unwrap_or(0.0),
+            pattern_low_value: pattern_weights
+                .get(&name)
+                .map(|w| w.is_low_value_vs_baseline(outcome_baseline))
+                .unwrap_or(false),
+            hop_known: hop_group.is_some(),
+            hop_throttle_count: hop_group.map(|g| g.throttle_count).unwrap_or(0),
+            hop_effectiveness: hop_group.map(|g| g.effectiveness()).unwrap_or(0.0),
+            hop_predicted_effectiveness: hop_group
+                .map(|g| g.predicted_effectiveness)
+                .unwrap_or(0.0),
+            hop_needs_exploration: hop_group.map(|g| g.needs_exploration()).unwrap_or(false),
+            causal_throttle_conf: causal_confidence.get(&format!("throttle:{name}")).copied(),
+            world_throttle_do_nothing: matches!(
+                world_model.imagine(&format!("throttle:{name}")),
+                crate::engine::world_model::Imagined::DoNothingDominates { .. }
+            ),
+            world_freeze_do_nothing: matches!(
+                world_model.imagine(&format!("freeze:{name}")),
+                crate::engine::world_model::Imagined::DoNothingDominates { .. }
+            ),
+            freeze_cooldown: freeze_cooldown.is_in_cooldown(pid_u32),
+            learned_yield: learned_yield_for_candidate(&name, effectiveness, hop_groups),
+            thread: None,
+        };
+        if let Some(mgr) = qos_guard.as_mut() {
+            if !obs.critical && obs.cpu >= 15.0 && !obs.interactive {
+                if let Some(threads) = mgr.enumerate_threads(pid_u32) {
+                    if threads.len() >= 2 {
+                        let analysis = mgr.analyze_threads(pid_u32, &threads);
+                        obs.thread = Some(ThreadObservation {
+                            pattern: analysis.pattern,
+                            hot: analysis.hot,
+                            cold: analysis.cold,
+                            thread_count: analysis.thread_count as u32,
+                            active_count: analysis.active_count as u32,
                         });
                     }
-                    // Janelia shadow seam. Runs AFTER the action is chosen and
-                    // pushed, so it records what Apollo decided rather than
-                    // participating in deciding it. Reads `actions.last()` and
-                    // the `cctx` that produced it; synthesizes nothing.
-                    // [Nygard 2018 §8.5] — same "observe without authority"
-                    // shape as the shadow scorer above.
-                    //
-                    // `janelia_opportunities_seen` is bumped here,
-                    // unconditionally, from the same `in_janelia_scope` check
-                    // `JaneliaOpportunity::observe` runs internally — before
-                    // knowing whether a `WorldIdentity` was even published.
-                    // See `DecisionOutput::janelia_opportunities_seen` (J5):
-                    // this is the half of the wiring that has no dependency
-                    // on anything downstream of `decide_actions` running.
-                    if let Some(emitted) = actions.last() {
-                        if in_janelia_scope(emitted) {
-                            janelia_opportunities_seen += 1;
-                        }
-                        if let Some(opportunity) =
-                            JaneliaOpportunity::observe(emitted, &cctx, world_identity)
-                        {
-                            janelia_opportunities.push(opportunity);
-                        }
-                    }
                 }
             }
-
-            // SysctlGovernor now owns vm.compressor_poll_interval tuning
         }
-        InteractiveContext::InteractiveFocus => {
-            // SysctlGovernor now owns debug.lowpri_throttle_enabled tuning
-        }
+        perception.processes.push(obs);
     }
+    drop(qos_guard);
 
     {
+        let z = SharedZ::encode(
+            snapshot.pressure.memory_pressure,
+            snapshot.memory.used_ram,
+            snapshot.memory.total_ram,
+            snapshot.pressure.compressor_occupancy,
+            crate::engine::shadow_signals::get_jepa_latent(),
+        );
+        let teachers = TeacherEvidence::for_cycle(&freeze_gate, janelia_opportunities_seen);
+        let tick = CognitiveCore::decide_tick(
+            crate::engine::rsi::GenerationId(crate::engine::shadow_signals::get_rsi_generation_id()),
+            &z,
+            &teachers,
+            &perception,
+        );
+        freeze_gate = tick.freeze_gate;
+        low_value_skipped.extend(tick.low_value_skipped);
+        let display_boosts_emitted = tick.display_boosts_emitted;
+        janelia_opportunities_seen = 0;
+        let cognitive_frame = tick.frame;
+        let mut actions = CognitiveCore::materialize(&cognitive_frame);
+        for hint in tick.jetsam_hints {
+            other_actions.push(RootAction::set_memorystatus(
+                hint.pid,
+                -1,
+                format!(
+                    "B.6 cooperation hint (gate={}): {} ({}MB)",
+                    hint.freeze_gate,
+                    hint.name,
+                    hint.rss / 1024 / 1024,
+                ),
+                DecisionReason::PressureContext,
+            ));
+        }
+        actions.extend(other_actions);
+        let distill_freeze_scale = crate::engine::shadow_signals::get_distill_tick_scale_freeze();
+        let distill_throttle_scale =
+            crate::engine::shadow_signals::get_distill_tick_scale_throttle();
+        let janelia_ctx = ActionContext {
+            pressure: snapshot.pressure.memory_pressure,
+            swap_gb: snapshot.pressure.swap_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+            thrashing_score: snapshot.pressure.thrashing_score,
+            p_oom_30s: crate::engine::shadow_signals::get_p_oom_30s(),
+            p_jank_60s: crate::engine::shadow_signals::get_p_jank_60s(),
+            has_sleep_assertion: user_ctx.has_sleep_assertion,
+            call_in_progress: user_ctx.call_in_progress,
+            idle_secs: user_ctx.idle_secs,
+            foreground_pid: crate::engine::shadow_signals::get_foreground_pid(),
+            is_foreground_family: false,
+            is_recently_active: user_ctx.is_recently_active(),
+            thermal_emergency: crate::engine::shadow_signals::get_thermal_emergency(),
+            interrupt_phase: crate::engine::shadow_signals::get_interrupt_phase(),
+            protection_level: ProtectionLevel::Unprotected,
+            hot_page_fraction: crate::engine::shadow_signals::get_max_hot_page_fraction(),
+            wss_mb: crate::engine::shadow_signals::get_max_wss_mb(),
+            sensor_age_ms: {
+                let age = (chrono::Utc::now() - snapshot.timestamp).num_milliseconds();
+                if age < 0 {
+                    Some(0u64)
+                } else {
+                    Some(age as u64)
+                }
+            },
+            epistemic_uncertainty: crate::engine::shadow_signals::get_epistemic_uncertainty(),
+            learned_yield: None,
+            imagined_margin: None,
+            is_on_battery: crate::engine::shadow_signals::get_is_on_battery(),
+            wakeups_per_sec: crate::engine::shadow_signals::get_wakeups_per_sec(),
+            ctx_switches_per_sec: crate::engine::shadow_signals::get_ctx_switches_per_sec(),
+            distill_tick_scale: None,
+        };
+        for action in &actions {
+            if in_janelia_scope(action) {
+                janelia_opportunities_seen += 1;
+            }
+            let mut cctx = janelia_ctx.clone();
+            cctx.distill_tick_scale =
+                distill_tick_scale_for_action(action, distill_freeze_scale, distill_throttle_scale);
+            if let Some((pid, name, _, _)) = action.identity_fields() {
+                cctx.is_foreground_family = crate::engine::protection_lineage::is_foreground_family(
+                    pid,
+                    cctx.foreground_pid,
+                    &lineage_samples,
+                );
+                if let Some(obs) = perception.processes.iter().find(|p| p.pid == pid) {
+                    cctx.learned_yield = obs.learned_yield;
+                }
+                if let Some(name) = name {
+                    let key = match action {
+                        RootAction::FreezeProcess { .. } => format!("freeze:{name}"),
+                        _ => format!("throttle:{name}"),
+                    };
+                    cctx.imagined_margin = match world_model.imagine(&key) {
+                        crate::engine::world_model::Imagined::ActWins { margin } => Some(margin),
+                        crate::engine::world_model::Imagined::DoNothingDominates {
+                            predicted_drop,
+                            natural_drift,
+                        } => Some(predicted_drop - natural_drift),
+                        crate::engine::world_model::Imagined::Unknown => None,
+                    };
+                }
+            }
+            if let Some(opportunity) = JaneliaOpportunity::observe(action, &cctx, world_identity) {
+                janelia_opportunities.push(opportunity);
+            }
+        }
         let actions =
             order_actions_by_causal_impact(actions, causal_confidence, causal_impact, world_model);
+        janelia_opportunities.retain(|opportunity| {
+            match opportunity.candidate() {
+            RootAction::FreezeProcess { pid, .. } => actions.iter().any(|action| {
+                matches!(action, RootAction::FreezeProcess { pid: kept, .. } if kept == pid)
+            }),
+            RootAction::ThrottleProcess { pid, .. } => actions.iter().any(|action| {
+                matches!(action, RootAction::ThrottleProcess { pid: kept, .. } if kept == pid)
+            }),
+            _ => true,
+        }
+        });
 
         DecisionOutput {
-            // Report effective_context (the context actually used for decisions),
-            // not the raw measured context. When call_in_progress elevates
-            // InteractiveFocus → BackgroundPressure, the raw context is misleading:
-            // observability logs would show "InteractiveFocus" while decisions were
-            // made under BackgroundPressure semantics.
-            // [Kleppmann 2017 DDIA §11] — observability records must reflect actual execution.
             context: effective_context,
             reactor_event_weight,
             blockers,
@@ -1843,6 +909,7 @@ pub fn decide_actions(
             freeze_gate,
             janelia_opportunities,
             janelia_opportunities_seen,
+            cognitive_frame,
         }
     }
 }
@@ -1909,6 +976,18 @@ mod tests {
     use crate::collector::{CpuStats, MemoryStats, PressureStats, SystemSnapshot};
     use crate::engine::overflow_guard::OverflowThresholds;
     use crate::engine::types::{LatencyTarget, OptimizationProfile};
+
+    type EmptyDecideParams = (
+        Vec<String>,
+        Vec<String>,
+        HashMap<String, PatternWeight>,
+        HashSet<u32>,
+        HashMap<u32, f64>,
+        HashMap<WorkloadHop, HopGroupWeight>,
+        HashSet<u32>,
+        HashMap<String, f32>,
+        HashMap<String, f32>,
+    );
 
     #[test]
     fn candidate_yield_prefers_mature_process_blend() {
@@ -2000,6 +1079,7 @@ mod tests {
                 swap_delta_bytes_per_sec: 0.0,
                 thermal_level: "nominal".to_string(),
                 compressor_pressure: compressor,
+                compressor_occupancy: 0.0,
                 thrashing_score: 0.0,
                 memory_pressure_raw: 0.0,
                 refault_delta_per_sec: 0.0,
@@ -2011,17 +1091,7 @@ mod tests {
     }
 
     /// Build default empty collections for `decide_actions` parameters.
-    fn empty_params() -> (
-        Vec<String>,
-        Vec<String>,
-        HashMap<String, PatternWeight>,
-        HashSet<u32>,
-        HashMap<u32, f64>,
-        HashMap<WorkloadHop, HopGroupWeight>,
-        HashSet<u32>,
-        HashMap<String, f32>,
-        HashMap<String, f32>,
-    ) {
+    fn empty_params() -> EmptyDecideParams {
         (
             Vec::new(),
             Vec::new(),
@@ -2093,8 +1163,7 @@ mod tests {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::InteractiveFocus),
-            "low CPU + low memory should yield InteractiveFocus, got {:?}",
-            ctx
+            "low CPU + low memory should yield InteractiveFocus, got {ctx:?}"
         );
     }
 
@@ -2105,8 +1174,7 @@ mod tests {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "high memory pressure should yield BackgroundPressure, got {:?}",
-            ctx
+            "high memory pressure should yield BackgroundPressure, got {ctx:?}"
         );
     }
 
@@ -2117,8 +1185,7 @@ mod tests {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "CPU > 72% should yield BackgroundPressure, got {:?}",
-            ctx
+            "CPU > 72% should yield BackgroundPressure, got {ctx:?}"
         );
     }
 
@@ -2133,16 +1200,14 @@ mod tests {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "CPU>88 without heat must be BackgroundPressure, got {:?}",
-            ctx
+            "CPU>88 without heat must be BackgroundPressure, got {ctx:?}"
         );
         crate::engine::shadow_signals::set_thermal_emergency(true);
         let ctx2 = context_from_pressure(&snap, &OverflowThresholds::default());
         crate::engine::shadow_signals::set_thermal_emergency(false); // cleanup
         assert!(
             matches!(ctx2, InteractiveContext::ThermalConstrained),
-            "CPU>88 WITH thermal emergency must escalate, got {:?}",
-            ctx2
+            "CPU>88 WITH thermal emergency must escalate, got {ctx2:?}"
         );
     }
 
@@ -2153,8 +1218,7 @@ mod tests {
         let ctx = context_from_pressure(&snap, &OverflowThresholds::default());
         assert!(
             matches!(ctx, InteractiveContext::ThermalConstrained),
-            "memory_pressure > critical should yield ThermalConstrained, got {:?}",
-            ctx
+            "memory_pressure > critical should yield ThermalConstrained, got {ctx:?}"
         );
     }
 
@@ -2169,8 +1233,7 @@ mod tests {
         let ctx = context_from_pressure(&snap, &thresholds);
         assert!(
             matches!(ctx, InteractiveContext::BackgroundPressure),
-            "custom threshold should lower the bar, got {:?}",
-            ctx
+            "custom threshold should lower the bar, got {ctx:?}"
         );
     }
 
@@ -2181,8 +1244,7 @@ mod tests {
         let score = blocker_score_formula(0.0, 0.0, false, 0.0, 0.0);
         assert!(
             (score - 0.0).abs() < 1e-9,
-            "all-zero inputs should produce 0.0, got {}",
-            score
+            "all-zero inputs should produce 0.0, got {score}"
         );
     }
 
@@ -2192,8 +1254,7 @@ mod tests {
         // 0.40 + 0.30 + 0.10 + 0.10 + 0.10 = 1.0
         assert!(
             (score - 1.0).abs() < 1e-9,
-            "max inputs should produce 1.0, got {}",
-            score
+            "max inputs should produce 1.0, got {score}"
         );
     }
 
@@ -2215,9 +1276,7 @@ mod tests {
         let score_max = blocker_score_formula(0.0, 0.0, false, 0.0, 1.0);
         assert!(
             (score_clamped - score_max).abs() < 1e-9,
-            "compressor > 1.0 should be clamped: {} vs {}",
-            score_clamped,
-            score_max
+            "compressor > 1.0 should be clamped: {score_clamped} vs {score_max}"
         );
     }
 
@@ -2305,8 +1364,7 @@ mod tests {
         assert_eq!(
             pids,
             vec![5678],
-            "gate_e must filter out PIDs in cooldown; retained: {:?}",
-            pids
+            "gate_e must filter out PIDs in cooldown; retained: {pids:?}"
         );
 
         // Other gate labels — filter is bypassed, both PIDs survive.
@@ -2322,8 +1380,7 @@ mod tests {
         assert_eq!(
             pids2,
             vec![1234, 5678],
-            "non-gate_e labels must NOT filter cooldowned PIDs; retained: {:?}",
-            pids2
+            "non-gate_e labels must NOT filter cooldowned PIDs; retained: {pids2:?}"
         );
     }
 
@@ -2332,8 +1389,7 @@ mod tests {
         let score = blocker_score_formula(0.0, 0.0, false, 0.0, -1.0);
         assert!(
             (score - 0.0).abs() < 1e-9,
-            "negative compressor should clamp to 0.0, got {}",
-            score
+            "negative compressor should clamp to 0.0, got {score}"
         );
     }
 
@@ -2457,9 +1513,8 @@ mod tests {
         for app in &INTERACTIVE_APPS {
             assert!(
                 !hard.contains(app),
-                "'{}' appears in both INTERACTIVE_APPS and protected_processes() — \
-                 these lists must stay disjoint (OS daemons vs user apps)",
-                app
+                "'{app}' appears in both INTERACTIVE_APPS and protected_processes() — \
+                 these lists must stay disjoint (OS daemons vs user apps)"
             );
         }
     }
@@ -2472,8 +1527,7 @@ mod tests {
         for name in &["Antigravity", "Claude", "Brave"] {
             assert!(
                 is_interactive_base(name),
-                "CLAUDE.md invariant violated: '{}' must be in INTERACTIVE_APPS",
-                name
+                "CLAUDE.md invariant violated: '{name}' must be in INTERACTIVE_APPS"
             );
         }
     }
@@ -2507,6 +1561,32 @@ mod tests {
         assert!(is_known_blocker("com.apple.WindowServer"));
     }
 
+    #[test]
+    fn production_does_not_emit_adaptive_root_actions_before_the_core() {
+        let production = include_str!("decide_actions.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production");
+        assert!(
+            !production.contains("intent.boosts.push"),
+            "Boost ranking must live in CognitiveCore, not decide_actions"
+        );
+        assert!(!production.contains("intent.throttles.push"));
+        assert!(!production.contains("intent.freezes.push"));
+        assert!(!production.contains("intent.thread_qos.push"));
+        assert!(!production.contains("actions.push(RootAction::BoostProcess"));
+        assert!(!production.contains("actions.push(RootAction::ThrottleProcess"));
+        assert!(!production.contains("actions.push(RootAction::FreezeProcess"));
+        assert!(!production.contains("actions.push(RootAction::SetThreadQoS"));
+        assert!(production.contains("AdaptivePerception"));
+        assert!(production.contains("CognitiveCore::decide_tick("));
+        assert!(production.contains("CognitiveCore::materialize("));
+        assert!(!production.contains("CognitiveCore::authorize("));
+        assert!(!production.contains("from_legacy"));
+        assert!(!production.contains("core_enabled"));
+        assert!(!production.contains("fallback_legacy"));
+    }
+
     // ── decide_actions integration tests (empty process table) ───────────
 
     #[test]
@@ -2529,6 +1609,14 @@ mod tests {
             "empty system should yield no blockers"
         );
         assert!(output.low_value_skipped.is_empty());
+        assert!(
+            !output.cognitive_frame.proposes_actuation(),
+            "empty system must not propose via CognitiveCore"
+        );
+        assert_eq!(
+            output.cognitive_frame.generation,
+            crate::engine::rsi::GenerationId(0)
+        );
         assert!(
             matches!(output.context, InteractiveContext::InteractiveFocus),
             "low pressure should yield InteractiveFocus"
@@ -2614,8 +1702,7 @@ mod tests {
             // Should not panic, and with no processes should produce no actions.
             assert!(
                 output.actions.is_empty(),
-                "profile {:?} with empty sys should be empty",
-                profile
+                "profile {profile:?} with empty sys should be empty"
             );
         }
     }
@@ -2645,7 +1732,7 @@ mod tests {
         assert!(disk_mbps >= 5.0, "5.0 MB/s must trigger io_burst");
         // Just below — does not trigger.
         let below: f64 = 4.999;
-        assert!(!(below >= 5.0), "4.999 MB/s must NOT trigger io_burst");
+        assert!(below < 5.0, "4.999 MB/s must NOT trigger io_burst");
         // Typical backup process at 50 MB/s — should trigger.
         let backup: f64 = 50.0;
         assert!(backup >= 5.0, "50 MB/s backup must trigger io_burst");
@@ -2665,9 +1752,12 @@ mod tests {
             freeze_gate: "none".to_string(),
             janelia_opportunities: vec![],
             janelia_opportunities_seen: 0,
+            cognitive_frame: crate::engine::cognitive_model::ApolloDecisionFrame::empty(
+                crate::engine::rsi::GenerationId(0),
+            ),
         };
         // Debug should not panic.
-        let dbg = format!("{:?}", output);
+        let dbg = format!("{output:?}");
         assert!(dbg.contains("InteractiveFocus"));
     }
 
@@ -2810,8 +1900,7 @@ mod tests {
         for name in protected {
             assert!(
                 is_interactive_base(name),
-                "'{}' must be protected by is_interactive_base to prevent anomaly throttle",
-                name
+                "'{name}' must be protected by is_interactive_base to prevent anomaly throttle"
             );
         }
     }
@@ -2839,8 +1928,7 @@ mod tests {
         let score = map.anomaly_score("Claude", 1.5, 20.0, 500.0);
         assert!(
             score >= ANOMALY_THRESHOLD,
-            "score {} should be anomalous",
-            score
+            "score {score} should be anomalous"
         );
 
         // With 1 warm baseline, effective_threshold is raised slightly above nominal.
@@ -2848,9 +1936,7 @@ mod tests {
         // Score still exceeds even the raised threshold (burst is extreme).
         assert!(
             score >= thresh,
-            "score {} should exceed raised threshold {}",
-            score,
-            thresh
+            "score {score} should exceed raised threshold {thresh}"
         );
 
         // The anomaly_hints map that would be built from this score:
@@ -2885,10 +1971,29 @@ mod tests {
             freeze_gate: "none".to_string(),
             janelia_opportunities: vec![],
             janelia_opportunities_seen: 0,
+            cognitive_frame: crate::engine::cognitive_model::ApolloDecisionFrame::empty(
+                crate::engine::rsi::GenerationId(0),
+            ),
         };
         let cloned = output.clone();
         assert_eq!(cloned.actions.len(), 1);
         assert_eq!(cloned.low_value_skipped.len(), 1);
         assert!((cloned.reactor_event_weight - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn distill_prior_is_selected_by_action_family() {
+        let freeze = RootAction::freeze(1, "Idle", "test", DecisionReason::PressureContext);
+        let throttle =
+            RootAction::throttle(2, "Helper", false, "test", DecisionReason::PressureContext);
+
+        assert_eq!(
+            distill_tick_scale_for_action(&freeze, Some(0.20), Some(0.80)),
+            Some(0.20)
+        );
+        assert_eq!(
+            distill_tick_scale_for_action(&throttle, Some(0.20), Some(0.80)),
+            Some(0.80)
+        );
     }
 }

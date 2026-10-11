@@ -17,7 +17,7 @@
 //!
 //! No network, no actuation, no AIS.
 
-use crate::engine::cognitive_contract::ActionNomination;
+use crate::engine::cognitive_contract::{ActionNomination, NominationSource, UnifiedIntent};
 use crate::engine::cognitive_targeting::rank;
 use crate::engine::gold_distill::{DistillPrior, CONFIDENCE_USE};
 use crate::engine::jepa::LATENT_DIM;
@@ -34,6 +34,780 @@ pub use crate::engine::cognitive_targeting::{
 /// Architecture generation of this Core. Distinct from RSI [`GenerationId`].
 /// 8 = Targeting Ownership: ranking lives inside the Core, not decide_actions.
 pub const COGNITIVE_CONTRACT: u8 = 8;
+
+/// Terminal result of projecting one selected Apply intent onto the CURRENT
+/// host's actuation seams. Selection and recommendation are upstream; this
+/// enum exists so an Apply can never disappear between those stages and
+/// dispatch without an explicit reason.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaterializationDisposition {
+    Materialized,
+    Duplicate,
+    Equivalent,
+    Stale,
+    AlreadySatisfied,
+    Cooldown,
+    Unsupported,
+    ResourceUnavailable,
+    InvalidPrecondition,
+    InsufficientEvidence,
+    PolicyBlock,
+    BudgetBlock,
+    MaterializationError,
+    Expired,
+    Other,
+}
+
+impl MaterializationDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Materialized => "materialized",
+            Self::Duplicate => "duplicate",
+            Self::Equivalent => "equivalent",
+            Self::Stale => "stale",
+            Self::AlreadySatisfied => "already-satisfied",
+            Self::Cooldown => "cooldown",
+            Self::Unsupported => "unsupported",
+            Self::ResourceUnavailable => "resource-unavailable",
+            Self::InvalidPrecondition => "invalid-precondition",
+            Self::InsufficientEvidence => "insufficient-evidence",
+            Self::PolicyBlock => "policy-block",
+            Self::BudgetBlock => "budget-block",
+            Self::MaterializationError => "materialization-error",
+            Self::Expired => "expired",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterializationOutcome {
+    pub intent: UnifiedIntent,
+    pub disposition: MaterializationDisposition,
+    /// Position of this Apply inside the plan. Not a success counter.
+    pub decision_index: u32,
+    /// Stable id for this projection: the plan revision mixed with the index.
+    pub materialization_id: u64,
+    pub input_revision: u64,
+    pub observed_revision: u64,
+    pub family: &'static str,
+    pub terminal_reason: &'static str,
+}
+
+fn materialization_id(input_revision: u64, decision_index: u32) -> u64 {
+    input_revision.wrapping_mul(0x9E37_79B1) ^ u64::from(decision_index).wrapping_add(1)
+}
+
+fn intent_family(intent: &UnifiedIntent) -> &'static str {
+    match intent {
+        UnifiedIntent::ProcessBoost(_) => "boost",
+        UnifiedIntent::ProcessThrottle(_) => "throttle",
+        UnifiedIntent::ProcessFreeze(_) => "freeze",
+        UnifiedIntent::ProcessUnfreeze(_) => "unfreeze",
+        UnifiedIntent::ThreadQos(_) => "thread-qos",
+        UnifiedIntent::KernelTuning(_) => "kernel",
+        UnifiedIntent::MemoryPolicy(_) => "memory",
+        UnifiedIntent::Spotlight(_) => "spotlight",
+        UnifiedIntent::Quarantine(_) => "quarantine",
+        UnifiedIntent::Prewarm(_) => "prewarm",
+        UnifiedIntent::IoPolicy(_) => "io",
+        UnifiedIntent::NetworkPolicy(_) => "network",
+        UnifiedIntent::EnergyPolicy(_) => "energy",
+        UnifiedIntent::Coordinated(_) => "coordinated",
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct UnifiedMaterializationReport {
+    pub actions: Vec<RootAction>,
+    pub outcomes: Vec<MaterializationOutcome>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BridgeResolutionCounts {
+    /// Selected Apply decisions presented to the current materialization bridge.
+    pub attempted: usize,
+    /// Decisions projected to a RootAction or an explicit side bridge.
+    pub resolved: usize,
+    /// Decisions with any non-materialized disposition.
+    pub failed: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UnifiedAdmissionCounts {
+    pub input: usize,
+    pub admitted: usize,
+    pub blocked: usize,
+    /// Inputs not found in either terminal slice. Kept visible instead of
+    /// silently attributing a mechanically produced or transformed action.
+    pub unattributed: usize,
+    /// Blocked inputs whose reason is not in the admission taxonomy.
+    /// They stay inside `blocked`; they are not promoted to admitted.
+    pub blocked_unknown: usize,
+    /// First unknown reason, so the remainder is diagnosable.
+    pub unknown_reason: Option<&'static str>,
+    /// Named split of `blocked`. `unknown` stays inside `blocked`.
+    pub classes: AdmissionClassBreakdown,
+}
+
+/// One counter per admission denial class. The sum is `blocked`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdmissionClassBreakdown {
+    pub cooldown: u64,
+    pub survival: u64,
+    pub safety: u64,
+    pub budget: u64,
+    pub authority: u64,
+    pub conflict: u64,
+    pub ownership: u64,
+    pub interaction: u64,
+    pub thermal: u64,
+    pub pressure: u64,
+    pub stale: u64,
+    pub rate_limit: u64,
+    pub concurrency: u64,
+    pub policy: u64,
+    pub unknown: u64,
+}
+
+impl AdmissionClassBreakdown {
+    pub fn total(self) -> u64 {
+        self.cooldown
+            .saturating_add(self.survival)
+            .saturating_add(self.safety)
+            .saturating_add(self.budget)
+            .saturating_add(self.authority)
+            .saturating_add(self.conflict)
+            .saturating_add(self.ownership)
+            .saturating_add(self.interaction)
+            .saturating_add(self.thermal)
+            .saturating_add(self.pressure)
+            .saturating_add(self.stale)
+            .saturating_add(self.rate_limit)
+            .saturating_add(self.concurrency)
+            .saturating_add(self.policy)
+            .saturating_add(self.unknown)
+    }
+
+    pub fn record(&mut self, class: AdmissionBlockClass) {
+        let bucket = match class {
+            AdmissionBlockClass::Cooldown => &mut self.cooldown,
+            AdmissionBlockClass::Survival => &mut self.survival,
+            AdmissionBlockClass::Safety => &mut self.safety,
+            AdmissionBlockClass::Budget => &mut self.budget,
+            AdmissionBlockClass::Authority => &mut self.authority,
+            AdmissionBlockClass::Conflict => &mut self.conflict,
+            AdmissionBlockClass::Ownership => &mut self.ownership,
+            AdmissionBlockClass::Interaction => &mut self.interaction,
+            AdmissionBlockClass::Thermal => &mut self.thermal,
+            AdmissionBlockClass::Pressure => &mut self.pressure,
+            AdmissionBlockClass::Stale => &mut self.stale,
+            AdmissionBlockClass::RateLimit => &mut self.rate_limit,
+            AdmissionBlockClass::Concurrency => &mut self.concurrency,
+            AdmissionBlockClass::Policy => &mut self.policy,
+            AdmissionBlockClass::Unknown => &mut self.unknown,
+        };
+        *bucket = bucket.saturating_add(1);
+    }
+
+    pub fn saturating_add(mut self, other: Self) -> Self {
+        self.cooldown = self.cooldown.saturating_add(other.cooldown);
+        self.survival = self.survival.saturating_add(other.survival);
+        self.safety = self.safety.saturating_add(other.safety);
+        self.budget = self.budget.saturating_add(other.budget);
+        self.authority = self.authority.saturating_add(other.authority);
+        self.conflict = self.conflict.saturating_add(other.conflict);
+        self.ownership = self.ownership.saturating_add(other.ownership);
+        self.interaction = self.interaction.saturating_add(other.interaction);
+        self.thermal = self.thermal.saturating_add(other.thermal);
+        self.pressure = self.pressure.saturating_add(other.pressure);
+        self.stale = self.stale.saturating_add(other.stale);
+        self.rate_limit = self.rate_limit.saturating_add(other.rate_limit);
+        self.concurrency = self.concurrency.saturating_add(other.concurrency);
+        self.policy = self.policy.saturating_add(other.policy);
+        self.unknown = self.unknown.saturating_add(other.unknown);
+        self
+    }
+}
+
+/// A materialized side bridge is an admission input even though it never
+/// becomes a RootAction. At most one is dispatched per cycle. The rest, and
+/// a materialized bridge with nothing to dispatch, are blocked here instead
+/// of disappearing.
+/// An admitted action that stops before the actuator. These are not execution
+/// failures and they are not effects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PostAdmissionStop {
+    NotQueued,
+    Backpressure,
+    IdentityLost,
+    NotDispatched,
+}
+
+pub fn classify_post_admission_stop(reason: &str) -> Option<PostAdmissionStop> {
+    match reason {
+        "admitted unified action did not reach the action queue" => {
+            Some(PostAdmissionStop::NotQueued)
+        }
+        "admitted unified action was dropped by action-queue backpressure" => {
+            Some(PostAdmissionStop::Backpressure)
+        }
+        "queued unified action lost process identity before dispatch" => {
+            Some(PostAdmissionStop::IdentityLost)
+        }
+        "admitted unified action did not reach dispatch" => Some(PostAdmissionStop::NotDispatched),
+        _ => None,
+    }
+}
+
+pub fn account_side_bridge_admission(
+    materialized_side: u64,
+    dispatched_admitted: u64,
+    dispatched_block: Option<AdmissionBlockClass>,
+) -> (u64, AdmissionClassBreakdown) {
+    if materialized_side == 0 {
+        return (0, AdmissionClassBreakdown::default());
+    }
+    let mut blocked = AdmissionClassBreakdown::default();
+    let admitted = match dispatched_block {
+        Some(class) => {
+            blocked.record(class);
+            let extra = materialized_side.saturating_sub(1);
+            for _ in 0..extra {
+                blocked.record(AdmissionBlockClass::Concurrency);
+            }
+            0
+        }
+        None if dispatched_admitted == 0 => {
+            for _ in 0..materialized_side {
+                blocked.record(AdmissionBlockClass::Stale);
+            }
+            0
+        }
+        None => {
+            let admitted = dispatched_admitted.min(materialized_side);
+            let extra = materialized_side.saturating_sub(admitted);
+            for _ in 0..extra {
+                blocked.record(AdmissionBlockClass::Concurrency);
+            }
+            admitted
+        }
+    };
+    (admitted, blocked)
+}
+
+/// Terminal class of one admission denial. `Unknown` keeps the raw reason
+/// and never counts as an admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmissionBlockClass {
+    Cooldown,
+    Survival,
+    Safety,
+    Budget,
+    Authority,
+    Conflict,
+    Ownership,
+    Interaction,
+    Thermal,
+    Pressure,
+    Stale,
+    RateLimit,
+    Concurrency,
+    Policy,
+    Unknown,
+}
+
+impl AdmissionBlockClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cooldown => "cooldown",
+            Self::Survival => "survival",
+            Self::Safety => "safety",
+            Self::Budget => "budget",
+            Self::Authority => "authority",
+            Self::Conflict => "conflict",
+            Self::Ownership => "ownership",
+            Self::Interaction => "interaction",
+            Self::Thermal => "thermal",
+            Self::Pressure => "pressure",
+            Self::Stale => "stale",
+            Self::RateLimit => "rate-limit",
+            Self::Concurrency => "concurrency",
+            Self::Policy => "policy",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+pub fn classify_admission_block(reason: &str) -> AdmissionBlockClass {
+    if reason.contains("minute-cap") || reason.contains("rate-limit") {
+        AdmissionBlockClass::RateLimit
+    } else if reason.contains("per-cycle") || reason.contains("concurrency") {
+        AdmissionBlockClass::Concurrency
+    } else if reason.contains("budget") {
+        AdmissionBlockClass::Budget
+    } else if reason.contains("stale")
+        || reason.contains("identity changed")
+        || reason.contains("pending-missing")
+    {
+        AdmissionBlockClass::Stale
+    } else if reason.contains("thermal") {
+        AdmissionBlockClass::Thermal
+    } else if reason.contains("pressure") || reason.contains("resource-interrupt") {
+        AdmissionBlockClass::Pressure
+    } else if reason.contains("survival") || reason.contains("continuity") {
+        AdmissionBlockClass::Survival
+    } else if reason.contains("authority") || reason.contains("did not admit") {
+        AdmissionBlockClass::Authority
+    } else if reason.contains("ownership") {
+        AdmissionBlockClass::Ownership
+    } else if reason.contains("interaction") {
+        AdmissionBlockClass::Interaction
+    } else if reason.contains("conflict") {
+        AdmissionBlockClass::Conflict
+    } else if reason.contains("recently-applied") || reason.contains("cooldown") {
+        AdmissionBlockClass::Cooldown
+    } else if reason.contains("policy")
+        || reason.contains("unsupported-actuator")
+        || reason.contains("insufficient-expected-gain")
+    {
+        AdmissionBlockClass::Policy
+    } else if reason.contains("safety") {
+        AdmissionBlockClass::Safety
+    } else {
+        AdmissionBlockClass::Unknown
+    }
+}
+
+/// One snapshot of the typed funnel. A true `reconciles` means every entered
+/// nomination, Apply, materialization, admission, execution, and measurement
+/// has a terminal in that same snapshot. Pending buckets are explicit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StageFunnelCounts {
+    pub nominated: u64,
+    pub recommendation: u64,
+    pub apply: u64,
+    pub rejected: u64,
+    pub blocked_before_decision: u64,
+    pub pending_decision: u64,
+    pub materialized: u64,
+    pub materialization_terminal_failure: u64,
+    /// Apply decisions withheld by rollout before projection. They are a
+    /// terminal of Apply, not a silent skip of materialization.
+    pub withheld_before_materialization: u64,
+    pub pending_materialization: u64,
+    pub admitted: u64,
+    pub admission_blocked: u64,
+    pub pending_admission: u64,
+    pub execution_started: u64,
+    pub execution_success: u64,
+    pub execution_failure: u64,
+    pub execution_timeout: u64,
+    pub execution_expired: u64,
+    pub execution_revoked: u64,
+    pub pending_execution: u64,
+    pub measured: u64,
+    pub positive: u64,
+    pub negative: u64,
+    pub neutral: u64,
+    pub censored: u64,
+    pub invalidated: u64,
+}
+
+impl StageFunnelCounts {
+    pub fn reconciles(self) -> bool {
+        let decisions = self
+            .recommendation
+            .saturating_add(self.apply)
+            .saturating_add(self.rejected)
+            .saturating_add(self.blocked_before_decision)
+            .saturating_add(self.pending_decision);
+        let projected = self
+            .materialized
+            .saturating_add(self.materialization_terminal_failure)
+            .saturating_add(self.withheld_before_materialization)
+            .saturating_add(self.pending_materialization);
+        let admission = self
+            .admitted
+            .saturating_add(self.admission_blocked)
+            .saturating_add(self.pending_admission);
+        let execution = self
+            .execution_started
+            .saturating_add(self.execution_expired)
+            .saturating_add(self.execution_revoked)
+            .saturating_add(self.pending_execution);
+        let started = self
+            .execution_success
+            .saturating_add(self.execution_failure)
+            .saturating_add(self.execution_timeout);
+        let effects = self
+            .positive
+            .saturating_add(self.negative)
+            .saturating_add(self.neutral)
+            .saturating_add(self.censored)
+            .saturating_add(self.invalidated);
+        self.nominated == decisions
+            && self.apply == projected
+            && self.materialized == admission
+            && self.admitted == execution
+            && self.execution_started == started
+            && self.measured == effects
+    }
+}
+
+impl UnifiedAdmissionCounts {
+    pub fn conserves(self) -> bool {
+        self.blocked_unknown <= self.blocked
+            && self.unknown_reason.is_some() == (self.blocked_unknown > 0)
+            && self.classes.total() == self.blocked as u64
+            && self.classes.unknown == self.blocked_unknown as u64
+            && self
+                .admitted
+                .saturating_add(self.blocked)
+                .saturating_add(self.unattributed)
+                == self.input
+    }
+}
+
+/// Reconcile only the RootActions produced by Unified materialization. The
+/// unmatched bucket is intentional: shared downstream vectors also contain
+/// mechanical actions, and those must not inflate Unified admission.
+pub fn account_unified_admission(
+    materialized: &[RootAction],
+    admitted: &[RootAction],
+    blocked: &[(RootAction, &'static str)],
+) -> UnifiedAdmissionCounts {
+    let mut remaining: Vec<_> = materialized
+        .iter()
+        .filter_map(|action| {
+            crate::engine::cognitive_contract::UnifiedIntent::from_root_action(action).ok()
+        })
+        .collect();
+    let mut counts = UnifiedAdmissionCounts {
+        input: materialized.len(),
+        ..UnifiedAdmissionCounts::default()
+    };
+
+    let mut consume = |action: &RootAction| {
+        let Ok(intent) = crate::engine::cognitive_contract::UnifiedIntent::from_root_action(action)
+        else {
+            return false;
+        };
+        let Some(index) = remaining.iter().position(|candidate| *candidate == intent) else {
+            return false;
+        };
+        remaining.swap_remove(index);
+        true
+    };
+
+    counts.admitted = admitted.iter().filter(|action| consume(action)).count();
+    for (action, reason) in blocked {
+        if consume(action) {
+            counts.blocked = counts.blocked.saturating_add(1);
+            let class = classify_admission_block(reason);
+            counts.classes.record(class);
+            if class == AdmissionBlockClass::Unknown {
+                counts.blocked_unknown = counts.blocked_unknown.saturating_add(1);
+                if counts.unknown_reason.is_none() {
+                    counts.unknown_reason = Some(*reason);
+                }
+            }
+        }
+    }
+    counts.unattributed = counts
+        .input
+        .saturating_sub(counts.admitted + counts.blocked);
+    counts
+}
+
+impl BridgeResolutionCounts {
+    pub fn conserves(self, selected_apply: usize) -> bool {
+        self.attempted == selected_apply
+            && self.resolved.saturating_add(self.failed) == self.attempted
+    }
+}
+
+/// Published split of one materialization pass. `unclassified` is a
+/// disposition the projector can emit that has no named counter yet. It
+/// still counts as a terminal failure so the Apply equation holds, and it
+/// must stay zero.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MaterializationTerminalBreakdown {
+    pub materialized: u64,
+    pub duplicate: u64,
+    pub stale: u64,
+    pub invalid_precondition: u64,
+    pub unsupported: u64,
+    pub policy_block: u64,
+    pub materialization_error: u64,
+    pub expired: u64,
+    pub other: u64,
+    pub equivalent: u64,
+    pub already_satisfied: u64,
+    pub cooldown: u64,
+    pub resource_unavailable: u64,
+    pub insufficient_evidence: u64,
+    pub budget_block: u64,
+    /// A disposition this match does not name. The match is exhaustive, so
+    /// this stays zero.
+    pub unclassified: u64,
+}
+
+impl MaterializationTerminalBreakdown {
+    pub fn terminal_failure(self) -> u64 {
+        self.duplicate
+            .saturating_add(self.stale)
+            .saturating_add(self.invalid_precondition)
+            .saturating_add(self.unsupported)
+            .saturating_add(self.policy_block)
+            .saturating_add(self.materialization_error)
+            .saturating_add(self.expired)
+            .saturating_add(self.other)
+            .saturating_add(self.equivalent)
+            .saturating_add(self.already_satisfied)
+            .saturating_add(self.cooldown)
+            .saturating_add(self.resource_unavailable)
+            .saturating_add(self.insufficient_evidence)
+            .saturating_add(self.budget_block)
+            .saturating_add(self.unclassified)
+    }
+
+    pub fn accounts(self, selected_apply: u64) -> bool {
+        self.materialized.saturating_add(self.terminal_failure()) == selected_apply
+    }
+}
+
+impl UnifiedMaterializationReport {
+    /// Every selected Apply is either materialized or a named terminal
+    /// failure. Every projector disposition has its own counter.
+    /// `unclassified` stays zero.
+    pub fn terminal_breakdown(&self) -> MaterializationTerminalBreakdown {
+        let mut breakdown = MaterializationTerminalBreakdown::default();
+        for outcome in &self.outcomes {
+            let bucket = match outcome.disposition {
+                MaterializationDisposition::Materialized => &mut breakdown.materialized,
+                MaterializationDisposition::Duplicate => &mut breakdown.duplicate,
+                MaterializationDisposition::Stale => &mut breakdown.stale,
+                MaterializationDisposition::InvalidPrecondition => {
+                    &mut breakdown.invalid_precondition
+                }
+                MaterializationDisposition::Unsupported => &mut breakdown.unsupported,
+                MaterializationDisposition::PolicyBlock => &mut breakdown.policy_block,
+                MaterializationDisposition::MaterializationError => {
+                    &mut breakdown.materialization_error
+                }
+                MaterializationDisposition::Expired => &mut breakdown.expired,
+                MaterializationDisposition::Other => &mut breakdown.other,
+                MaterializationDisposition::Equivalent => &mut breakdown.equivalent,
+                MaterializationDisposition::AlreadySatisfied => &mut breakdown.already_satisfied,
+                MaterializationDisposition::Cooldown => &mut breakdown.cooldown,
+                MaterializationDisposition::ResourceUnavailable => {
+                    &mut breakdown.resource_unavailable
+                }
+                MaterializationDisposition::InsufficientEvidence => {
+                    &mut breakdown.insufficient_evidence
+                }
+                MaterializationDisposition::BudgetBlock => &mut breakdown.budget_block,
+            };
+            *bucket = bucket.saturating_add(1);
+        }
+        breakdown
+    }
+
+    pub fn materialized_count(&self) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.disposition == MaterializationDisposition::Materialized)
+            .count()
+    }
+
+    /// Materialized decisions that entered the normal RootAction governance
+    /// funnel. This is the compatible denominator for root-action admission.
+    pub fn root_action_count(&self) -> usize {
+        self.actions.len()
+    }
+
+    /// Materialized decisions served by an explicit daemon side bridge rather
+    /// than the RootAction queue (currently Markov cache-only prewarm).
+    pub fn side_bridge_count(&self) -> usize {
+        self.materialized_count().saturating_sub(self.actions.len())
+    }
+
+    pub fn count(&self, disposition: MaterializationDisposition) -> usize {
+        self.outcomes
+            .iter()
+            .filter(|outcome| outcome.disposition == disposition)
+            .count()
+    }
+
+    /// Resolution of the typed-to-actuator projection only. `resolved` means
+    /// an action/side-bridge request was formed, not that the host action ran.
+    pub fn bridge_resolution(&self) -> BridgeResolutionCounts {
+        let resolved = self.materialized_count();
+        BridgeResolutionCounts {
+            attempted: self.outcomes.len(),
+            resolved,
+            failed: self.outcomes.len().saturating_sub(resolved),
+        }
+    }
+
+    pub fn reconciles(&self, selected_apply: usize) -> bool {
+        self.outcomes.len() == selected_apply
+    }
+}
+
+fn materialization_identity_block(
+    planned: crate::engine::cognitive_contract::CognitiveIdentity,
+    current: crate::engine::cognitive_contract::CognitiveIdentity,
+) -> Option<MaterializationDisposition> {
+    if planned.is_current_for(current) {
+        return None;
+    }
+    if !planned.materialization_preconditions_match(current) {
+        return Some(MaterializationDisposition::InvalidPrecondition);
+    }
+    if planned.world.capability_revision != current.world.capability_revision {
+        return Some(MaterializationDisposition::PolicyBlock);
+    }
+    Some(MaterializationDisposition::Stale)
+}
+
+fn process_target_ok(target: &crate::engine::cognitive_contract::CognitiveProcessTarget) -> bool {
+    target.pid != 0 && !target.name.is_empty()
+}
+
+fn project_apply(
+    intent: &UnifiedIntent,
+    source: NominationSource,
+) -> (Option<RootAction>, MaterializationDisposition) {
+    match intent {
+        UnifiedIntent::ProcessBoost(process) if process_target_ok(&process.target) => (
+            Some(RootAction::BoostProcess {
+                pid: process.target.pid,
+                name: process.target.name.clone(),
+                reason: process.rationale.reason.clone(),
+                decision_reason: process.rationale.decision_reason.clone(),
+                start_sec: process.target.start_sec,
+                start_usec: process.target.start_usec,
+            }),
+            MaterializationDisposition::Materialized,
+        ),
+        UnifiedIntent::ProcessThrottle(throttle) if process_target_ok(&throttle.process.target) => {
+            let process = &throttle.process;
+            (
+                Some(RootAction::ThrottleProcess {
+                    pid: process.target.pid,
+                    name: process.target.name.clone(),
+                    aggressive: throttle.aggressive,
+                    reason: process.rationale.reason.clone(),
+                    decision_reason: process.rationale.decision_reason.clone(),
+                    start_sec: process.target.start_sec,
+                    start_usec: process.target.start_usec,
+                }),
+                MaterializationDisposition::Materialized,
+            )
+        }
+        UnifiedIntent::ProcessFreeze(process) if process_target_ok(&process.target) => (
+            Some(RootAction::FreezeProcess {
+                pid: process.target.pid,
+                name: process.target.name.clone(),
+                reason: process.rationale.reason.clone(),
+                decision_reason: process.rationale.decision_reason.clone(),
+                start_sec: process.target.start_sec,
+                start_usec: process.target.start_usec,
+            }),
+            MaterializationDisposition::Materialized,
+        ),
+        UnifiedIntent::ThreadQos(qos)
+            if process_target_ok(&qos.process.target) && !qos.tier.is_empty() =>
+        {
+            let process = &qos.process;
+            (
+                Some(RootAction::SetThreadQoS {
+                    pid: process.target.pid,
+                    name: process.target.name.clone(),
+                    thread_index: qos.thread_index,
+                    tier: qos.tier.clone(),
+                    reason: process.rationale.reason.clone(),
+                    decision_reason: process.rationale.decision_reason.clone(),
+                    affinity_tag: qos.affinity_tag,
+                    start_sec: process.target.start_sec,
+                    start_usec: process.target.start_usec,
+                }),
+                MaterializationDisposition::Materialized,
+            )
+        }
+        UnifiedIntent::ProcessUnfreeze(process) if process_target_ok(&process.target) => (
+            Some(RootAction::UnfreezeProcess {
+                pid: process.target.pid,
+                name: process.target.name.clone(),
+                reason: process.rationale.reason.clone(),
+                decision_reason: process.rationale.decision_reason.clone(),
+                start_sec: process.target.start_sec,
+                start_usec: process.target.start_usec,
+            }),
+            MaterializationDisposition::Materialized,
+        ),
+        UnifiedIntent::KernelTuning(tuning)
+            if !tuning.key.is_empty() && !tuning.value.is_empty() =>
+        {
+            (
+                Some(RootAction::set_sysctl(
+                    tuning.key.clone(),
+                    tuning.value.clone(),
+                    tuning.rationale.reason.clone(),
+                    tuning.rationale.decision_reason.clone(),
+                )),
+                MaterializationDisposition::Materialized,
+            )
+        }
+        UnifiedIntent::MemoryPolicy(policy)
+            if policy.target.as_ref().is_some_and(process_target_ok) =>
+        {
+            let target = policy.target.as_ref().expect("target checked");
+            (
+                Some(RootAction::SetMemorystatus {
+                    pid: target.pid,
+                    priority: policy.priority,
+                    reason: policy.rationale.reason.clone(),
+                    decision_reason: policy.rationale.decision_reason.clone(),
+                    start_sec: target.start_sec,
+                    start_usec: target.start_usec,
+                }),
+                MaterializationDisposition::Materialized,
+            )
+        }
+        UnifiedIntent::Spotlight(spotlight) => (
+            Some(RootAction::ToggleSpotlight {
+                enabled: spotlight.enabled,
+                reason: spotlight.rationale.reason.clone(),
+                decision_reason: spotlight.rationale.decision_reason.clone(),
+            }),
+            MaterializationDisposition::Materialized,
+        ),
+        UnifiedIntent::Quarantine(quarantine) if !quarantine.daemon.is_empty() => (
+            Some(RootAction::QuarantineDaemon {
+                daemon: quarantine.daemon.clone(),
+                active: quarantine.active,
+                reason: quarantine.rationale.reason.clone(),
+                decision_reason: quarantine.rationale.decision_reason.clone(),
+            }),
+            MaterializationDisposition::Materialized,
+        ),
+        UnifiedIntent::ProcessBoost(_)
+        | UnifiedIntent::ProcessThrottle(_)
+        | UnifiedIntent::ProcessFreeze(_)
+        | UnifiedIntent::ProcessUnfreeze(_)
+        | UnifiedIntent::ThreadQos(_)
+        | UnifiedIntent::KernelTuning(_)
+        | UnifiedIntent::MemoryPolicy(_)
+        | UnifiedIntent::Quarantine(_) => (None, MaterializationDisposition::InvalidPrecondition),
+        UnifiedIntent::Prewarm(_) if source == NominationSource::Markov => {
+            (None, MaterializationDisposition::Materialized)
+        }
+        _ => (None, MaterializationDisposition::Unsupported),
+    }
+}
 
 /// Closed unit interval. Non-finite or out-of-range values are not a
 /// [`Decision`].
@@ -514,59 +1288,67 @@ impl CognitiveCore {
     /// without an existing root actuator remain typed until their dedicated
     /// actuator bridge is migrated; they cannot become an accidental bypass.
     pub fn materialize_unified(plan: &UnifiedPlan) -> Vec<RootAction> {
+        Self::materialize_unified_report(plan).actions
+    }
+
+    /// Same-cycle projection. The plan identity is still the host identity,
+    /// and the projection has not missed its cycle.
+    pub fn materialize_unified_report(plan: &UnifiedPlan) -> UnifiedMaterializationReport {
+        Self::materialize_unified_report_at(plan, plan.identity, false)
+    }
+
+    /// Project every selected decision against the host identity at the moment
+    /// of projection. A mismatch, an invalid target, a duplicate, or a missed
+    /// cycle is a terminal disposition and does not emit a `RootAction`.
+    pub fn materialize_unified_report_at(
+        plan: &UnifiedPlan,
+        current: crate::engine::cognitive_contract::CognitiveIdentity,
+        expired: bool,
+    ) -> UnifiedMaterializationReport {
         let mut actions = Vec::with_capacity(plan.decisions.len());
-        for decision in &plan.decisions {
-            match &decision.intent {
-                crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(process) => {
-                    actions.push(RootAction::BoostProcess {
-                        pid: process.target.pid,
-                        name: process.target.name.clone(),
-                        reason: process.rationale.reason.clone(),
-                        decision_reason: process.rationale.decision_reason.clone(),
-                        start_sec: process.target.start_sec,
-                        start_usec: process.target.start_usec,
-                    });
-                }
-                crate::engine::cognitive_contract::UnifiedIntent::ProcessThrottle(throttle) => {
-                    let process = &throttle.process;
-                    actions.push(RootAction::ThrottleProcess {
-                        pid: process.target.pid,
-                        name: process.target.name.clone(),
-                        aggressive: throttle.aggressive,
-                        reason: process.rationale.reason.clone(),
-                        decision_reason: process.rationale.decision_reason.clone(),
-                        start_sec: process.target.start_sec,
-                        start_usec: process.target.start_usec,
-                    });
-                }
-                crate::engine::cognitive_contract::UnifiedIntent::ProcessFreeze(process) => {
-                    actions.push(RootAction::FreezeProcess {
-                        pid: process.target.pid,
-                        name: process.target.name.clone(),
-                        reason: process.rationale.reason.clone(),
-                        decision_reason: process.rationale.decision_reason.clone(),
-                        start_sec: process.target.start_sec,
-                        start_usec: process.target.start_usec,
-                    });
-                }
-                crate::engine::cognitive_contract::UnifiedIntent::ThreadQos(qos) => {
-                    let process = &qos.process;
-                    actions.push(RootAction::SetThreadQoS {
-                        pid: process.target.pid,
-                        name: process.target.name.clone(),
-                        thread_index: qos.thread_index,
-                        tier: qos.tier.clone(),
-                        reason: process.rationale.reason.clone(),
-                        decision_reason: process.rationale.decision_reason.clone(),
-                        affinity_tag: qos.affinity_tag,
-                        start_sec: process.target.start_sec,
-                        start_usec: process.target.start_usec,
-                    });
-                }
-                _ => {}
-            }
+        let mut outcomes = Vec::with_capacity(plan.decisions.len());
+        let mut materialized_keys = Vec::new();
+        let identity_block = materialization_identity_block(plan.identity, current);
+        for (decision_index, decision) in plan.decisions.iter().enumerate() {
+            let disposition =
+                if decision.route != crate::engine::unified_cognitive_heads::DecisionRoute::Apply {
+                    MaterializationDisposition::Other
+                } else if expired {
+                    MaterializationDisposition::Expired
+                } else if let Some(disposition) = identity_block {
+                    disposition
+                } else {
+                    let (action, disposition) = project_apply(&decision.intent, decision.source);
+                    if disposition == MaterializationDisposition::Materialized {
+                        let key = format!("{:?}", decision.intent.semantic_key());
+                        if materialized_keys.iter().any(|seen| seen == &key) {
+                            MaterializationDisposition::Duplicate
+                        } else {
+                            materialized_keys.push(key);
+                            if let Some(action) = action {
+                                actions.push(action);
+                            }
+                            disposition
+                        }
+                    } else {
+                        disposition
+                    }
+                };
+            outcomes.push(MaterializationOutcome {
+                intent: decision.intent.clone(),
+                family: intent_family(&decision.intent),
+                terminal_reason: disposition.as_str(),
+                decision_index: u32::try_from(decision_index).unwrap_or(u32::MAX),
+                materialization_id: materialization_id(
+                    plan.identity.world.revision,
+                    u32::try_from(decision_index).unwrap_or(u32::MAX),
+                ),
+                input_revision: plan.identity.world.revision,
+                observed_revision: current.world.revision,
+                disposition,
+            });
         }
-        actions
+        UnifiedMaterializationReport { actions, outcomes }
     }
 
     /// Native heads from [`SharedZ`] + teachers + packed perception.
@@ -946,6 +1728,131 @@ pub fn publish_legacy_teachers(
 mod tests {
     use super::*;
     use crate::engine::audit_types::DecisionReason;
+
+    #[test]
+    fn post_admission_stops_name_the_four_pre_dispatch_reasons() {
+        assert_eq!(
+            classify_post_admission_stop("admitted unified action did not reach the action queue"),
+            Some(PostAdmissionStop::NotQueued)
+        );
+        assert_eq!(
+            classify_post_admission_stop(
+                "admitted unified action was dropped by action-queue backpressure"
+            ),
+            Some(PostAdmissionStop::Backpressure)
+        );
+        assert_eq!(
+            classify_post_admission_stop(
+                "queued unified action lost process identity before dispatch"
+            ),
+            Some(PostAdmissionStop::IdentityLost)
+        );
+        assert_eq!(
+            classify_post_admission_stop("admitted unified action did not reach dispatch"),
+            Some(PostAdmissionStop::NotDispatched)
+        );
+        assert_eq!(
+            classify_post_admission_stop("safety:protected-process"),
+            None
+        );
+    }
+
+    fn materialization_decision(
+        intent: UnifiedIntent,
+        source: crate::engine::cognitive_contract::NominationSource,
+    ) -> crate::engine::unified_cognitive_heads::UnifiedDecision {
+        let probability =
+            crate::engine::cognitive_contract::BoundedProbability::try_new(0.90).unwrap();
+        crate::engine::unified_cognitive_heads::UnifiedDecision {
+            intent,
+            source,
+            expected: crate::engine::cognitive_contract::ExpectedOutcome {
+                objective: crate::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+                direction: crate::engine::cognitive_contract::OutcomeDirection::Improve,
+                horizon_cycles: 5,
+            },
+            support: crate::engine::cognitive_contract::BoundedSupportSet::new(),
+            probability,
+            producer_probability: probability,
+            confidence: probability,
+            producer_confidence: probability,
+            uncertainty: crate::engine::cognitive_contract::BoundedProbability::try_new(0.05)
+                .unwrap(),
+            route: crate::engine::unified_cognitive_heads::DecisionRoute::Apply,
+            withhold: None,
+            floor_binding: None,
+        }
+    }
+
+    #[test]
+    fn every_selected_apply_gets_one_terminal_materialization_disposition() {
+        let boost =
+            UnifiedIntent::from_root_action(&boost_action()).expect("boost is a typed intent");
+        let unsupported =
+            UnifiedIntent::NetworkPolicy(crate::engine::cognitive_contract::NetworkPolicyIntent {
+                policy: crate::engine::cognitive_contract::NetworkPolicyKind::BackgroundTransfer,
+                ttl_cycles: 2,
+            });
+        let prewarm = UnifiedIntent::Prewarm(crate::engine::cognitive_contract::PrewarmIntent {
+            application_class: "Editor".into(),
+            target: None,
+            ttl_cycles: 5,
+        });
+        let identity = crate::engine::cognitive_contract::CognitiveIdentity::try_new(
+            crate::engine::world_state::WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..crate::engine::world_state::WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let plan = crate::engine::unified_cognitive_heads::UnifiedPlan {
+            identity,
+            decisions: vec![
+                materialization_decision(
+                    boost,
+                    crate::engine::cognitive_contract::NominationSource::NativeTargeting,
+                ),
+                materialization_decision(
+                    prewarm,
+                    crate::engine::cognitive_contract::NominationSource::Markov,
+                ),
+                materialization_decision(
+                    unsupported,
+                    crate::engine::cognitive_contract::NominationSource::NativeTargeting,
+                ),
+            ],
+            recommendations: Vec::new(),
+            abstentions: Vec::new(),
+            support: crate::engine::cognitive_contract::BoundedSupportSet::new(),
+            rejections: Vec::new(),
+            outcome: crate::engine::unified_cognitive_heads::PlanOutcome::Decided,
+            stale_targets: 0,
+            budget_withheld: 0,
+            duplicates_dropped: 0,
+            candidate_capacity_dropped: 0,
+            abstentions_dropped: 0,
+            floor_gap: crate::engine::unified_cognitive_heads::ApplyFloorGap::default(),
+        };
+
+        let report = CognitiveCore::materialize_unified_report(&plan);
+        assert!(report.reconciles(3));
+        assert_eq!(report.materialized_count(), 2);
+        assert_eq!(report.root_action_count(), 1);
+        assert_eq!(report.side_bridge_count(), 1);
+        assert_eq!(
+            report.actions.len(),
+            1,
+            "Prewarm uses the daemon side bridge"
+        );
+        assert_eq!(report.count(MaterializationDisposition::Unsupported), 1);
+        assert_eq!(
+            report.count(MaterializationDisposition::MaterializationError),
+            0
+        );
+    }
 
     fn production_half(src: &str) -> &str {
         src.split("#[cfg(test)]").next().unwrap_or(src)

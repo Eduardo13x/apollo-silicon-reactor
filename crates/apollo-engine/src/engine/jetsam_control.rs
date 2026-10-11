@@ -385,10 +385,10 @@ mod tests {
         // The survival contract: noise dies first, interactive last, protected
         // basically never. If this ordering ever inverts, Apollo would make the
         // system MORE likely to kill the foreground app under pressure.
-        assert!(priority::BACKGROUND < priority::FOREGROUND);
-        assert!(priority::FOREGROUND < priority::CRITICAL);
-        assert!(priority::IDLE < priority::BACKGROUND);
-        assert!(priority::CRITICAL < priority::KERNEL);
+        const _: () = assert!(priority::BACKGROUND < priority::FOREGROUND);
+        const _: () = assert!(priority::FOREGROUND < priority::CRITICAL);
+        const _: () = assert!(priority::IDLE < priority::BACKGROUND);
+        const _: () = assert!(priority::CRITICAL < priority::KERNEL);
     }
 
     // ─── apply_apollo_policy tier → raw-value mapping ───────────────────────

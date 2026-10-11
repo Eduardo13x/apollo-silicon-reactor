@@ -333,16 +333,16 @@ mod tests {
     #[test]
     fn amx_encodings_correct() {
         // Verify instruction encoding formula
-        let set = 0x00201000 | (17 << 5) | 0;
+        let set = 0x00201000 | (17 << 5);
         let clr = 0x00201000 | (17 << 5) | 1;
         assert_eq!(set, AMX_SET_ENCODING);
         assert_eq!(clr, AMX_CLR_ENCODING);
 
         // Verify op field for some instructions
-        let ldx = 0x00201000 | (0 << 5) | 0; // AMXLDX, reg x0
+        let ldx = 0x00201000; // AMXLDX, reg x0
         assert_eq!(ldx, 0x00201000);
 
-        let fma32 = 0x00201000 | (12 << 5) | 0; // AMXFMA32
+        let fma32 = 0x00201000 | (12 << 5); // AMXFMA32
         assert_eq!(fma32, 0x00201180);
     }
 
@@ -350,7 +350,7 @@ mod tests {
     #[test]
     fn amx_available_on_apple_silicon() {
         let available = probe_amx_available();
-        println!("AMX available: {}", available);
+        println!("AMX available: {available}");
         // All Apple Silicon M1+ should have AMX
         assert!(available, "AMX should be available on Apple Silicon");
     }
@@ -390,7 +390,7 @@ mod tests {
         println!("ML workloads detected: {} processes", results.len());
         for (pid, wl) in &results {
             if let Some(path) = proc_taskinfo::get_proc_path(*pid) {
-                println!("  PID {} ({:?}): {}", pid, wl, path);
+                println!("  PID {pid} ({wl:?}): {path}");
             }
         }
     }
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn ml_protected_pids_no_panic() {
         let protected = ml_protected_pids();
-        println!("ML-protected PIDs: {:?}", protected);
+        println!("ML-protected PIDs: {protected:?}");
         // Should not panic regardless of what's running
     }
 
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn context_switch_overhead_reasonable() {
         let overhead = amx_context_switch_overhead_ns();
-        println!("AMX csw overhead estimate: {}ns", overhead);
+        println!("AMX csw overhead estimate: {overhead}ns");
         if probe_amx_available() {
             assert!(overhead > 0 && overhead < 1000);
         }

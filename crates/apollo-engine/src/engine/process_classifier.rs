@@ -532,9 +532,7 @@ mod tests {
         let u2 = score_utility(&s2);
         assert!(
             u2 > u1,
-            "network bonus should increase utility: {} vs {}",
-            u2,
-            u1
+            "network bonus should increase utility: {u2} vs {u1}"
         );
     }
 
@@ -547,9 +545,7 @@ mod tests {
         let u_t = score_utility(&s_translated);
         assert!(
             u > u_t,
-            "translated binary must have lower utility: {} vs {}",
-            u,
-            u_t
+            "translated binary must have lower utility: {u} vs {u_t}"
         );
     }
 
@@ -562,9 +558,7 @@ mod tests {
         let u_high = score_utility(&s_high);
         assert!(
             u_high > u_low,
-            "high CPU should increase utility: {} vs {}",
-            u_high,
-            u_low
+            "high CPU should increase utility: {u_high} vs {u_low}"
         );
     }
 
@@ -580,9 +574,7 @@ mod tests {
         let w_high = waste_score(&s_high, ProcessTier::SilentDaemon);
         assert!(
             w_high > w_low,
-            "high wakeups should increase waste: {} vs {}",
-            w_high,
-            w_low
+            "high wakeups should increase waste: {w_high} vs {w_low}"
         );
     }
 
@@ -596,9 +588,7 @@ mod tests {
         let w_large = waste_score(&s_large, ProcessTier::SilentDaemon);
         assert!(
             w_large > w_small,
-            "large RSS daemon should have higher waste: {} vs {}",
-            w_large,
-            w_small
+            "large RSS daemon should have higher waste: {w_large} vs {w_small}"
         );
     }
 
@@ -606,14 +596,14 @@ mod tests {
     fn waste_score_telemetry_is_high() {
         let s = snap("DiagnosticReporter");
         let w = waste_score(&s, ProcessTier::Telemetry);
-        assert!(w >= 0.80, "telemetry waste must be >= 0.80, got {}", w);
+        assert!(w >= 0.80, "telemetry waste must be >= 0.80, got {w}");
     }
 
     #[test]
     fn waste_score_app_helper_is_low() {
         let s = snap("Chrome Helper");
         let w = waste_score(&s, ProcessTier::AppHelper);
-        assert!(w <= 0.25, "AppHelper waste must be <= 0.25, got {}", w);
+        assert!(w <= 0.25, "AppHelper waste must be <= 0.25, got {w}");
     }
 
     // ── score_waste() standalone ──────────────────────────────────────────────
@@ -630,9 +620,7 @@ mod tests {
         let w_no_gui = score_waste(&s_no_gui);
         assert!(
             w < w_no_gui,
-            "GUI presence should reduce waste score: {} vs {}",
-            w,
-            w_no_gui
+            "GUI presence should reduce waste score: {w} vs {w_no_gui}"
         );
     }
 

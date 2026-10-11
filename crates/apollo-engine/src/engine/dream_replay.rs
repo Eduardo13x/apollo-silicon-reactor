@@ -135,7 +135,7 @@ pub struct DreamReplayStatus {
     pub blocker: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DreamReplay {
     version: u16,
     scope: Option<DreamScope>,

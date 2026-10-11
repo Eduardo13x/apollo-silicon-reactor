@@ -14,6 +14,8 @@ use apollo_engine::engine::installation_identity::InstallationId;
 use apollo_engine::engine::learned_state::LearnedState;
 use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, TelemetryMedallion};
 
+type GateMutator = Box<dyn Fn(&mut ExplorationGates)>;
+
 fn local_origin() -> ExplorationOrigin {
     ExplorationOrigin {
         installation_id: 7,
@@ -120,7 +122,7 @@ fn forged_family_action_and_raw_qos_aliases_fail_before_reservation() {
 #[test]
 fn gates_reject_independently_in_the_frozen_order() {
     let baseline = healthy();
-    let cases: Vec<(ExplorationGateBlocker, Box<dyn Fn(&mut ExplorationGates)>)> = vec![
+    let cases: Vec<(ExplorationGateBlocker, GateMutator)> = vec![
         (
             ExplorationGateBlocker::Lifecycle,
             Box::new(|g| g.daemon_shutdown = true),

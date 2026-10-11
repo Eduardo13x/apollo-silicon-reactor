@@ -359,6 +359,7 @@ fn collect_idle_secs_inner() -> Option<f64> {
     const K_CF_NUMBER_S_INT64: CFNumberType = 4;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
+    #[allow(clippy::duplicated_attributes)]
     #[link(name = "CoreFoundation", kind = "framework")]
     #[link(name = "IOKit", kind = "framework")]
     extern "C" {

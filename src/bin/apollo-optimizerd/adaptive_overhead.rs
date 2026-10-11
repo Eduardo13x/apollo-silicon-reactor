@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OverheadLevel {
     Nominal,
@@ -78,6 +80,56 @@ pub struct OverheadBudget {
     pub sensor_interval_secs: u64,
     pub holt_winters: SubsystemBudget,
     pub page_reclaim: SubsystemBudget,
+    /// Why speculation is off. `None` when speculation is allowed.
+    /// Recording this does not change the level or the deadlines.
+    pub speculation_denial: SpeculationDenial,
+}
+
+/// The live predicate that turned speculation off.
+///
+/// `LevelHold` means the current sample would allow speculation, but the
+/// recovery hold has not released the constrained level yet. A denied
+/// optional lane does not debit another lane: see `LaneAccount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SpeculationDenial {
+    #[default]
+    None,
+    RealtimeMedia,
+    AdaptiveStutter,
+    MemoryFlow,
+    Compute,
+    MediaOutputContention,
+    LevelConstrained,
+    LevelHold,
+}
+
+impl SpeculationDenial {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::RealtimeMedia => "overhead-budget:realtime-media",
+            Self::AdaptiveStutter => "overhead-budget:stutter",
+            Self::MemoryFlow => "overhead-budget:memory-flow",
+            Self::Compute => "overhead-budget:compute",
+            Self::MediaOutputContention => "overhead-budget:media-compositor",
+            Self::LevelConstrained => "overhead-budget:level",
+            Self::LevelHold => "overhead-budget:hold",
+        }
+    }
+}
+
+/// One optional lane's window. A denial consumes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneAccount {
+    pub available_ms: u64,
+    pub consumed_ms: u64,
+    pub admitted: bool,
+}
+
+impl LaneAccount {
+    pub const fn holds_invariants(self) -> bool {
+        self.consumed_ms <= self.available_ms && (self.admitted || self.consumed_ms == 0)
+    }
 }
 
 impl OverheadBudget {
@@ -97,6 +149,7 @@ impl OverheadBudget {
                     cadence: 10,
                     deadline_ms: 170,
                 },
+                speculation_denial: SpeculationDenial::None,
             },
             OverheadLevel::Guarded => Self {
                 level,
@@ -112,6 +165,7 @@ impl OverheadBudget {
                     cadence: 20,
                     deadline_ms: 115,
                 },
+                speculation_denial: SpeculationDenial::None,
             },
             OverheadLevel::Constrained => Self {
                 level,
@@ -127,6 +181,7 @@ impl OverheadBudget {
                     cadence: 30,
                     deadline_ms: 75,
                 },
+                speculation_denial: SpeculationDenial::None,
             },
         };
         // A lane that exceeds its own expected cost pays a lower cadence even
@@ -144,6 +199,17 @@ impl OverheadBudget {
         if should_shed_speculation(input) {
             budget.allow_speculation = false;
         }
+        budget.speculation_denial = if budget.allow_speculation {
+            SpeculationDenial::None
+        } else {
+            live_speculation_denial(input).unwrap_or(
+                if requested_level(input) < OverheadLevel::Constrained {
+                    SpeculationDenial::LevelHold
+                } else {
+                    SpeculationDenial::LevelConstrained
+                },
+            )
+        };
         budget
     }
 
@@ -153,6 +219,32 @@ impl OverheadBudget {
             OptionalSubsystem::PageReclaim => self.page_reclaim,
         };
         cycle.is_multiple_of(lane.cadence.max(1)) && elapsed_ms <= lane.deadline_ms as u128
+    }
+
+    /// Account one lane without debiting it when the gate denies the cycle.
+    pub fn account(
+        self,
+        subsystem: OptionalSubsystem,
+        cycle: u64,
+        elapsed_ms: u128,
+    ) -> LaneAccount {
+        let lane = match subsystem {
+            OptionalSubsystem::HoltWinters => self.holt_winters,
+            OptionalSubsystem::PageReclaim => self.page_reclaim,
+        };
+        let admitted = self.admits(subsystem, cycle, elapsed_ms);
+        let consumed_ms = if admitted {
+            u64::try_from(elapsed_ms)
+                .unwrap_or(u64::MAX)
+                .min(lane.deadline_ms)
+        } else {
+            0
+        };
+        LaneAccount {
+            available_ms: lane.deadline_ms,
+            consumed_ms,
+            admitted,
+        }
     }
 }
 
@@ -166,7 +258,12 @@ pub struct AdaptiveOverheadGovernor {
 struct LevelHold {
     level: OverheadLevel,
     recovery_streak: u32,
-    recovery_started_at: Option<Instant>,
+    /// Time observed while the live request was below the held level.
+    /// A later sample at the held level does not erase this. Only a
+    /// sustained return of `recovery_cycles` does.
+    recovery_elapsed: Duration,
+    reentry_streak: u32,
+    last_at: Option<Instant>,
 }
 
 impl Default for LevelHold {
@@ -174,7 +271,9 @@ impl Default for LevelHold {
         Self {
             level: OverheadLevel::Nominal,
             recovery_streak: 0,
-            recovery_started_at: None,
+            recovery_elapsed: Duration::ZERO,
+            reentry_streak: 0,
+            last_at: None,
         }
     }
 }
@@ -187,27 +286,51 @@ impl LevelHold {
         recovery_cycles: u32,
         recovery_max: Duration,
     ) {
+        let since_last = self
+            .last_at
+            .map(|then| now.saturating_duration_since(then))
+            .unwrap_or(Duration::ZERO);
+        self.last_at = Some(now);
+
         if requested > self.level {
             self.level = requested;
-            self.recovery_streak = 0;
-            self.recovery_started_at = None;
+            self.clear_recovery();
         } else if requested < self.level {
-            let recovery_started_at = *self.recovery_started_at.get_or_insert(now);
+            // The first improving sample opens the window. The gap before
+            // it is not healthy time.
+            let credit = if self.recovery_streak == 0 && self.recovery_elapsed == Duration::ZERO {
+                Duration::ZERO
+            } else {
+                since_last
+            };
+            self.reentry_streak = 0;
             self.recovery_streak = self.recovery_streak.saturating_add(1);
-            if self.recovery_streak >= recovery_cycles
-                || now.saturating_duration_since(recovery_started_at) >= recovery_max
-            {
+            self.recovery_elapsed = self.recovery_elapsed.saturating_add(credit);
+            if self.recovery_streak >= recovery_cycles || self.recovery_elapsed >= recovery_max {
                 self.level = match self.level {
                     OverheadLevel::Constrained => OverheadLevel::Guarded,
                     OverheadLevel::Guarded | OverheadLevel::Nominal => OverheadLevel::Nominal,
                 };
-                self.recovery_streak = 0;
-                self.recovery_started_at = None;
+                self.clear_recovery();
             }
-        } else {
+        } else if self.recovery_elapsed > Duration::ZERO || self.recovery_streak > 0 {
+            // Back at the held level. Pause the improving streak. One spike
+            // keeps the healthy time already banked. The same number of
+            // consecutive samples that would have released the hold is what
+            // cancels that bank, so a real return of the constraint stays.
             self.recovery_streak = 0;
-            self.recovery_started_at = None;
+            self.reentry_streak = self.reentry_streak.saturating_add(1);
+            if self.reentry_streak >= recovery_cycles {
+                self.recovery_elapsed = Duration::ZERO;
+                self.reentry_streak = 0;
+            }
         }
+    }
+
+    fn clear_recovery(&mut self) {
+        self.recovery_streak = 0;
+        self.recovery_elapsed = Duration::ZERO;
+        self.reentry_streak = 0;
     }
 }
 
@@ -290,9 +413,9 @@ fn requested_level(input: OverheadInput) -> OverheadLevel {
         OverheadLevel::Constrained
     } else if input.p95_cycle_ms >= 60.0
         || input.reason_avg_ms >= 50.0
-        || (!input.pressure_sample_stale && input.memory_pressure >= 0.65)
-        || input.fluidity_degraded
         || input.pressure_sample_stale
+        || input.memory_pressure >= 0.65
+        || input.fluidity_degraded
         || input.adaptive_stutter_guarded
         || input.realtime_media_active
         || memory_flow_guarded
@@ -344,12 +467,23 @@ fn compute_constrained(input: OverheadInput) -> bool {
 }
 
 fn should_shed_speculation(input: OverheadInput) -> bool {
-    input.realtime_media_active
-        || input.adaptive_stutter_guarded
-        || input.adaptive_stutter_constrained
-        || memory_flow_guarded(input)
-        || compute_guarded(input)
-        || (input.media_output_active && input.compositor_cpu_pct >= COMPOSITOR_CPU_GUARDED_PCT)
+    live_speculation_denial(input).is_some()
+}
+
+fn live_speculation_denial(input: OverheadInput) -> Option<SpeculationDenial> {
+    if input.realtime_media_active {
+        Some(SpeculationDenial::RealtimeMedia)
+    } else if input.adaptive_stutter_guarded || input.adaptive_stutter_constrained {
+        Some(SpeculationDenial::AdaptiveStutter)
+    } else if memory_flow_guarded(input) {
+        Some(SpeculationDenial::MemoryFlow)
+    } else if compute_guarded(input) {
+        Some(SpeculationDenial::Compute)
+    } else if input.media_output_active && input.compositor_cpu_pct >= COMPOSITOR_CPU_GUARDED_PCT {
+        Some(SpeculationDenial::MediaOutputContention)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +503,7 @@ mod tests {
         assert_eq!(budget.level, OverheadLevel::Nominal);
         assert_eq!(budget.full_refresh_cadence, 30);
         assert!(budget.allow_speculation);
+        assert_eq!(budget.speculation_denial, SpeculationDenial::None);
         assert_eq!(budget.sensor_interval_secs, 3);
     }
 
@@ -381,13 +516,20 @@ mod tests {
         });
         assert_eq!(overloaded.level, OverheadLevel::Constrained);
         assert!(!overloaded.allow_speculation);
+        assert_eq!(
+            overloaded.speculation_denial,
+            SpeculationDenial::LevelConstrained
+        );
         assert_eq!(overloaded.full_refresh_cadence, 120);
 
         let healthy = OverheadInput {
             p95_cycle_ms: 20.0,
             ..OverheadInput::default()
         };
-        for _ in 0..(AdaptiveOverheadGovernor::HARD_RECOVERY_CYCLES - 1) {
+        let held = governor.observe(healthy);
+        assert_eq!(held.level, OverheadLevel::Constrained);
+        assert_eq!(held.speculation_denial, SpeculationDenial::LevelHold);
+        for _ in 0..(AdaptiveOverheadGovernor::HARD_RECOVERY_CYCLES - 2) {
             assert_eq!(governor.observe(healthy).level, OverheadLevel::Constrained);
         }
         assert_eq!(governor.observe(healthy).level, OverheadLevel::Guarded);
@@ -420,7 +562,40 @@ mod tests {
 
         assert_eq!(budget.level, OverheadLevel::Guarded);
         assert!(!budget.allow_speculation);
+        assert_eq!(budget.speculation_denial, SpeculationDenial::RealtimeMedia);
         assert_eq!(budget.full_refresh_cadence, 60);
+    }
+
+    #[test]
+    fn a_denied_lane_consumes_none_of_its_window() {
+        let mut governor = AdaptiveOverheadGovernor::default();
+        let budget = governor.observe(OverheadInput {
+            holt_winters_avg_ms: 8.0,
+            ..OverheadInput::default()
+        });
+        let denied = budget.account(OptionalSubsystem::HoltWinters, 1, 10);
+        let other = budget.account(OptionalSubsystem::PageReclaim, 10, 10);
+        assert!(!denied.admitted);
+        assert_eq!(denied.consumed_ms, 0);
+        assert!(denied.holds_invariants());
+        assert!(other.admitted);
+        assert_eq!(other.consumed_ms, 10);
+        assert!(other.consumed_ms <= other.available_ms);
+        assert!(other.holds_invariants());
+    }
+
+    #[test]
+    fn audio_output_alone_does_not_deny_speculation() {
+        let mut governor = AdaptiveOverheadGovernor::default();
+        let budget = governor.observe(OverheadInput {
+            p95_cycle_ms: 35.0,
+            memory_pressure: 0.35,
+            media_output_active: true,
+            compositor_cpu_pct: 10.0,
+            ..OverheadInput::default()
+        });
+        assert!(budget.allow_speculation);
+        assert_eq!(budget.speculation_denial, SpeculationDenial::None);
     }
 
     #[test]
@@ -723,6 +898,88 @@ mod tests {
     }
 
     #[test]
+    fn one_constrained_spike_does_not_erase_banked_healthy_time() {
+        let started = Instant::now();
+        let mut governor = AdaptiveOverheadGovernor::default();
+        let constrained = OverheadInput {
+            p95_cycle_ms: 140.0,
+            ..OverheadInput::default()
+        };
+        let healthy = OverheadInput {
+            p95_cycle_ms: 20.0,
+            ..OverheadInput::default()
+        };
+        assert_eq!(
+            governor.observe_at(constrained, started).level,
+            OverheadLevel::Constrained
+        );
+        governor.observe_at(healthy, started);
+        assert_eq!(
+            governor
+                .observe_at(healthy, started + Duration::from_secs(200))
+                .level,
+            OverheadLevel::Constrained
+        );
+        assert_eq!(
+            governor
+                .observe_at(constrained, started + Duration::from_secs(201))
+                .level,
+            OverheadLevel::Constrained
+        );
+        assert_eq!(
+            governor
+                .observe_at(healthy, started + Duration::from_secs(241))
+                .level,
+            OverheadLevel::Guarded
+        );
+    }
+
+    #[test]
+    fn sustained_constraint_clears_banked_recovery_and_keeps_the_hold() {
+        let started = Instant::now();
+        let mut governor = AdaptiveOverheadGovernor::default();
+        let constrained = OverheadInput {
+            p95_cycle_ms: 140.0,
+            ..OverheadInput::default()
+        };
+        let healthy = OverheadInput {
+            p95_cycle_ms: 20.0,
+            ..OverheadInput::default()
+        };
+        governor.observe_at(constrained, started);
+        governor.observe_at(healthy, started);
+        assert_eq!(
+            governor
+                .observe_at(healthy, started + Duration::from_secs(200))
+                .level,
+            OverheadLevel::Constrained
+        );
+        for step in 0..AdaptiveOverheadGovernor::HARD_RECOVERY_CYCLES {
+            assert_eq!(
+                governor
+                    .observe_at(
+                        constrained,
+                        started + Duration::from_secs(201 + u64::from(step)),
+                    )
+                    .level,
+                OverheadLevel::Constrained
+            );
+        }
+        assert_eq!(
+            governor
+                .observe_at(
+                    healthy,
+                    started
+                        + Duration::from_secs(
+                            201 + u64::from(AdaptiveOverheadGovernor::HARD_RECOVERY_CYCLES) + 240
+                        ),
+                )
+                .level,
+            OverheadLevel::Constrained
+        );
+    }
+
+    #[test]
     fn uncalibrated_gpu_power_alone_never_hard_guards() {
         let mut governor = AdaptiveOverheadGovernor::default();
         let budget = governor.observe(OverheadInput {
@@ -800,4 +1057,3 @@ mod tests {
         assert!(budget.allow_speculation);
     }
 }
-use std::time::{Duration, Instant};

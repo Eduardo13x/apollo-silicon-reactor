@@ -35,6 +35,8 @@ pub const MAX_SURVIVAL_MODEL_ADVICE_BYTES: usize = 4 * 1024;
 pub const MAX_SURVIVAL_MODEL_ACTION_SLOTS: usize = 6;
 pub const MAX_SURVIVAL_COMPONENT_EVIDENCE: usize = 16;
 pub const MAX_PENDING_SURVIVAL_EVIDENCE: usize = 32;
+pub const MAX_PAIR_GOLD_TERMINALS: usize = 128;
+pub const MAX_SURVIVAL_EVIDENCE_CAPACITY_REJECTIONS: usize = 64;
 pub const SURVIVAL_CONTEXT_SCHEMA_VERSION: u16 = 1;
 pub const HEALTHY_CYCLES_REQUIRED: u64 = 500;
 pub const HEALTHY_DURATION_MS: u64 = 15 * 60_000;
@@ -65,7 +67,7 @@ const SURVIVAL_MAX_PEAK_REGRESSION_BPS: i16 = 500;
 /// delayed one further cycle is still describing the same machine. Beyond that
 /// the snapshot is stale enough that a simulation built on it would answer a
 /// question about a world that has moved on.
-const SURVIVAL_PERMIT_FRESHNESS_REVISIONS: u64 = 2;
+pub const SURVIVAL_PERMIT_FRESHNESS_REVISIONS: u64 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -307,6 +309,10 @@ pub struct SurvivalComponentEvidence {
     pub strategy_id: u64,
     pub action_class: SafeActionClass,
     pub pair_id: u128,
+    /// Digest of the Lab replication key. Zero is legacy/unknown and can never
+    /// satisfy independent replication for promotion.
+    #[serde(default)]
+    pub replication_fingerprint: u128,
     pub treatment_decision_id: DecisionId,
     pub source_episode_id: u64,
     pub recurrence_episode_id: u64,
@@ -338,6 +344,10 @@ pub struct SurvivalVerdict {
     pub survives_restart: bool,
     pub survives_context_change: bool,
     pub repeated_success: bool,
+    /// Number of distinct validated PairGold experiments that share the exact
+    /// replication identity. Promotion requires at least two.
+    #[serde(default)]
+    pub independent_replications: u32,
     pub regression_detected: bool,
     pub confidence_delta: f64,
     pub verdict: SurvivalEvidenceVerdictKind,
@@ -368,6 +378,7 @@ impl Default for SurvivalComponentEvidence {
             strategy_id: 0,
             action_class: SafeActionClass::InteractionQos,
             pair_id: 0,
+            replication_fingerprint: 0,
             treatment_decision_id: DecisionId(0),
             source_episode_id: 0,
             recurrence_episode_id: 0,
@@ -1074,6 +1085,17 @@ pub struct SurvivalEvolutionPersisted {
     pub strategies: Vec<SurvivalStrategy>,
     #[serde(default)]
     pub pending_evidence: Vec<PendingSurvivalEvidence>,
+    /// PairGold joins that reached a terminal rejection. Candidates are queued
+    /// separately from PairGold, so this durable handoff prevents a rejected
+    /// pair from leaving its EvidenceCandidate in Hold forever across restart.
+    #[serde(default)]
+    pub rejected_pair_gold_ids: Vec<u128>,
+    /// Capacity refuses new candidates rather than silently evicting an older
+    /// durable claim. Keep the count and bounded identities for audit/restart.
+    #[serde(default)]
+    pub pending_evidence_capacity_rejected_total: u64,
+    #[serde(default)]
+    pub pending_evidence_capacity_rejected_ids: Vec<EvidenceId>,
 }
 
 impl Default for SurvivalEvolutionPersisted {
@@ -1086,6 +1108,9 @@ impl Default for SurvivalEvolutionPersisted {
             episodes: Vec::new(),
             strategies: Vec::new(),
             pending_evidence: Vec::new(),
+            rejected_pair_gold_ids: Vec::new(),
+            pending_evidence_capacity_rejected_total: 0,
+            pending_evidence_capacity_rejected_ids: Vec::new(),
         }
     }
 }
@@ -1232,6 +1257,31 @@ pub fn sanitize_persisted_state(
             .len()
             .saturating_sub(MAX_PENDING_SURVIVAL_EVIDENCE);
         state.pending_evidence.drain(..keep_from);
+    }
+    state.rejected_pair_gold_ids.retain(|pair_id| *pair_id != 0);
+    state.rejected_pair_gold_ids.sort_unstable();
+    state.rejected_pair_gold_ids.dedup();
+    if state.rejected_pair_gold_ids.len() > MAX_PAIR_GOLD_TERMINALS {
+        let keep_from = state
+            .rejected_pair_gold_ids
+            .len()
+            .saturating_sub(MAX_PAIR_GOLD_TERMINALS);
+        state.rejected_pair_gold_ids.drain(..keep_from);
+    }
+    state
+        .pending_evidence_capacity_rejected_ids
+        .retain(|id| id.0 != 0);
+    state.pending_evidence_capacity_rejected_ids.dedup();
+    if state.pending_evidence_capacity_rejected_ids.len()
+        > MAX_SURVIVAL_EVIDENCE_CAPACITY_REJECTIONS
+    {
+        let keep_from = state
+            .pending_evidence_capacity_rejected_ids
+            .len()
+            .saturating_sub(MAX_SURVIVAL_EVIDENCE_CAPACITY_REJECTIONS);
+        state
+            .pending_evidence_capacity_rejected_ids
+            .drain(..keep_from);
     }
 
     state.episodes = episodes.into_iter().collect();
@@ -1880,6 +1930,9 @@ pub struct SurvivalEvolutionEngine {
     episodes: VecDeque<SurvivalEpisode>,
     strategies: VecDeque<SurvivalStrategy>,
     pending_evidence: VecDeque<PendingSurvivalEvidence>,
+    rejected_pair_gold_ids: VecDeque<u128>,
+    pending_evidence_capacity_rejected_total: u64,
+    pending_evidence_capacity_rejected_ids: VecDeque<EvidenceId>,
     next_episode_id: u64,
     next_strategy_id: u64,
     consecutive_healthy_cycles: u64,
@@ -1931,6 +1984,11 @@ impl SurvivalEvolutionEngine {
             episodes: VecDeque::with_capacity(MAX_EPISODES),
             strategies: VecDeque::with_capacity(MAX_STRATEGIES),
             pending_evidence: VecDeque::with_capacity(MAX_PENDING_SURVIVAL_EVIDENCE),
+            rejected_pair_gold_ids: VecDeque::with_capacity(MAX_PAIR_GOLD_TERMINALS),
+            pending_evidence_capacity_rejected_total: 0,
+            pending_evidence_capacity_rejected_ids: VecDeque::with_capacity(
+                MAX_SURVIVAL_EVIDENCE_CAPACITY_REJECTIONS,
+            ),
             next_episode_id: 1,
             next_strategy_id: 1,
             consecutive_healthy_cycles: 0,
@@ -2031,6 +2089,12 @@ impl SurvivalEvolutionEngine {
             episodes: state.episodes.into(),
             strategies: state.strategies.into(),
             pending_evidence,
+            rejected_pair_gold_ids: state.rejected_pair_gold_ids.into(),
+            pending_evidence_capacity_rejected_total: state
+                .pending_evidence_capacity_rejected_total,
+            pending_evidence_capacity_rejected_ids: state
+                .pending_evidence_capacity_rejected_ids
+                .into(),
             next_episode_id,
             next_strategy_id,
             ..Self::new()
@@ -2321,6 +2385,26 @@ impl SurvivalEvolutionEngine {
         current_cycle: u64,
         observation: SurvivalPairGoldObservation,
     ) -> SurvivalGoldJoinOutcome {
+        let pair_id = observation.pair_id;
+        let outcome = self.join_pair_gold_inner(installation_id, current_cycle, observation);
+        if outcome == SurvivalGoldJoinOutcome::Rejected && pair_id != 0 {
+            if !self.rejected_pair_gold_ids.contains(&pair_id) {
+                if self.rejected_pair_gold_ids.len() >= MAX_PAIR_GOLD_TERMINALS {
+                    self.rejected_pair_gold_ids.pop_front();
+                }
+                self.rejected_pair_gold_ids.push_back(pair_id);
+                self.persistence_revision = self.persistence_revision.saturating_add(1);
+            }
+        }
+        outcome
+    }
+
+    fn join_pair_gold_inner(
+        &mut self,
+        installation_id: InstallationId,
+        current_cycle: u64,
+        observation: SurvivalPairGoldObservation,
+    ) -> SurvivalGoldJoinOutcome {
         if !pair_observation_is_eligible(observation, installation_id, current_cycle) {
             return SurvivalGoldJoinOutcome::Rejected;
         }
@@ -2446,10 +2530,17 @@ impl SurvivalEvolutionEngine {
             return SurvivalGoldJoinOutcome::Rejected;
         }
 
+        let replication_fingerprint = self
+            .pending_evidence
+            .iter()
+            .find(|pending| pending.candidate.experiment_id() == observation.pair_id)
+            .and_then(|pending| pending.candidate.replication_fingerprint())
+            .unwrap_or(0);
         let evidence = SurvivalComponentEvidence {
             strategy_id: tag.strategy_id,
             action_class: SafeActionClass::InteractionQos,
             pair_id: observation.pair_id,
+            replication_fingerprint,
             treatment_decision_id: observation.treatment_decision_id,
             source_episode_id: tag.source_episode_id,
             recurrence_episode_id: tag.recurrence_episode_id,
@@ -2497,7 +2588,18 @@ impl SurvivalEvolutionEngine {
             return false;
         }
         if self.pending_evidence.len() >= MAX_PENDING_SURVIVAL_EVIDENCE {
-            self.pending_evidence.pop_front();
+            self.pending_evidence_capacity_rejected_total = self
+                .pending_evidence_capacity_rejected_total
+                .saturating_add(1);
+            if self.pending_evidence_capacity_rejected_ids.len()
+                >= MAX_SURVIVAL_EVIDENCE_CAPACITY_REJECTIONS
+            {
+                self.pending_evidence_capacity_rejected_ids.pop_front();
+            }
+            self.pending_evidence_capacity_rejected_ids
+                .push_back(candidate.evidence_id());
+            self.persistence_revision = self.persistence_revision.saturating_add(1);
+            return false;
         }
         self.pending_evidence.push_back(PendingSurvivalEvidence {
             candidate,
@@ -2524,22 +2626,46 @@ impl SurvivalEvolutionEngine {
             };
             let candidate = &pending.candidate;
             let same_authority = pending.identity.shares_authority_with(world.identity);
-            let matching_component = self.strategies.iter().find_map(|strategy| {
+            let matching_component = self.strategies.iter().any(|strategy| {
                 strategy
                     .component_evidence
                     .iter()
-                    .find(|evidence| evidence.pair_id == candidate.experiment_id())
+                    .any(|evidence| evidence.pair_id == candidate.experiment_id())
             });
+            let replication_fingerprint = candidate.replication_fingerprint().unwrap_or(0);
+            let mut replicated_pairs = Vec::with_capacity(2);
+            if replication_fingerprint != 0 {
+                for evidence in self
+                    .strategies
+                    .iter()
+                    .flat_map(|strategy| strategy.component_evidence.iter())
+                    .filter(|evidence| evidence.replication_fingerprint == replication_fingerprint)
+                {
+                    if !replicated_pairs.contains(&evidence.pair_id) {
+                        replicated_pairs.push(evidence.pair_id);
+                    }
+                }
+            }
+            let independent_replications = replicated_pairs.len().min(u32::MAX as usize) as u32;
+            let repeated_success = independent_replications >= 2;
             let regression_detected =
                 self.health_regression_this_cycle || candidate.contradictions() > 0;
-            let verdict_kind = if !candidate_is_judgable(candidate) {
+            let pair_terminally_rejected = self
+                .rejected_pair_gold_ids
+                .contains(&candidate.experiment_id());
+            let verdict_kind = if !candidate_is_judgable(candidate) || !same_authority {
                 SurvivalEvidenceVerdictKind::Reject
-            } else if !same_authority {
-                SurvivalEvidenceVerdictKind::Reject
-            } else if matching_component.is_some() && regression_detected {
+            } else if matching_component && regression_detected {
                 SurvivalEvidenceVerdictKind::Contradict
-            } else if matching_component.is_some() {
+            } else if matching_component && repeated_success {
                 SurvivalEvidenceVerdictKind::Promote
+            } else if pair_terminally_rejected {
+                // PairGold and EvidenceCandidate are asynchronous products of
+                // the same Lab comparison. A terminal PairGold rejection is a
+                // terminal answer for that exact candidate too; keeping it in
+                // Hold forever only converts a known rejection into capacity
+                // churn.
+                SurvivalEvidenceVerdictKind::Reject
             } else if regression_detected {
                 SurvivalEvidenceVerdictKind::Contradict
             } else {
@@ -2549,7 +2675,8 @@ impl SurvivalEvolutionEngine {
                 evidence_id: candidate.evidence_id(),
                 survives_restart: pending.restored,
                 survives_context_change: same_authority,
-                repeated_success: matching_component.is_some(),
+                repeated_success,
+                independent_replications,
                 regression_detected,
                 confidence_delta: match verdict_kind {
                     SurvivalEvidenceVerdictKind::Promote => 0.10,
@@ -2577,6 +2704,17 @@ impl SurvivalEvolutionEngine {
 
     pub fn pending_evidence_len(&self) -> usize {
         self.pending_evidence.len()
+    }
+
+    pub fn pending_evidence_capacity_rejected_total(&self) -> u64 {
+        self.pending_evidence_capacity_rejected_total
+    }
+
+    pub fn pending_evidence_capacity_rejected_ids(&self) -> Vec<EvidenceId> {
+        self.pending_evidence_capacity_rejected_ids
+            .iter()
+            .copied()
+            .collect()
     }
 
     pub fn accepts_result(&self, identity: WorldIdentity, generation: u64) -> bool {
@@ -2795,6 +2933,13 @@ impl SurvivalEvolutionEngine {
             episodes: self.episodes.iter().cloned().collect(),
             strategies: self.strategies.iter().cloned().collect(),
             pending_evidence: self.pending_evidence.iter().cloned().collect(),
+            rejected_pair_gold_ids: self.rejected_pair_gold_ids.iter().copied().collect(),
+            pending_evidence_capacity_rejected_total: self.pending_evidence_capacity_rejected_total,
+            pending_evidence_capacity_rejected_ids: self
+                .pending_evidence_capacity_rejected_ids
+                .iter()
+                .copied()
+                .collect(),
         }
     }
 
@@ -4534,6 +4679,7 @@ mod tests {
             strategy_id,
             action_class: SafeActionClass::InteractionQos,
             pair_id: candidate.experiment_id(),
+            replication_fingerprint: candidate.replication_fingerprint().unwrap_or(0),
             treatment_decision_id: DecisionId(1),
             source_episode_id,
             recurrence_episode_id: source_episode_id,
@@ -4542,6 +4688,32 @@ mod tests {
             severity_auc_gain_bps: 1_000,
             peak_gain_bps: 0,
             validated_cycle: 1,
+        });
+    }
+
+    fn attach_independent_replication(
+        engine: &mut SurvivalEvolutionEngine,
+        candidate: &crate::engine::evidence::EvidenceCandidate,
+    ) {
+        let strategy = engine
+            .strategies
+            .back_mut()
+            .expect("closed engine has a strategy");
+        let strategy_id = strategy.id;
+        let source_episode_id = strategy.source_episode_ids[0];
+        strategy.component_evidence.push(SurvivalComponentEvidence {
+            strategy_id,
+            action_class: SafeActionClass::InteractionQos,
+            pair_id: candidate.experiment_id().saturating_add(1),
+            replication_fingerprint: candidate.replication_fingerprint().unwrap_or(0),
+            treatment_decision_id: DecisionId(2),
+            source_episode_id,
+            recurrence_episode_id: source_episode_id,
+            effect_micros: 1_000,
+            recovery_time_gain_bps: 1_000,
+            severity_auc_gain_bps: 1_000,
+            peak_gain_bps: 0,
+            validated_cycle: 2,
         });
     }
 
@@ -4558,6 +4730,7 @@ mod tests {
         );
         let (mut engine, world) = closed_engine();
         attach_matching_scar(&mut engine, &candidate);
+        attach_independent_replication(&mut engine, &candidate);
         assert!(
             engine.enqueue_evidence_candidate(candidate.clone(), world.identity, 4),
             "a structurally valid local candidate enters Survival"
@@ -4617,6 +4790,7 @@ mod tests {
         );
 
         attach_matching_scar(&mut restored, &candidate);
+        attach_independent_replication(&mut restored, &candidate);
         let decisions = restored.evaluate_pending_evidence(&world);
         assert_eq!(decisions.len(), 1);
         assert_eq!(

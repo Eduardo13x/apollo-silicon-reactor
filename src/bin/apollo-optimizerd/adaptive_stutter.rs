@@ -443,10 +443,12 @@ impl AdaptiveStutterEnvelope {
         }
     }
 
+    #[allow(dead_code)]
     pub fn sample_count(&self, regime: WorkloadRegime) -> usize {
         self.regimes[regime.index()].samples.len()
     }
 
+    #[allow(dead_code)]
     pub fn thresholds(&self, regime: WorkloadRegime) -> [f32; SIGNAL_COUNT] {
         self.regimes[regime.index()].thresholds
     }

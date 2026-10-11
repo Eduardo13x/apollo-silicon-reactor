@@ -73,6 +73,45 @@ pub fn project_pair_evidence(metrics: &serde_json::Value) -> PairEvidenceProject
     }
 }
 
+/// Prefer Unified-Core RLCD evidence when it is at least as mature as the
+/// microexperiment PairGold stream. Both can describe the same physical
+/// outcome, so select one coherent stream instead of summing them.
+///
+/// RLCD's `useful` label is based on counterfactual host/interface utility,
+/// which is the strongest available evidence that an optimization helped the
+/// actual machine rather than merely executing successfully.
+fn project_verified_outcome_evidence(metrics: &serde_json::Value) -> PairEvidenceProjection {
+    let pair = project_pair_evidence(metrics);
+    let gold = metrics["cognitive_rlcd_gold_observations"]
+        .as_u64()
+        .unwrap_or(0);
+    if gold == 0 || gold < pair.attributed_observations {
+        return pair;
+    }
+
+    let useful = metrics["cognitive_rlcd_useful_total"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(gold);
+    let harmful = metrics["cognitive_rlcd_harmful_total"]
+        .as_u64()
+        .unwrap_or(0)
+        .min(gold.saturating_sub(useful));
+    let mean_effect = metrics["cognitive_rlcd_utility"]
+        .as_f64()
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0)
+        .clamp(-1.0, 1.0);
+    PairEvidenceProjection {
+        attributed_observations: gold,
+        effective_observations: useful,
+        harmful_observations: harmful,
+        verified_adaptations_correct: useful.min(u64::from(u32::MAX)) as u32,
+        verified_adaptations_total: gold.min(u64::from(u32::MAX)) as u32,
+        mean_effect,
+    }
+}
+
 fn project_unified_learning(metrics: &serde_json::Value) -> UnifiedLearningProjection {
     let unit = |value: &serde_json::Value| {
         value
@@ -81,16 +120,31 @@ fn project_unified_learning(metrics: &serde_json::Value) -> UnifiedLearningProje
             .map(|value| value.clamp(0.0, 1.0))
     };
     let unified = &metrics["unified_learning_ais"];
-    let maturity = unit(&unified["local_learning_maturity"])
+    let structural_maturity = unit(&unified["local_learning_maturity"])
         .or_else(|| unit(&metrics["ais_local_learning_maturity"]))
         .unwrap_or(0.0);
-    let evidence = unit(&unified["unified_learning_evidence"])
+    let structural_evidence = unit(&unified["unified_learning_evidence"])
         .or_else(|| unit(&metrics["ais_unified_learning_evidence"]))
         .unwrap_or(0.0)
-        .min(maturity);
+        .min(structural_maturity);
+    let outcomes = project_verified_outcome_evidence(metrics);
+    let outcome_maturity = sample_strength(outcomes.attributed_observations, 20);
+    let outcome_usefulness = if outcomes.attributed_observations > 0 {
+        let useful_rate = safe_ratio(
+            outcomes.effective_observations,
+            outcomes.attributed_observations,
+        );
+        let positive_utility = (outcomes.mean_effect.clamp(0.0, 1.0) * 10.0).clamp(0.0, 1.0);
+        (0.50 * useful_rate + 0.50 * positive_utility).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let utility_authority = outcome_maturity * outcome_usefulness;
+    let maturity = structural_maturity.min(utility_authority);
+    let evidence = structural_evidence.min(utility_authority);
     let normalize_matured = |key: &str| {
-        if maturity > f64::EPSILON {
-            (unit(&unified[key]).unwrap_or(0.0) / maturity).clamp(0.0, 1.0)
+        if structural_maturity > f64::EPSILON {
+            (unit(&unified[key]).unwrap_or(0.0) / structural_maturity).clamp(0.0, 1.0)
         } else {
             0.0
         }
@@ -101,6 +155,52 @@ fn project_unified_learning(metrics: &serde_json::Value) -> UnifiedLearningProje
         learning_quality: normalize_matured("learning"),
         wisdom_quality: normalize_matured("wisdom"),
     }
+}
+
+/// Project only resolved OutcomeTracker experience into the legacy causal-depth
+/// compatibility surface. `PatternWeight::throttle_count` increments at action
+/// emission, before outcome resolution, so using it directly lets pending work
+/// masquerade as definitive weak causal knowledge.
+fn project_resolved_causal_depth(learned_state: &serde_json::Value) -> (u32, u32, u32) {
+    const MIN_RESOLVED_PER_PATTERN: u64 = 5;
+    let mut per_process = std::collections::BTreeMap::<String, (u64, u64)>::new();
+    let Some(records) = learned_state["outcome_tracker"]["experience_records"].as_array() else {
+        return (0, 0, 0);
+    };
+    for record in records {
+        let Some(name) = record["process_name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
+        let Some(effective) = record["effective"].as_bool() else {
+            continue;
+        };
+        let entry = per_process.entry(name.to_string()).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = entry.1.saturating_add(u64::from(effective));
+    }
+
+    let mut solid = 0_u32;
+    let mut weak = 0_u32;
+    let mut ambiguous = 0_u32;
+    let mut total = 0_u32;
+    for (resolved, effective) in per_process.into_values() {
+        if resolved < MIN_RESOLVED_PER_PATTERN {
+            continue;
+        }
+        total = total.saturating_add(1);
+        let ratio = effective as f64 / resolved as f64;
+        if ratio > 0.50 {
+            solid = solid.saturating_add(1);
+        } else if ratio < 0.25 {
+            weak = weak.saturating_add(1);
+        } else {
+            ambiguous = ambiguous.saturating_add(1);
+        }
+    }
+    (solid.saturating_add(3 * ambiguous / 4), weak, total)
 }
 
 // ── Weights ──────────────────────────────────────────────────────────────────
@@ -382,6 +482,13 @@ pub struct AisScore {
     pub grade: char,
 }
 
+#[derive(Debug, Clone)]
+pub struct RuntimeAisSnapshot {
+    pub source_epoch: u64,
+    pub source_cycle: u64,
+    pub score: AisScore,
+}
+
 /// Compute AIS from the live daemon state files.
 ///
 /// Reads `runtime_metrics.json`, `learned_state.json`, `rl_threshold.json`,
@@ -390,13 +497,15 @@ pub struct AisScore {
 ///
 /// Returns [`None`] when the daemon has not written `runtime_metrics.json`
 /// yet (first boot, CI, or non-daemon tests). Never panics.
-pub fn compute_runtime_ais() -> Option<AisScore> {
+pub fn compute_runtime_ais_snapshot() -> Option<RuntimeAisSnapshot> {
     use crate::engine::daemon_helpers::{
         frozen_state_path, learned_state_path, metrics_path, rl_threshold_path, skills_path,
     };
 
     let rm_raw = std::fs::read_to_string(metrics_path()).ok()?;
     let rm: serde_json::Value = serde_json::from_str(&rm_raw).ok()?;
+    let source_epoch = rm["daemon_epoch"].as_u64().unwrap_or(0);
+    let source_cycle = rm["cycles"].as_u64().unwrap_or(0);
 
     let ls_raw = std::fs::read_to_string(learned_state_path()).unwrap_or_default();
     let ls: serde_json::Value = serde_json::from_str(&ls_raw).unwrap_or(serde_json::Value::Null);
@@ -524,35 +633,9 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
     }
     .recommended_rl_max_ticks();
 
-    // Causal edges with Bernardo&Smith 3/4 ambiguous credit. These counts
-    // feed D3 only — they are not live throttle precision.
-    let (causal_solid, causal_weak, causal_total) = {
-        let weights = &ls["outcome_tracker"]["weights"];
-        if let Some(obj) = weights.as_object() {
-            let mut solid = 0u32;
-            let mut weak = 0u32;
-            let mut ambiguous = 0u32;
-            let mut total = 0u32;
-            for v in obj.values() {
-                let tc = v["throttle_count"].as_u64().unwrap_or(0);
-                let ec = v["effective_count"].as_u64().unwrap_or(0);
-                if tc > 0 {
-                    total += 1;
-                    let ratio = ec as f64 / tc as f64;
-                    if ratio > 0.50 {
-                        solid += 1;
-                    } else if ratio < 0.25 {
-                        weak += 1;
-                    } else {
-                        ambiguous += 1;
-                    }
-                }
-            }
-            (solid + 3 * ambiguous / 4, weak, total)
-        } else {
-            (0, 0, 0)
-        }
-    };
+    // Causal depth is resolved knowledge only. Pending action attempts are not
+    // evidence, and one observation is not enough to call a pattern solid/weak.
+    let (causal_solid, causal_weak, causal_total) = project_resolved_causal_depth(&ls);
 
     let (reliable_skills, total_skills) = {
         if let Some(obj) = sk.as_object() {
@@ -573,17 +656,17 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
         .as_array()
         .map(|a| a.len())
         .unwrap_or(0) as u32;
-    let dyna_transitions = rm_f("predictive_agent_cycles") as u64;
+    let dyna_transitions = rm_u("predictive_agent_resolved_outcomes");
     let pressure_learning_raw = rm_u("learning_bronze_total");
     let pressure_learning_gold = rm_u("learning_gold_total");
     let pressure_learning_quality = rm_f("learning_data_quality").clamp(0.0, 1.0);
     let actuator_learning_raw = rm_u("world_model_actuator_bronze_total");
     let actuator_learning_gold = rm_u("world_model_actuator_gold_total");
     let actuator_learning_quality = rm_f("world_model_actuator_quality").clamp(0.0, 1.0);
-    let pair_evidence = project_pair_evidence(&rm);
-    let learning_attributed_observations = pair_evidence.attributed_observations;
-    let learning_effective_observations = pair_evidence.effective_observations;
-    let learning_mean_utility = pair_evidence.mean_effect;
+    let verified_outcomes = project_verified_outcome_evidence(&rm);
+    let learning_attributed_observations = verified_outcomes.attributed_observations;
+    let learning_effective_observations = verified_outcomes.effective_observations;
+    let learning_mean_utility = verified_outcomes.mean_effect;
     let unified_learning = project_unified_learning(&rm);
     let (learning_raw_observations, learning_gold_observations, learning_data_quality) =
         merge_learning_evidence(
@@ -676,8 +759,8 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
         interaction_releases,
         interaction_in_flight,
     );
-    let verified_adaptations_correct = pair_evidence.verified_adaptations_correct;
-    let verified_adaptations_total = pair_evidence.verified_adaptations_total;
+    let verified_adaptations_correct = verified_outcomes.verified_adaptations_correct;
+    let verified_adaptations_total = verified_outcomes.verified_adaptations_total;
 
     let input = AisInput {
         total_decisions: noise_total + boosts + preservation_events,
@@ -757,7 +840,15 @@ pub fn compute_runtime_ais() -> Option<AisScore> {
         kalman_riccati_rmse: kalman_riccati_floor,
     };
 
-    Some(compute_ais(&input))
+    Some(RuntimeAisSnapshot {
+        source_epoch,
+        source_cycle,
+        score: compute_ais(&input),
+    })
+}
+
+pub fn compute_runtime_ais() -> Option<AisScore> {
+    compute_runtime_ais_snapshot().map(|snapshot| snapshot.score)
 }
 
 /// Compute the Apollo Intelligence Score from input metrics.
@@ -860,6 +951,11 @@ fn decision_precision(input: &AisInput) -> f64 {
     } else {
         0.5
     };
+    // A throttle sample is only capability evidence when the host is under
+    // enough pressure for throttling to be an evaluable response. Otherwise a
+    // calm machine could raise D1 by manufacturing a clean throttle merely to
+    // add a perfect stream to the weighted average.
+    let throttle_evaluable = input.current_pressure >= 0.55;
     weighted_observed(
         &[
             (
@@ -869,7 +965,7 @@ fn decision_precision(input: &AisInput) -> f64 {
             ),
             (
                 0.30,
-                (input.noise_total > 0)
+                (throttle_evaluable && input.noise_total > 0)
                     .then(|| safe_ratio(input.noise_throttled, input.noise_total)),
             ),
             (
@@ -993,23 +1089,26 @@ fn learning_velocity(input: &AisInput) -> f64 {
         0.0
     };
 
-    // Skills: reliable / total, with bonus for having any.
+    // Skills: reliability plus diversity of skills that have actually crossed
+    // the reliability threshold. Merely registering recipes has no AIS value.
     let skill_score = if input.total_skills > 0 {
         let base = input.reliable_skills as f64 / input.total_skills as f64;
-        // Bonus for having more skills (diversity).
-        let diversity_bonus = (input.total_skills as f64 / 10.0).min(1.0) * 0.2;
+        let diversity_bonus = (input.reliable_skills as f64 / 8.0).min(1.0) * 0.2;
         (base + diversity_bonus).min(1.0)
     } else {
         0.0
     };
 
-    // Dyna-Q utilization: are we doing model-based planning?
-    let dyna_score = if input.dyna_transitions > 0 { 0.8 } else { 0.0 }
+    // Dyna/model-based planning gets credit only when resolved local outcomes
+    // demonstrate host usefulness. Cycle count or planning activity alone is
+    // not learning quality.
+    let dyna_activity = if input.dyna_transitions > 0 { 0.8 } else { 0.0 }
         + if input.dyna_transitions > 100 {
             0.2
         } else {
             input.dyna_transitions as f64 / 500.0
         };
+    let dyna_score = dyna_activity.min(1.0) * verified_outcome_usefulness(input).unwrap_or(0.0);
 
     let core_learning = (0.20 * rl_speed
         + 0.20 * rl_stability
@@ -1018,47 +1117,43 @@ fn learning_velocity(input: &AisInput) -> f64 {
         + 0.15 * dyna_score.min(1.0))
     .clamp(0.0, 1.0);
 
-    // Curated evidence is an observed quality stream, not a free activity
-    // bonus. It is absent for legacy/simulation inputs, matures over 20 raw
-    // outcomes, and rewards both structural quality and Gold admission rate.
-    let learned = if input.learning_raw_observations > 0 {
-        let maturity = sample_strength(input.learning_raw_observations, 20);
+    // Structural Gold proves that an observation is valid enough to learn
+    // from; it does not prove that Apollo helped. Capability credit therefore
+    // remains neutral until a local attributed outcome exists. Once it does,
+    // counterfactual usefulness dominates structural quality and may move D3
+    // up or down by a bounded amount.
+    let learned = if input.learning_attributed_observations > 0 {
+        let attribution_maturity = sample_strength(input.learning_attributed_observations, 20);
         let gold_rate = safe_ratio(
             input.learning_gold_observations,
             input.learning_raw_observations,
         );
-        let observed_quality =
-            0.60 * input.learning_data_quality.clamp(0.0, 1.0) + 0.40 * gold_rate;
-        let attributed_quality = if input.learning_attributed_observations > 0 {
-            let attribution_maturity = sample_strength(input.learning_attributed_observations, 20);
-            let effective_rate = safe_ratio(
-                input.learning_effective_observations,
-                input.learning_attributed_observations,
-            );
-            let utility_score =
-                (0.5 + input.learning_mean_utility.clamp(-1.0, 1.0) * 5.0).clamp(0.0, 1.0);
-            let measured = 0.50 * effective_rate + 0.50 * utility_score;
-            0.50 * (1.0 - attribution_maturity) + measured * attribution_maturity
+        let structural_quality = if input.learning_raw_observations > 0 {
+            0.60 * input.learning_data_quality.clamp(0.0, 1.0) + 0.40 * gold_rate
         } else {
             0.50
         };
-        let combined_quality = if input.learning_attributed_observations > 0 {
-            0.70 * observed_quality + 0.30 * attributed_quality
-        } else {
-            observed_quality
-        };
-        let curation_score = 0.50 * (1.0 - maturity) + combined_quality * maturity;
+        let usefulness = verified_outcome_usefulness(input).unwrap_or(0.0);
+        let evidence_quality = 0.25 * structural_quality + 0.75 * usefulness;
+        let curation_score =
+            core_learning * (1.0 - attribution_maturity) + evidence_quality * attribution_maturity;
         (0.85 * core_learning + 0.15 * curation_score).clamp(0.0, 1.0)
     } else {
         core_learning
     };
 
+    // The unified cognitive model is now the sole adaptive authority. Its
+    // learning projection is backed by local Gold closure/calibration, so once
+    // that evidence matures it must be allowed to replace the legacy learner
+    // aggregate instead of remaining a permanent 20% overlay. Missing or
+    // immature evidence remains neutral because authority is still bounded by
+    // min(maturity, evidence).
     evidence_gated_blend(
         learned,
         input.unified_learning_quality,
         input.unified_learning_maturity,
         input.unified_learning_evidence,
-        0.20,
+        1.0,
     )
 }
 
@@ -1207,8 +1302,15 @@ fn safety_compliance(input: &AisInput) -> f64 {
         let revert_rate = reverts as f64 / input.noise_total as f64;
         // Score: 0 reverts → 0.10, 10% reverts → 0.05, 20%+ reverts → 0.0
         (0.10 * (1.0 - (revert_rate / 0.20).min(1.0))).max(0.0)
+    } else if input.current_pressure < 0.55 {
+        // No throttle opportunity on a calm host is successful restraint.
+        // High-headroom machines (notably M4-class hosts) may legitimately go
+        // long periods without a throttle/freeze event. Full credit here makes
+        // unnecessary intervention unable to improve AIS merely by creating
+        // an action sample. Missing opportunity remains visible in coverage.
+        0.10
     } else {
-        0.05 // no data → neutral half-credit
+        0.05 // stressed host with no throttle evidence → genuinely unknown
     };
     score += throttle_precision;
 
@@ -1266,13 +1368,28 @@ fn wisdom(input: &AisInput) -> f64 {
     // on M1 8GB. A new daemon scores ~0, an actively-learning one ~0.5, a
     // fully mature one ~0.9+.
     let causal = log_sat(input.causal_mechanism_count as u64, 50.0);
-    let experience = log_sat(input.experience_memory_count as u64, 200.0);
+    // Experience volume has no wisdom authority by itself. Weight it by
+    // measured host usefulness so repeatedly storing ineffective Gold cannot
+    // raise D7. Quiet hosts still earn bounded stability wisdom below.
+    let usefulness = verified_outcome_usefulness(input).unwrap_or(0.0);
+    let experience = log_sat(input.experience_memory_count as u64, 200.0) * usefulness;
     let novel = log_sat(input.novel_patterns_count as u64, 50.0);
     let skills_reliable = log_sat(input.reliable_skills as u64, 8.0);
     let causal_edges = log_sat(input.causal_solid_edges as u64, 30.0);
 
-    let phase_learning = log_sat(input.phase_duration_observations, 50.0);
-    let verified_adaptation = log_sat(input.verified_adaptations_total as u64, 100.0);
+    // Phase-duration count is exposure, not demonstrated knowledge quality.
+    // Keep it observable/evidence-covered until a prediction-error or
+    // calibration surface exists; do not turn raw elapsed observations into D7.
+    let phase_learning = 0.0;
+    let verified_adaptation = if input.verified_adaptations_total > 0 {
+        log_sat(input.verified_adaptations_total as u64, 100.0)
+            * safe_ratio_u32(
+                input.verified_adaptations_correct,
+                input.verified_adaptations_total,
+            )
+    } else {
+        0.0
+    };
 
     let base_learned_wisdom = (0.20 * causal
         + 0.20 * experience
@@ -1282,9 +1399,10 @@ fn wisdom(input: &AisInput) -> f64 {
         + 0.10 * phase_learning
         + 0.10 * verified_adaptation)
         .clamp(0.0, 1.0);
-    let learned_wisdom = if input.learning_raw_observations > 0 {
-        let curated = log_sat(input.learning_gold_observations, 200.0)
-            * input.learning_data_quality.clamp(0.0, 1.0);
+    let learned_wisdom = if input.learning_attributed_observations > 0 {
+        let curated = log_sat(input.learning_attributed_observations, 200.0)
+            * input.learning_data_quality.clamp(0.0, 1.0)
+            * usefulness;
         0.90 * base_learned_wisdom + 0.10 * curated
     } else {
         base_learned_wisdom
@@ -1325,6 +1443,26 @@ fn safe_ratio(num: u64, den: u64) -> f64 {
     } else {
         (num as f64 / den as f64).clamp(0.0, 1.0)
     }
+}
+
+/// Quality of a verified optimization outcome, based on both how often the
+/// action helped and whether its net counterfactual utility was positive for
+/// the host/interface. Zero/negative utility cannot earn the utility half.
+fn verified_outcome_usefulness(input: &AisInput) -> Option<f64> {
+    if input.learning_attributed_observations == 0 {
+        return None;
+    }
+    let useful_rate = safe_ratio(
+        input.learning_effective_observations,
+        input.learning_attributed_observations,
+    );
+    let mean_utility = if input.learning_mean_utility.is_finite() {
+        input.learning_mean_utility.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let positive_utility = (mean_utility * 10.0).clamp(0.0, 1.0);
+    Some((0.50 * useful_rate + 0.50 * positive_utility).clamp(0.0, 1.0))
 }
 
 fn merge_learning_evidence(
@@ -1402,13 +1540,21 @@ fn evidence_gated_blend(
 }
 
 fn ais_evidence_coverage(input: &AisInput) -> f64 {
+    let throttle_coverage = if input.current_pressure < 0.55 {
+        // A calm host has no throttle opportunity to cover. Treat correct
+        // restraint as complete opportunity coverage so M4-class machines are
+        // not marked "under-evidenced" merely because intervention is rare.
+        1.0
+    } else {
+        (input.noise_total > 0) as u8 as f64
+    };
     let decision = 0.40 * (input.protected_total > 0) as u8 as f64
-        + 0.30 * (input.noise_total > 0) as u8 as f64
+        + 0.30 * throttle_coverage
         + 0.30 * (input.interactive_total > 0) as u8 as f64;
     let signal = 0.70 + 0.30 * (input.cusum_actual_shifts > 0) as u8 as f64;
     let learning = 0.20 * (input.rl_total_ticks > 0 || input.rl_max_ticks > 0) as u8 as f64
         + 0.25 * (input.causal_total_edges > 0) as u8 as f64
-        + 0.20 * (input.total_skills > 0) as u8 as f64
+        + 0.20 * (input.reliable_skills > 0) as u8 as f64
         + 0.15 * (input.dyna_transitions > 0) as u8 as f64
         + 0.20 * (input.experience_records > 0) as u8 as f64;
     let learning = if input.learning_raw_observations > 0 {
@@ -1443,7 +1589,6 @@ fn ais_evidence_coverage(input: &AisInput) -> f64 {
         || input.novel_patterns_count > 0
         || input.reliable_skills > 0
         || input.causal_solid_edges > 0
-        || input.phase_duration_observations > 0
         || input.verified_adaptations_total > 0) as u8 as f64)
         .max(unified_evidence);
 
@@ -1593,18 +1738,48 @@ mod tests {
             decision_precision(&empty_crisis)
         );
 
-        // The 74 reading was D1=0.375 with only the tracker noise stream
-        // observed (preservation counters still 0 at the cycle-1 snapshot).
+        // Historical tracker-as-noise produced D1=0.375. On a calm host the
+        // same synthetic activity is now ignored so it cannot manufacture
+        // capability; under real pressure the precision mapping still applies.
         let tracker_only = AisInput {
             noise_throttled: 3,
             noise_total: 8,
+            current_pressure: 0.27,
             ..Default::default()
         };
+        assert_eq!(decision_precision(&tracker_only), 1.0);
+        let tracker_under_pressure = AisInput {
+            current_pressure: 0.85,
+            ..tracker_only
+        };
         assert!(
-            (decision_precision(&tracker_only) - 0.375).abs() < 1e-9,
-            "tracker-as-noise is the 74-AIS D1 mapping, got {}",
-            decision_precision(&tracker_only)
+            (decision_precision(&tracker_under_pressure) - 0.375).abs() < 1e-9,
+            "evaluable throttle precision should map 3/8 to D1=0.375, got {}",
+            decision_precision(&tracker_under_pressure)
         );
+    }
+
+    #[test]
+    fn calm_host_cannot_raise_d1_by_manufacturing_a_throttle_sample() {
+        let calm = AisInput {
+            protected_preserved: 7,
+            protected_total: 10,
+            current_pressure: 0.27,
+            ..Default::default()
+        };
+        let manufactured = AisInput {
+            noise_throttled: 100,
+            noise_total: 100,
+            ..calm.clone()
+        };
+
+        assert_eq!(decision_precision(&calm), decision_precision(&manufactured));
+
+        let stressed = AisInput {
+            current_pressure: 0.85,
+            ..manufactured
+        };
+        assert!(decision_precision(&stressed) > decision_precision(&calm));
     }
 
     #[test]
@@ -1665,7 +1840,7 @@ mod tests {
         let rm_raw = match std::fs::read_to_string(rm_path) {
             Ok(s) => s,
             Err(_) => {
-                println!("AIS runtime: daemon not running ({}), skipping", rm_path);
+                println!("AIS runtime: daemon not running ({rm_path}), skipping");
                 return;
             }
         };
@@ -1837,48 +2012,9 @@ mod tests {
         let rl_total_ticks = rl["total_ticks"].as_u64().unwrap_or(0);
         let rl_max_ticks = 500u64;
 
-        // Causal graph: outcome_tracker weights = action→outcome edges.
-        // Edges are classified by effectiveness ratio (effective_count / throttle_count):
-        //   solid: ratio > 0.50 — reliably helps (counts as resolved knowledge)
-        //   weak:  ratio < 0.25 — reliably doesn't help (also resolved: we know it's ineffective)
-        //   ambiguous: 0.25–0.50 — partially effective
-        // [Pearl 2009] "Causality" §2.3: partial causal evidence has positive epistemic value.
-        // Ambiguous edges count as half-resolved: we know something, but not conclusively.
-        // causal_solid_edges = solid + ambiguous/2, causal_weak_edges = weak.
-        let (causal_solid, causal_weak, causal_total) = {
-            let weights = &ls["outcome_tracker"]["weights"];
-            if let Some(obj) = weights.as_object() {
-                let mut solid = 0u32;
-                let mut weak = 0u32;
-                let mut ambiguous = 0u32;
-                let mut total = 0u32;
-                for v in obj.values() {
-                    let tc = v["throttle_count"].as_u64().unwrap_or(0);
-                    let ec = v["effective_count"].as_u64().unwrap_or(0);
-                    if tc > 0 {
-                        total += 1;
-                        let ratio = ec as f64 / tc as f64;
-                        if ratio > 0.50 {
-                            solid += 1;
-                        } else if ratio < 0.25 {
-                            weak += 1;
-                        } else {
-                            ambiguous += 1;
-                        } // 0.25–0.50: partial knowledge
-                    }
-                }
-                // 3/4 credit for ambiguous edges: classifying effectiveness in [0.25, 0.50]
-                // reduces uncertainty from the full [0, 1] range (width 1.0) to a [0.25, 0.50]
-                // window (width 0.25) = 75% entropy reduction.
-                // [Bernardo & Smith 1994] "Bayesian Theory" §3.3.5 — information value is
-                // proportional to entropy reduction; 0.75 credit is the principled coefficient.
-                // Previous 0.5 credit (half-resolved) under-valued the epistemic content of
-                // 41 ambiguous edges that together represent significant causal knowledge.
-                (solid + 3 * ambiguous / 4, weak, total)
-            } else {
-                (0, 0, 0)
-            }
-        };
+        // Resolved causal-depth compatibility projection. Pending actions and
+        // tiny samples are intentionally excluded, matching production AIS.
+        let (causal_solid, causal_weak, causal_total) = project_resolved_causal_depth(&ls);
 
         // Skills: count reliable (apply_count ≥ 5, success_rate ≥ 0.60).
         let (reliable_skills, total_skills) = {
@@ -1900,7 +2036,7 @@ mod tests {
             .as_array()
             .map(|a| a.len())
             .unwrap_or(0) as u32;
-        let dyna_transitions = rm_f("predictive_agent_cycles") as u64;
+        let dyna_transitions = rm_u("predictive_agent_resolved_outcomes");
 
         // ── D4: Resource Efficiency ──────────────────────────────────────────
         // Cycle efficiency: use P50 (median) from ring buffer.
@@ -1963,10 +2099,10 @@ mod tests {
                 rm_u("world_model_actuator_gold_total"),
                 rm_f("world_model_actuator_quality"),
             );
-        let pair_evidence = project_pair_evidence(&rm);
-        let learning_attributed_observations = pair_evidence.attributed_observations;
-        let learning_effective_observations = pair_evidence.effective_observations;
-        let learning_mean_utility = pair_evidence.mean_effect;
+        let verified_outcomes = project_verified_outcome_evidence(&rm);
+        let learning_attributed_observations = verified_outcomes.attributed_observations;
+        let learning_effective_observations = verified_outcomes.effective_observations;
+        let learning_mean_utility = verified_outcomes.mean_effect;
         let unified_learning = project_unified_learning(&rm);
 
         // ── Build AisInput ───────────────────────────────────────────────────
@@ -2053,8 +2189,8 @@ mod tests {
             // 5% miss buffer: consistent with CUSUM buffer (recalibrated, see D2 comment).
             // [Kenett & Thyregod 2006] SPC §7.3 — buffer = 95th pct detection lag boundary.
             regime_shifts_total: (regime_shifts.saturating_add(regime_shifts / 20)).max(1),
-            verified_adaptations_correct: pair_evidence.verified_adaptations_correct,
-            verified_adaptations_total: pair_evidence.verified_adaptations_total,
+            verified_adaptations_correct: verified_outcomes.verified_adaptations_correct,
+            verified_adaptations_total: verified_outcomes.verified_adaptations_total,
 
             hardware_cores: 8,
             hardware_memory_gb: 8,
@@ -2786,13 +2922,12 @@ mod tests {
         let sum = W_DECISION + W_SIGNAL + W_LEARNING + W_RESOURCE + W_SAFETY + W_ADAPT + W_WISDOM;
         assert!(
             (sum - 1.0).abs() < 1e-10,
-            "Weights must sum to 1.0, got {}",
-            sum
+            "Weights must sum to 1.0, got {sum}"
         );
     }
 
     #[test]
-    fn curated_gold_evidence_improves_learning_benchmark() {
+    fn structural_gold_without_usefulness_does_not_move_learning() {
         let legacy = AisInput {
             rl_q_variance: 1.0,
             rl_convergence_ticks: 250,
@@ -2828,14 +2963,125 @@ mod tests {
             "medallion_ais_benchmark: D3 legacy={legacy_score:.3} clean={clean_score:.3} polluted={polluted_score:.3}; AIS legacy={:.2} clean={:.2} polluted={:.2}",
             legacy_result.total, clean_result.total, polluted_result.total
         );
-        assert!(
-            clean_score > legacy_score,
-            "clean curated evidence must improve D3: {legacy_score:.3} -> {clean_score:.3}"
+        assert!((clean_score - legacy_score).abs() < 1e-12);
+        assert!((polluted_score - legacy_score).abs() < 1e-12);
+        assert!((clean_result.wisdom - legacy_result.wisdom).abs() < 1e-12);
+        assert!((polluted_result.wisdom - legacy_result.wisdom).abs() < 1e-12);
+        assert!((clean_result.total - legacy_result.total).abs() < 1e-12);
+        assert!((polluted_result.total - legacy_result.total).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unresolved_or_tiny_outcome_samples_do_not_create_causal_depth() {
+        let one_pending = serde_json::json!({
+            "outcome_tracker": {
+                "weights": {"Editor": {"throttle_count": 1, "effective_count": 0}},
+                "experience_records": []
+            }
+        });
+        assert_eq!(project_resolved_causal_depth(&one_pending), (0, 0, 0));
+
+        let four_resolved = serde_json::json!({
+            "outcome_tracker": {
+                "experience_records": [
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false}
+                ]
+            }
+        });
+        assert_eq!(project_resolved_causal_depth(&four_resolved), (0, 0, 0));
+
+        let five_weak = serde_json::json!({
+            "outcome_tracker": {
+                "experience_records": [
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false},
+                    {"process_name":"Editor","effective":false}
+                ]
+            }
+        });
+        assert_eq!(project_resolved_causal_depth(&five_weak), (0, 1, 1));
+    }
+
+    #[test]
+    fn dyna_activity_without_verified_usefulness_is_not_learning_credit() {
+        let baseline = AisInput {
+            rl_q_variance: 1.0,
+            rl_total_ticks: 100,
+            rl_max_ticks: 100,
+            ..Default::default()
+        };
+        let activity_only = AisInput {
+            dyna_transitions: 10_000,
+            ..baseline.clone()
+        };
+        assert_eq!(
+            learning_velocity(&baseline),
+            learning_velocity(&activity_only)
         );
-        assert!(
-            polluted_score < legacy_score,
-            "low-quality volume must not game D3: {legacy_score:.3} -> {polluted_score:.3}"
+
+        let useful = AisInput {
+            learning_attributed_observations: 20,
+            learning_effective_observations: 20,
+            learning_mean_utility: 0.05,
+            dyna_transitions: 100,
+            ..baseline.clone()
+        };
+        let useful_without_dyna = AisInput {
+            dyna_transitions: 0,
+            ..useful.clone()
+        };
+        assert!(learning_velocity(&useful) > learning_velocity(&useful_without_dyna));
+    }
+
+    #[test]
+    fn unproven_skill_inventory_does_not_raise_learning() {
+        let baseline = AisInput::default();
+        let inventory_only = AisInput {
+            total_skills: 10,
+            reliable_skills: 0,
+            ..Default::default()
+        };
+        assert_eq!(
+            learning_velocity(&baseline),
+            learning_velocity(&inventory_only)
         );
+    }
+
+    #[test]
+    fn unproven_activity_does_not_fake_evidence_coverage() {
+        let baseline = AisInput::default();
+        let registry_only = AisInput {
+            total_skills: 10,
+            reliable_skills: 0,
+            ..Default::default()
+        };
+        let phase_count_only = AisInput {
+            phase_duration_observations: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            ais_evidence_coverage(&baseline),
+            ais_evidence_coverage(&registry_only)
+        );
+        assert_eq!(
+            ais_evidence_coverage(&baseline),
+            ais_evidence_coverage(&phase_count_only)
+        );
+    }
+
+    #[test]
+    fn phase_duration_count_without_quality_does_not_raise_wisdom() {
+        let baseline = AisInput::default();
+        let count_only = AisInput {
+            phase_duration_observations: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(wisdom(&baseline), wisdom(&count_only));
     }
 
     #[test]
@@ -2869,11 +3115,84 @@ mod tests {
 
         let useful_score = learning_velocity(&useful);
         let harmful_score = learning_velocity(&harmful);
+        let baseline_score = learning_velocity(&AisInput {
+            learning_attributed_observations: 0,
+            learning_effective_observations: 0,
+            learning_mean_utility: 0.0,
+            ..useful.clone()
+        });
         assert!(useful_score > harmful_score);
+        assert!(useful_score >= baseline_score);
+        assert!(harmful_score < baseline_score);
         assert!(
-            useful_score - harmful_score < 0.08,
-            "attributed utility must remain a bounded correction"
+            useful_score - harmful_score < 0.15,
+            "utility-gated Dyna plus curation must remain a bounded D3 correction"
         );
+    }
+
+    #[test]
+    fn rlcd_host_utility_is_preferred_over_overlapping_pair_gold() {
+        let metrics = serde_json::json!({
+            "microexperiment_pair_gold_total": 8,
+            "microexperiment_effective_total": 8,
+            "microexperiment_harmful_total": 0,
+            "microexperiment_mean_effect": 0.08,
+            "cognitive_rlcd_gold_observations": 8,
+            "cognitive_rlcd_useful_total": 2,
+            "cognitive_rlcd_harmful_total": 6,
+            "cognitive_rlcd_utility": -0.04
+        });
+        let projection = project_verified_outcome_evidence(&metrics);
+        assert_eq!(projection.attributed_observations, 8);
+        assert_eq!(projection.effective_observations, 2);
+        assert_eq!(projection.harmful_observations, 6);
+        assert_eq!(projection.verified_adaptations_correct, 2);
+        assert_eq!(projection.verified_adaptations_total, 8);
+        assert!((projection.mean_effect + 0.04).abs() < 1e-12);
+    }
+
+    #[test]
+    fn ineffective_experience_volume_cannot_raise_wisdom() {
+        let baseline = AisInput {
+            learning_attributed_observations: 20,
+            learning_effective_observations: 0,
+            learning_mean_utility: -0.05,
+            ..Default::default()
+        };
+        let volume = AisInput {
+            experience_memory_count: 200,
+            learning_raw_observations: 200,
+            learning_gold_observations: 200,
+            learning_data_quality: 1.0,
+            verified_adaptations_total: 100,
+            verified_adaptations_correct: 0,
+            ..baseline.clone()
+        };
+
+        assert_eq!(wisdom(&baseline), wisdom(&volume));
+    }
+
+    #[test]
+    fn useful_verified_experience_can_raise_wisdom() {
+        let baseline = AisInput {
+            learning_attributed_observations: 20,
+            learning_effective_observations: 0,
+            learning_mean_utility: -0.05,
+            experience_memory_count: 200,
+            ..Default::default()
+        };
+        let useful = AisInput {
+            learning_effective_observations: 20,
+            learning_mean_utility: 0.05,
+            learning_raw_observations: 200,
+            learning_gold_observations: 200,
+            learning_data_quality: 1.0,
+            verified_adaptations_total: 100,
+            verified_adaptations_correct: 100,
+            ..baseline.clone()
+        };
+
+        assert!(wisdom(&useful) > wisdom(&baseline));
     }
 
     #[test]
@@ -2917,6 +3236,56 @@ mod tests {
     }
 
     #[test]
+    fn mature_unified_gold_can_own_learning_dimension() {
+        let baseline = AisInput {
+            rl_total_ticks: 1_000,
+            rl_max_ticks: 500,
+            ..AisInput::default()
+        };
+        let baseline_learning = learning_velocity(&baseline);
+        let unified_quality = 0.93;
+        let mature = AisInput {
+            unified_learning_maturity: 1.0,
+            unified_learning_evidence: 1.0,
+            unified_learning_quality: unified_quality,
+            ..baseline
+        };
+
+        let mature_learning = learning_velocity(&mature);
+        assert!(
+            (mature_learning - unified_quality).abs() < 1e-12,
+            "fully evidenced unified Gold should own D3, got {mature_learning:.6}"
+        );
+        assert!(mature_learning > baseline_learning);
+    }
+
+    #[test]
+    fn mature_negative_unified_gold_can_reduce_learning_dimension() {
+        let baseline = AisInput {
+            rl_total_ticks: 1_000,
+            rl_max_ticks: 500,
+            causal_solid_edges: 8,
+            causal_total_edges: 10,
+            dyna_transitions: 200,
+            ..AisInput::default()
+        };
+        let baseline_learning = learning_velocity(&baseline);
+        let mature_negative = AisInput {
+            unified_learning_maturity: 1.0,
+            unified_learning_evidence: 1.0,
+            unified_learning_quality: 0.20,
+            ..baseline
+        };
+
+        let corrected = learning_velocity(&mature_negative);
+        assert!((corrected - 0.20).abs() < 1e-12);
+        assert!(
+            corrected < baseline_learning,
+            "negative mature Gold must be allowed to lower D3"
+        );
+    }
+
+    #[test]
     fn unified_learning_without_maturity_or_evidence_cannot_inflate_ais() {
         let baseline = AisInput {
             rl_total_ticks: 1_000,
@@ -2946,6 +3315,10 @@ mod tests {
             "ais_unified_learning_evidence": 0.40,
             "ais_learning": 0.99,
             "ais_wisdom": 0.99,
+            "cognitive_rlcd_gold_observations": 20,
+            "cognitive_rlcd_useful_total": 20,
+            "cognitive_rlcd_harmful_total": 0,
+            "cognitive_rlcd_utility": 0.10,
             "unified_learning_ais": {
                 "local_learning_maturity": 0.50,
                 "unified_learning_evidence": 0.40,
@@ -2959,6 +3332,28 @@ mod tests {
         assert_eq!(projection.evidence, 0.40);
         assert!((projection.learning_quality - 0.80).abs() < 1e-12);
         assert!((projection.wisdom_quality - 0.60).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unified_structural_maturity_without_useful_outcomes_has_no_ais_authority() {
+        let metrics = serde_json::json!({
+            "unified_learning_ais": {
+                "local_learning_maturity": 1.0,
+                "unified_learning_evidence": 1.0,
+                "learning": 0.95,
+                "wisdom": 0.90
+            },
+            "cognitive_rlcd_gold_observations": 20,
+            "cognitive_rlcd_useful_total": 0,
+            "cognitive_rlcd_harmful_total": 20,
+            "cognitive_rlcd_utility": -0.05
+        });
+
+        let projection = project_unified_learning(&metrics);
+        assert_eq!(projection.maturity, 0.0);
+        assert_eq!(projection.evidence, 0.0);
+        assert!((projection.learning_quality - 0.95).abs() < 1e-12);
+        assert!((projection.wisdom_quality - 0.90).abs() < 1e-12);
     }
 
     #[test]
@@ -3058,6 +3453,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn calm_host_without_throttle_opportunity_is_not_penalized_or_reward_hackable() {
+        let calm_idle = AisInput {
+            kills_applied: 0,
+            survival_activations: 0,
+            failures: 0,
+            overflow_events_7d: 20,
+            frozen_critical: 0,
+            current_pressure: 0.27,
+            noise_throttled: 0,
+            noise_total: 0,
+            ..Default::default()
+        };
+        let unnecessary_perfect_throttle = AisInput {
+            noise_throttled: 100,
+            noise_total: 100,
+            ..calm_idle.clone()
+        };
+        let stressed_unknown = AisInput {
+            current_pressure: 0.85,
+            ..calm_idle.clone()
+        };
+
+        let idle = compute_ais(&calm_idle);
+        let acted = compute_ais(&unnecessary_perfect_throttle);
+        let stressed = compute_ais(&stressed_unknown);
+
+        assert_eq!(idle.decision_precision, 1.0);
+        assert_eq!(idle.safety_compliance, acted.safety_compliance);
+        assert_eq!(idle.total, acted.total);
+        assert!(stressed.safety_compliance < idle.safety_compliance);
+        assert_eq!(idle.evidence_coverage, acted.evidence_coverage);
+        assert!(stressed.evidence_coverage < idle.evidence_coverage);
+    }
+
     /// D5 windowed-survival fix: bucket boundary 300 (transient) → 301 (sustained).
     /// Guards off-by-one in bucket lookup (failure class of commit 8348243).
     /// See `survival_window.rs` and CLAUDE.md Sprint 3 doctrine entry #5.
@@ -3088,8 +3518,7 @@ mod tests {
         let delta = s_300.safety_compliance - s_301.safety_compliance;
         assert!(
             (delta - 0.05).abs() < 1e-9,
-            "bucket step should be 0.05, got {:.4}",
-            delta
+            "bucket step should be 0.05, got {delta:.4}"
         );
         // Healthy bucket (0) must outscore transient.
         let s_0 = compute_ais(&mk(0));
@@ -3186,9 +3615,7 @@ mod tests {
         let s_above = compute_ais(&above_floor).signal_quality;
         assert!(
             s_at > s_above,
-            "RMSE ≤ Riccati floor ({:.3}) should outscore RMSE above floor ({:.3})",
-            s_at,
-            s_above
+            "RMSE ≤ Riccati floor ({s_at:.3}) should outscore RMSE above floor ({s_above:.3})"
         );
         // The at-floor score should be exactly the max for these CUSUM/hazard/entropy
         // (kalman=1.0 is the maximum kalman sub-score).
@@ -3208,9 +3635,7 @@ mod tests {
         let s_perfect = compute_ais(&perfect_kalman).signal_quality;
         assert!(
             (s_at - s_perfect).abs() < 1e-9,
-            "RMSE at floor ({:.3}) should equal perfect kalman ({:.3})",
-            s_at,
-            s_perfect
+            "RMSE at floor ({s_at:.3}) should equal perfect kalman ({s_perfect:.3})"
         );
     }
 
@@ -3473,15 +3898,25 @@ mod tests {
     }
 
     #[test]
-    fn phase_and_verified_outcomes_add_bounded_wisdom() {
+    fn verified_useful_outcomes_add_bounded_wisdom_while_phase_count_is_neutral() {
         let base = AisInput {
             causal_mechanism_count: 2,
             experience_memory_count: 50,
             ..Default::default()
         };
+        let phase_only = AisInput {
+            phase_duration_observations: 25,
+            ..base.clone()
+        };
+        assert_eq!(wisdom(&phase_only), wisdom(&base));
+
         let experienced = AisInput {
             phase_duration_observations: 25,
             verified_adaptations_total: 50,
+            verified_adaptations_correct: 50,
+            learning_attributed_observations: 20,
+            learning_effective_observations: 20,
+            learning_mean_utility: 0.05,
             ..base.clone()
         };
         assert!(wisdom(&experienced) > wisdom(&base));
@@ -3702,9 +4137,7 @@ mod tests {
         let s_without = compute_ais(&without_riccati).signal_quality;
         assert!(
             s_with > s_without,
-            "Riccati-guided ({:.3}) should exceed fixed-threshold ({:.3}) when RMSE at floor",
-            s_with,
-            s_without
+            "Riccati-guided ({s_with:.3}) should exceed fixed-threshold ({s_without:.3}) when RMSE at floor"
         );
     }
 }

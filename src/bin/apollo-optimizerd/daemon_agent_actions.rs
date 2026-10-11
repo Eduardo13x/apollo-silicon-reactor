@@ -11,6 +11,8 @@
 //! Must run AFTER agent_intervention is selected (decide_actions) and AFTER
 //! paging hints (Wave 17) so per-PID dedup is correct.
 
+#![allow(clippy::too_many_arguments)]
+
 use apollo_engine::collector::ProcessStats;
 use apollo_engine::engine::active_coalition_envelope::ActiveCoalitionEnvelope;
 use apollo_engine::engine::apple_owned::is_apple_owned;
@@ -25,6 +27,59 @@ use apollo_engine::engine::safety::is_protected_name;
 use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::usage_model::is_noise_candidate_name;
 use apollo_engine::engine::user_context::UserContext;
+
+/// Teacher-only nominations for PreThrottleNoise. Call before CognitiveCore::decide.
+pub fn observe_prethrottle_noise(
+    agent_intervention: &Intervention,
+    top_processes: &[ProcessStats],
+    state: &SharedState,
+    decide_interactive: &[String],
+) {
+    if !matches!(agent_intervention, Intervention::PreThrottleNoise) {
+        return;
+    }
+    let noise_pats = state
+        .policy
+        .lock_recover()
+        .learned_policy
+        .noise_patterns
+        .clone();
+    let mut noise_procs: Vec<_> = top_processes
+        .iter()
+        .filter(|p| {
+            !is_apple_owned(p.pid)
+                && !is_protected_name(&p.name)
+                && is_noise_candidate_name(&p.name)
+                && !is_interactive_app_name(&p.name)
+                && !decide_interactive
+                    .iter()
+                    .any(|pat| p.name.contains(pat.as_str()))
+                && noise_pats.iter().any(|pat| p.name.contains(pat.as_str()))
+        })
+        .collect();
+    let by_cpu = |a: &&ProcessStats, b: &&ProcessStats| {
+        b.cpu_usage
+            .partial_cmp(&a.cpu_usage)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    if noise_procs.len() > 3 {
+        noise_procs.select_nth_unstable_by(3, by_cpu);
+        noise_procs.truncate(3);
+    }
+    noise_procs.sort_by(by_cpu);
+    let nominations = noise_procs
+        .iter()
+        .map(
+            |proc| apollo_engine::engine::shadow_signals::ThrottleNomination {
+                pid: proc.pid,
+                name: proc.name.clone(),
+                start_sec: 0,
+                source: "predictive-agent:pre-throttle-noise".to_string(),
+            },
+        )
+        .collect();
+    apollo_engine::engine::shadow_signals::publish_throttle_nominations(nominations);
+}
 
 /// Inject predictive-agent soft actions for this cycle.
 ///
@@ -60,48 +115,7 @@ pub fn run_agent_actions(
 
     match agent_intervention {
         Intervention::PreThrottleNoise => {
-            // Renice top 3 noise processes (soft throttle, no SIGSTOP).
-            let noise_pats = state
-                .policy
-                .lock_recover()
-                .learned_policy
-                .noise_patterns
-                .clone();
-            let mut noise_procs: Vec<_> = top_processes
-                .iter()
-                .filter(|p| {
-                    // Learned labels are fallible. Apply the same process-origin
-                    // and role checks at the actuator boundary, where a bad
-                    // historical label would otherwise become a real throttle.
-                    !is_apple_owned(p.pid)
-                        && !is_protected_name(&p.name)
-                        && is_noise_candidate_name(&p.name)
-                        && !is_interactive_app_name(&p.name)
-                        && !decide_interactive
-                            .iter()
-                            .any(|pat| p.name.contains(pat.as_str()))
-                        && noise_pats.iter().any(|pat| p.name.contains(pat.as_str()))
-                })
-                .collect();
-            let by_cpu = |a: &&ProcessStats, b: &&ProcessStats| {
-                b.cpu_usage
-                    .partial_cmp(&a.cpu_usage)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            };
-            if noise_procs.len() > 3 {
-                noise_procs.select_nth_unstable_by(3, by_cpu);
-                noise_procs.truncate(3);
-            }
-            noise_procs.sort_by(by_cpu);
-            for proc in &noise_procs {
-                new_actions.push(RootAction::throttle(
-                    proc.pid,
-                    proc.name.clone(),
-                    false,
-                    "predictive-agent: pre-throttle noise",
-                    DecisionReason::PressureContext,
-                ));
-            }
+            // Nominations were published before CognitiveCore::decide.
         }
         Intervention::ProactivePurge => {
             if !pressure_send_supported {

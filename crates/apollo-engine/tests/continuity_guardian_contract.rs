@@ -209,6 +209,31 @@ fn an_idle_audio_device_leaves_speculation_running() {
 }
 
 #[test]
+fn fluidity_risk_alone_keeps_prewarm_speculation_open() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    guardian.observe_preflight(&graph, healthy(1, 0));
+    assert_eq!(
+        guardian.observe_preflight(&graph, healthy(2, 30_000)).state,
+        ContinuityState::Nominal
+    );
+
+    let mut fluidity = healthy(3, 31_000);
+    fluidity.fluidity_degraded = true;
+    let budget = guardian.observe_preflight(&graph, fluidity);
+    assert_eq!(budget.state, ContinuityState::Protected);
+    assert_eq!(budget.reason, "fluidity-risk");
+    assert!(
+        budget.speculation_allowed,
+        "fluidity-risk must not starve Markov prewarm speculation"
+    );
+    assert!(
+        !budget.persistence_allowed,
+        "disruptive persistence stays parked under fluidity-risk"
+    );
+}
+
+#[test]
 fn startup_and_wake_hold_recovery_for_thirty_stable_seconds() {
     let graph = graph(16, 4, 11);
     let mut guardian = ContinuityGuardian::new(identity(0, 0));

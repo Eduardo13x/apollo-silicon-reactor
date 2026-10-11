@@ -14,10 +14,43 @@
 
 use std::collections::{HashMap, VecDeque};
 
+use crate::engine::cognitive_contract::CognitiveDecisionContext;
 use crate::engine::recently_applied::CachedActionKind;
 use crate::engine::types::RootAction;
 
 type PendingPidKey = (u32, CachedActionKind, u32);
+
+#[derive(Debug, Clone)]
+pub struct QueuedAction {
+    pub action: RootAction,
+    pub cognitive_context: Option<CognitiveDecisionContext>,
+}
+
+impl QueuedAction {
+    fn mechanical(action: RootAction) -> Self {
+        Self {
+            action,
+            cognitive_context: None,
+        }
+    }
+}
+
+fn remove_pending_key(
+    queue: &mut VecDeque<QueuedAction>,
+    key: PendingPidKey,
+    dropped: &mut Vec<CognitiveDecisionContext>,
+) {
+    queue.retain(|queued| {
+        if pending_pid_key(&queued.action) == Some(key) {
+            if let Some(context) = queued.cognitive_context.clone() {
+                dropped.push(context);
+            }
+            false
+        } else {
+            true
+        }
+    });
+}
 
 fn pending_pid_key(action: &RootAction) -> Option<PendingPidKey> {
     match action {
@@ -82,11 +115,11 @@ pub fn action_priority(action: &RootAction) -> ActionPriority {
 /// ```
 pub struct ActionQueue {
     /// Urgent tier: Unfreeze, emergency — always execute first.
-    urgent: VecDeque<RootAction>,
+    urgent: VecDeque<QueuedAction>,
     /// Normal tier: Freeze, Throttle, Boost.
-    normal: VecDeque<RootAction>,
+    normal: VecDeque<QueuedAction>,
     /// Background tier: QoS hints, sysctl, spotlight.
-    background: VecDeque<RootAction>,
+    background: VecDeque<QueuedAction>,
     /// Per-PID actions already waiting in any tier. Cross-cycle dedup belongs
     /// here: an admitted action is not "recently applied" until its syscall
     /// succeeds, but repeated producers must not fill the queue meanwhile.
@@ -100,6 +133,10 @@ pub struct ActionQueue {
     capacity_drops: u64,
     /// Background actions evicted to admit higher-priority normal work.
     background_evictions: u64,
+    /// Cognitive decisions that were admitted by the Core but were later
+    /// rejected/superseded by queue backpressure. The daemon drains this
+    /// bounded side channel into explicit Blocked ledger receipts.
+    dropped_cognitive_contexts: VecDeque<CognitiveDecisionContext>,
 }
 
 impl ActionQueue {
@@ -117,6 +154,7 @@ impl ActionQueue {
             capacity,
             capacity_drops: 0,
             background_evictions: 0,
+            dropped_cognitive_contexts: VecDeque::with_capacity(capacity.max(1)),
         }
     }
 
@@ -134,50 +172,82 @@ impl ActionQueue {
 
     /// Push a single action into the appropriate priority tier.
     pub fn push(&mut self, action: RootAction) -> bool {
-        let pending_key = pending_pid_key(&action);
+        self.push_queued(QueuedAction::mechanical(action))
+    }
+
+    /// Push an action together with the exact proposal-time cognitive context
+    /// that authorized it. Context remains attached while the action is
+    /// deferred across cycles and is returned by `drain_cycle_tagged`.
+    pub fn push_with_cognitive_context(
+        &mut self,
+        action: RootAction,
+        cognitive_context: CognitiveDecisionContext,
+    ) -> bool {
+        self.push_queued(QueuedAction {
+            action,
+            cognitive_context: Some(cognitive_context),
+        })
+    }
+
+    fn push_queued(&mut self, mut queued: QueuedAction) -> bool {
+        let pending_key = pending_pid_key(&queued.action);
         if let Some(key) = pending_key {
-            let new_rank = thread_qos_rank(&action);
+            let new_rank = thread_qos_rank(&queued.action);
             if let Some(existing_rank) = self.pending_pid_keys.get(&key).copied() {
                 if key.1 != CachedActionKind::SetThreadQoS || new_rank <= existing_rank {
+                    if let Some(context) = queued.cognitive_context.take() {
+                        self.record_dropped_context(context);
+                    }
                     return false;
                 }
                 // A latency-sensitive promotion supersedes a queued demotion
                 // for the same thread, regardless of which tier held it.
-                self.urgent
-                    .retain(|queued| pending_pid_key(queued) != Some(key));
-                self.normal
-                    .retain(|queued| pending_pid_key(queued) != Some(key));
-                self.background
-                    .retain(|queued| pending_pid_key(queued) != Some(key));
+                let mut dropped = Vec::new();
+                remove_pending_key(&mut self.urgent, key, &mut dropped);
+                remove_pending_key(&mut self.normal, key, &mut dropped);
+                remove_pending_key(&mut self.background, key, &mut dropped);
+                for context in dropped {
+                    self.record_dropped_context(context);
+                }
                 self.pending_pid_keys.remove(&key);
             }
         }
 
-        let priority = action_priority(&action);
+        let priority = action_priority(&queued.action);
         if priority != ActionPriority::Urgent
             && self.normal.len() + self.background.len() >= self.capacity
         {
             if priority == ActionPriority::Normal {
                 if let Some(evicted) = self.background.pop_back() {
-                    self.release_pending_key(&evicted);
+                    self.release_pending_key(&evicted.action);
+                    if let Some(context) = evicted.cognitive_context {
+                        self.record_dropped_context(context);
+                    }
                     self.background_evictions = self.background_evictions.saturating_add(1);
                 } else {
                     self.capacity_drops = self.capacity_drops.saturating_add(1);
+                    if let Some(context) = queued.cognitive_context.take() {
+                        self.record_dropped_context(context);
+                    }
                     return false;
                 }
             } else {
                 self.capacity_drops = self.capacity_drops.saturating_add(1);
+                if let Some(context) = queued.cognitive_context.take() {
+                    self.record_dropped_context(context);
+                }
                 return false;
             }
         }
 
         if let Some(key) = pending_key {
-            self.pending_pid_keys.insert(key, thread_qos_rank(&action));
+            self.pending_pid_keys
+                .insert(key, thread_qos_rank(&queued.action));
         }
         match priority {
-            ActionPriority::Urgent => self.urgent.push_back(action),
-            ActionPriority::Normal => self.normal.push_back(action),
-            ActionPriority::Background => self.background.push_back(action),
+            ActionPriority::Urgent => self.urgent.push_back(queued),
+            ActionPriority::Normal => self.normal.push_back(queued),
+            ActionPriority::Background => self.background.push_back(queued),
         }
         true
     }
@@ -187,6 +257,14 @@ impl ActionQueue {
         for a in actions {
             let _ = self.push(a);
         }
+    }
+
+    fn record_dropped_context(&mut self, context: CognitiveDecisionContext) {
+        let bound = self.capacity.max(1);
+        if self.dropped_cognitive_contexts.len() >= bound {
+            self.dropped_cognitive_contexts.pop_front();
+        }
+        self.dropped_cognitive_contexts.push_back(context);
     }
 
     fn release_pending_key(&mut self, action: &RootAction) {
@@ -204,11 +282,20 @@ impl ActionQueue {
     ///
     /// Returns an owned `Vec<RootAction>` ready for `execute_actions`.
     pub fn drain_cycle(&mut self) -> Vec<RootAction> {
+        self.drain_cycle_tagged()
+            .into_iter()
+            .map(|queued| queued.action)
+            .collect()
+    }
+
+    /// Same bounded priority drain as `drain_cycle`, preserving any cognitive
+    /// context that crossed the queue in a prior cycle.
+    pub fn drain_cycle_tagged(&mut self) -> Vec<QueuedAction> {
         let mut out = Vec::new();
 
         // 1. Drain all urgent actions unconditionally.
         while let Some(a) = self.urgent.pop_front() {
-            self.release_pending_key(&a);
+            self.release_pending_key(&a.action);
             out.push(a);
         }
 
@@ -217,7 +304,7 @@ impl ActionQueue {
         while budget > 0 {
             match self.normal.pop_front() {
                 Some(a) => {
-                    self.release_pending_key(&a);
+                    self.release_pending_key(&a.action);
                     out.push(a);
                     budget -= 1;
                 }
@@ -229,7 +316,7 @@ impl ActionQueue {
         while budget > 0 {
             match self.background.pop_front() {
                 Some(a) => {
-                    self.release_pending_key(&a);
+                    self.release_pending_key(&a.action);
                     out.push(a);
                     budget -= 1;
                 }
@@ -238,6 +325,10 @@ impl ActionQueue {
         }
 
         out
+    }
+
+    pub fn drain_dropped_cognitive_contexts(&mut self) -> Vec<CognitiveDecisionContext> {
+        self.dropped_cognitive_contexts.drain(..).collect()
     }
 
     /// Backpressure ratio [0.0, 1.0].
@@ -252,6 +343,18 @@ impl ActionQueue {
             return 0.0;
         }
         (queued as f64 / self.capacity as f64).min(1.0)
+    }
+
+    /// Cognitive contexts still waiting to dispatch. Mechanical actions are
+    /// omitted. Restart uses this list to expire the wait instead of running
+    /// a stale target.
+    pub fn pending_cognitive_contexts(&self) -> Vec<CognitiveDecisionContext> {
+        self.urgent
+            .iter()
+            .chain(self.normal.iter())
+            .chain(self.background.iter())
+            .filter_map(|queued| queued.cognitive_context.clone())
+            .collect()
     }
 
     /// Total pending actions across all tiers.
@@ -296,11 +399,40 @@ impl ActionQueue {
 mod tests {
     use super::*;
     use crate::engine::audit_types::DecisionReason;
+    use crate::engine::cognitive_contract::{
+        BoundedSupportSet, CognitiveIdentity, ExpectedOutcome, OutcomeDirection, UnifiedIntent,
+    };
+    use crate::engine::rsi::GenerationId;
+    use crate::engine::telemetry_medallion::ActuatorObjective;
+    use crate::engine::world_state::WorldIdentity;
+
+    fn cognitive_context(action: &RootAction) -> CognitiveDecisionContext {
+        CognitiveDecisionContext::try_new(
+            CognitiveIdentity::try_new(
+                WorldIdentity {
+                    daemon_epoch: 1,
+                    revision: 1,
+                    capability_revision: 1,
+                    ..WorldIdentity::default()
+                },
+                GenerationId(1),
+            )
+            .unwrap(),
+            UnifiedIntent::from_root_action(action).unwrap(),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::PressureRelief,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap()
+    }
 
     fn make_unfreeze(pid: u32) -> RootAction {
         RootAction::UnfreezeProcess {
             pid,
-            name: format!("proc{}", pid),
+            name: format!("proc{pid}"),
             reason: "test".to_string(),
             decision_reason: DecisionReason::PressureContext,
             start_sec: 0,
@@ -311,7 +443,7 @@ mod tests {
     fn make_throttle(pid: u32) -> RootAction {
         RootAction::ThrottleProcess {
             pid,
-            name: format!("proc{}", pid),
+            name: format!("proc{pid}"),
             aggressive: false,
             reason: "test".to_string(),
             start_sec: 0,
@@ -332,7 +464,7 @@ mod tests {
     fn make_freeze(pid: u32) -> RootAction {
         RootAction::FreezeProcess {
             pid,
-            name: format!("proc{}", pid),
+            name: format!("proc{pid}"),
             reason: "test".to_string(),
             start_sec: 0,
             start_usec: 0,
@@ -343,7 +475,7 @@ mod tests {
     fn make_thread_qos(pid: u32, tier: &str) -> RootAction {
         RootAction::SetThreadQoS {
             pid,
-            name: format!("proc{}", pid),
+            name: format!("proc{pid}"),
             thread_index: 1,
             tier: tier.to_string(),
             reason: "test".to_string(),
@@ -372,6 +504,24 @@ mod tests {
         assert_eq!(cycle.len(), 3); // 1 urgent + 2 normal
                                     // Background (sysctl) stays in queue because budget=0.
         assert_eq!(q.background_len(), 1);
+    }
+
+    #[test]
+    fn cognitive_context_survives_cross_cycle_queue_deferral() {
+        let mut q = ActionQueue::new(1, 8);
+        let first = make_throttle(1);
+        let deferred = make_throttle(2);
+        let context = cognitive_context(&deferred);
+        assert!(q.push(first));
+        assert!(q.push_with_cognitive_context(deferred, context.clone()));
+
+        let cycle_one = q.drain_cycle_tagged();
+        assert_eq!(cycle_one.len(), 1);
+        assert!(cycle_one[0].cognitive_context.is_none());
+
+        let cycle_two = q.drain_cycle_tagged();
+        assert_eq!(cycle_two.len(), 1);
+        assert_eq!(cycle_two[0].cognitive_context.as_ref(), Some(&context));
     }
 
     #[test]

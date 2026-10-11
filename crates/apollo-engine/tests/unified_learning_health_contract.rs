@@ -242,6 +242,60 @@ fn ledger_unattributed_applied_total_publishes_to_runtime_metrics() {
 }
 
 #[test]
+fn unified_health_does_not_overwrite_composite_ais_dimensions() {
+    let health = UnifiedLearningHealth::from_input(UnifiedLearningInput {
+        local_gold_decisions: 50,
+        closure: Some((20, 20)),
+        calibrated_accuracy: Some(0.90),
+        causal_resolution: Some(0.80),
+        active_models: 5,
+        trusted_active_models: 4,
+        ..Default::default()
+    });
+    let mut metrics = RuntimeMetrics {
+        ais_learning: 0.41,
+        ais_wisdom: 0.37,
+        ..RuntimeMetrics::default()
+    };
+
+    health.publish_to(&mut metrics);
+
+    assert_eq!(metrics.ais_learning, 0.41);
+    assert_eq!(metrics.ais_wisdom, 0.37);
+    assert!(metrics.unified_learning_ais.learning > 0.0);
+    assert!(metrics.unified_learning_ais.wisdom > 0.0);
+}
+
+#[test]
+fn ram_panel_publish_skips_foreign_generation_episode() {
+    let mut health = UnifiedLearningHealth::from_input(UnifiedLearningInput::default());
+    health.latest_resolved_episode = LatestResolvedEpisodeSnapshot {
+        present: true,
+        id: 4_444_992,
+        resolved_cycle: 56_880,
+        action: "interaction_qos:task_qos".into(),
+        ..Default::default()
+    };
+    let mut metrics = RuntimeMetrics {
+        cycles: 1_169,
+        last_episode_id: 9,
+        last_episode_resolved_cycle: 56_880,
+        last_episode_action: "stale".into(),
+        ..RuntimeMetrics::default()
+    };
+
+    health.publish_to(&mut metrics);
+
+    assert_eq!(metrics.last_episode_id, 0);
+    assert_eq!(metrics.latest_resolved_episode.id, 4_444_992);
+
+    metrics.cycles = 57_000;
+    health.publish_to(&mut metrics);
+    assert_eq!(metrics.last_episode_id, 4_444_992);
+    assert_eq!(metrics.last_episode_action, "interaction_qos:task_qos");
+}
+
+#[test]
 fn closure_counts_only_due_local_decisions_and_all_immediate_terminals() {
     let terminal = [
         ClosureOutcome::Rejected,

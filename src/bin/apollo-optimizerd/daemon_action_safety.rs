@@ -48,7 +48,6 @@ use crate::process_enrichment::{
 use apollo_engine::engine::recently_applied::{CachedActionKind, RecentlyApplied};
 
 pub struct HeuristicPassOutput {
-    pub heuristic_decisions: Vec<ProcessDecision>,
     pub heuristic_critical_pids: HashSet<u32>,
     pub heuristic_stats: HeuristicStats,
     pub additional_actions: Vec<RootAction>,
@@ -330,7 +329,6 @@ pub fn run_heuristic_pass(
         .collect();
 
     HeuristicPassOutput {
-        heuristic_decisions,
         heuristic_critical_pids,
         heuristic_stats,
         additional_actions,
@@ -367,10 +365,47 @@ pub struct PreExecFilterStats {
     pub recently_active_drops: u64,
     /// Boosts withdrawn because the machine is thermally constrained.
     pub thermal_boost_drops: u64,
+    /// Boosts withdrawn because the resource-interrupt state is Emergency or
+    /// SuperEmergency. Kept distinct from thermal so the block taxonomy can
+    /// explain which safety context actually denied the action.
+    pub resource_interrupt_boost_drops: u64,
     pub survivors: u64,
 }
 
-pub fn apply_pre_exec_safety_filters(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreExecDropReason {
+    ForegroundFamily,
+    ForegroundName,
+    RecentlyActive,
+    ThermalBoost,
+    ResourceInterruptBoost,
+}
+
+impl PreExecDropReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ForegroundFamily => "safety:foreground-family",
+            Self::ForegroundName => "safety:foreground-name",
+            Self::RecentlyActive => "safety:recently-active",
+            Self::ThermalBoost => "thermal:boost-suppressed",
+            Self::ResourceInterruptBoost => "pressure:resource-interrupt-boost-suppressed",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PreExecFilterDrop {
+    pub action: RootAction,
+    pub reason: PreExecDropReason,
+}
+
+#[derive(Debug, Default)]
+pub struct PreExecFilterReport {
+    pub stats: PreExecFilterStats,
+    pub dropped: Vec<PreExecFilterDrop>,
+}
+
+pub fn apply_pre_exec_safety_filters_with_report(
     actions: &mut Vec<RootAction>,
     foreground_pid: Option<u32>,
     process_tree: &ProcessTree,
@@ -378,49 +413,69 @@ pub fn apply_pre_exec_safety_filters(
     fg_detector: &ForegroundDetector,
     thermal_emergency: bool,
     state: &SharedState,
-) -> PreExecFilterStats {
+) -> PreExecFilterReport {
     let mut stats = PreExecFilterStats {
         input: actions.len() as u64,
         ..PreExecFilterStats::default()
     };
+    let mut dropped = Vec::new();
 
     // F3 — foreground family + recently-active protection.
-    {
-        let fg_family_pids = build_foreground_family(foreground_pid, process_tree);
-        let recently_active_window = std::time::Duration::from_secs(300);
-        actions.retain(|a| match a {
+    let fg_family_pids = build_foreground_family(foreground_pid, process_tree);
+    let recently_active_window = std::time::Duration::from_secs(300);
+    let mut after_f3 = Vec::with_capacity(actions.len());
+    for action in std::mem::take(actions) {
+        let reason = match &action {
             RootAction::ThrottleProcess { pid, name, .. }
             | RootAction::FreezeProcess { pid, name, .. } => {
                 if fg_family_pids.contains(pid) {
                     stats.foreground_family_drops += 1;
-                    return false;
-                }
-                if let Some(fg) = foreground_app {
+                    Some(PreExecDropReason::ForegroundFamily)
+                } else if let Some(fg) = foreground_app {
                     if name.contains(fg) {
                         stats.foreground_name_drops += 1;
-                        return false;
+                        Some(PreExecDropReason::ForegroundName)
+                    } else if fg_detector.is_recently_active(name, recently_active_window) {
+                        stats.recently_active_drops += 1;
+                        Some(PreExecDropReason::RecentlyActive)
+                    } else {
+                        None
                     }
-                }
-                if fg_detector.is_recently_active(name, recently_active_window) {
+                } else if fg_detector.is_recently_active(name, recently_active_window) {
                     stats.recently_active_drops += 1;
-                    return false;
+                    Some(PreExecDropReason::RecentlyActive)
+                } else {
+                    None
                 }
-                true
             }
-            _ => true,
-        });
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            dropped.push(PreExecFilterDrop { action, reason });
+        } else {
+            after_f3.push(action);
+        }
     }
 
     // F4 — thermal / resource-interrupt Boost suppression.
     let interrupt_phase = state.resource_interrupt.phase.load(Ordering::Acquire);
     if thermal_emergency || interrupt_phase >= 2 {
-        actions.retain(|a| {
-            let boost = matches!(a, RootAction::BoostProcess { .. });
-            if boost {
-                stats.thermal_boost_drops += 1;
+        for action in after_f3 {
+            if matches!(action, RootAction::BoostProcess { .. }) {
+                let reason = if thermal_emergency {
+                    stats.thermal_boost_drops += 1;
+                    PreExecDropReason::ThermalBoost
+                } else {
+                    stats.resource_interrupt_boost_drops += 1;
+                    PreExecDropReason::ResourceInterruptBoost
+                };
+                dropped.push(PreExecFilterDrop { action, reason });
+            } else {
+                actions.push(action);
             }
-            !boost
-        });
+        }
+    } else {
+        *actions = after_f3;
     }
 
     stats.survivors = actions.len() as u64;
@@ -430,10 +485,11 @@ pub fn apply_pre_exec_safety_filters(
             + stats.foreground_family_drops
             + stats.foreground_name_drops
             + stats.recently_active_drops
-            + stats.thermal_boost_drops,
+            + stats.thermal_boost_drops
+            + stats.resource_interrupt_boost_drops,
         "every action removed here must be attributed to the filter that removed it"
     );
-    stats
+    PreExecFilterReport { stats, dropped }
 }
 
 #[cfg(test)]
@@ -452,6 +508,7 @@ mod preexec_filter_tests {
             foreground_name_drops: 2,
             recently_active_drops: 4,
             thermal_boost_drops: 0,
+            resource_interrupt_boost_drops: 0,
             survivors: 1,
         };
         assert_eq!(
@@ -460,7 +517,8 @@ mod preexec_filter_tests {
                 + stats.foreground_family_drops
                 + stats.foreground_name_drops
                 + stats.recently_active_drops
-                + stats.thermal_boost_drops,
+                + stats.thermal_boost_drops
+                + stats.resource_interrupt_boost_drops,
             "an unattributed removal is exactly the hole this replaces"
         );
     }
@@ -484,16 +542,70 @@ pub struct DispatchPrefilterStats {
     pub survivors: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DispatchPrefilterDropReason {
+    RecentlyApplied,
+    ApplePlatform,
+    ProtectedProcess,
+    StaleIdentity,
+}
+
+impl DispatchPrefilterDropReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RecentlyApplied => "duplicate-equivalent:recently-applied",
+            Self::ApplePlatform => "safety:apple-platform",
+            Self::ProtectedProcess => "safety:protected-process",
+            Self::StaleIdentity => "stale-proposal:process-identity",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DispatchPrefilterDrop {
+    pub action: RootAction,
+    pub reason: DispatchPrefilterDropReason,
+}
+
+#[derive(Debug, Default)]
+pub struct DispatchPrefilterReport {
+    pub actions: Vec<RootAction>,
+    pub stats: DispatchPrefilterStats,
+    pub dropped: Vec<DispatchPrefilterDrop>,
+}
+
 /// Remove actions that cannot safely reach the kernel before they consume the
 /// per-cycle or per-minute action budget. The two closures keep platform and
 /// identity probes injectable so the ordering invariant is unit-testable.
+#[cfg(test)]
 pub fn filter_dispatch_candidates<FApple, FIdentity>(
+    actions: Vec<RootAction>,
+    policy_protected: &[String],
+    recently_applied: &RecentlyApplied,
+    is_apple_platform: FApple,
+    identity_valid: FIdentity,
+) -> (Vec<RootAction>, DispatchPrefilterStats)
+where
+    FApple: FnMut(u32) -> bool,
+    FIdentity: FnMut(&RootAction) -> bool,
+{
+    let report = filter_dispatch_candidates_with_report(
+        actions,
+        policy_protected,
+        recently_applied,
+        is_apple_platform,
+        identity_valid,
+    );
+    (report.actions, report.stats)
+}
+
+pub fn filter_dispatch_candidates_with_report<FApple, FIdentity>(
     actions: Vec<RootAction>,
     policy_protected: &[String],
     recently_applied: &RecentlyApplied,
     mut is_apple_platform: FApple,
     mut identity_valid: FIdentity,
-) -> (Vec<RootAction>, DispatchPrefilterStats)
+) -> DispatchPrefilterReport
 where
     FApple: FnMut(u32) -> bool,
     FIdentity: FnMut(&RootAction) -> bool,
@@ -503,12 +615,17 @@ where
         ..DispatchPrefilterStats::default()
     };
     let mut filtered = Vec::with_capacity(actions.len());
+    let mut dropped = Vec::new();
     let policy_protected_ac = cached_policy_protected_ac(policy_protected);
 
     for action in actions {
         if let Some((pid, kind, discriminator)) = CachedActionKind::from_root_action(&action) {
             if recently_applied.is_recent_scoped(pid, kind, discriminator) {
                 stats.recent_drops += 1;
+                dropped.push(DispatchPrefilterDrop {
+                    action,
+                    reason: DispatchPrefilterDropReason::RecentlyApplied,
+                });
                 continue;
             }
 
@@ -521,6 +638,10 @@ where
             );
             if blocks_under_sip && is_apple_platform(pid) {
                 stats.apple_drops += 1;
+                dropped.push(DispatchPrefilterDrop {
+                    action,
+                    reason: DispatchPrefilterDropReason::ApplePlatform,
+                });
                 continue;
             }
 
@@ -544,12 +665,20 @@ where
                     ) == ProtectionLevel::Unconditional
                 }) {
                     stats.protected_drops += 1;
+                    dropped.push(DispatchPrefilterDrop {
+                        action,
+                        reason: DispatchPrefilterDropReason::ProtectedProcess,
+                    });
                     continue;
                 }
             }
 
             if !identity_valid(&action) {
                 stats.identity_drops += 1;
+                dropped.push(DispatchPrefilterDrop {
+                    action,
+                    reason: DispatchPrefilterDropReason::StaleIdentity,
+                });
                 continue;
             }
         }
@@ -558,7 +687,20 @@ where
         filtered.push(action);
     }
 
-    (filtered, stats)
+    debug_assert_eq!(
+        stats.input,
+        stats.survivors
+            + stats.recent_drops
+            + stats.apple_drops
+            + stats.protected_drops
+            + stats.identity_drops,
+        "every dispatch prefilter removal must retain an exact reason"
+    );
+    DispatchPrefilterReport {
+        actions: filtered,
+        stats,
+        dropped,
+    }
 }
 
 #[cfg(test)]

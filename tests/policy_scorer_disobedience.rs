@@ -48,6 +48,7 @@ fn adversarial_ctx() -> ActionContext {
         is_on_battery: None,
         wakeups_per_sec: None,
         ctx_switches_per_sec: None,
+        distill_tick_scale: None,
     }
 }
 
@@ -217,6 +218,7 @@ fn scorer_agrees_with_old_gate_on_pure_reactive_crisis() {
         is_on_battery: None,
         wakeups_per_sec: None,
         ctx_switches_per_sec: None,
+        distill_tick_scale: None,
     };
 
     let user_ctx = UserContext {

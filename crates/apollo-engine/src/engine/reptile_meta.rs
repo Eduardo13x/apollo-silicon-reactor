@@ -427,10 +427,14 @@ mod tests {
 
     #[test]
     fn test_nars_confidence_adj_clamped() {
-        let mut a = MetaParams::default();
-        a.nars_confidence_adj = -0.10;
-        let mut b = MetaParams::default();
-        b.nars_confidence_adj = 1.0;
+        let a = MetaParams {
+            nars_confidence_adj: -0.10,
+            ..Default::default()
+        };
+        let b = MetaParams {
+            nars_confidence_adj: 1.0,
+            ..Default::default()
+        };
 
         let result = a.interpolate(&b, 1.0);
         assert!(result.nars_confidence_adj <= 0.30, "Should clamp to 0.30");

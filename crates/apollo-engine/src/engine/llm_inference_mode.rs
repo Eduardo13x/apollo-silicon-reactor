@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn detects_ollama() {
         let mut d = LlmInferenceDetector::new();
-        let procs = vec![(1234u32, "ollama", 45.0f32)];
+        let procs = [(1234u32, "ollama", 45.0f32)];
         let state = d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(state.is_some());
         assert_eq!(state.unwrap().primary.name, "ollama");
@@ -273,7 +273,7 @@ mod tests {
     #[test]
     fn detects_llama_server() {
         let mut d = LlmInferenceDetector::new();
-        let procs = vec![(999u32, "llama-server", 80.0f32)];
+        let procs = [(999u32, "llama-server", 80.0f32)];
         let state = d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(state.is_some());
     }
@@ -281,7 +281,7 @@ mod tests {
     #[test]
     fn detects_mlx_prefix() {
         let mut d = LlmInferenceDetector::new();
-        let procs = vec![(555u32, "mlx_lm.generate", 60.0f32)];
+        let procs = [(555u32, "mlx_lm.generate", 60.0f32)];
         let state = d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(state.is_some());
     }
@@ -290,7 +290,7 @@ mod tests {
     fn no_false_positive_on_background_python() {
         let mut d = LlmInferenceDetector::new();
         // Low-CPU python should not trigger
-        let procs = vec![(100u32, "python3", 0.5f32)];
+        let procs = [(100u32, "python3", 0.5f32)];
         let state = d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(state.is_none());
     }
@@ -330,7 +330,7 @@ mod tests {
     fn cooldown_keeps_active_briefly_after_process_dies() {
         let mut d = LlmInferenceDetector::new();
         // Activate
-        let procs = vec![(1234u32, "ollama", 50.0f32)];
+        let procs = [(1234u32, "ollama", 50.0f32)];
         d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(d.is_active());
         // Process disappears but cooldown hasn't expired
@@ -343,7 +343,7 @@ mod tests {
     #[test]
     fn pressure_boost_is_nonzero_when_active() {
         let mut d = LlmInferenceDetector::new();
-        let procs = vec![(1234u32, "ollama", 50.0f32)];
+        let procs = [(1234u32, "ollama", 50.0f32)];
         d.observe(procs.iter().map(|(p, n, c)| (*p, *n, *c)));
         assert!(d.pressure_boost() > 0.0);
     }

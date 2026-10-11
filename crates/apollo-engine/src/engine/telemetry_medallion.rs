@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
 use std::marker::PhantomData;
 
-use serde::de::{IgnoredAny, SeqAccess, Visitor};
+use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::collector::SystemSnapshot;
@@ -22,15 +22,15 @@ use crate::engine::causal_dynamics::CausalDynamicsModel;
 use crate::engine::closed_loop_metrics::{ClosedLoopFunnel, ClosedLoopFunnelSnapshot};
 use crate::engine::credit_assignment::THERMAL_CONFOUNDER_THRESHOLD;
 use crate::engine::decision_ledger::{
-    DecisionId, DecisionLifecycle, MeasurementWindow, ObservedOutcome, ReceiptAttribution,
-    ResolvedDecisionEpisode,
+    DecisionId, DecisionLifecycle, ExecutionDisposition, MeasurementWindow, ObservedOutcome,
+    ReceiptAttribution, ResolvedDecisionEpisode,
 };
 use crate::engine::evidence::EvidenceId;
 use crate::engine::evidence_promotion::{
     EvidencePromotion, EvidencePromotionStore, PromotionResult,
 };
 use crate::engine::execute_actions::ExecuteOutcomes;
-use crate::engine::gold_distill::{idle_qos_should_block_gold, GoldDistillFeatures};
+use crate::engine::gold_distill::{idle_qos_should_block_gold, DistillPrior, GoldDistillFeatures};
 use crate::engine::gpu_imagination::GpuImaginationResult;
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::iokit_sensors::HardwareSnapshot;
@@ -58,7 +58,15 @@ use chrono::Utc;
 
 const MAX_PENDING_ACTIONS: usize = 192;
 const MAX_RECENT_EVIDENCE: usize = 64;
-const MAX_PENDING_DISTILL: usize = 8;
+/// One legal observation cycle can close every pending actuator window. Distill
+/// is off-cycle, so its durable hold must absorb that whole burst before the
+/// explicit fail-closed overflow path is allowed to demote anything.
+const MAX_PENDING_DISTILL: usize = MAX_PENDING_ACTIONS;
+const MAX_LEARNING_EVIDENCE_OUTBOX: usize = crate::engine::decision_ledger::MAX_PENDING_DECISIONS
+    + crate::engine::decision_ledger::MAX_RECENT_DECISIONS
+    + crate::engine::decision_ledger::MAX_EPISODIC_DECISIONS;
+const MAX_LEARNING_LOSS_NOTIFICATIONS: usize =
+    MAX_LEARNING_EVIDENCE_OUTBOX + crate::engine::decision_ledger::MAX_CYCLE_DECISION_EVENTS;
 /// The telemetry -> ledger handoff, drained once per daemon cycle.
 ///
 /// Sized to the largest batch one cycle can legally close rather than to
@@ -77,6 +85,11 @@ const MAX_GPU_CALIBRATION_MODELS: usize = 256;
 const MAX_DECISION_SOURCES: usize = 48;
 const MAX_STAGED_ATTRIBUTIONS: usize = 64;
 const MAX_STAGED_DECISION_EPISODES: usize = 640;
+/// A legal cycle may already have accumulated one censor per staged decision
+/// before the daemon drains the handoff. A checkpoint taken before that drain
+/// can additionally contain every still-open actuator window, all of which must
+/// become explicit censors after restart. Preserve both sets without eviction.
+const MAX_EMPIRICAL_CENSORS: usize = MAX_STAGED_DECISION_EPISODES + MAX_PENDING_ACTIONS;
 const GPU_PREDICTION_MATCH_MAX_AGE_CYCLES: u64 = 30;
 const CONTROLLED_HOLDOUT_HORIZON_CYCLES: u64 = 30;
 const ACTION_MODEL_EMA_ALPHA: f64 = 0.20;
@@ -240,21 +253,112 @@ pub fn quarantine_experimental_tier(
     }
 }
 
-fn apply_gold_distill(evidence: &mut ResolvedActuatorEvidence) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoldQualityFailureKind {
+    NonFinite,
+    Confounded,
+    InsufficientQuality,
+    NonLocalProvenance,
+    DistillConfounded,
+    DistillIdleQos,
+    DistillUnused,
+    DistillFailed,
+    PendingCapacity,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoldQualityFailureCounters {
+    pub non_finite: u64,
+    pub confounded: u64,
+    pub insufficient_quality: u64,
+    pub non_local_provenance: u64,
+    pub distill_confounded: u64,
+    pub distill_idle_qos: u64,
+    pub distill_unused: u64,
+    pub distill_failed: u64,
+    pub pending_capacity: u64,
+}
+
+impl GoldQualityFailureCounters {
+    fn record(&mut self, reason: GoldQualityFailureKind) {
+        let counter = match reason {
+            GoldQualityFailureKind::NonFinite => &mut self.non_finite,
+            GoldQualityFailureKind::Confounded => &mut self.confounded,
+            GoldQualityFailureKind::InsufficientQuality => &mut self.insufficient_quality,
+            GoldQualityFailureKind::NonLocalProvenance => &mut self.non_local_provenance,
+            GoldQualityFailureKind::DistillConfounded => &mut self.distill_confounded,
+            GoldQualityFailureKind::DistillIdleQos => &mut self.distill_idle_qos,
+            GoldQualityFailureKind::DistillUnused => &mut self.distill_unused,
+            GoldQualityFailureKind::DistillFailed => &mut self.distill_failed,
+            GoldQualityFailureKind::PendingCapacity => &mut self.pending_capacity,
+        };
+        *counter = counter.saturating_add(1);
+    }
+
+    /// Proposal-stage rejections. These are not Gold candidates.
+    /// A local non-gold proposal takes exactly one of the first three;
+    /// non-local provenance is a separate proposal.
+    pub fn proposal_total(&self) -> u64 {
+        self.non_finite
+            .saturating_add(self.confounded)
+            .saturating_add(self.insufficient_quality)
+            .saturating_add(self.non_local_provenance)
+    }
+
+    /// Second evaluation, after a proposal was already Gold.
+    /// These can coexist with `candidates` and must not be added to
+    /// `proposal_total` as if both were one partition of the candidate.
+    pub fn distill_total(&self) -> u64 {
+        self.distill_confounded
+            .saturating_add(self.distill_idle_qos)
+            .saturating_add(self.distill_unused)
+            .saturating_add(self.distill_failed)
+            .saturating_add(self.pending_capacity)
+    }
+
+    pub fn total(&self) -> u64 {
+        self.non_finite
+            .saturating_add(self.confounded)
+            .saturating_add(self.insufficient_quality)
+            .saturating_add(self.non_local_provenance)
+            .saturating_add(self.distill_confounded)
+            .saturating_add(self.distill_idle_qos)
+            .saturating_add(self.distill_unused)
+            .saturating_add(self.distill_failed)
+            .saturating_add(self.pending_capacity)
+    }
+}
+
+fn apply_gold_distill(evidence: &mut ResolvedActuatorEvidence) -> Option<GoldQualityFailureKind> {
     let Some(features) = evidence.gold_distill.as_ref() else {
-        return;
+        return None;
     };
+    if features.is_unused() {
+        return Some(GoldQualityFailureKind::DistillUnused);
+    }
     let mut decision = features.decision();
     if idle_qos_should_block_gold(&evidence.action_key, &features.regime) {
         decision.admit_gold = false;
         decision.quality_scale = 0.0;
+        if evidence.tier == EvidenceTier::Gold {
+            evidence.tier = EvidenceTier::Silver;
+        }
+        return Some(GoldQualityFailureKind::DistillIdleQos);
     }
     if !decision.admit_gold && evidence.tier == EvidenceTier::Gold {
         evidence.tier = EvidenceTier::Silver;
+        return Some(GoldQualityFailureKind::DistillConfounded);
     }
-    if evidence.quality.is_finite() {
-        evidence.quality = (evidence.quality * decision.quality_scale).clamp(0.0, 1.0);
-    }
+    // `quality` describes the empirical pre/post window that already closed.
+    // Distill is a curation judgement over that measurement: it may demote a
+    // confounded Gold sample, but it must not rewrite the measurement quality.
+    // Multiplying the two made the pipeline self-contradictory: raw Gold needs
+    // quality >= 0.85, while the normal local label (target=.85, confound=.18)
+    // scaled even a perfect measurement below the calibration Candidate floor.
+    // `quality_scale` remains useful to DistillPrior/tick advice, where it is a
+    // judgement weight rather than a forged property of the measured window.
+    None
 }
 
 /// Both ends of one closed telemetry window: the only thing an
@@ -828,6 +932,11 @@ pub struct ActuatorEpisodeContext {
     pub valid: bool,
     pub memory_pressure: f64,
     pub compressor_pressure: f64,
+    /// Swap observed at the causal pre-window. `None` on legacy evidence means
+    /// unknown, not zero; distill must fail conservative instead of treating an
+    /// old record as an idle/no-swap regime after restart.
+    #[serde(default)]
+    pub swap_used_bytes: Option<u64>,
     pub thrashing_score: f64,
     pub cpu_global_usage: f64,
     pub cpu_max_busy: f64,
@@ -877,6 +986,7 @@ impl ActuatorEpisodeContext {
             valid: true,
             memory_pressure: context.memory_pressure,
             compressor_pressure: context.compressor_pressure,
+            swap_used_bytes: Some(context.swap_used_bytes),
             thrashing_score: context.thrashing_score,
             cpu_global_usage: context.cpu_global_usage,
             cpu_max_busy: context.cpu_max_busy,
@@ -976,6 +1086,8 @@ struct PendingActuatorEvidence {
     id: u64,
     #[serde(default)]
     decision_id: Option<DecisionId>,
+    #[serde(default)]
+    learning_join_required: bool,
     family: ActuatorFamily,
     objective: ActuatorObjective,
     action_key: String,
@@ -997,6 +1109,21 @@ struct PendingActuatorEvidence {
     #[serde(default)]
     provenance: EvidenceProvenance,
     before: TelemetryContextSummary,
+}
+
+/// Durable Gold-distill lease. The compact `ResolvedActuatorEvidence` is what
+/// downstream consumers need, while `causal_before` preserves the exact full
+/// pre-intervention telemetry required by `CausalDynamicsModel`. It is optional
+/// only for legacy/tests that constructed resolved evidence without opening a
+/// real medallion window; such records can still be curated but cannot train the
+/// causal dynamics model.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct PendingDistillEvidence {
+    evidence: ResolvedActuatorEvidence,
+    #[serde(default)]
+    causal_before: Option<TelemetryContextSummary>,
+    #[serde(default)]
+    learning_join_required: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1311,6 +1438,23 @@ pub struct TelemetryMedallionMetrics {
     pub actuator_bronze_total: u64,
     pub actuator_silver_total: u64,
     pub actuator_gold_total: u64,
+    /// Local measured windows that met the raw Gold contract before optional
+    /// distillation. This is deliberately separate from calibration Gold and
+    /// C4/C5 evidence candidates.
+    pub actuator_gold_candidates_total: u64,
+    /// Raw Gold candidates that remained eligible for bounded learners after
+    /// final distillation/provenance checks.
+    pub actuator_gold_quality_pass_total: u64,
+    pub actuator_gold_quality_fail_by_reason: GoldQualityFailureCounters,
+    pub actuator_gold_pending_total: u64,
+    /// Signed measured effects. Execution failures live in ActuationMetrics and
+    /// never increment these counters.
+    pub actuator_positive_outcomes_total: u64,
+    pub actuator_negative_outcomes_total: u64,
+    pub actuator_recovery_outcomes_total: u64,
+    /// Final Gold samples accepted by the state/action performance learner.
+    pub performance_samples_eligible_total: u64,
+    pub performance_samples_consumed_total: u64,
     pub actuator_effective_total: u64,
     pub actuator_rejected_total: u64,
     pub actuator_expired_total: u64,
@@ -1400,8 +1544,19 @@ pub struct TelemetryMedallionPersisted {
     pub last_cycle: u64,
     #[serde(default)]
     pub latest: Option<TelemetryContextSummary>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_pending_actions")]
     pending_actions: Vec<PendingActuatorEvidence>,
+    /// Closed measurements waiting for the DecisionLedger handoff. This is a
+    /// durable outbox: restore may replay the same measurement, but the ledger
+    /// attach path is idempotent by DecisionId/content.
+    #[serde(default, deserialize_with = "deserialize_observed_outcomes")]
+    observed_outcomes: Vec<ObservedOutcome>,
+    /// DecisionIds whose empirical measurement became unavailable before the
+    /// ledger consumed it. This is a durable terminalization outbox just like
+    /// `observed_outcomes`: restart must not turn a known loss back into an
+    /// indefinitely waiting Applied episode.
+    #[serde(default, deserialize_with = "deserialize_empirical_censors")]
+    empirical_censored_decisions: Vec<DecisionId>,
     /// Lifetime only. The queue itself is not persisted, so a restored total
     /// says this installation has lost measurements before — never when.
     #[serde(default)]
@@ -1418,6 +1573,23 @@ pub struct TelemetryMedallionPersisted {
     pub action_model_evidence_updates_total: u64,
     #[serde(default)]
     pub action_model_last_evidence_cycle: u64,
+    #[serde(default)]
+    pub distill_prior: DistillPrior,
+    /// Fresh local Gold waiting for the off-cycle distill worker. The worker
+    /// leases from this queue without removing the durable copy.
+    #[serde(default, deserialize_with = "deserialize_pending_distill")]
+    pending_distill: Vec<PendingDistillEvidence>,
+    /// Final post-curation evidence waiting for the ledger/Unified learning
+    /// transaction. Separate from the small recent ring so a legal evidence
+    /// burst or async distill delay cannot destroy the RLCD join.
+    #[serde(default, deserialize_with = "deserialize_learning_evidence_outbox")]
+    learning_evidence_outbox: Vec<ResolvedActuatorEvidence>,
+    #[serde(default)]
+    pub learning_evidence_outbox_dropped_total: u64,
+    #[serde(default, deserialize_with = "deserialize_learning_loss_notifications")]
+    learning_evidence_lost_decisions: Vec<DecisionId>,
+    #[serde(default)]
+    pub learning_evidence_loss_notifications_dropped_total: u64,
     #[serde(default, deserialize_with = "deserialize_recent_evidence")]
     pub recent_evidence: Vec<ResolvedActuatorEvidence>,
     #[serde(default, deserialize_with = "deserialize_episodic_evidence")]
@@ -1434,6 +1606,28 @@ pub struct TelemetryMedallionPersisted {
     pub actuator_silver_total: u64,
     #[serde(default)]
     pub actuator_gold_total: u64,
+    #[serde(default)]
+    pub actuator_gold_candidates_total: u64,
+    #[serde(default)]
+    pub actuator_gold_quality_pass_total: u64,
+    #[serde(default)]
+    pub actuator_gold_quality_fail_by_reason: GoldQualityFailureCounters,
+    #[serde(default)]
+    pub actuator_positive_outcomes_total: u64,
+    #[serde(default)]
+    pub actuator_negative_outcomes_total: u64,
+    #[serde(default)]
+    pub actuator_recovery_outcomes_total: u64,
+    #[serde(default)]
+    pub performance_samples_eligible_total: u64,
+    #[serde(default)]
+    pub performance_samples_consumed_total: u64,
+    #[serde(default)]
+    pub gold_distill_labeled_total: u64,
+    #[serde(default)]
+    pub gold_distill_demoted_total: u64,
+    #[serde(default)]
+    pub gold_distill_failed_total: u64,
     #[serde(default)]
     pub actuator_effective_total: u64,
     #[serde(default)]
@@ -1542,6 +1736,208 @@ where
     deserializer.deserialize_seq(BoundedEvidenceVisitor::<MAX_EPISODIC_EVIDENCE>(PhantomData))
 }
 
+struct BoundedPendingActionVisitor;
+
+impl<'de> Visitor<'de> for BoundedPendingActionVisitor {
+    type Value = Vec<PendingActuatorEvidence>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "at most {MAX_PENDING_ACTIONS} pending actuator windows"
+        )
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::with_capacity(
+            MAX_PENDING_ACTIONS.min(sequence.size_hint().unwrap_or(MAX_PENDING_ACTIONS)),
+        );
+        while values.len() < MAX_PENDING_ACTIONS {
+            let Some(value) = sequence.next_element()? else {
+                return Ok(values);
+            };
+            values.push(value);
+        }
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(values)
+    }
+}
+
+fn deserialize_pending_actions<'de, D>(
+    deserializer: D,
+) -> Result<Vec<PendingActuatorEvidence>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_seq(BoundedPendingActionVisitor)
+}
+
+struct BoundedObservedOutcomeVisitor;
+
+impl<'de> Visitor<'de> for BoundedObservedOutcomeVisitor {
+    type Value = Vec<ObservedOutcome>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "at most {MAX_OBSERVED_OUTCOMES} observed outcomes"
+        )
+    }
+
+    fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut values = Vec::with_capacity(
+            MAX_OBSERVED_OUTCOMES.min(sequence.size_hint().unwrap_or(MAX_OBSERVED_OUTCOMES)),
+        );
+        while values.len() < MAX_OBSERVED_OUTCOMES {
+            let Some(value) = sequence.next_element()? else {
+                return Ok(values);
+            };
+            values.push(value);
+        }
+        while sequence.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(values)
+    }
+}
+
+fn deserialize_observed_outcomes<'de, D>(deserializer: D) -> Result<Vec<ObservedOutcome>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_seq(BoundedObservedOutcomeVisitor)
+}
+
+fn deserialize_empirical_censors<'de, D>(deserializer: D) -> Result<Vec<DecisionId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct EmpiricalCensorVisitor;
+    impl<'de> Visitor<'de> for EmpiricalCensorVisitor {
+        type Value = Vec<DecisionId>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {MAX_EMPIRICAL_CENSORS} empirical-censor DecisionIds"
+            )
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut ids = Vec::with_capacity(
+                MAX_EMPIRICAL_CENSORS.min(sequence.size_hint().unwrap_or(MAX_EMPIRICAL_CENSORS)),
+            );
+            while ids.len() < MAX_EMPIRICAL_CENSORS {
+                let Some(id) = sequence.next_element()? else {
+                    return Ok(ids);
+                };
+                ids.push(id);
+            }
+            while sequence.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(ids)
+        }
+    }
+    deserializer.deserialize_seq(EmpiricalCensorVisitor)
+}
+
+fn deserialize_pending_distill<'de, D>(
+    deserializer: D,
+) -> Result<Vec<PendingDistillEvidence>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct PendingDistillVisitor;
+    impl<'de> Visitor<'de> for PendingDistillVisitor {
+        type Value = Vec<PendingDistillEvidence>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {MAX_PENDING_DISTILL} pending Gold distill records"
+            )
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut values = Vec::with_capacity(
+                MAX_PENDING_DISTILL.min(sequence.size_hint().unwrap_or(MAX_PENDING_DISTILL)),
+            );
+            while values.len() < MAX_PENDING_DISTILL {
+                let Some(value) = sequence.next_element()? else {
+                    return Ok(values);
+                };
+                values.push(value);
+            }
+            while sequence.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(values)
+        }
+    }
+    deserializer.deserialize_seq(PendingDistillVisitor)
+}
+
+fn deserialize_learning_evidence_outbox<'de, D>(
+    deserializer: D,
+) -> Result<Vec<ResolvedActuatorEvidence>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserializer.deserialize_seq(BoundedEvidenceVisitor::<MAX_LEARNING_EVIDENCE_OUTBOX>(
+        PhantomData,
+    ))
+}
+
+fn deserialize_learning_loss_notifications<'de, D>(
+    deserializer: D,
+) -> Result<Vec<DecisionId>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct LossVisitor;
+    impl<'de> Visitor<'de> for LossVisitor {
+        type Value = Vec<DecisionId>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {MAX_LEARNING_LOSS_NOTIFICATIONS} learning-loss DecisionIds"
+            )
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            let mut ids = Vec::with_capacity(
+                MAX_LEARNING_LOSS_NOTIFICATIONS.min(
+                    sequence
+                        .size_hint()
+                        .unwrap_or(MAX_LEARNING_LOSS_NOTIFICATIONS),
+                ),
+            );
+            while let Some(id) = sequence.next_element()? {
+                if ids.len() == MAX_LEARNING_LOSS_NOTIFICATIONS {
+                    return Err(A::Error::invalid_length(
+                        MAX_LEARNING_LOSS_NOTIFICATIONS + 1,
+                        &self,
+                    ));
+                }
+                ids.push(id);
+            }
+            Ok(ids)
+        }
+    }
+    deserializer.deserialize_seq(LossVisitor)
+}
+
 #[derive(Debug)]
 pub struct TelemetryMedallion {
     installation_id: InstallationId,
@@ -1563,14 +1959,18 @@ pub struct TelemetryMedallion {
     last_cycle: u64,
     latest: Option<TelemetryContextSummary>,
     pending_actions: VecDeque<PendingActuatorEvidence>,
+    /// Windows abandoned specifically because daemon restart breaks causal
+    /// continuity. The daemon drains these DecisionIds into the ledger's typed
+    /// Censored empirical state instead of silently losing them.
+    empirical_censored_decisions: VecDeque<DecisionId>,
     /// Microexperiment arm windows. Deliberately separate from
     /// `pending_actions`: a lab arm is measured, never admitted as evidence.
     lab_windows: VecDeque<LabUtilityWindow>,
     lab_samples: VecDeque<LabUtilitySample>,
     lab_windows_expired_total: u64,
-    /// Outcomes measured but not yet handed to the ledger. Not persisted, for
-    /// the same reason the Gold queue is not: a restart must never replay a
-    /// measurement as one that was just taken.
+    /// Outcomes measured but not yet handed to the ledger. This is persisted as
+    /// an idempotent outbox: restore preserves the original cycles/timestamp and
+    /// never relabels the measurement as newly observed.
     observed_outcomes: VecDeque<ObservedOutcome>,
     /// Measurements pushed out of the queue above before the ledger could take
     /// them. The lifetime total is persisted; the windows are not, because
@@ -1589,15 +1989,38 @@ pub struct TelemetryMedallion {
     recent_evidence: VecDeque<ResolvedActuatorEvidence>,
     episodic_evidence: VecDeque<ResolvedActuatorEvidence>,
     new_gold_evidence: VecDeque<ResolvedActuatorEvidence>,
-    /// Off-cycle TypeSafe labels. Not persisted; overflow admits Gold unlabeled.
+    /// Off-cycle distill leases. Persisted so a restart cannot silently drop a
+    /// measured Gold episode between telemetry closure and final curation.
     gold_distill_hold: bool,
-    pending_distill: VecDeque<ResolvedActuatorEvidence>,
+    /// Once armed, unlabeled Gold does not train world-model / calibration.
+    gold_distill_required: bool,
+    pending_distill: VecDeque<PendingDistillEvidence>,
+    learning_evidence_outbox: VecDeque<ResolvedActuatorEvidence>,
+    learning_evidence_outbox_dropped_total: u64,
+    learning_evidence_lost_decisions: VecDeque<DecisionId>,
+    learning_evidence_loss_notifications_dropped_total: u64,
+    distill_prior: DistillPrior,
+    pending_gpu_generations: BTreeMap<u64, u64>,
+    /// Episode ids already sent to TypeSafe this boot. Failed labels stay
+    /// unlabeled Gold and are not retried until restart.
+    gold_distill_seen: BTreeSet<u64>,
+    gold_distill_labeled_total: u64,
+    gold_distill_demoted_total: u64,
+    gold_distill_failed_total: u64,
     external_counters: ExternalActuatorCounters,
     next_action_id: u64,
     actuator_issued_total: u64,
     actuator_resolved_total: u64,
     actuator_silver_total: u64,
     actuator_gold_total: u64,
+    actuator_gold_candidates_total: u64,
+    actuator_gold_quality_pass_total: u64,
+    actuator_gold_quality_fail_by_reason: GoldQualityFailureCounters,
+    actuator_positive_outcomes_total: u64,
+    actuator_negative_outcomes_total: u64,
+    actuator_recovery_outcomes_total: u64,
+    performance_samples_eligible_total: u64,
+    performance_samples_consumed_total: u64,
     actuator_effective_total: u64,
     actuator_rejected_total: u64,
     actuator_expired_total: u64,
@@ -1656,6 +2079,7 @@ impl Default for TelemetryMedallion {
             last_cycle: 0,
             latest: None,
             pending_actions: VecDeque::new(),
+            empirical_censored_decisions: VecDeque::new(),
             lab_windows: VecDeque::new(),
             lab_samples: VecDeque::new(),
             lab_windows_expired_total: 0,
@@ -1672,13 +2096,32 @@ impl Default for TelemetryMedallion {
             episodic_evidence: VecDeque::new(),
             new_gold_evidence: VecDeque::new(),
             gold_distill_hold: false,
+            gold_distill_required: false,
             pending_distill: VecDeque::new(),
+            learning_evidence_outbox: VecDeque::new(),
+            learning_evidence_outbox_dropped_total: 0,
+            learning_evidence_lost_decisions: VecDeque::new(),
+            learning_evidence_loss_notifications_dropped_total: 0,
+            distill_prior: DistillPrior::default(),
+            pending_gpu_generations: BTreeMap::new(),
+            gold_distill_seen: BTreeSet::new(),
+            gold_distill_labeled_total: 0,
+            gold_distill_demoted_total: 0,
+            gold_distill_failed_total: 0,
             external_counters: ExternalActuatorCounters::default(),
             next_action_id: 0,
             actuator_issued_total: 0,
             actuator_resolved_total: 0,
             actuator_silver_total: 0,
             actuator_gold_total: 0,
+            actuator_gold_candidates_total: 0,
+            actuator_gold_quality_pass_total: 0,
+            actuator_gold_quality_fail_by_reason: GoldQualityFailureCounters::default(),
+            actuator_positive_outcomes_total: 0,
+            actuator_negative_outcomes_total: 0,
+            actuator_recovery_outcomes_total: 0,
+            performance_samples_eligible_total: 0,
+            performance_samples_consumed_total: 0,
             actuator_effective_total: 0,
             actuator_rejected_total: 0,
             actuator_expired_total: 0,
@@ -2007,7 +2450,17 @@ impl TelemetryMedallion {
         prediction.resolved_cycle = Some(evidence.resolved_cycle);
         prediction.actual_utility = Some(evidence.net_utility_delta);
         prediction.quality = evidence.quality;
-        let calibration_tier = if evidence.provenance == EvidenceProvenance::SyntheticCounter
+        if self.gold_distill_required
+            && !evidence
+                .gold_distill
+                .as_ref()
+                .is_some_and(|features| !features.is_unused())
+        {
+            // GPU advice stays shadow. Only loud distilled Gold calibrates it.
+            return;
+        }
+        let calibration_tier = if !self.gold_distill_required
+            && evidence.provenance == EvidenceProvenance::SyntheticCounter
             && evidence.quality >= 0.85
             && evidence.confounder_count == 0
         {
@@ -2096,8 +2549,20 @@ impl TelemetryMedallion {
             if admission.tier == ContextTier::Silver {
                 self.last_admitted_live = Some(summary);
             }
+            // Invalid telemetry still advances wall/cycle time. Any empirical
+            // window whose declared horizon expires here cannot later close on
+            // a healthy sample from a different regime; terminalize it now.
+            self.censor_due_actuator_windows(cycle);
             self.staged_attributions.clear();
-            self.staged_decision_episodes.clear();
+            // These episodes already crossed a real actuator boundary in the
+            // previous Gold source cycle and were waiting for the next admitted
+            // context to open their window. If that next context is unusable,
+            // their pre/post experiment is no longer observable. Preserve the
+            // exact identities as censored instead of silently dropping them.
+            let abandoned = std::mem::take(&mut self.staged_decision_episodes);
+            for staged in abandoned {
+                self.enqueue_empirical_censor(staged.episode.id);
+            }
             return admission;
         }
 
@@ -2591,6 +3056,7 @@ impl TelemetryMedallion {
             purge_recent,
             event_resolved,
             None,
+            false,
             None,
         );
     }
@@ -2605,10 +3071,14 @@ impl TelemetryMedallion {
         purge_recent: bool,
         event_resolved: bool,
         decision_id: Option<DecisionId>,
+        learning_join_required: bool,
         calibration_provenance: Option<CalibrationProvenance>,
     ) {
         if self.pending_actions.len() >= MAX_PENDING_ACTIONS {
             if let Some(evicted) = self.pending_actions.pop_front() {
+                if let Some(id) = evicted.decision_id.filter(|id| id.0 > 0) {
+                    self.enqueue_empirical_censor(id);
+                }
                 self.expire_unresolved(evicted.family);
             }
         }
@@ -2643,6 +3113,7 @@ impl TelemetryMedallion {
         self.pending_actions.push_back(PendingActuatorEvidence {
             id: self.next_action_id,
             decision_id,
+            learning_join_required,
             family: spec.family,
             objective: spec.objective,
             action_key: spec.action_key,
@@ -2790,6 +3261,26 @@ impl TelemetryMedallion {
             EvidenceTier::Silver
         };
         let tier = quarantine_experimental_tier(pending.provenance, proposed_tier);
+        if pending.provenance == EvidenceProvenance::ObservedLocal {
+            match proposed_tier {
+                EvidenceTier::Gold => {
+                    self.actuator_gold_candidates_total =
+                        self.actuator_gold_candidates_total.saturating_add(1);
+                }
+                _ if !finite => self
+                    .actuator_gold_quality_fail_by_reason
+                    .record(GoldQualityFailureKind::NonFinite),
+                _ if confounders > 0 => self
+                    .actuator_gold_quality_fail_by_reason
+                    .record(GoldQualityFailureKind::Confounded),
+                _ => self
+                    .actuator_gold_quality_fail_by_reason
+                    .record(GoldQualityFailureKind::InsufficientQuality),
+            }
+        } else if proposed_tier == EvidenceTier::Gold {
+            self.actuator_gold_quality_fail_by_reason
+                .record(GoldQualityFailureKind::NonLocalProvenance);
+        }
 
         // What the machine did, recorded apart from what the receipt claimed.
         // Both ends of the window are here and nowhere else — an execution path
@@ -2828,7 +3319,9 @@ impl TelemetryMedallion {
                 },
             ) {
                 if self.observed_outcomes.len() >= MAX_OBSERVED_OUTCOMES {
-                    self.observed_outcomes.pop_front();
+                    if let Some(lost) = self.observed_outcomes.pop_front() {
+                        self.enqueue_empirical_censor(lost.decision_id());
+                    }
                     // The closing context's admitted time, not a fresh clock
                     // read: the counter only needs differences, and a value
                     // already in hand keeps this deterministic under test.
@@ -2846,22 +3339,8 @@ impl TelemetryMedallion {
             |score| score >= 0.5,
         );
 
-        if tier == EvidenceTier::Gold {
-            self.causal_dynamics.observe_action(
-                &pending.action_key,
-                pending.family.as_str(),
-                &pending.workload,
-                &pending.before,
-                net_state_delta,
-                pending.horizon_cycles,
-                quality,
-                after.timestamp_unix,
-                HardwareRegime::from_context(after),
-                self.installation_id,
-                pending.id,
-            );
-        }
-
+        let causal_before = pending.before.clone();
+        let learning_join_required = pending.learning_join_required;
         let evidence = ResolvedActuatorEvidence {
             id: pending.id,
             decision_id: pending.decision_id,
@@ -2898,23 +3377,78 @@ impl TelemetryMedallion {
             target_present_after,
             gold_distill: None,
         };
-        self.resolve_gpu_prediction(gpu_prediction_generation, &evidence);
-        self.admit_resolved(evidence);
+        if let Some(generation) = gpu_prediction_generation {
+            self.pending_gpu_generations.insert(evidence.id, generation);
+            if self.pending_gpu_generations.len() > MAX_GPU_PREDICTIONS {
+                if let Some(stale) = self.pending_gpu_generations.keys().next().copied() {
+                    self.pending_gpu_generations.remove(&stale);
+                }
+            }
+        }
+        self.admit_resolved_with_context(evidence, Some(causal_before), learning_join_required);
     }
 
-    fn admit_resolved(&mut self, mut evidence: ResolvedActuatorEvidence) {
-        apply_gold_distill(&mut evidence);
+    pub fn evidence_trains_learners(&self, evidence: &ResolvedActuatorEvidence) -> bool {
+        evidence.tier == EvidenceTier::Gold
+            && evidence.provenance == EvidenceProvenance::ObservedLocal
+            && (!self.gold_distill_required
+                || evidence
+                    .gold_distill
+                    .as_ref()
+                    .is_some_and(|features| !features.is_unused()))
+    }
+
+    #[cfg(test)]
+    fn admit_resolved(&mut self, evidence: ResolvedActuatorEvidence) {
+        self.admit_resolved_with_context(evidence, None, false);
+    }
+
+    fn admit_resolved_with_context(
+        &mut self,
+        mut evidence: ResolvedActuatorEvidence,
+        causal_before: Option<TelemetryContextSummary>,
+        learning_join_required: bool,
+    ) {
+        evidence.tier = quarantine_experimental_tier(evidence.provenance, evidence.tier);
+        let was_gold_before_distill = evidence.tier == EvidenceTier::Gold;
+        if let Some(reason) = apply_gold_distill(&mut evidence) {
+            if was_gold_before_distill {
+                self.actuator_gold_quality_fail_by_reason.record(reason);
+            }
+        }
         if self.should_hold_for_distill(&evidence) {
             if self.pending_distill.len() >= MAX_PENDING_DISTILL {
-                // Overflow fail-closed: admit unlabeled rather than stall Gold.
+                // Overflow is terminal but non-authoritative: preserve the
+                // observation while refusing to let an uncurated item act as Gold.
+                evidence.tier = EvidenceTier::Silver;
+                self.gold_distill_failed_total = self.gold_distill_failed_total.saturating_add(1);
+                self.actuator_gold_quality_fail_by_reason
+                    .record(GoldQualityFailureKind::PendingCapacity);
             } else {
-                self.pending_distill.push_back(evidence);
+                self.pending_distill.push_back(PendingDistillEvidence {
+                    evidence,
+                    causal_before,
+                    learning_join_required,
+                });
                 return;
             }
         }
+        let gpu_generation = self.pending_gpu_generations.remove(&evidence.id);
+        self.resolve_gpu_prediction(gpu_generation, &evidence);
         self.actuator_resolved_total = self.actuator_resolved_total.saturating_add(1);
         self.actuator_quality_sum += evidence.quality;
         self.actuator_utility_sum += evidence.net_utility_delta;
+        if evidence.net_utility_delta > 0.0 {
+            self.actuator_positive_outcomes_total =
+                self.actuator_positive_outcomes_total.saturating_add(1);
+        } else if evidence.net_utility_delta < 0.0 {
+            self.actuator_negative_outcomes_total =
+                self.actuator_negative_outcomes_total.saturating_add(1);
+        }
+        if evidence.objective == ActuatorObjective::Recovery {
+            self.actuator_recovery_outcomes_total =
+                self.actuator_recovery_outcomes_total.saturating_add(1);
+        }
         if evidence.tier != EvidenceTier::Bronze && evidence.utility.is_finite() {
             let alpha = if self.apollo_utility_observations == 0 {
                 1.0
@@ -2935,17 +3469,40 @@ impl TelemetryMedallion {
         }
         if evidence.tier == EvidenceTier::Gold {
             self.actuator_gold_total = self.actuator_gold_total.saturating_add(1);
-            self.update_action_model(&evidence);
-            self.update_decision_source_credit(&evidence);
-            let observation = calibration_observation(&evidence);
-            let calibration = self.model_calibration.observe_local_gold(&observation);
-            if let CalibrationUpdate::Accepted { deltas, .. } = calibration {
-                evidence.learning_details = learning_details_for_evidence(&evidence, deltas);
+            if self.evidence_trains_learners(&evidence) {
+                self.actuator_gold_quality_pass_total =
+                    self.actuator_gold_quality_pass_total.saturating_add(1);
+                self.performance_samples_eligible_total =
+                    self.performance_samples_eligible_total.saturating_add(1);
+                if let Some(before) = causal_before.as_ref() {
+                    self.causal_dynamics.observe_action(
+                        &evidence.action_key,
+                        evidence.family.as_str(),
+                        &evidence.workload,
+                        before,
+                        evidence.net_state_delta,
+                        evidence.horizon_cycles,
+                        evidence.quality,
+                        evidence.resolved_timestamp_unix,
+                        evidence.hardware_regime,
+                        evidence.installation_id,
+                        evidence.id,
+                    );
+                }
+                self.update_action_model(&evidence);
+                self.performance_samples_consumed_total =
+                    self.performance_samples_consumed_total.saturating_add(1);
+                self.update_decision_source_credit(&evidence);
+                let observation = calibration_observation(&evidence);
+                let calibration = self.model_calibration.observe_local_gold(&observation);
+                if let CalibrationUpdate::Accepted { deltas, .. } = calibration {
+                    evidence.learning_details = learning_details_for_evidence(&evidence, deltas);
+                }
+                if self.new_gold_evidence.len() >= MAX_RECENT_EVIDENCE {
+                    self.new_gold_evidence.pop_front();
+                }
+                self.new_gold_evidence.push_back(evidence.clone());
             }
-            if self.new_gold_evidence.len() >= MAX_RECENT_EVIDENCE {
-                self.new_gold_evidence.pop_front();
-            }
-            self.new_gold_evidence.push_back(evidence.clone());
         }
         if evidence.tier != EvidenceTier::Bronze
             && evidence.quality >= 0.85
@@ -2970,11 +3527,43 @@ impl TelemetryMedallion {
         if evidence.effective {
             stats.effective_total = stats.effective_total.saturating_add(1);
         }
+        if learning_join_required {
+            if let Some(decision_id) = evidence.decision_id {
+                if let Some(position) = self
+                    .learning_evidence_outbox
+                    .iter()
+                    .position(|existing| existing.decision_id == Some(decision_id))
+                {
+                    self.learning_evidence_outbox.remove(position);
+                } else if self.learning_evidence_outbox.len() >= MAX_LEARNING_EVIDENCE_OUTBOX {
+                    if let Some(lost) = self.learning_evidence_outbox.pop_front() {
+                        if let Some(lost_id) = lost.decision_id {
+                            if self.learning_evidence_lost_decisions.len()
+                                >= MAX_LEARNING_LOSS_NOTIFICATIONS
+                            {
+                                self.learning_evidence_lost_decisions.pop_front();
+                                self.learning_evidence_loss_notifications_dropped_total = self
+                                    .learning_evidence_loss_notifications_dropped_total
+                                    .saturating_add(1);
+                            }
+                            if !self.learning_evidence_lost_decisions.contains(&lost_id) {
+                                self.learning_evidence_lost_decisions.push_back(lost_id);
+                            }
+                        }
+                    }
+                    self.learning_evidence_outbox_dropped_total = self
+                        .learning_evidence_outbox_dropped_total
+                        .saturating_add(1);
+                }
+                self.learning_evidence_outbox.push_back(evidence.clone());
+            }
+        }
         if self.recent_evidence.len() >= MAX_RECENT_EVIDENCE {
             self.recent_evidence.pop_front();
         }
         evidence.learning_details = None;
         self.recent_evidence.push_back(evidence);
+        self.prune_gold_distill_seen();
     }
 
     fn update_decision_source_credit(&mut self, evidence: &ResolvedActuatorEvidence) {
@@ -3077,6 +3666,44 @@ impl TelemetryMedallion {
             self.episodic_evidence.remove(index);
         }
         self.episodic_evidence.push_back(evidence);
+        self.prune_gold_distill_seen();
+    }
+
+    fn action_model_eviction_victim(&self, now_unix: i64) -> Option<String> {
+        self.action_models
+            .iter()
+            .min_by(|left, right| {
+                right
+                    .1
+                    .is_dormant_at(now_unix)
+                    .cmp(&left.1.is_dormant_at(now_unix))
+                    .then(
+                        left.1
+                            .effective_evidence_at(now_unix)
+                            .total_cmp(&right.1.effective_evidence_at(now_unix)),
+                    )
+                    .then(left.1.last_cycle.cmp(&right.1.last_cycle))
+                    .then(left.0.cmp(right.0))
+            })
+            .map(|(key, _)| key.clone())
+    }
+
+    fn evict_dormant_action_models(&mut self, now_unix: i64) {
+        let victims: Vec<String> = self
+            .action_models
+            .iter()
+            .filter(|(_, model)| {
+                // Undated rows are audit-only (legacy / no origin). They are
+                // not "dormant after a half-life"; deleting them on restore
+                // would erase the observation count the census still reads.
+                model.last_observed_unix > 0 && model.is_dormant_at(now_unix)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in victims {
+            self.action_models.remove(&key);
+            self.action_model_evictions_total = self.action_model_evictions_total.saturating_add(1);
+        }
     }
 
     fn update_action_model(&mut self, evidence: &ResolvedActuatorEvidence) {
@@ -3096,24 +3723,16 @@ impl TelemetryMedallion {
         for key in keys {
             let unseen = !self.action_models.contains_key(&key);
             if unseen && self.action_models.len() >= MAX_ACTION_MODELS {
-                // Rank eviction by decayed evidence — the same currency the
-                // readiness gate spends. Raw `observations` never decay, so
-                // ranking by them keeps long-dead models resident forever while
-                // destroying the young ones that are actually accumulating.
-                if let Some(evict) = self
-                    .action_models
-                    .iter()
-                    .min_by(|left, right| {
-                        left.1
-                            .effective_evidence_at(now_unix)
-                            .total_cmp(&right.1.effective_evidence_at(now_unix))
-                            .then(left.1.last_cycle.cmp(&right.1.last_cycle))
-                    })
-                    .map(|(key, _)| key.clone())
-                {
-                    self.action_models.remove(&evict);
-                    self.action_model_evictions_total =
-                        self.action_model_evictions_total.saturating_add(1);
+                // Drop every dormant key in one pass so a full table of stale
+                // historical Gold does not evict the young model that needs the
+                // slot. If the table is still full, fall back to one victim.
+                self.evict_dormant_action_models(now_unix);
+                if self.action_models.len() >= MAX_ACTION_MODELS {
+                    if let Some(evict) = self.action_model_eviction_victim(now_unix) {
+                        self.action_models.remove(&evict);
+                        self.action_model_evictions_total =
+                            self.action_model_evictions_total.saturating_add(1);
+                    }
                 }
             }
             if unseen {
@@ -3278,6 +3897,16 @@ impl TelemetryMedallion {
             actuator_bronze_total: self.actuator_resolved_total,
             actuator_silver_total: self.actuator_silver_total,
             actuator_gold_total: self.actuator_gold_total,
+            actuator_gold_candidates_total: self.actuator_gold_candidates_total,
+            actuator_gold_quality_pass_total: self.actuator_gold_quality_pass_total,
+            actuator_gold_quality_fail_by_reason: self.actuator_gold_quality_fail_by_reason.clone(),
+            actuator_gold_pending_total: self.pending_distill.len() as u64
+                + self.unlabeled_stored_gold_len(),
+            actuator_positive_outcomes_total: self.actuator_positive_outcomes_total,
+            actuator_negative_outcomes_total: self.actuator_negative_outcomes_total,
+            actuator_recovery_outcomes_total: self.actuator_recovery_outcomes_total,
+            performance_samples_eligible_total: self.performance_samples_eligible_total,
+            performance_samples_consumed_total: self.performance_samples_consumed_total,
             actuator_effective_total: self.actuator_effective_total,
             actuator_rejected_total: self.actuator_rejected_total,
             actuator_expired_total: self.actuator_expired_total,
@@ -3416,13 +4045,12 @@ impl TelemetryMedallion {
         }
         let mut cohort_sizes = BTreeMap::<u64, u16>::new();
         for episode in episodes {
-            if episode.envelope.lifecycle == DecisionLifecycle::Applied
-                && episode.authority_eligible
+            if decision_episode_is_measurable_intervention(episode)
                 && decision_episode_attribution(episode).is_some()
                 && !episode.envelope.action_key.starts_with("coordinated:")
             {
                 let count = cohort_sizes
-                    .entry(episode.envelope.proposed_cycle)
+                    .entry(decision_episode_measurement_cycle(episode))
                     .or_default();
                 *count = count.saturating_add(1);
             }
@@ -3449,38 +4077,35 @@ impl TelemetryMedallion {
             let Some(attribution) = decision_episode_attribution(episode) else {
                 continue;
             };
-            if episode.envelope.lifecycle != DecisionLifecycle::Applied
-                || !episode.authority_eligible
-            {
+            if !decision_episode_is_measurable_intervention(episode) {
                 continue;
             }
             let cohort_size = if episode.envelope.action_key.starts_with("coordinated:") {
                 1
             } else {
                 cohort_sizes
-                    .get(&episode.envelope.proposed_cycle)
+                    .get(&decision_episode_measurement_cycle(episode))
                     .copied()
                     .unwrap_or(1)
                     .max(1)
             };
             let calibration_provenance = calibration_provenance_for_episode(episode, cohort_size);
+            let measurement_cycle = decision_episode_measurement_cycle(episode);
 
             let pending_index = if episode.envelope.action_key.starts_with("coordinated:") {
                 coordinated_pending
-                    .get_mut(&episode.envelope.proposed_cycle)
+                    .get_mut(&measurement_cycle)
                     .and_then(VecDeque::pop_front)
             } else {
                 exact_pending
-                    .get_mut(&(
-                        episode.envelope.proposed_cycle,
-                        episode.envelope.action_key.clone(),
-                    ))
+                    .get_mut(&(measurement_cycle, episode.envelope.action_key.clone()))
                     .and_then(VecDeque::pop_front)
             };
             if let Some(pending) =
                 pending_index.and_then(|index| self.pending_actions.get_mut(index))
             {
                 pending.decision_id = Some(episode.id);
+                pending.learning_join_required = episode.envelope.cognitive_context.is_some();
                 pending.action_key = bounded_text(&episode.envelope.action_key, 320);
                 pending.target = bounded_text(&episode.envelope.target, 256);
                 pending.target_pid = target_pid_from_decision_target(&episode.envelope.target);
@@ -3493,9 +4118,13 @@ impl TelemetryMedallion {
             // A non-Gold source context cannot later become authoritative by
             // waiting for a healthier cycle. Exact events from the latest Gold
             // cycle are retained for the next observation only.
-            if self.current_tier != ContextTier::Gold
-                || self.last_cycle != episode.envelope.proposed_cycle
-            {
+            if self.current_tier != ContextTier::Gold || self.last_cycle != measurement_cycle {
+                // The syscall already happened, but there is no trustworthy
+                // pre-action Gold context from which to open an empirical
+                // window. Terminalize the exact DecisionId as unobservable now;
+                // a later healthy cycle must never manufacture a post-hoc
+                // baseline or leave Unified learning pending forever.
+                self.enqueue_empirical_censor(episode.id);
                 continue;
             }
             if self.staged_decision_episodes.len() >= MAX_STAGED_DECISION_EPISODES {
@@ -3534,7 +4163,8 @@ impl TelemetryMedallion {
         let mut issued = 0_u64;
         while let Some(staged) = self.staged_decision_episodes.pop_front() {
             let episode = staged.episode;
-            if episode.envelope.proposed_cycle >= cycle {
+            let measurement_cycle = decision_episode_measurement_cycle(&episode);
+            if measurement_cycle >= cycle {
                 self.staged_decision_episodes
                     .push_front(StagedDecisionEpisode {
                         episode,
@@ -3552,7 +4182,7 @@ impl TelemetryMedallion {
             self.issue_with_decision_id(
                 spec,
                 before,
-                episode.envelope.proposed_cycle,
+                measurement_cycle,
                 staged.cohort_size,
                 purge_recent,
                 matches!(
@@ -3560,6 +4190,7 @@ impl TelemetryMedallion {
                     ActuatorFamily::MarkovPrewarm | ActuatorFamily::InteractionQos
                 ),
                 Some(episode.id),
+                episode.envelope.cognitive_context.is_some(),
                 Some(calibration_provenance_for_episode(
                     &episode,
                     staged.cohort_size,
@@ -3616,6 +4247,38 @@ impl TelemetryMedallion {
                 && (!self.live_hardware_regime.is_known()
                     || evidence.hardware_regime == self.live_hardware_regime)
         })
+    }
+
+    pub fn learning_evidence_for_decision(
+        &self,
+        decision_id: DecisionId,
+    ) -> Option<&ResolvedActuatorEvidence> {
+        self.learning_evidence_outbox
+            .iter()
+            .find(|evidence| evidence.decision_id == Some(decision_id))
+    }
+
+    pub fn acknowledge_learning_evidence(&mut self, decision_id: DecisionId) -> bool {
+        let Some(position) = self
+            .learning_evidence_outbox
+            .iter()
+            .position(|evidence| evidence.decision_id == Some(decision_id))
+        else {
+            return false;
+        };
+        self.learning_evidence_outbox.remove(position);
+        true
+    }
+
+    pub fn learning_evidence_decision_ids(&self) -> Vec<DecisionId> {
+        self.learning_evidence_outbox
+            .iter()
+            .filter_map(|evidence| evidence.decision_id)
+            .collect()
+    }
+
+    pub fn drain_learning_evidence_losses(&mut self) -> Vec<DecisionId> {
+        self.learning_evidence_lost_decisions.drain(..).collect()
     }
 
     /// Distinct, current-machine Gold decisions admitted by the calibration
@@ -3735,22 +4398,165 @@ impl TelemetryMedallion {
 
     pub fn arm_gold_distill(&mut self) {
         self.gold_distill_hold = true;
+        self.gold_distill_required = true;
+    }
+
+    pub fn distill_prior(&self) -> &DistillPrior {
+        &self.distill_prior
     }
 
     pub fn disarm_gold_distill(&mut self) {
         self.gold_distill_hold = false;
         let pending: Vec<_> = self.pending_distill.drain(..).collect();
-        for evidence in pending {
-            self.admit_resolved(evidence);
+        for pending in pending {
+            self.admit_resolved_with_context(
+                pending.evidence,
+                pending.causal_before,
+                pending.learning_join_required,
+            );
         }
     }
 
     pub fn take_pending_distill(&mut self) -> Option<ResolvedActuatorEvidence> {
-        self.pending_distill.pop_front()
+        self.pending_distill
+            .front()
+            .map(|pending| pending.evidence.clone())
     }
 
     pub fn pending_distill_len(&self) -> usize {
         self.pending_distill.len()
+    }
+
+    pub fn gold_distill_labeled_total(&self) -> u64 {
+        self.gold_distill_labeled_total
+    }
+
+    pub fn gold_distill_demoted_total(&self) -> u64 {
+        self.gold_distill_demoted_total
+    }
+
+    pub fn gold_distill_failed_total(&self) -> u64 {
+        self.gold_distill_failed_total
+    }
+
+    #[cfg(test)]
+    fn gold_distill_seen_len(&self) -> usize {
+        self.gold_distill_seen.len()
+    }
+
+    /// Distinct unlabeled Gold still sitting in recent/episodic memory.
+    pub fn unlabeled_stored_gold_len(&self) -> u64 {
+        self.recent_evidence
+            .iter()
+            .chain(self.episodic_evidence.iter())
+            .filter(|evidence| self.is_unlabeled_stored_gold(evidence))
+            .map(|evidence| evidence.id)
+            .collect::<BTreeSet<_>>()
+            .len() as u64
+    }
+
+    fn is_unlabeled_stored_gold(&self, evidence: &ResolvedActuatorEvidence) -> bool {
+        evidence.tier == EvidenceTier::Gold
+            && evidence.provenance == EvidenceProvenance::ObservedLocal
+            && evidence.gold_distill.is_none()
+            && !self.gold_distill_seen.contains(&evidence.id)
+    }
+
+    /// Clone one already-admitted Gold for an idle TypeSafe pass. Does not
+    /// dequeue learning: `admit_persisted_label` must not call `admit_resolved`.
+    pub fn take_unlabeled_stored_gold(&mut self) -> Option<ResolvedActuatorEvidence> {
+        let id = self
+            .recent_evidence
+            .iter()
+            .chain(self.episodic_evidence.iter())
+            .find(|evidence| self.is_unlabeled_stored_gold(evidence))
+            .map(|evidence| evidence.id)?;
+        self.gold_distill_seen.insert(id);
+        self.prune_gold_distill_seen();
+        self.recent_evidence
+            .iter()
+            .chain(self.episodic_evidence.iter())
+            .find(|evidence| evidence.id == id)
+            .cloned()
+    }
+
+    pub fn forget_gold_distill_seen(&mut self, id: u64) {
+        self.gold_distill_seen.remove(&id);
+        self.prune_gold_distill_seen();
+    }
+
+    /// Seen-ids only have to block re-take while the Gold is still in the
+    /// 64+128 buffers. Keeping every id this boot would grow without bound.
+    fn prune_gold_distill_seen(&mut self) {
+        let live: BTreeSet<u64> = self
+            .recent_evidence
+            .iter()
+            .chain(self.episodic_evidence.iter())
+            .map(|evidence| evidence.id)
+            .collect();
+        self.gold_distill_seen.retain(|id| live.contains(id));
+    }
+
+    /// Attach a TypeSafe label to stored copies only. Never increments Gold
+    /// totals or calibrates again. Confounded labels decay that action model.
+    pub fn admit_persisted_label(&mut self, id: u64, features: Option<GoldDistillFeatures>) {
+        self.gold_distill_labeled_total = self.gold_distill_labeled_total.saturating_add(1);
+        let Some(features) = features else {
+            self.gold_distill_failed_total = self.gold_distill_failed_total.saturating_add(1);
+            self.actuator_gold_quality_fail_by_reason
+                .record(GoldQualityFailureKind::DistillFailed);
+            return;
+        };
+        let mut demoted_key = None;
+        let mut curation_failure = None;
+        for evidence in self
+            .recent_evidence
+            .iter_mut()
+            .chain(self.episodic_evidence.iter_mut())
+            .filter(|evidence| evidence.id == id)
+        {
+            evidence.gold_distill = Some(features.clone());
+            let was_gold = evidence.tier == EvidenceTier::Gold;
+            let failure = apply_gold_distill(evidence);
+            curation_failure = curation_failure.or(failure);
+            if was_gold && evidence.tier != EvidenceTier::Gold {
+                demoted_key = Some(evidence.action_key.clone());
+            }
+        }
+        if let Some(reason) = curation_failure {
+            self.actuator_gold_quality_fail_by_reason.record(reason);
+        }
+        self.distill_prior.observe(
+            self.recent_evidence
+                .iter()
+                .chain(self.episodic_evidence.iter())
+                .find(|evidence| evidence.id == id)
+                .map(|evidence| evidence.action_key.as_str())
+                .unwrap_or(""),
+            &features,
+        );
+        if let Some(action_key) = demoted_key {
+            self.gold_distill_demoted_total = self.gold_distill_demoted_total.saturating_add(1);
+            self.decay_action_model_for_key(&action_key);
+        }
+    }
+
+    fn decay_action_model_for_key(&mut self, action_key: &str) {
+        let mut keys = vec![action_key.to_string()];
+        if let Some(parent) = parameter_parent_action_key(action_key) {
+            keys.push(parent.to_string());
+        }
+        let mut changed = false;
+        for key in keys {
+            if let Some(model) = self.action_models.get_mut(&key) {
+                model.evidence_mass *= 0.50;
+                model.state_evidence_mass *= 0.50;
+                changed = true;
+            }
+        }
+        if changed {
+            self.action_models_revision = self.action_models_revision.saturating_add(1);
+        }
     }
 
     /// Admit after an off-cycle TypeSafe attempt. `None` features fail closed
@@ -3760,10 +4566,29 @@ impl TelemetryMedallion {
         mut evidence: ResolvedActuatorEvidence,
         features: Option<GoldDistillFeatures>,
     ) {
+        let pending = self
+            .pending_distill
+            .iter()
+            .position(|pending| pending.evidence.id == evidence.id)
+            .and_then(|position| self.pending_distill.remove(position));
+        let causal_before = pending
+            .as_ref()
+            .and_then(|pending| pending.causal_before.clone());
+        let learning_join_required = pending
+            .as_ref()
+            .is_some_and(|pending| pending.learning_join_required);
+        if let Some(features) = features.as_ref() {
+            self.distill_prior.observe(&evidence.action_key, features);
+            self.gold_distill_labeled_total = self.gold_distill_labeled_total.saturating_add(1);
+        } else {
+            self.gold_distill_failed_total = self.gold_distill_failed_total.saturating_add(1);
+            self.actuator_gold_quality_fail_by_reason
+                .record(GoldQualityFailureKind::DistillFailed);
+        }
         evidence.gold_distill = features;
         let was = self.gold_distill_hold;
         self.gold_distill_hold = false;
-        self.admit_resolved(evidence);
+        self.admit_resolved_with_context(evidence, causal_before, learning_join_required);
         self.gold_distill_hold = was;
     }
 
@@ -3776,12 +4601,55 @@ impl TelemetryMedallion {
 
     /// Hand over the outcomes measured since the previous call.
     ///
-    /// Like the Gold queue this is not persisted, so a restart cannot present a
-    /// stale measurement as a fresh one. The consumer is the decision ledger:
-    /// the envelope that already holds the receipt is where the measurement
-    /// belongs.
+    /// This is a durable outbox. Restore preserves the original measurement
+    /// cycles/timestamp, and DecisionLedger attach is idempotent, so replay after
+    /// a crash repairs delivery without pretending the sample is newly taken.
     pub fn drain_observed_outcomes(&mut self) -> Vec<ObservedOutcome> {
         self.observed_outcomes.drain(..).collect()
+    }
+
+    pub fn drain_censored_decisions(&mut self) -> Vec<DecisionId> {
+        self.empirical_censored_decisions.drain(..).collect()
+    }
+
+    /// Advance actuator-window time while the daemon cannot take a trustworthy
+    /// post-action telemetry sample (for example during the operational
+    /// kill-switch pause). Once the declared empirical horizon has elapsed, the
+    /// window is no longer allowed to wait for a later, different regime and be
+    /// mistaken for a valid pre/post measurement. Close it as explicitly
+    /// censored instead; receipt success still does not become host effect.
+    pub fn censor_due_actuator_windows(&mut self, cycle: u64) -> usize {
+        let mut retained = VecDeque::with_capacity(self.pending_actions.len());
+        let mut censored = 0_usize;
+        while let Some(pending) = self.pending_actions.pop_front() {
+            let due = cycle.saturating_sub(pending.issued_cycle) >= pending.horizon_cycles;
+            if !due {
+                retained.push_back(pending);
+                continue;
+            }
+            if let Some(id) = pending.decision_id.filter(|id| id.0 > 0) {
+                self.enqueue_empirical_censor(id);
+            }
+            self.expire_unresolved(pending.family);
+            censored = censored.saturating_add(1);
+        }
+        self.pending_actions = retained;
+        censored
+    }
+
+    /// Queue one empirical terminalization exactly once. The capacity is sized
+    /// to the maximum legal pre-drain producer set plus every open window a
+    /// restart can abandon, so a valid runtime path never has to evict an
+    /// unconsumed censor to make room for another one.
+    fn enqueue_empirical_censor(&mut self, id: DecisionId) -> bool {
+        if id.0 == 0
+            || self.empirical_censored_decisions.contains(&id)
+            || self.empirical_censored_decisions.len() >= MAX_EMPIRICAL_CENSORS
+        {
+            return false;
+        }
+        self.empirical_censored_decisions.push_back(id);
+        true
     }
 
     /// Start measuring one microexperiment arm over its horizon.
@@ -3901,6 +4769,12 @@ impl TelemetryMedallion {
             last_cycle: self.last_cycle,
             latest: self.latest.clone(),
             pending_actions: self.pending_actions.iter().cloned().collect(),
+            observed_outcomes: self.observed_outcomes.iter().cloned().collect(),
+            empirical_censored_decisions: self
+                .empirical_censored_decisions
+                .iter()
+                .copied()
+                .collect(),
             observed_outcomes_dropped_total: self.observed_outcomes_dropped.lifetime(),
             family_stats: self.family_stats.clone(),
             action_models: self.action_models.clone(),
@@ -3908,6 +4782,17 @@ impl TelemetryMedallion {
             action_model_births_total: self.action_model_births_total,
             action_model_evidence_updates_total: self.action_model_evidence_updates_total,
             action_model_last_evidence_cycle: self.action_model_last_evidence_cycle,
+            distill_prior: self.distill_prior.clone(),
+            pending_distill: self.pending_distill.iter().cloned().collect(),
+            learning_evidence_outbox: self.learning_evidence_outbox.iter().cloned().collect(),
+            learning_evidence_outbox_dropped_total: self.learning_evidence_outbox_dropped_total,
+            learning_evidence_lost_decisions: self
+                .learning_evidence_lost_decisions
+                .iter()
+                .copied()
+                .collect(),
+            learning_evidence_loss_notifications_dropped_total: self
+                .learning_evidence_loss_notifications_dropped_total,
             recent_evidence: self.recent_evidence.iter().cloned().collect(),
             episodic_evidence: self.episodic_evidence.iter().cloned().collect(),
             external_counters: self.external_counters.clone(),
@@ -3916,6 +4801,17 @@ impl TelemetryMedallion {
             actuator_resolved_total: self.actuator_resolved_total,
             actuator_silver_total: self.actuator_silver_total,
             actuator_gold_total: self.actuator_gold_total,
+            actuator_gold_candidates_total: self.actuator_gold_candidates_total,
+            actuator_gold_quality_pass_total: self.actuator_gold_quality_pass_total,
+            actuator_gold_quality_fail_by_reason: self.actuator_gold_quality_fail_by_reason.clone(),
+            actuator_positive_outcomes_total: self.actuator_positive_outcomes_total,
+            actuator_negative_outcomes_total: self.actuator_negative_outcomes_total,
+            actuator_recovery_outcomes_total: self.actuator_recovery_outcomes_total,
+            performance_samples_eligible_total: self.performance_samples_eligible_total,
+            performance_samples_consumed_total: self.performance_samples_consumed_total,
+            gold_distill_labeled_total: self.gold_distill_labeled_total,
+            gold_distill_demoted_total: self.gold_distill_demoted_total,
+            gold_distill_failed_total: self.gold_distill_failed_total,
             actuator_effective_total: self.actuator_effective_total,
             actuator_rejected_total: self.actuator_rejected_total,
             actuator_expired_total: self.actuator_expired_total,
@@ -3986,6 +4882,13 @@ impl TelemetryMedallion {
             .recent_evidence
             .iter()
             .chain(state.episodic_evidence.iter())
+            .chain(state.learning_evidence_outbox.iter())
+            .chain(
+                state
+                    .pending_distill
+                    .iter()
+                    .map(|pending| &pending.evidence),
+            )
             .filter_map(|evidence| evidence.decision_id)
             .map(|id| id.0)
             .max()
@@ -4027,11 +4930,100 @@ impl TelemetryMedallion {
         self.latest = None;
         self.consecutive_gold = 0;
         self.local_gold_total = 0;
+        let restored_pending_actions = std::mem::take(&mut state.pending_actions);
         self.pending_actions.clear();
-        // A restart must never replay a measurement as one just taken, so the
-        // queue starts empty; the loss total survives, without inventing the
-        // recent history that would let it read as loss happening now.
-        self.observed_outcomes.clear();
+        self.empirical_censored_decisions.clear();
+        if same_origin && !reset_actuator_evidence {
+            self.empirical_censored_decisions =
+                std::mem::take(&mut state.empirical_censored_decisions)
+                    .into_iter()
+                    .filter(|id| id.0 > 0)
+                    .take(MAX_EMPIRICAL_CENSORS)
+                    .collect();
+        }
+        let mut restart_censored_total = 0_u64;
+        if same_origin && !reset_actuator_evidence {
+            for pending in restored_pending_actions {
+                if let Some(id) = pending.decision_id.filter(|id| id.0 > 0) {
+                    if self.enqueue_empirical_censor(id) {
+                        restart_censored_total = restart_censored_total.saturating_add(1);
+                    }
+                }
+            }
+        }
+        // Closed measurements are a durable handoff, not a claim that they
+        // happened after restart. Their original cycles/timestamps stay intact,
+        // and duplicate attach is idempotent in DecisionLedger.
+        self.observed_outcomes = if same_origin && !reset_actuator_evidence {
+            std::mem::take(&mut state.observed_outcomes)
+                .into_iter()
+                .filter(|outcome| outcome.validate().is_ok())
+                .take(MAX_OBSERVED_OUTCOMES)
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        self.pending_distill = if same_origin && !reset_actuator_evidence {
+            std::mem::take(&mut state.pending_distill)
+                .into_iter()
+                .filter(|pending| {
+                    let evidence = &pending.evidence;
+                    evidence.decision_id.is_some_and(|id| id.0 > 0)
+                        && evidence.tier == EvidenceTier::Gold
+                        && evidence.provenance == EvidenceProvenance::ObservedLocal
+                        && evidence.action_key.len() <= 320
+                        && evidence.target.len() <= 256
+                        && evidence.quality.is_finite()
+                        && evidence.raw_utility_delta.is_finite()
+                        && evidence.net_utility_delta.is_finite()
+                        && pending
+                            .causal_before
+                            .as_ref()
+                            .is_none_or(causal_context_is_finite)
+                })
+                .take(MAX_PENDING_DISTILL)
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        self.learning_evidence_outbox = if same_origin && !reset_actuator_evidence {
+            std::mem::take(&mut state.learning_evidence_outbox)
+                .into_iter()
+                .filter(|evidence| {
+                    evidence.decision_id.is_some_and(|id| id.0 > 0)
+                        && evidence.action_key.len() <= 320
+                        && evidence.target.len() <= 256
+                        && evidence.workload.len() <= 64
+                        && evidence.quality.is_finite()
+                        && (0.0..=1.0).contains(&evidence.quality)
+                        && evidence.raw_utility_delta.is_finite()
+                        && evidence.net_utility_delta.is_finite()
+                        && evidence.utility.is_finite()
+                })
+                .take(MAX_LEARNING_EVIDENCE_OUTBOX)
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        self.learning_evidence_outbox_dropped_total = if same_origin {
+            state.learning_evidence_outbox_dropped_total
+        } else {
+            0
+        };
+        self.learning_evidence_lost_decisions = if same_origin && !reset_actuator_evidence {
+            std::mem::take(&mut state.learning_evidence_lost_decisions)
+                .into_iter()
+                .filter(|id| id.0 > 0)
+                .take(MAX_LEARNING_LOSS_NOTIFICATIONS)
+                .collect()
+        } else {
+            VecDeque::new()
+        };
+        self.learning_evidence_loss_notifications_dropped_total = if same_origin {
+            state.learning_evidence_loss_notifications_dropped_total
+        } else {
+            0
+        };
         self.observed_outcomes_dropped =
             WindowedCounter::with_lifetime(state.observed_outcomes_dropped_total);
         self.staged_decision_episodes.clear();
@@ -4073,6 +5065,15 @@ impl TelemetryMedallion {
         self.action_model_births_total = state.action_model_births_total;
         self.action_model_evidence_updates_total = state.action_model_evidence_updates_total;
         self.action_model_last_evidence_cycle = state.action_model_last_evidence_cycle;
+        self.distill_prior = state.distill_prior;
+        if let Some(now_unix) = state
+            .latest
+            .as_ref()
+            .map(|context| context.timestamp_unix)
+            .filter(|now| *now > 0)
+        {
+            self.evict_dormant_action_models(now_unix);
+        }
         self.recent_evidence = state
             .recent_evidence
             .into_iter()
@@ -4127,13 +5128,32 @@ impl TelemetryMedallion {
             .actuator_silver_total
             .min(self.actuator_resolved_total);
         self.actuator_gold_total = state.actuator_gold_total.min(self.actuator_silver_total);
+        self.actuator_gold_candidates_total = state.actuator_gold_candidates_total;
+        self.actuator_gold_quality_pass_total = state
+            .actuator_gold_quality_pass_total
+            .min(self.actuator_gold_candidates_total);
+        self.actuator_gold_quality_fail_by_reason = state.actuator_gold_quality_fail_by_reason;
+        self.actuator_positive_outcomes_total = state.actuator_positive_outcomes_total;
+        self.actuator_negative_outcomes_total = state.actuator_negative_outcomes_total;
+        self.actuator_recovery_outcomes_total = state.actuator_recovery_outcomes_total;
+        self.performance_samples_eligible_total = state.performance_samples_eligible_total;
+        self.performance_samples_consumed_total = state
+            .performance_samples_consumed_total
+            .min(self.performance_samples_eligible_total);
+        self.gold_distill_labeled_total = state.gold_distill_labeled_total;
+        self.gold_distill_demoted_total = state
+            .gold_distill_demoted_total
+            .min(self.gold_distill_labeled_total);
+        self.gold_distill_failed_total = state.gold_distill_failed_total;
         self.actuator_effective_total = state
             .actuator_effective_total
             .min(self.actuator_resolved_total);
         self.actuator_rejected_total = state
             .actuator_rejected_total
             .min(self.actuator_resolved_total);
-        self.actuator_expired_total = state.actuator_expired_total;
+        self.actuator_expired_total = state
+            .actuator_expired_total
+            .saturating_add(restart_censored_total);
         self.actuator_quality_sum = finite_or_zero(state.actuator_quality_sum)
             .clamp(0.0, self.actuator_resolved_total as f64);
         self.actuator_utility_sum = finite_or_zero(state.actuator_utility_sum).clamp(
@@ -4347,6 +5367,10 @@ impl TelemetryMedallion {
         }
         if reset_actuator_evidence {
             self.pending_actions.clear();
+            self.empirical_censored_decisions.clear();
+            self.pending_distill.clear();
+            self.learning_evidence_outbox.clear();
+            self.learning_evidence_outbox_dropped_total = 0;
             self.family_stats.clear();
             self.action_models.clear();
             self.recent_evidence.clear();
@@ -4460,6 +5484,44 @@ fn decision_episode_attribution(episode: &ResolvedDecisionEpisode) -> Option<Dec
         }
     }
     Some(attribution.bounded())
+}
+
+/// The proposal cycle is lineage; the receipt cycle is when the real local
+/// intervention crossed its execution boundary. Async actions can spend many
+/// cycles Pending, so their empirical pre/post window must start from the
+/// terminal local receipt rather than from the earlier proposal.
+fn decision_episode_measurement_cycle(episode: &ResolvedDecisionEpisode) -> u64 {
+    episode
+        .envelope
+        .receipt
+        .as_ref()
+        .filter(|receipt| {
+            matches!(
+                receipt.disposition,
+                ExecutionDisposition::Applied | ExecutionDisposition::Reverted
+            ) && receipt
+                .attribution
+                .as_ref()
+                .is_some_and(ReceiptAttribution::grants_local_authority)
+                && receipt.observed_cycle > 0
+        })
+        .map_or(episode.envelope.proposed_cycle, |receipt| {
+            receipt.observed_cycle
+        })
+}
+
+fn decision_episode_is_measurable_intervention(episode: &ResolvedDecisionEpisode) -> bool {
+    match episode.envelope.lifecycle {
+        DecisionLifecycle::Applied => episode.authority_eligible,
+        DecisionLifecycle::Reverted => episode.envelope.receipt.as_ref().is_some_and(|receipt| {
+            receipt.disposition == ExecutionDisposition::Reverted
+                && receipt
+                    .attribution
+                    .as_ref()
+                    .is_some_and(ReceiptAttribution::grants_local_authority)
+        }),
+        _ => false,
+    }
 }
 
 fn calibration_provenance_for_episode(
@@ -4717,12 +5779,12 @@ fn target_pid_from_decision_target(target: &str) -> Option<u32> {
 }
 
 fn decision_episode_spec(episode: &ResolvedDecisionEpisode) -> Option<ActionSpec> {
-    if episode.envelope.lifecycle != DecisionLifecycle::Applied || !episode.authority_eligible {
+    if !decision_episode_is_measurable_intervention(episode) {
         return None;
     }
     let key = episode.envelope.action_key.as_str();
     let family_name = key.split_once(':').map_or(key, |(family, _)| family);
-    let (family, objective, horizon_cycles) = match family_name {
+    let (family, default_objective, default_horizon_cycles) = match family_name {
         "boost" => (ActuatorFamily::Boost, ActuatorObjective::Responsiveness, 3),
         "throttle" => (
             ActuatorFamily::Throttle,
@@ -4809,12 +5871,38 @@ fn decision_episode_spec(episode: &ResolvedDecisionEpisode) -> Option<ActionSpec
         ),
         _ => return None,
     };
-    let horizon_cycles = episode
+    // A Unified decision already carries the objective and horizon that its
+    // planner calibrated. Preserve those exact typed semantics into the
+    // empirical window so later RLCD joins use the same key the nomination used.
+    // Legacy/non-cognitive decisions keep the historical action-family defaults.
+    let recovery_segment = episode.envelope.lifecycle == DecisionLifecycle::Reverted;
+    let (objective, horizon_cycles) = episode
         .envelope
-        .predictions
-        .first()
-        .map_or(horizon_cycles, |prediction| {
-            prediction.horizon_cycles.max(1)
+        .cognitive_context
+        .as_ref()
+        .filter(|_| !recovery_segment)
+        .map(|context| {
+            (
+                context.expected.objective,
+                u64::from(context.expected.horizon_cycles.max(1)),
+            )
+        })
+        .unwrap_or_else(|| {
+            let horizon = episode
+                .envelope
+                .predictions
+                .first()
+                .map_or(default_horizon_cycles, |prediction| {
+                    prediction.horizon_cycles.max(1)
+                });
+            (
+                if recovery_segment {
+                    ActuatorObjective::Recovery
+                } else {
+                    default_objective
+                },
+                horizon,
+            )
         });
     Some(ActionSpec {
         family,
@@ -4977,11 +6065,12 @@ pub fn actuator_horizon_cycles(action: &RootAction) -> Option<u64> {
 }
 
 pub fn utility_veto_eligible(action: &RootAction) -> bool {
+    // Accelerations (Boost / ThreadQoS) are Core-proposed muscles: a mature
+    // "do nothing" forecast must not starve them after Safety/Survival admit.
+    // Hard veto stays for discretionary sysctl / Spotlight / quarantine.
     matches!(
         action,
-        RootAction::BoostProcess { .. }
-            | RootAction::SetThreadQoS { .. }
-            | RootAction::SetSysctl(_)
+        RootAction::SetSysctl(_)
             | RootAction::ToggleSpotlight { .. }
             | RootAction::QuarantineDaemon { active: true, .. }
     )
@@ -5425,6 +6514,22 @@ fn context_quality(summary: &TelemetryContextSummary) -> f64 {
     finite as f64 / 18.0
 }
 
+fn causal_context_is_finite(summary: &TelemetryContextSummary) -> bool {
+    [
+        summary.memory_pressure,
+        summary.fluidity_score,
+        summary.perceptual_latency_score,
+        summary.cpu_max_busy,
+        summary.thermal_score,
+        summary.thrashing_score,
+        summary.stall_fraction,
+        summary.signal_pressure_velocity,
+    ]
+    .into_iter()
+    .all(f64::is_finite)
+        && summary.package_watts.is_none_or(f64::is_finite)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5440,6 +6545,19 @@ mod tests {
     use chrono::Utc;
 
     const LOCAL_ID: InstallationId = InstallationId(0x1020_3040_5060_7080);
+
+    #[test]
+    fn gold_quality_failures_keep_proposal_and_distill_apart() {
+        let mut counters = GoldQualityFailureCounters::default();
+        counters.record(GoldQualityFailureKind::Confounded);
+        counters.record(GoldQualityFailureKind::DistillFailed);
+        assert_eq!(counters.proposal_total(), 1);
+        assert_eq!(counters.distill_total(), 1);
+        assert_eq!(
+            counters.total(),
+            counters.proposal_total() + counters.distill_total()
+        );
+    }
 
     /// Every GPU rejection must land in exactly one bucket, including the ones
     /// that predate the buckets existing.
@@ -5874,6 +6992,55 @@ mod tests {
             .expect("resolved ledger episode")
     }
 
+    #[test]
+    fn locally_reverted_recovery_opens_a_separate_recovery_window_without_becoming_applied() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let runtime = healthy_runtime();
+        observe(&mut medallion, 1, &ExecuteOutcomes::default(), &runtime);
+        let episode = local_episode(
+            "boost:effect_reconcile",
+            "pid:412",
+            1,
+            ActuatorDecisionOutcome::Reverted,
+        );
+        let decision_id = episode.id;
+        assert_eq!(episode.envelope.lifecycle, DecisionLifecycle::Reverted);
+        assert!(
+            !episode.authority_eligible,
+            "rollback is measurable, not Applied authority"
+        );
+        assert!(decision_episode_is_measurable_intervention(&episode));
+        let spec = decision_episode_spec(&episode).expect("local rollback is measurable");
+        assert_eq!(spec.objective, ActuatorObjective::Recovery);
+
+        medallion.stage_decision_episodes(&[episode]);
+        observe(&mut medallion, 2, &ExecuteOutcomes::default(), &runtime);
+        let pending = medallion
+            .pending_actions
+            .iter()
+            .find(|pending| pending.decision_id == Some(decision_id))
+            .expect("rollback recovery window opened");
+        assert_eq!(pending.objective, ActuatorObjective::Recovery);
+        assert!(
+            !pending.learning_join_required,
+            "non-cognitive rollback cannot mint Unified reward"
+        );
+
+        observe(&mut medallion, 3, &ExecuteOutcomes::default(), &runtime);
+        observe(&mut medallion, 4, &ExecuteOutcomes::default(), &runtime);
+        let measured = medallion.drain_observed_outcomes();
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].decision_id(), decision_id);
+        assert_eq!(
+            medallion
+                .recent_actuator_evidence()
+                .back()
+                .expect("resolved recovery evidence")
+                .objective,
+            ActuatorObjective::Recovery
+        );
+    }
+
     fn rich_restore_snapshot() -> TelemetryMedallionPersisted {
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);
         let runtime = healthy_runtime();
@@ -6208,6 +7375,7 @@ mod tests {
         PendingActuatorEvidence {
             id,
             decision_id,
+            learning_join_required: false,
             family: ActuatorFamily::Boost,
             objective: ActuatorObjective::Responsiveness,
             action_key: format!("boost:handoff:{id}"),
@@ -6245,6 +7413,126 @@ mod tests {
             ..before.clone()
         };
         (before, after)
+    }
+
+    #[test]
+    fn closed_observed_outcome_survives_restart_handoff_exactly_once() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+        medallion.resolve_one(
+            pending_window(1, Some(DecisionId(41)), &before),
+            &after,
+            &snapshot(),
+            2,
+            None,
+        );
+        let original = medallion
+            .observed_outcomes
+            .front()
+            .cloned()
+            .expect("closed measurement is waiting for ledger handoff");
+
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(medallion.snapshot());
+        let delivered = restored.drain_observed_outcomes();
+        assert_eq!(delivered, vec![original]);
+        assert!(restored.drain_observed_outcomes().is_empty());
+    }
+
+    #[test]
+    fn open_window_restart_becomes_explicit_censor_instead_of_fake_measurement() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, _) = handoff_contexts();
+        medallion
+            .pending_actions
+            .push_back(pending_window(1, Some(DecisionId(52)), &before));
+
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(medallion.snapshot());
+        assert!(restored.pending_actions.is_empty());
+        assert!(restored.drain_observed_outcomes().is_empty());
+        assert_eq!(restored.drain_censored_decisions(), vec![DecisionId(52)]);
+    }
+
+    #[test]
+    fn paused_time_censors_a_due_window_instead_of_measuring_it_after_the_horizon() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, _) = handoff_contexts();
+        let mut pending = pending_window(1, Some(DecisionId(53)), &before);
+        pending.horizon_cycles = 3;
+        medallion.pending_actions.push_back(pending);
+
+        assert_eq!(medallion.censor_due_actuator_windows(3), 0);
+        assert_eq!(medallion.pending_actions.len(), 1);
+        assert!(medallion.drain_censored_decisions().is_empty());
+
+        assert_eq!(medallion.censor_due_actuator_windows(4), 1);
+        assert!(medallion.pending_actions.is_empty());
+        assert!(medallion.drain_observed_outcomes().is_empty());
+        assert_eq!(medallion.drain_censored_decisions(), vec![DecisionId(53)]);
+        assert_eq!(medallion.metrics().actuator_expired_total, 1);
+    }
+
+    #[test]
+    fn non_gold_observation_censors_a_window_once_its_horizon_is_due() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, _) = handoff_contexts();
+        let mut pending = pending_window(1, Some(DecisionId(54)), &before);
+        pending.horizon_cycles = 3;
+        medallion.pending_actions.push_back(pending);
+
+        let mut silver_runtime = healthy_runtime();
+        silver_runtime.collector_pressure_alive = false;
+        assert_eq!(
+            observe(
+                &mut medallion,
+                4,
+                &ExecuteOutcomes::default(),
+                &silver_runtime,
+            )
+            .tier,
+            ContextTier::Silver
+        );
+
+        assert!(medallion.pending_actions.is_empty());
+        assert!(medallion.drain_observed_outcomes().is_empty());
+        assert_eq!(medallion.drain_censored_decisions(), vec![DecisionId(54)]);
+    }
+
+    #[test]
+    fn async_terminal_receipt_uses_completion_cycle_for_measurement_window() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let runtime = healthy_runtime();
+        assert_eq!(
+            observe(&mut medallion, 4, &ExecuteOutcomes::default(), &runtime).tier,
+            ContextTier::Gold
+        );
+
+        let mut episode = local_episode(
+            "spotlight:disabled",
+            "disabled",
+            4,
+            ActuatorDecisionOutcome::Applied,
+        );
+        episode.envelope.proposed_cycle = 1;
+        let decision_id = episode.id;
+        assert_eq!(decision_episode_measurement_cycle(&episode), 4);
+
+        medallion.stage_decision_episodes(&[episode]);
+        assert!(medallion.drain_censored_decisions().is_empty());
+        assert_eq!(medallion.staged_decision_episodes.len(), 1);
+
+        assert_eq!(
+            observe(&mut medallion, 5, &ExecuteOutcomes::default(), &runtime).tier,
+            ContextTier::Gold
+        );
+        let pending = medallion
+            .pending_actions
+            .iter()
+            .find(|pending| pending.decision_id == Some(decision_id))
+            .expect("async completion opens one empirical window");
+        assert_eq!(pending.issued_cycle, 4);
+        assert!(medallion.drain_censored_decisions().is_empty());
     }
 
     /// The daemon drains this queue once per cycle, and one cycle can close
@@ -6309,6 +7597,187 @@ mod tests {
             medallion.drain_observed_outcomes().len(),
             MAX_OBSERVED_OUTCOMES
         );
+        assert_eq!(
+            medallion.drain_censored_decisions(),
+            vec![DecisionId(1)],
+            "the exact lost DecisionId must terminalize as Censored instead of waiting forever"
+        );
+    }
+
+    #[test]
+    fn an_overflow_censor_survives_restart_until_the_ledger_drains_it() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+
+        for index in 0..=MAX_OBSERVED_OUTCOMES as u64 {
+            medallion.resolve_one(
+                pending_window(index + 1, Some(DecisionId(index + 1)), &before),
+                &after,
+                &snapshot(),
+                2,
+                None,
+            );
+        }
+        assert_eq!(
+            medallion.empirical_censored_decisions.front().copied(),
+            Some(DecisionId(1))
+        );
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+
+        assert_eq!(
+            restored.drain_censored_decisions(),
+            vec![DecisionId(1)],
+            "restart must preserve the exact terminalization for the outcome lost before handoff"
+        );
+        assert!(restored.drain_censored_decisions().is_empty());
+    }
+
+    #[test]
+    fn legal_pre_drain_censors_plus_open_windows_survive_one_checkpoint() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let before = TelemetryContextSummary {
+            cycle: 1,
+            timestamp_unix: 1_760_000_001,
+            workload: "build".to_string(),
+            ..TelemetryContextSummary::default()
+        };
+
+        // One legal cycle can already have a full staged-decision censor
+        // handoff before persistence runs.
+        for raw_id in 1..=MAX_STAGED_DECISION_EPISODES as u64 {
+            assert!(medallion.enqueue_empirical_censor(DecisionId(raw_id)));
+        }
+        // The same checkpoint may still contain every open actuator window.
+        for offset in 0..MAX_PENDING_ACTIONS as u64 {
+            let id = MAX_STAGED_DECISION_EPISODES as u64 + offset + 1;
+            medallion
+                .pending_actions
+                .push_back(pending_window(id, Some(DecisionId(id)), &before));
+        }
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        let drained = restored.drain_censored_decisions();
+        let unique: BTreeSet<_> = drained.iter().copied().collect();
+
+        assert_eq!(MAX_EMPIRICAL_CENSORS, 832);
+        assert_eq!(drained.len(), MAX_EMPIRICAL_CENSORS);
+        assert_eq!(unique.len(), MAX_EMPIRICAL_CENSORS);
+        assert_eq!(
+            restored.metrics().actuator_expired_total,
+            MAX_PENDING_ACTIONS as u64
+        );
+    }
+
+    #[test]
+    fn non_gold_source_terminalizes_local_interventions_as_unobservable() {
+        for outcome in [
+            ActuatorDecisionOutcome::Applied,
+            ActuatorDecisionOutcome::Reverted,
+        ] {
+            let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+            medallion.current_tier = ContextTier::Rejected;
+            medallion.last_cycle = 7;
+            let episode = local_episode("boost:Editor", "Editor:pid:412", 7, outcome);
+            let decision_id = episode.id;
+
+            medallion.stage_decision_episodes(&[episode]);
+
+            assert!(medallion.pending_actions.is_empty());
+            assert_eq!(medallion.drain_censored_decisions(), vec![decision_id]);
+
+            // Even if a later cycle is healthy, the old source cycle cannot be
+            // upgraded into a fabricated pre/post window.
+            medallion.current_tier = ContextTier::Gold;
+            medallion.last_cycle = 8;
+            let old_episode = local_episode("boost:Editor", "Editor:pid:412", 7, outcome);
+            medallion.stage_decision_episodes(&[old_episode]);
+            assert!(medallion.pending_actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn staged_intervention_is_censored_when_the_next_context_is_not_gold() {
+        for outcome in [
+            ActuatorDecisionOutcome::Applied,
+            ActuatorDecisionOutcome::Reverted,
+        ] {
+            let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+            let runtime = healthy_runtime();
+            assert_eq!(
+                observe(&mut medallion, 1, &ExecuteOutcomes::default(), &runtime).tier,
+                ContextTier::Gold
+            );
+            let episode = local_episode("boost:Editor", "Editor:pid:412", 1, outcome);
+            let decision_id = episode.id;
+            medallion.stage_decision_episodes(&[episode]);
+            assert_eq!(medallion.staged_decision_episodes.len(), 1);
+
+            let mut silver_runtime = healthy_runtime();
+            silver_runtime.collector_pressure_alive = false;
+            assert_eq!(
+                observe(
+                    &mut medallion,
+                    2,
+                    &ExecuteOutcomes::default(),
+                    &silver_runtime,
+                )
+                .tier,
+                ContextTier::Silver
+            );
+
+            assert!(medallion.staged_decision_episodes.is_empty());
+            assert_eq!(medallion.drain_censored_decisions(), vec![decision_id]);
+            assert!(medallion.pending_actions.is_empty());
+        }
+    }
+
+    #[test]
+    fn closed_observed_outcome_handoff_survives_restart_without_retimestamping() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, after) = handoff_contexts();
+        medallion.resolve_one(
+            pending_window(17, Some(DecisionId(77)), &before),
+            &after,
+            &snapshot(),
+            2,
+            None,
+        );
+        let original = medallion
+            .observed_outcomes
+            .front()
+            .cloned()
+            .expect("closed measurement waits in the durable handoff");
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        let replay = restored.drain_observed_outcomes();
+        assert_eq!(replay, vec![original]);
+        assert_eq!(replay[0].decision_id(), DecisionId(77));
+        assert_eq!(replay[0].measurement_window().opened_cycle, before.cycle);
+        assert_eq!(replay[0].measurement_window().closed_cycle, after.cycle);
+    }
+
+    #[test]
+    fn open_actuator_window_becomes_explicit_restart_censor_not_a_replayed_measurement() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let (before, _) = handoff_contexts();
+        medallion
+            .pending_actions
+            .push_back(pending_window(23, Some(DecisionId(88)), &before));
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+
+        assert!(restored.pending_actions.is_empty());
+        assert!(restored.drain_observed_outcomes().is_empty());
+        assert_eq!(restored.drain_censored_decisions(), vec![DecisionId(88)]);
     }
 
     /// The code comment at the production site says an action with no decision
@@ -6966,6 +8435,69 @@ mod tests {
     }
 
     #[test]
+    fn signed_negative_and_recovery_gold_are_consumed_by_the_performance_model() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+
+        let mut negative = gold_evidence(
+            "boost:negative-performance",
+            -0.24,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        negative.id = 11;
+        negative.net_state_delta = WorldStateDelta {
+            fluidity: -0.12,
+            latency: 0.18,
+            stall: 0.09,
+            ..WorldStateDelta::default()
+        };
+        negative.context_before.valid = true;
+        medallion.admit_resolved(negative);
+
+        let mut recovery = gold_evidence(
+            "boost:recovery-performance",
+            0.19,
+            1_700_000_001,
+            HardwareRegime::default(),
+        );
+        recovery.id = 12;
+        recovery.objective = ActuatorObjective::Recovery;
+        recovery.net_state_delta = WorldStateDelta {
+            fluidity: 0.14,
+            latency: -0.16,
+            stall: -0.07,
+            ..WorldStateDelta::default()
+        };
+        recovery.context_before.valid = true;
+        medallion.admit_resolved(recovery);
+
+        let metrics = medallion.metrics();
+        assert_eq!(metrics.actuator_negative_outcomes_total, 1);
+        assert_eq!(metrics.actuator_recovery_outcomes_total, 1);
+        assert_eq!(metrics.performance_samples_eligible_total, 2);
+        assert_eq!(metrics.performance_samples_consumed_total, 2);
+        assert_eq!(metrics.action_model_evidence_updates_total, 2);
+
+        let negative_model = medallion
+            .action_models()
+            .get("boost:negative-performance")
+            .expect("negative Gold updates its exact action model");
+        assert!(negative_model.utility_ema < 0.0);
+        assert!(negative_model.state_delta_ema.fluidity < 0.0);
+        assert!(negative_model.state_delta_ema.latency > 0.0);
+        assert!(negative_model.state_delta_ema.stall > 0.0);
+
+        let recovery_model = medallion
+            .action_models()
+            .get("boost:recovery-performance")
+            .expect("recovery Gold updates its exact action model");
+        assert!(recovery_model.utility_ema > 0.0);
+        assert!(recovery_model.state_delta_ema.fluidity > 0.0);
+        assert!(recovery_model.state_delta_ema.latency < 0.0);
+        assert!(recovery_model.state_delta_ema.stall < 0.0);
+    }
+
+    #[test]
     fn gold_distill_confound_does_not_calibrate_models() {
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);
         let mut evidence = gold_evidence(
@@ -6989,6 +8521,28 @@ mod tests {
         assert_eq!(metrics.actuator_gold_total, 0);
         assert_eq!(metrics.actuator_silver_total, 1);
         assert!(medallion.action_models().is_empty());
+        assert_eq!(medallion.model_calibration_metrics().record_count, 0);
+    }
+
+    #[test]
+    fn non_local_gold_is_quarantined_before_any_authoritative_consumer() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut evidence = gold_evidence(
+            "boost:Imported",
+            0.20,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.provenance = EvidenceProvenance::LegacyUnknown;
+        medallion.admit_resolved(evidence);
+
+        let stored = medallion
+            .recent_actuator_evidence()
+            .back()
+            .expect("non-local evidence remains observable but quarantined");
+        assert_eq!(stored.tier, EvidenceTier::Bronze);
+        assert!(medallion.action_models().is_empty());
+        assert!(medallion.drain_new_gold_evidence().is_empty());
         assert_eq!(medallion.model_calibration_metrics().record_count, 0);
     }
 
@@ -7079,6 +8633,198 @@ mod tests {
     }
 
     #[test]
+    fn one_legal_gold_burst_fits_the_distill_hold_without_demotion() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+
+        for index in 0..MAX_PENDING_ACTIONS {
+            let mut evidence = gold_evidence(
+                &format!("boost:distill-burst-{index}"),
+                0.08,
+                1_700_000_000 + index as i64,
+                HardwareRegime::default(),
+            );
+            evidence.id = index as u64 + 1;
+            evidence.decision_id = Some(DecisionId(index as u64 + 1));
+            medallion.admit_resolved_with_context(evidence, None, true);
+        }
+
+        assert_eq!(MAX_PENDING_DISTILL, MAX_PENDING_ACTIONS);
+        assert_eq!(medallion.pending_distill_len(), MAX_PENDING_ACTIONS);
+        assert_eq!(
+            medallion.gold_distill_failed_total(),
+            0,
+            "capacity alone must not demote any item in one legal closure burst"
+        );
+        assert_eq!(medallion.metrics().actuator_silver_total, 0);
+        assert_eq!(medallion.metrics().actuator_gold_total, 0);
+    }
+
+    #[test]
+    fn pending_distill_and_learning_join_survive_restart_until_terminal_label() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let mut evidence = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.decision_id = Some(DecisionId(77));
+        let causal_before = TelemetryContextSummary {
+            timestamp_unix: 1_699_999_997,
+            ..TelemetryContextSummary::default()
+        };
+        medallion.admit_resolved_with_context(evidence, Some(causal_before), true);
+
+        let first_lease = medallion.take_pending_distill().expect("held Gold");
+        let second_lease = medallion
+            .take_pending_distill()
+            .expect("lease is non-destructive");
+        assert_eq!(first_lease.id, second_lease.id);
+        assert_eq!(medallion.pending_distill_len(), 1);
+        assert!(medallion
+            .learning_evidence_for_decision(DecisionId(77))
+            .is_none());
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        assert_eq!(restored.pending_distill_len(), 1);
+        assert!(restored
+            .learning_evidence_for_decision(DecisionId(77))
+            .is_none());
+
+        restored.arm_gold_distill();
+        let held = restored
+            .take_pending_distill()
+            .expect("held Gold survived restart");
+        restored.admit_labeled(
+            held,
+            Some(GoldDistillFeatures {
+                regime: "occupancy-browser".to_string(),
+                regime_confidence: 0.80,
+                target_visible: 0.92,
+                outcome_confounded: 0.10,
+                ux_visible: 2.0,
+                ux_confidence: 0.78,
+                who_agrees: 0.94,
+            }),
+        );
+        assert_eq!(restored.pending_distill_len(), 0);
+        assert_eq!(
+            restored
+                .learning_evidence_for_decision(DecisionId(77))
+                .expect("terminal curated evidence enters the durable learning join")
+                .tier,
+            EvidenceTier::Gold
+        );
+        assert!(restored.acknowledge_learning_evidence(DecisionId(77)));
+        assert!(restored
+            .learning_evidence_for_decision(DecisionId(77))
+            .is_none());
+    }
+
+    #[test]
+    fn pending_distill_absorbs_one_full_legal_observation_burst_without_loss() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        for index in 0..MAX_PENDING_ACTIONS {
+            let mut evidence = gold_evidence(
+                &format!("boost:burst-{index}"),
+                0.01,
+                1_700_000_000 + index as i64,
+                HardwareRegime::default(),
+            );
+            evidence.id = index as u64 + 1;
+            medallion.admit_resolved(evidence);
+        }
+
+        assert_eq!(medallion.pending_distill_len(), MAX_PENDING_ACTIONS);
+        assert_eq!(medallion.gold_distill_failed_total(), 0);
+        let metrics = medallion.metrics();
+        assert_eq!(metrics.actuator_bronze_total, 0);
+        assert_eq!(metrics.actuator_silver_total, 0);
+        assert_eq!(metrics.actuator_gold_total, 0);
+        assert!(medallion.action_models().is_empty());
+    }
+
+    #[test]
+    fn confounded_distill_label_blocks_gold_consumers_but_releases_non_authoritative_join() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let mut evidence = gold_evidence(
+            "interaction_qos:task_qos",
+            -0.16,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        evidence.decision_id = Some(DecisionId(88));
+        medallion.admit_resolved_with_context(evidence, None, true);
+
+        assert!(medallion
+            .learning_evidence_for_decision(DecisionId(88))
+            .is_none());
+        assert!(medallion.action_models().is_empty());
+        assert!(medallion.drain_new_gold_evidence().is_empty());
+
+        let held = medallion.take_pending_distill().expect("held Gold");
+        medallion.admit_labeled(
+            held,
+            Some(GoldDistillFeatures {
+                regime: "occupancy-model".to_string(),
+                regime_confidence: 0.80,
+                target_visible: 0.08,
+                outcome_confounded: 0.91,
+                ux_visible: 0.4,
+                ux_confidence: 0.62,
+                who_agrees: 0.05,
+            }),
+        );
+        let finalized = medallion
+            .learning_evidence_for_decision(DecisionId(88))
+            .expect("confounded evidence is still useful as non-authoritative representation");
+        assert_eq!(finalized.tier, EvidenceTier::Silver);
+        assert!(medallion.action_models().is_empty());
+        assert!(medallion.drain_new_gold_evidence().is_empty());
+    }
+
+    #[test]
+    fn learning_outbox_capacity_loss_is_counted_durable_and_names_the_lost_decision() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        for index in 0..=MAX_LEARNING_EVIDENCE_OUTBOX {
+            let mut evidence = gold_evidence(
+                &format!("boost:capacity-{index}"),
+                -0.01,
+                1_700_000_000 + index as i64,
+                HardwareRegime::default(),
+            );
+            evidence.id = index as u64 + 1;
+            evidence.decision_id = Some(DecisionId(index as u64 + 1));
+            medallion.admit_resolved_with_context(evidence, None, true);
+        }
+
+        assert_eq!(
+            medallion.learning_evidence_outbox.len(),
+            MAX_LEARNING_EVIDENCE_OUTBOX
+        );
+        assert_eq!(medallion.learning_evidence_outbox_dropped_total, 1);
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        assert_eq!(
+            restored.drain_learning_evidence_losses(),
+            vec![DecisionId(1)]
+        );
+        assert!(restored
+            .learning_evidence_for_decision(DecisionId(1))
+            .is_none());
+        assert!(restored
+            .learning_evidence_for_decision(DecisionId(2))
+            .is_some());
+    }
+
+    #[test]
     fn gold_distill_failed_label_fail_closes_to_unlabeled_gold() {
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);
         medallion.arm_gold_distill();
@@ -7093,7 +8839,165 @@ mod tests {
         medallion.admit_labeled(held, None);
         assert_eq!(medallion.metrics().actuator_gold_total, 1);
         assert_eq!(medallion.pending_distill_len(), 0);
+        assert!(
+            !medallion.action_models().contains_key("boost:Editor"),
+            "unlabeled Gold in the distill funnel must not train"
+        );
+    }
+
+    #[test]
+    fn gold_distill_unused_label_does_not_train_the_funnel() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let evidence = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        medallion.admit_resolved(evidence);
+        let held = medallion.take_pending_distill().expect("held gold");
+        medallion.admit_labeled(held, Some(GoldDistillFeatures::unused()));
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        assert!(
+            !medallion.action_models().contains_key("boost:Editor"),
+            "unused distill is a tie, not a teacher"
+        );
+    }
+
+    #[test]
+    fn gold_distill_loud_local_label_trains_the_funnel() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let evidence = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        medallion.admit_resolved(evidence);
+        let held = medallion.take_pending_distill().expect("held gold");
+        medallion.admit_labeled(
+            held,
+            Some(GoldDistillFeatures {
+                regime: "occupancy-browser".to_string(),
+                regime_confidence: 0.80,
+                target_visible: 0.92,
+                outcome_confounded: 0.10,
+                ux_visible: 2.0,
+                ux_confidence: 0.78,
+                who_agrees: 0.94,
+            }),
+        );
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
         assert!(medallion.action_models().contains_key("boost:Editor"));
+    }
+
+    #[test]
+    fn stored_gold_distill_does_not_recount_or_recalibrate() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.admit_resolved(gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        ));
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        let records_before = medallion.model_calibration_metrics().record_count;
+        let mass_before = medallion
+            .action_models()
+            .get("boost:Editor")
+            .expect("trained")
+            .evidence_mass;
+        assert_eq!(medallion.unlabeled_stored_gold_len(), 1);
+
+        let stored = medallion.take_unlabeled_stored_gold().expect("stored gold");
+        assert_eq!(medallion.take_unlabeled_stored_gold(), None);
+        medallion.admit_persisted_label(
+            stored.id,
+            Some(GoldDistillFeatures {
+                regime: "occupancy-model".to_string(),
+                regime_confidence: 0.80,
+                target_visible: 0.08,
+                outcome_confounded: 0.91,
+                ux_visible: 0.4,
+                ux_confidence: 0.62,
+                who_agrees: 0.05,
+            }),
+        );
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        assert_eq!(medallion.gold_distill_labeled_total(), 1);
+        assert_eq!(medallion.gold_distill_demoted_total(), 1);
+        assert_eq!(medallion.unlabeled_stored_gold_len(), 0);
+        assert_eq!(
+            medallion.recent_actuator_evidence()[0].tier,
+            EvidenceTier::Silver
+        );
+        let mass_after = medallion
+            .action_models()
+            .get("boost:Editor")
+            .expect("still present")
+            .evidence_mass;
+        assert!(mass_after < mass_before, "{mass_after} < {mass_before}");
+        assert_eq!(
+            medallion.model_calibration_metrics().record_count,
+            records_before
+        );
+    }
+
+    #[test]
+    fn stored_gold_failed_label_does_not_retry_this_boot() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.admit_resolved(gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        ));
+        let stored = medallion.take_unlabeled_stored_gold().expect("stored gold");
+        medallion.admit_persisted_label(stored.id, None);
+        assert_eq!(medallion.metrics().actuator_gold_total, 1);
+        assert_eq!(medallion.gold_distill_failed_total(), 1);
+        assert_eq!(medallion.take_unlabeled_stored_gold(), None);
+        assert_eq!(
+            medallion.recent_actuator_evidence()[0].tier,
+            EvidenceTier::Gold
+        );
+    }
+
+    #[test]
+    fn gold_distill_seen_does_not_outlive_the_evidence_buffers() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut first = gold_evidence(
+            "boost:Editor",
+            0.08,
+            1_700_000_000,
+            HardwareRegime::default(),
+        );
+        first.id = 1;
+        medallion.admit_resolved(first);
+        assert!(medallion.take_unlabeled_stored_gold().is_some());
+        assert_eq!(medallion.gold_distill_seen_len(), 1);
+
+        for i in 2..=70 {
+            let mut evidence = gold_evidence(
+                "boost:Editor",
+                0.08,
+                1_700_000_000 + i,
+                HardwareRegime::default(),
+            );
+            evidence.id = i as u64;
+            medallion.admit_resolved(evidence);
+        }
+        assert_eq!(
+            medallion.gold_distill_seen_len(),
+            0,
+            "evicted Gold must drop from seen or the set grows with every id this boot"
+        );
+        assert!(
+            medallion.gold_distill_seen_len()
+                <= MAX_RECENT_EVIDENCE.saturating_add(MAX_EPISODIC_EVIDENCE)
+        );
     }
 
     /// Fills `action_models` to the hard ceiling with recently useful models so
@@ -7190,6 +9094,208 @@ mod tests {
             !medallion.action_models.contains_key("zombie:Ancient"),
             "the decayed model is the correct eviction victim"
         );
+    }
+
+    #[test]
+    fn a_saturated_map_evicts_a_dormant_heavy_model_before_a_young_one() {
+        let now_unix = 1_900_000_000;
+        let hardware = HardwareRegime {
+            p_core_count: 4,
+            e_core_count: 6,
+            ram_gib: 16,
+        };
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.action_models.insert(
+            "dormant:Heavy".to_string(),
+            ActionModelStats {
+                observations: 5_000,
+                evidence_mass: ACTION_MODEL_EVIDENCE_CAP,
+                quality_ema: 0.95,
+                last_cycle: 400,
+                last_observed_unix: now_unix - (8 * 24 * 60 * 60),
+                hardware_regime: hardware,
+                installation_id: LOCAL_ID,
+                ..ActionModelStats::default()
+            },
+        );
+        medallion.action_models.insert(
+            "young:Active".to_string(),
+            ActionModelStats {
+                observations: 3,
+                evidence_mass: 3.0,
+                quality_ema: 0.95,
+                last_cycle: 999,
+                last_observed_unix: now_unix,
+                hardware_regime: hardware,
+                installation_id: LOCAL_ID,
+                ..ActionModelStats::default()
+            },
+        );
+        saturate_action_models(&mut medallion, now_unix, hardware);
+
+        let dormant = medallion
+            .action_models
+            .get("dormant:Heavy")
+            .expect("inserted");
+        let young = medallion
+            .action_models
+            .get("young:Active")
+            .expect("inserted");
+        assert!(dormant.is_dormant_at(now_unix));
+        assert!(!young.is_dormant_at(now_unix));
+        assert!(
+            dormant.effective_evidence_at(now_unix) > young.effective_evidence_at(now_unix),
+            "the defect: decayed mass still outranks a young model"
+        );
+        assert_eq!(
+            medallion.action_model_eviction_victim(now_unix).as_deref(),
+            Some("dormant:Heavy")
+        );
+
+        let mut evidence = gold_evidence("boost:Fresh", 0.1, now_unix, hardware);
+        evidence.workload = "general".to_string();
+        medallion.update_action_model(&evidence);
+
+        assert!(
+            !medallion.action_models.contains_key("dormant:Heavy"),
+            "dormant keys go first even when remaining mass is high"
+        );
+    }
+
+    #[test]
+    fn a_full_table_drops_every_dormant_key_so_young_models_keep_their_slots() {
+        let now_unix = 1_900_000_000;
+        let hardware = HardwareRegime {
+            p_core_count: 4,
+            e_core_count: 6,
+            ram_gib: 16,
+        };
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        for index in 0..3 {
+            medallion.action_models.insert(
+                format!("dormant:{index}"),
+                ActionModelStats {
+                    observations: 5_000,
+                    evidence_mass: ACTION_MODEL_EVIDENCE_CAP,
+                    quality_ema: 0.95,
+                    last_cycle: 10,
+                    last_observed_unix: now_unix - (8 * 24 * 60 * 60),
+                    hardware_regime: hardware,
+                    installation_id: LOCAL_ID,
+                    ..ActionModelStats::default()
+                },
+            );
+        }
+        medallion.action_models.insert(
+            "young:Active".to_string(),
+            ActionModelStats {
+                observations: 3,
+                evidence_mass: 3.0,
+                quality_ema: 0.95,
+                last_cycle: 999,
+                last_observed_unix: now_unix,
+                hardware_regime: hardware,
+                installation_id: LOCAL_ID,
+                ..ActionModelStats::default()
+            },
+        );
+        saturate_action_models(&mut medallion, now_unix, hardware);
+        assert_eq!(medallion.action_models.len(), MAX_ACTION_MODELS);
+
+        let mut evidence = gold_evidence("boost:Fresh", 0.1, now_unix, hardware);
+        evidence.workload = "general".to_string();
+        medallion.update_action_model(&evidence);
+
+        assert!(medallion.action_models.contains_key("young:Active"));
+        assert!(medallion.action_models.contains_key("boost:Fresh"));
+        for index in 0..3 {
+            assert!(
+                !medallion
+                    .action_models
+                    .contains_key(&format!("dormant:{index}")),
+                "dormant:{index} should have been swept"
+            );
+        }
+    }
+
+    #[test]
+    fn distill_prior_survives_snapshot_restore() {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        medallion.arm_gold_distill();
+        let confounded = GoldDistillFeatures {
+            outcome_confounded: 0.91,
+            target_visible: 0.10,
+            who_agrees: 0.10,
+            ux_visible: 0.4,
+            ux_confidence: 0.70,
+            ..GoldDistillFeatures::unused()
+        };
+        for _ in 0..3 {
+            let evidence = gold_evidence(
+                "boost:Editor",
+                0.08,
+                1_700_000_000,
+                HardwareRegime::default(),
+            );
+            medallion.admit_resolved(evidence);
+            let held = medallion.take_pending_distill().expect("held");
+            medallion.admit_labeled(held, Some(confounded.clone()));
+        }
+        assert!(medallion.distill_prior().tick_scale("boost:Editor") < 0.40);
+
+        let persisted = medallion.snapshot();
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        assert!(restored.distill_prior().tick_scale("boost:Editor") < 0.40);
+    }
+
+    #[test]
+    fn restore_sweeps_dormant_action_models_against_persisted_latest() {
+        let now_unix = 1_900_000_000;
+        let hardware = HardwareRegime {
+            p_core_count: 4,
+            e_core_count: 6,
+            ram_gib: 16,
+        };
+        let mut persisted = TelemetryMedallionPersisted {
+            actuator_evidence_schema_version: ACTUATOR_EVIDENCE_SCHEMA_VERSION,
+            context_schema_version: TELEMETRY_CONTEXT_SCHEMA_VERSION,
+            installation_id: LOCAL_ID,
+            latest: Some(TelemetryContextSummary {
+                timestamp_unix: now_unix,
+                p_core_count: 4,
+                e_core_count: 6,
+                total_ram_bytes: 16 * 1024 * 1024 * 1024,
+                ..TelemetryContextSummary::default()
+            }),
+            ..TelemetryMedallionPersisted::default()
+        };
+        persisted.action_models.insert(
+            "dormant:Heavy".to_string(),
+            ActionModelStats {
+                observations: 5_000,
+                evidence_mass: ACTION_MODEL_EVIDENCE_CAP,
+                last_observed_unix: now_unix - (8 * 24 * 60 * 60),
+                hardware_regime: hardware,
+                installation_id: LOCAL_ID,
+                ..ActionModelStats::default()
+            },
+        );
+        persisted.action_models.insert(
+            "young:Active".to_string(),
+            ActionModelStats {
+                observations: 3,
+                evidence_mass: 3.0,
+                last_observed_unix: now_unix,
+                hardware_regime: hardware,
+                installation_id: LOCAL_ID,
+                ..ActionModelStats::default()
+            },
+        );
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        restored.restore(persisted);
+        assert!(!restored.action_models().contains_key("dormant:Heavy"));
+        assert!(restored.action_models().contains_key("young:Active"));
     }
 
     #[test]
@@ -7807,7 +9913,7 @@ mod tests {
     }
 
     #[test]
-    fn action_evidence_requires_gold_at_both_endpoints() {
+    fn action_evidence_censors_a_due_window_when_the_post_endpoint_is_not_gold() {
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);
         let outcomes = ExecuteOutcomes {
             audit_traces: vec![trace(
@@ -7829,6 +9935,7 @@ mod tests {
             ContextTier::Gold
         );
         assert_eq!(medallion.metrics().actuator_pending_total, 1);
+        assert_eq!(medallion.metrics().actuator_expired_total, 0);
 
         let mut silver_runtime = healthy_runtime();
         silver_runtime.collector_pressure_alive = false;
@@ -7843,10 +9950,11 @@ mod tests {
             ContextTier::Silver
         );
         assert!(medallion.action_models().is_empty());
-        assert_eq!(medallion.metrics().actuator_pending_total, 1);
+        assert_eq!(medallion.metrics().actuator_pending_total, 0);
+        assert_eq!(medallion.metrics().actuator_expired_total, 1);
 
         observe(&mut medallion, 5, &ExecuteOutcomes::default(), &runtime);
-        assert_eq!(medallion.metrics().actuator_bronze_total, 1);
+        assert_eq!(medallion.metrics().actuator_bronze_total, 0);
     }
 
     #[test]
@@ -8610,6 +10718,7 @@ mod tests {
         persisted.pending_actions.push(PendingActuatorEvidence {
             id: 1,
             decision_id: None,
+            learning_join_required: false,
             family: ActuatorFamily::Boost,
             objective: ActuatorObjective::Responsiveness,
             action_key: "boost:Editor".to_string(),
@@ -8784,6 +10893,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.10,
                 verdict: SurvivalEvidenceVerdictKind::Promote,
@@ -8882,6 +10992,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.10,
                 verdict: SurvivalEvidenceVerdictKind::Promote,
@@ -8928,6 +11039,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.10,
                 verdict: SurvivalEvidenceVerdictKind::Promote,
@@ -8998,6 +11110,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.10,
                 verdict: SurvivalEvidenceVerdictKind::Promote,
@@ -9071,6 +11184,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: false,
                 confidence_delta: 0.10,
                 verdict: SurvivalEvidenceVerdictKind::Promote,
@@ -9090,6 +11204,7 @@ mod tests {
                 survives_restart: true,
                 survives_context_change: true,
                 repeated_success: true,
+                independent_replications: 2,
                 regression_detected: true,
                 confidence_delta: -0.25,
                 verdict: SurvivalEvidenceVerdictKind::Contradict,
@@ -9156,6 +11271,7 @@ mod tests {
                     survives_restart: true,
                     survives_context_change: true,
                     repeated_success: true,
+                    independent_replications: 2,
                     regression_detected: false,
                     confidence_delta: 0.10,
                     verdict: SurvivalEvidenceVerdictKind::Promote,

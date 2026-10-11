@@ -297,7 +297,7 @@ mod tests {
         let mut model = HazardModel::new();
         let features = HazardModel::risk_features(0.3, 0.0, 0.0, 0.1, 0.0);
         let p = model.probability_oom(&features, 30.0);
-        assert!(p < 0.01, "low risk should give low P(OOM), got {}", p);
+        assert!(p < 0.01, "low risk should give low P(OOM), got {p}");
     }
 
     #[test]
@@ -310,11 +310,7 @@ mod tests {
         }
         let features = HazardModel::risk_features(0.95, 0.1, 0.8, 0.9, 0.0);
         let p = model.probability_oom(&features, 30.0);
-        assert!(
-            p > 0.01,
-            "high risk should give meaningful P(OOM), got {}",
-            p
-        );
+        assert!(p > 0.01, "high risk should give meaningful P(OOM), got {p}");
     }
 
     #[test]
@@ -324,8 +320,8 @@ mod tests {
         let p5 = model.probability_oom(&features, 5.0);
         let p30 = model.probability_oom(&features, 30.0);
         let p120 = model.probability_oom(&features, 120.0);
-        assert!(p5 < p30, "P(5s) < P(30s): {} < {}", p5, p30);
-        assert!(p30 < p120, "P(30s) < P(120s): {} < {}", p30, p120);
+        assert!(p5 < p30, "P(5s) < P(30s): {p5} < {p30}");
+        assert!(p30 < p120, "P(30s) < P(120s): {p30} < {p120}");
     }
 
     #[test]
@@ -393,10 +389,7 @@ mod tests {
             let p = model.probability_oom(&feat, 30.0);
             assert!(
                 p >= prev_p,
-                "P(OOM) not monotonic: p={}, pr={}, prev={}",
-                p,
-                pr,
-                prev_p
+                "P(OOM) not monotonic: p={p}, pr={pr}, prev={prev_p}"
             );
             prev_p = p;
         }
@@ -410,8 +403,7 @@ mod tests {
         let p = model.probability_oom(&feat, 0.0);
         assert!(
             p.abs() < 1e-10,
-            "zero horizon should give ~zero P(OOM), got {}",
-            p
+            "zero horizon should give ~zero P(OOM), got {p}"
         );
     }
 
@@ -577,7 +569,7 @@ mod tests {
             model.tick_survived_high_pressure(&feat, 5.0);
         }
         for (i, b) in model.beta.iter().enumerate() {
-            assert!(*b >= 0.1, "beta[{}] fell below floor of 0.1: got {}", i, b);
+            assert!(*b >= 0.1, "beta[{i}] fell below floor of 0.1: got {b}");
         }
     }
 }

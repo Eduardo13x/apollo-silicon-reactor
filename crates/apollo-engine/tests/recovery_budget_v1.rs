@@ -1,8 +1,8 @@
 //! C05 — overhead / runtime budget contracts.
 
 use apollo_engine::engine::recovery_budget::{
-    OverheadMode, ValidationResult, combine_overhead_reports, measure_overhead_fixture,
-    validate_profile, RuntimeProfile,
+    combine_overhead_reports, measure_overhead_fixture, validate_profile, OverheadMode,
+    RuntimeProfile, ValidationResult,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -18,7 +18,9 @@ fn load_profile() -> RuntimeProfile {
         objectives: apollo_engine::engine::recovery_budget::ProfileObjectives {
             ais_floor: v["objectives"]["ais_floor"].as_f64().unwrap(),
             cycle_p95_ms_max: v["objectives"]["cycle_p95_ms_max"].as_f64().unwrap(),
-            memory_pressure_soft_max: v["objectives"]["memory_pressure_soft_max"].as_f64().unwrap(),
+            memory_pressure_soft_max: v["objectives"]["memory_pressure_soft_max"]
+                .as_f64()
+                .unwrap(),
         },
         resource_budget: apollo_engine::engine::recovery_budget::ResourceBudget {
             daemon_cpu_ratio_01_max: v["resource_budget"]["daemon_cpu_ratio_01_max"]

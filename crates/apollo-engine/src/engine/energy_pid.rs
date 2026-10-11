@@ -24,6 +24,10 @@ use std::collections::HashMap;
 use crate::engine::proc_taskinfo;
 use crate::engine::process_baseline::ProcessBaselineMap;
 
+/// Previous `ri_billed_energy` sample: energy_nj, instructions, cycles,
+/// proc_start_abstime, idle_wakeups, interrupt_wakeups, disk_write_bytes.
+type EnergyPrevSample = (u64, u64, u64, u64, u64, u64, u64);
+
 /// Per-process energy delta for one cycle.
 #[derive(Debug, Clone)]
 pub struct ProcessEnergyDelta {
@@ -55,8 +59,8 @@ pub struct ProcessEnergyDelta {
 
 /// Tracks ri_billed_energy deltas across cycles.
 pub struct EnergyPidTracker {
-    /// Previous readings: pid → (energy_nj, instructions, cycles, proc_start_abstime, idle_wakeups, interrupt_wakeups, disk_write_bytes).
-    prev: HashMap<u32, (u64, u64, u64, u64, u64, u64, u64)>,
+    /// Previous readings keyed by pid.
+    prev: HashMap<u32, EnergyPrevSample>,
     /// Per-process-name hardware counter baselines for anomaly detection.
     /// Shared ownership: caller can extract for persistence via `take_baseline` /
     /// `restore_baseline`. Keyed by name so baselines survive PID recycling.
@@ -259,7 +263,7 @@ mod tests {
     #[test]
     fn nj_to_mw_conversion() {
         // 1_000_000 nJ over 1 second = 1 mW
-        let power_mw = 1_000_000u64 as f64 / (1.0 * 1_000_000.0);
+        let power_mw = 1_000_000_f64 / (1.0 * 1_000_000.0);
         assert!((power_mw - 1.0).abs() < 0.001);
     }
 
@@ -401,7 +405,7 @@ mod tests {
     #[test]
     fn wakeup_rate_math() {
         // 300 wakeups over 0.5s = 600/s
-        let rate = 300u64 as f64 / 0.5;
+        let rate = 300_f64 / 0.5;
         assert!((rate - 600.0).abs() < 0.001);
     }
 

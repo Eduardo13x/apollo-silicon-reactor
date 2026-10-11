@@ -124,8 +124,8 @@ pub fn measure_overhead_fixture(
     profile: &RuntimeProfile,
     energy_samples_w: &[f64],
 ) -> OverheadReport {
-    let energy_evaluable = !energy_samples_w.is_empty()
-        && energy_samples_w.iter().all(|v| v.is_finite());
+    let energy_evaluable =
+        !energy_samples_w.is_empty() && energy_samples_w.iter().all(|v| v.is_finite());
     OverheadReport {
         profile_id: profile.profile_id.clone(),
         workload: workload.to_string(),

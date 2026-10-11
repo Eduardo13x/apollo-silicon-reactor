@@ -754,7 +754,7 @@ mod tests {
         let path = get_proc_path(pid).expect("should read own path");
         assert!(!path.is_empty());
         // Should contain "cargo" or "apollo" or the test runner
-        println!("self path: {}", path);
+        println!("self path: {path}");
     }
 
     #[test]

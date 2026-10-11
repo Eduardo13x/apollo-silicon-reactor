@@ -1,12 +1,10 @@
 //! C06 — capabilities / feasibility.
 
 use apollo_engine::engine::recovery_capabilities::{
-    Support, discover_capabilities, feasible, is_critical_role, ProcessRole,
+    discover_capabilities, feasible, is_critical_role, ProcessRole, Support,
 };
 use apollo_engine::engine::recovery_contracts::{MetricState, MetricUnit};
-use apollo_engine::engine::recovery_telemetry::{
-    FreshnessProfile, RecoverySnapshot, metric,
-};
+use apollo_engine::engine::recovery_telemetry::{metric, FreshnessProfile, RecoverySnapshot};
 
 #[test]
 fn unknown_capability_not_viable() {
@@ -35,7 +33,10 @@ fn unknown_capability_not_viable() {
         &FreshnessProfile { max_age_ns: 50 },
         &[],
     );
-    assert!(ctx.excluded.iter().any(|e| e.action_kind == "mystery_actuator"));
+    assert!(ctx
+        .excluded
+        .iter()
+        .any(|e| e.action_kind == "mystery_actuator"));
     assert!(!ctx.viable.iter().any(|v| v == "mystery_actuator"));
 }
 

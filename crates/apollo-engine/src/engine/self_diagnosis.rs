@@ -127,6 +127,7 @@ impl SelfDiagnosis {
 
     /// Record one cycle's signals with per-kind dedup breakdown.
     /// Bounded ring buffer.
+    #[allow(clippy::too_many_arguments)]
     pub fn record_cycle(
         &mut self,
         dedup_drops_setmemorystatus: u64,
@@ -235,8 +236,7 @@ impl SelfDiagnosis {
             let median_us = median(&normal_samples[recent_start..]);
             let threshold_us = baseline_us
                 .saturating_mul(2)
-                .max(ADAPTIVE_FLOOR_US)
-                .min(LEGACY_M1_CEILING_US);
+                .clamp(ADAPTIVE_FLOOR_US, LEGACY_M1_CEILING_US);
             if median_us > threshold_us && self.cooldown_ok("sysinfo_regression", now) {
                 self.last_alert_at.insert("sysinfo_regression", now);
                 alerts.push(DiagnosisAlert {

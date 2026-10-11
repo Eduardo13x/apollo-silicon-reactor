@@ -21,6 +21,12 @@ const MAX_HANDLED_VERDICTS: usize = 128;
 pub struct EvidencePromotion {
     pub evidence_id: EvidenceId,
     pub candidate: EvidenceCandidate,
+    /// Monotonic acceptance identity inside this store. Unlike `accepted_total`,
+    /// this stays attached to the concrete EvidenceId so downstream authority
+    /// can consume exactly one promotion instead of treating a cumulative count
+    /// as interchangeable evidence.
+    #[serde(default)]
+    pub acceptance_sequence: u64,
     pub confidence: f64,
     pub repetitions: u32,
     pub contradiction_count: u32,
@@ -130,9 +136,9 @@ impl EvidencePromotionStore {
         // Sample size, context match, and regression are Survival's claim.
         // Promotion re-decides them rather than copying the label.
         if !verdict.repeated_success
+            || verdict.independent_replications < 2
             || !verdict.survives_context_change
             || verdict.regression_detected
-            || candidate.repetitions() == 0
         {
             self.rejected_total = self.rejected_total.saturating_add(1);
             return PromotionResult {
@@ -161,11 +167,13 @@ impl EvidencePromotionStore {
                 contradiction_applied: false,
             };
         }
+        let acceptance_sequence = self.accepted_total.saturating_add(1).max(1);
         let promotion = EvidencePromotion {
             evidence_id: candidate.evidence_id(),
             candidate: candidate.clone(),
+            acceptance_sequence,
             confidence,
-            repetitions: candidate.repetitions(),
+            repetitions: verdict.independent_replications,
             contradiction_count: candidate.contradictions(),
             first_seen_unix: now_unix,
             last_verified_unix: now_unix,
@@ -175,7 +183,7 @@ impl EvidencePromotionStore {
             promotion.clone(),
             MAX_EVIDENCE_PROMOTIONS,
         );
-        self.accepted_total = self.accepted_total.saturating_add(1);
+        self.accepted_total = acceptance_sequence;
         PromotionResult {
             promotion: Some(promotion),
             accepted_new: true,
@@ -230,6 +238,27 @@ impl EvidencePromotionStore {
         self.accepted_total
     }
 
+    /// Returns the oldest still-authoritative promotion newer than the RSI
+    /// consumption cursor. A promotion stops being authority when later
+    /// contradictory evidence touched it or temporal decay has reduced it below
+    /// the confidence of the underlying unpromoted Lab candidate. This reuses
+    /// the candidate's own confidence rather than inventing a new threshold.
+    pub fn next_current_after(
+        &self,
+        consumed_sequence: u64,
+        now_unix: i64,
+    ) -> Option<&EvidencePromotion> {
+        self.promotions.iter().find(|promotion| {
+            promotion.acceptance_sequence > consumed_sequence
+                && promotion.evidence_id.0 != 0
+                && promotion.candidate.structurally_valid()
+                && promotion.candidate.evidence_id() == promotion.evidence_id
+                && promotion.contradiction_count == promotion.candidate.contradictions()
+                && promotion.effective_confidence(now_unix) + f64::EPSILON
+                    >= promotion.candidate.confidence()
+        })
+    }
+
     pub fn sanitized_for_restore(mut self, same_origin: bool) -> Self {
         if !same_origin {
             return Self::default();
@@ -252,6 +281,18 @@ impl EvidencePromotionStore {
         while self.promotions.len() > MAX_EVIDENCE_PROMOTIONS {
             self.promotions.pop_front();
         }
+        // Older checkpoints predate per-promotion sequence identity. Queue
+        // order is acceptance order, while accepted_total is monotonic, so the
+        // retained suffix can be reconstructed exactly enough for a durable
+        // downstream cursor without re-authorizing an already-consumed prefix.
+        self.accepted_total = self.accepted_total.max(self.promotions.len() as u64);
+        let first_sequence = self
+            .accepted_total
+            .saturating_sub(self.promotions.len() as u64)
+            .saturating_add(1);
+        for (offset, promotion) in self.promotions.iter_mut().enumerate() {
+            promotion.acceptance_sequence = first_sequence.saturating_add(offset as u64);
+        }
         self.handled.retain(|handled| handled.evidence_id.0 != 0);
         while self.handled.len() > MAX_HANDLED_VERDICTS {
             self.handled.pop_front();
@@ -261,7 +302,14 @@ impl EvidencePromotionStore {
 }
 
 fn shares_context(existing: &EvidenceCandidate, incoming: &EvidenceCandidate) -> bool {
-    existing.experiment_id() == incoming.experiment_id()
+    let same_replication = match (existing.replication_key(), incoming.replication_key()) {
+        (Some(existing), Some(incoming)) => existing == incoming,
+        // Legacy candidates did not persist a replication key. Keep their old
+        // same-experiment behavior rather than broadening a partially-known
+        // record into cross-experiment authority.
+        _ => existing.experiment_id() == incoming.experiment_id(),
+    };
+    same_replication
         && existing.environment_context().provenance == incoming.environment_context().provenance
 }
 
@@ -279,8 +327,9 @@ mod tests {
     use crate::engine::decision_ledger::{
         DecisionId, MeasurementWindow, ObservedOutcome, TelemetryOutcomeSample,
     };
+    use crate::engine::evidence::EvidenceReplicationKey;
     use crate::engine::telemetry_medallion::{
-        EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
+        ActuatorFamily, EvidenceProvenance, EvidenceTier, TelemetryContextSummary,
     };
 
     const NOW: i64 = 1_760_000_000;
@@ -333,6 +382,21 @@ mod tests {
             .expect("a local comparison is a candidate")
     }
 
+    fn replicated_candidate(
+        experiment_id: u128,
+        action_key: &str,
+        stratum_hash: u64,
+    ) -> EvidenceCandidate {
+        lab_candidate(experiment_id).with_replication_key(
+            EvidenceReplicationKey::try_new(
+                ActuatorFamily::InteractionQos,
+                action_key,
+                stratum_hash,
+            )
+            .expect("test replication identity is valid"),
+        )
+    }
+
     fn verdict(
         candidate: &EvidenceCandidate,
         kind: SurvivalEvidenceVerdictKind,
@@ -342,6 +406,11 @@ mod tests {
             survives_restart: true,
             survives_context_change: kind != SurvivalEvidenceVerdictKind::Reject,
             repeated_success: kind == SurvivalEvidenceVerdictKind::Promote,
+            independent_replications: if kind == SurvivalEvidenceVerdictKind::Promote {
+                2
+            } else {
+                0
+            },
             regression_detected: kind == SurvivalEvidenceVerdictKind::Contradict,
             confidence_delta: match kind {
                 SurvivalEvidenceVerdictKind::Promote => 0.10,
@@ -436,6 +505,64 @@ mod tests {
             store.len(),
             1,
             "contradiction does not mint a second record"
+        );
+    }
+
+    #[test]
+    fn later_adverse_replication_reduces_prior_promotion() {
+        let original = replicated_candidate(101, "interaction_qos:foreground@standard", 0x51);
+        let adverse = replicated_candidate(102, "interaction_qos:foreground@standard", 0x51);
+        let mut store = EvidencePromotionStore::default();
+        let before = store
+            .consider(
+                &original,
+                &verdict(&original, SurvivalEvidenceVerdictKind::Promote),
+                NOW,
+            )
+            .promotion
+            .expect("original replication promotes")
+            .confidence;
+
+        let result = store.consider(
+            &adverse,
+            &verdict(&adverse, SurvivalEvidenceVerdictKind::Contradict),
+            NOW + 1,
+        );
+        assert!(result.contradiction_applied);
+        let after = store
+            .promotion(original.evidence_id())
+            .expect("the original promotion remains")
+            .confidence;
+        assert!(after < before);
+    }
+
+    #[test]
+    fn unrelated_adverse_replication_does_not_cross_contaminate() {
+        let original = replicated_candidate(201, "interaction_qos:foreground@standard", 0x51);
+        let unrelated = replicated_candidate(202, "interaction_qos:foreground@long", 0x52);
+        let mut store = EvidencePromotionStore::default();
+        let before = store
+            .consider(
+                &original,
+                &verdict(&original, SurvivalEvidenceVerdictKind::Promote),
+                NOW,
+            )
+            .promotion
+            .expect("original replication promotes")
+            .confidence;
+
+        let result = store.consider(
+            &unrelated,
+            &verdict(&unrelated, SurvivalEvidenceVerdictKind::Contradict),
+            NOW + 1,
+        );
+        assert!(!result.contradiction_applied);
+        assert_eq!(
+            store
+                .promotion(original.evidence_id())
+                .expect("unrelated evidence cannot delete promotion")
+                .confidence,
+            before
         );
     }
 

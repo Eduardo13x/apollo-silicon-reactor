@@ -4,19 +4,40 @@
 //! choose an actuator: this module resolves support once per causal group,
 //! applies uncertainty, and emits a small deterministic plan.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::engine::cognitive_contract::{
-    ActionNomination, BoundedProbability, BoundedSupportSet, EvidenceOrigin, ExpertId,
-    IntentSemanticKey, UnifiedIntent,
+    ActionNomination, BoundedProbability, BoundedSupportSet, CognitiveIdentity, EvidenceOrigin,
+    ExpectedOutcome, ExpertId, IntentSemanticKey, NominationSource, OutcomeDirection, SignalFamily,
+    UnifiedIntent, MAX_SUPPORT_ORIGINS,
 };
+use crate::engine::telemetry_medallion::EvidenceTier;
 use crate::engine::unified_cognitive_state::UnifiedState;
 
 pub const MAX_TEACHER_SIGNALS: usize = 64;
+pub const MAX_TEACHER_INTENTS: usize = 16;
 pub const MAX_SOFT_ACTIONS_PER_CYCLE: usize = 2;
 pub const MAX_DISRUPTIVE_ACTIONS_PER_CYCLE: usize = 1;
+pub const MAX_RECOMMENDATIONS_PER_CYCLE: usize = 2;
+pub const MAX_ACTION_NOMINATIONS: usize =
+    crate::engine::action_accumulator::MAX_ADAPTIVE_ENTRIES_PER_CYCLE;
+pub const MAX_RANKED_CANDIDATES: usize = 32;
+pub const MAX_ABSTENTIONS_PER_CYCLE: usize = 8;
+pub const MAX_PLAN_REJECTIONS: usize = 16;
+pub const UNIFIED_HEAD_COUNT: usize = 10;
+pub const MIN_ABSORPTION_CASES: u64 = 500;
+pub const MIN_HEALTHY_MILLIS: u64 = 15 * 60 * 1_000;
 const DECISIVE_VETO_THRESHOLD: f32 = 0.80;
 const ABSTAIN_UNCERTAINTY: f32 = 0.90;
+const RECOMMEND_PROBABILITY_FLOOR: f32 = 0.50;
+const RECOMMEND_CONFIDENCE_FLOOR: f32 = 0.50;
+pub const SOFT_APPLY_PROBABILITY_FLOOR: f32 = 0.60;
+pub const SOFT_APPLY_CONFIDENCE_FLOOR: f32 = 0.60;
+pub const DISRUPTIVE_APPLY_PROBABILITY_FLOOR: f32 = 0.75;
+pub const DISRUPTIVE_APPLY_CONFIDENCE_FLOOR: f32 = 0.75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactorPolarity {
@@ -49,6 +70,80 @@ impl TeacherSignal {
     }
 }
 
+/// A specialist/oracle may describe a typed action candidate, but it cannot
+/// attach production generation authority itself. `CognitiveRuntime` performs
+/// the only conversion into an `ActionNomination`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeacherIntent {
+    pub origin: EvidenceOrigin,
+    pub intent: UnifiedIntent,
+    pub expected: ExpectedOutcome,
+    pub probability: BoundedProbability,
+    pub confidence: BoundedProbability,
+    pub uncertainty: BoundedProbability,
+    pub tier: EvidenceTier,
+}
+
+impl TeacherIntent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        origin: EvidenceOrigin,
+        intent: UnifiedIntent,
+        expected: ExpectedOutcome,
+        probability: f32,
+        confidence: f32,
+        uncertainty: f32,
+        tier: EvidenceTier,
+    ) -> Result<Self, &'static str> {
+        intent.validate()?;
+        if expected.horizon_cycles == 0 {
+            return Err("teacher expected outcome horizon must be nonzero");
+        }
+        Ok(Self {
+            origin,
+            intent,
+            expected,
+            probability: BoundedProbability::try_new(probability)?,
+            confidence: BoundedProbability::try_new(confidence)?,
+            uncertainty: BoundedProbability::try_new(uncertainty)?,
+            tier,
+        })
+    }
+
+    pub fn into_runtime_nomination(
+        self,
+        identity: CognitiveIdentity,
+    ) -> Result<ActionNomination, &'static str> {
+        ActionNomination::try_new_scored(
+            identity,
+            nomination_source_for_teacher(self.origin.producer),
+            self.origin,
+            self.intent,
+            self.expected,
+            self.probability,
+            self.confidence,
+            self.uncertainty,
+            self.tier,
+        )
+    }
+}
+
+fn nomination_source_for_teacher(expert: ExpertId) -> NominationSource {
+    match expert {
+        ExpertId::Native => NominationSource::NativeTargeting,
+        ExpertId::WorldModel => NominationSource::WorldModel,
+        ExpertId::Jepa => NominationSource::Jepa,
+        ExpertId::Nars => NominationSource::Nars,
+        ExpertId::Markov => NominationSource::Markov,
+        ExpertId::Mpc => NominationSource::Mpc,
+        ExpertId::Causal => NominationSource::Causal,
+        ExpertId::Survival => NominationSource::Survival,
+        ExpertId::Companion => NominationSource::Companion,
+        ExpertId::LearnedPolicy => NominationSource::LearnedPolicy,
+        ExpertId::DeterministicOracle => NominationSource::LegacyAdapter,
+    }
+}
+
 /// Teacher input before the planner. Raw signals are bounded, while effective
 /// signals are reduced to one conservative representative per correlation
 /// group.
@@ -65,6 +160,14 @@ impl HeadFactors {
     pub fn try_new(signals: Vec<TeacherSignal>) -> Result<Self, &'static str> {
         if signals.len() > MAX_TEACHER_SIGNALS {
             return Err("teacher signal capacity exceeded");
+        }
+        let unique_groups: BTreeSet<_> = signals
+            .iter()
+            .map(|signal| signal.origin.correlation_group)
+            .collect();
+        // Keep one provenance slot reserved for the winning nomination itself.
+        if unique_groups.len() > MAX_SUPPORT_ORIGINS.saturating_sub(1) {
+            return Err("teacher support capacity exceeded");
         }
         Ok(Self { signals })
     }
@@ -116,16 +219,308 @@ fn conservative_signal(existing: &TeacherSignal, candidate: &TeacherSignal) -> T
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeadMode {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AbsorptionState {
+    Teacher,
     Shadow,
-    Active,
+    Canary,
+    Absorbed,
+    Retired,
+}
+
+impl Default for AbsorptionState {
+    fn default() -> Self {
+        Self::Shadow
+    }
+}
+
+impl AbsorptionState {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Teacher => 0,
+            Self::Shadow => 1,
+            Self::Canary => 2,
+            Self::Absorbed => 3,
+            Self::Retired => 4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+#[repr(u8)]
+pub enum UnifiedHead {
+    Representation = 0,
+    Dynamics = 1,
+    Temporal = 2,
+    Belief = 3,
+    Causal = 4,
+    Value = 5,
+    Planner = 6,
+    Survival = 7,
+    Meta = 8,
+    Action = 9,
+}
+
+impl UnifiedHead {
+    pub const ALL: [Self; UNIFIED_HEAD_COUNT] = [
+        Self::Representation,
+        Self::Dynamics,
+        Self::Temporal,
+        Self::Belief,
+        Self::Causal,
+        Self::Value,
+        Self::Planner,
+        Self::Survival,
+        Self::Meta,
+        Self::Action,
+    ];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Representation => "representation",
+            Self::Dynamics => "dynamics",
+            Self::Temporal => "temporal",
+            Self::Belief => "belief",
+            Self::Causal => "causal",
+            Self::Value => "value",
+            Self::Planner => "planner",
+            Self::Survival => "survival",
+            Self::Meta => "meta",
+            Self::Action => "action",
+        }
+    }
+
+    pub const fn teachers(self) -> &'static [ExpertId] {
+        match self {
+            Self::Representation => &[ExpertId::Jepa],
+            Self::Dynamics => &[ExpertId::WorldModel],
+            Self::Temporal => &[ExpertId::Markov],
+            Self::Belief => &[ExpertId::Nars],
+            Self::Causal => &[ExpertId::Causal],
+            Self::Value => &[ExpertId::LearnedPolicy],
+            Self::Planner => &[ExpertId::Mpc],
+            Self::Survival => &[ExpertId::Survival],
+            Self::Meta => &[ExpertId::DeterministicOracle],
+            Self::Action => &[ExpertId::Native, ExpertId::Companion],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HeadParityEvidence {
+    pub shadow_eligible: u64,
+    pub shadow_within_tolerance: u64,
+    pub canary_eligible: u64,
+    pub canary_within_tolerance: u64,
+    pub healthy_millis: u64,
+    pub deadlines_total: u64,
+    pub deadlines_met: u64,
+    pub protected_or_identity_violations: u64,
+    pub unhandled_rollback_failures: u64,
+    pub abstention_checks: u64,
+    pub calibrated_abstentions: u64,
+    pub baseline_p95_ms: Option<f32>,
+    pub candidate_p95_ms: Option<f32>,
+    pub resource_budget_ok: bool,
+    pub quality_budget_ok: bool,
+    pub utility_parity: bool,
+    pub parent_rollback_verified: bool,
+    pub specialist_decision_required: bool,
+    pub specialist_hot_path_enabled: bool,
+    /// Scored UX observations. Missing, stale, and below-minimum probes are
+    /// not counted, so they cannot satisfy the expansion gate.
+    #[serde(default)]
+    pub ux_scored: u64,
+    /// Consecutive scored observations that were not a regression.
+    /// A degraded or broken score resets this to zero.
+    #[serde(default)]
+    pub ux_healthy_streak: u64,
+    /// Cumulative scored regressions. Kept for the audit; the gate uses the streak.
+    #[serde(default)]
+    pub ux_regressions: u64,
+}
+
+impl Default for HeadParityEvidence {
+    fn default() -> Self {
+        Self {
+            shadow_eligible: 0,
+            shadow_within_tolerance: 0,
+            canary_eligible: 0,
+            canary_within_tolerance: 0,
+            healthy_millis: 0,
+            deadlines_total: 0,
+            deadlines_met: 0,
+            protected_or_identity_violations: 0,
+            unhandled_rollback_failures: 0,
+            abstention_checks: 0,
+            calibrated_abstentions: 0,
+            baseline_p95_ms: None,
+            candidate_p95_ms: None,
+            resource_budget_ok: false,
+            quality_budget_ok: false,
+            utility_parity: false,
+            parent_rollback_verified: false,
+            specialist_decision_required: true,
+            specialist_hot_path_enabled: true,
+            ux_scored: 0,
+            ux_healthy_streak: 0,
+            ux_regressions: 0,
+        }
+    }
+}
+
+impl HeadParityEvidence {
+    pub fn record_shadow_case(
+        &mut self,
+        within_tolerance: bool,
+        deadline_met: bool,
+        healthy_millis: u64,
+    ) {
+        self.shadow_eligible = self.shadow_eligible.saturating_add(1);
+        if within_tolerance {
+            self.shadow_within_tolerance = self.shadow_within_tolerance.saturating_add(1);
+        }
+        self.deadlines_total = self.deadlines_total.saturating_add(1);
+        if deadline_met {
+            self.deadlines_met = self.deadlines_met.saturating_add(1);
+        }
+        self.healthy_millis = self.healthy_millis.saturating_add(healthy_millis);
+    }
+
+    /// One scored UX observation. Callers must not pass a probe that
+    /// [`crate::engine::latency_monitor::assess_latency`] refused to score.
+    /// The minimum in [`crate::engine::latency_monitor::LATENCY_MIN_SAMPLES`]
+    /// is the expansion requirement and is not lowered here.
+    pub fn record_scored_ux(&mut self, regressed: bool) {
+        self.ux_scored = self.ux_scored.saturating_add(1);
+        if regressed {
+            self.ux_regressions = self.ux_regressions.saturating_add(1);
+            self.ux_healthy_streak = 0;
+        } else {
+            self.ux_healthy_streak = self.ux_healthy_streak.saturating_add(1);
+        }
+    }
+
+    pub fn record_canary_case(&mut self, within_tolerance: bool, deadline_met: bool) {
+        self.canary_eligible = self.canary_eligible.saturating_add(1);
+        if within_tolerance {
+            self.canary_within_tolerance = self.canary_within_tolerance.saturating_add(1);
+        }
+        self.deadlines_total = self.deadlines_total.saturating_add(1);
+        if deadline_met {
+            self.deadlines_met = self.deadlines_met.saturating_add(1);
+        }
+    }
+
+    pub fn record_oracle_unavailable(&mut self, abstained: bool) {
+        self.abstention_checks = self.abstention_checks.saturating_add(1);
+        if abstained {
+            self.calibrated_abstentions = self.calibrated_abstentions.saturating_add(1);
+        }
+    }
+
+    pub fn record_acceptance_health(
+        &mut self,
+        baseline_p95_ms: f32,
+        candidate_p95_ms: f32,
+        resource_budget_ok: bool,
+        quality_budget_ok: bool,
+        utility_parity: bool,
+        parent_rollback_verified: bool,
+    ) {
+        self.baseline_p95_ms = Some(baseline_p95_ms);
+        self.candidate_p95_ms = Some(candidate_p95_ms);
+        self.resource_budget_ok = resource_budget_ok;
+        self.quality_budget_ok = quality_budget_ok;
+        self.utility_parity = utility_parity;
+        self.parent_rollback_verified = parent_rollback_verified;
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.shadow_within_tolerance > self.shadow_eligible
+            || self.canary_within_tolerance > self.canary_eligible
+            || self.deadlines_met > self.deadlines_total
+            || self.calibrated_abstentions > self.abstention_checks
+            || self.ux_healthy_streak > self.ux_scored
+            || self.ux_regressions > self.ux_scored
+        {
+            return Err("invalid-head-parity-counts");
+        }
+        for value in [self.baseline_p95_ms, self.candidate_p95_ms]
+            .into_iter()
+            .flatten()
+        {
+            if !value.is_finite() || value < 0.0 {
+                return Err("invalid-head-parity-latency");
+            }
+        }
+        Ok(())
+    }
+
+    pub fn shadow_gate_ready(&self) -> bool {
+        self.validate().is_ok()
+            && self.shadow_eligible >= MIN_ABSORPTION_CASES
+            && self.shadow_within_tolerance == self.shadow_eligible
+            && self.healthy_millis >= MIN_HEALTHY_MILLIS
+            && self.protected_or_identity_violations == 0
+            && self.unhandled_rollback_failures == 0
+            && deadline_ratio_ok(self.deadlines_met, self.deadlines_total)
+    }
+
+    pub fn absorption_gate_ready(&self) -> bool {
+        let (Some(baseline_p95_ms), Some(candidate_p95_ms)) =
+            (self.baseline_p95_ms, self.candidate_p95_ms)
+        else {
+            return false;
+        };
+        self.shadow_gate_ready()
+            && self.canary_eligible >= MIN_ABSORPTION_CASES
+            && self.canary_within_tolerance == self.canary_eligible
+            && self.abstention_checks > 0
+            && self.calibrated_abstentions == self.abstention_checks
+            && candidate_p95_ms < 75.0
+            && candidate_p95_ms <= baseline_p95_ms * 1.10
+            && self.resource_budget_ok
+            && self.quality_budget_ok
+            && self.utility_parity
+            && self.parent_rollback_verified
+            && !self.specialist_decision_required
+            && self.ux_scored >= crate::engine::latency_monitor::LATENCY_MIN_SAMPLES
+            && self.ux_healthy_streak >= crate::engine::latency_monitor::LATENCY_MIN_SAMPLES
+    }
+
+    pub fn retirement_gate_ready(&self) -> bool {
+        self.absorption_gate_ready() && !self.specialist_hot_path_enabled
+    }
+}
+
+pub fn next_absorption_state(
+    current: AbsorptionState,
+    evidence: &HeadParityEvidence,
+) -> AbsorptionState {
+    match current {
+        AbsorptionState::Teacher => AbsorptionState::Teacher,
+        AbsorptionState::Shadow if evidence.shadow_gate_ready() => AbsorptionState::Canary,
+        AbsorptionState::Canary if evidence.absorption_gate_ready() => AbsorptionState::Absorbed,
+        AbsorptionState::Absorbed if evidence.retirement_gate_ready() => AbsorptionState::Retired,
+        state => state,
+    }
+}
+
+fn deadline_ratio_ok(met: u64, total: u64) -> bool {
+    total > 0 && met.saturating_mul(100) >= total.saturating_mul(99)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadStatus {
     pub name: &'static str,
-    pub mode: HeadMode,
+    pub state: AbsorptionState,
     pub absorbed_teachers: &'static [ExpertId],
 }
 
@@ -171,59 +566,15 @@ impl UnifiedHeads {
         Self::default()
     }
 
-    pub fn statuses(&self) -> Vec<HeadStatus> {
-        vec![
-            HeadStatus {
-                name: "representation",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Jepa],
-            },
-            HeadStatus {
-                name: "dynamics",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::WorldModel],
-            },
-            HeadStatus {
-                name: "temporal",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Markov],
-            },
-            HeadStatus {
-                name: "belief",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Nars],
-            },
-            HeadStatus {
-                name: "causal",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Causal],
-            },
-            HeadStatus {
-                name: "value",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::LearnedPolicy],
-            },
-            HeadStatus {
-                name: "planner",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Mpc],
-            },
-            HeadStatus {
-                name: "survival",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Survival],
-            },
-            HeadStatus {
-                name: "meta",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::DeterministicOracle],
-            },
-            HeadStatus {
-                name: "action",
-                mode: HeadMode::Shadow,
-                absorbed_teachers: &[ExpertId::Native, ExpertId::Companion],
-            },
-        ]
+    pub fn statuses(&self, states: &[AbsorptionState; UNIFIED_HEAD_COUNT]) -> Vec<HeadStatus> {
+        UnifiedHead::ALL
+            .into_iter()
+            .map(|head| HeadStatus {
+                name: head.name(),
+                state: states[head.index()],
+                absorbed_teachers: head.teachers(),
+            })
+            .collect()
     }
 
     pub fn plan(
@@ -232,91 +583,317 @@ impl UnifiedHeads {
         factors: HeadFactors,
         nominations: Vec<ActionNomination>,
     ) -> UnifiedPlan {
+        self.plan_with_authority(
+            state,
+            factors,
+            nominations,
+            BoundedProbability::try_new(0.5).expect("constant probability is bounded"),
+        )
+    }
+
+    /// Fast, bounded decision path. Each concrete intent is treated as an
+    /// independent action hypothesis rather than forcing mutually compatible
+    /// actions into one artificial categorical distribution.
+    pub fn plan_with_authority(
+        &self,
+        state: &UnifiedState,
+        factors: HeadFactors,
+        nominations: Vec<ActionNomination>,
+        action_authority: BoundedProbability,
+    ) -> UnifiedPlan {
+        let count = nominations.len().min(MAX_ACTION_NOMINATIONS);
+        self.plan_with_nomination_authorities(
+            state,
+            factors,
+            nominations,
+            &vec![action_authority; count],
+        )
+    }
+
+    /// Same planner, with one authority weight per nomination.
+    ///
+    /// A missing entry fail-closes to zero. It does not borrow another
+    /// family's authority and it does not change the apply floors.
+    pub fn plan_with_nomination_authorities(
+        &self,
+        state: &UnifiedState,
+        factors: HeadFactors,
+        nominations: Vec<ActionNomination>,
+        authorities: &[BoundedProbability],
+    ) -> UnifiedPlan {
         let support = factors.support();
         if factors.has_decisive_veto() {
             return UnifiedPlan {
                 identity: state.identity,
                 decisions: Vec::new(),
+                recommendations: Vec::new(),
+                abstentions: Vec::new(),
                 support,
                 rejections: vec![PlanRejection::DecisiveVeto],
+                outcome: PlanOutcome::Abstained(PlanAbstentionReason::DecisiveVeto),
+                stale_targets: 0,
+                budget_withheld: 0,
+                duplicates_dropped: 0,
+                candidate_capacity_dropped: 0,
+                abstentions_dropped: 0,
+                floor_gap: ApplyFloorGap::default(),
             };
         }
 
         let mut rejections = Vec::new();
-        let mut keys = BTreeSet::new();
         let mut candidates = Vec::new();
-        for nomination in nominations {
+        let mut abstentions = Vec::new();
+        let mut stale_targets = 0_u32;
+        let mut duplicates_dropped = 0_u32;
+        let mut candidate_capacity_dropped = 0_u32;
+        let mut abstentions_dropped = 0_u32;
+        if nominations.len() > MAX_ACTION_NOMINATIONS {
+            push_rejection(&mut rejections, PlanRejection::NominationCapacity);
+        }
+        for (index, nomination) in nominations
+            .into_iter()
+            .take(MAX_ACTION_NOMINATIONS)
+            .enumerate()
+        {
+            let action_authority = authorities.get(index).copied().unwrap_or_else(|| {
+                BoundedProbability::try_new(0.0).expect("zero authority is bounded")
+            });
             if !nomination.identity.is_current_for(state.identity) {
-                rejections.push(PlanRejection::StaleIdentity);
+                push_rejection(&mut rejections, PlanRejection::StaleIdentity);
+                stale_targets = stale_targets.saturating_add(1);
                 continue;
             }
             let semantic = semantic_sort_key(&nomination.intent.semantic_key());
-            if !keys.insert(semantic) {
-                rejections.push(PlanRejection::DuplicateIntent);
-                continue;
-            }
             let uncertainty = nomination
                 .uncertainty
                 .get()
                 .max(relevant_uncertainty(&nomination.intent, state));
+            let (probability, confidence) =
+                estimate_decision(&nomination, uncertainty, action_authority);
             if uncertainty >= ABSTAIN_UNCERTAINTY {
-                rejections.push(PlanRejection::UncertainContext);
+                push_rejection(&mut rejections, PlanRejection::UncertainContext);
+                if !push_abstention(
+                    &mut abstentions,
+                    &nomination,
+                    probability,
+                    confidence,
+                    uncertainty,
+                    PlanAbstentionReason::UncertainContext,
+                ) {
+                    abstentions_dropped = abstentions_dropped.saturating_add(1);
+                }
                 continue;
             }
-            candidates.push(PlannedCandidate {
-                sort_key: semantic_sort_key(&nomination.intent.semantic_key()),
-                uncertainty,
-                nomination,
-            });
-        }
-        candidates.sort_by(|left, right| {
-            left.uncertainty
-                .partial_cmp(&right.uncertainty)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.sort_key.cmp(&right.sort_key))
-        });
 
-        let disruptive: Vec<_> = candidates
-            .iter()
-            .filter(|candidate| is_disruptive(&candidate.nomination.intent))
-            .take(MAX_DISRUPTIVE_ACTIONS_PER_CYCLE)
-            .collect();
-        let selected: Vec<_> = if disruptive.is_empty() {
-            candidates
-                .iter()
-                .filter(|candidate| !is_disruptive(&candidate.nomination.intent))
-                .take(MAX_SOFT_ACTIONS_PER_CYCLE)
-                .collect()
+            let route = route_decision(&nomination.intent, probability, confidence);
+            let Some(mut route) = route else {
+                let reason = if confidence < RECOMMEND_CONFIDENCE_FLOOR {
+                    PlanAbstentionReason::LowConfidence
+                } else {
+                    PlanAbstentionReason::LowProbability
+                };
+                push_rejection(&mut rejections, rejection_for_abstention(reason));
+                if !push_abstention(
+                    &mut abstentions,
+                    &nomination,
+                    probability,
+                    confidence,
+                    uncertainty,
+                    reason,
+                ) {
+                    abstentions_dropped = abstentions_dropped.saturating_add(1);
+                }
+                continue;
+            };
+            // Selection must know whether an Apply can cross the current
+            // materialization seam. Otherwise a high-confidence unsupported
+            // intent can win the bounded action slot every cycle and disappear
+            // later in `materialize_unified`, starving executable work while
+            // looking like a mysterious selected->materialized loss.
+            //
+            // Withhold authority conservatively: unsupported intents remain
+            // recommendations/observations, never Applied and never rewarded.
+            let withhold = if route == DecisionRoute::Apply
+                && !intent_has_live_actuator_bridge(nomination.source, &nomination.intent)
+            {
+                route = DecisionRoute::Recommend;
+                push_rejection(&mut rejections, PlanRejection::UnsupportedActuator);
+                Some(withhold_for_missing_bridge(&nomination.intent))
+            } else if route == DecisionRoute::Recommend {
+                Some(WithholdReason::BelowApplyFloor)
+            } else {
+                None
+            };
+            let floor_binding = (withhold == Some(WithholdReason::BelowApplyFloor)).then(|| {
+                floor_binding(
+                    &nomination,
+                    probability,
+                    confidence,
+                    uncertainty,
+                    action_authority.get(),
+                )
+            });
+
+            let dropped = insert_ranked_candidate(
+                &mut candidates,
+                PlannedCandidate {
+                    sort_key: semantic,
+                    score: decision_quality(probability, confidence, uncertainty),
+                    probability,
+                    confidence,
+                    uncertainty,
+                    route,
+                    withhold,
+                    floor_binding,
+                    nomination,
+                },
+                &mut rejections,
+            );
+            match dropped {
+                RankedInsert::Duplicate => {
+                    duplicates_dropped = duplicates_dropped.saturating_add(1);
+                }
+                RankedInsert::Capacity => {
+                    candidate_capacity_dropped = candidate_capacity_dropped.saturating_add(1);
+                }
+                RankedInsert::Kept => {}
+            }
+        }
+
+        let mut disruptive = Vec::new();
+        let mut soft = Vec::new();
+        let mut recommendations = Vec::new();
+        let mut budget_dropped = false;
+        let mut budget_withheld = 0_u32;
+        let mut floor_gap = ApplyFloorGap::default();
+        for candidate in candidates {
+            let mut decision = candidate.into_decision(&support);
+            match decision.route {
+                DecisionRoute::Apply if is_disruptive(&decision.intent) => {
+                    if disruptive.len() < MAX_DISRUPTIVE_ACTIONS_PER_CYCLE {
+                        disruptive.push(decision);
+                    } else {
+                        budget_dropped = true;
+                        demote_for_action_budget(&mut decision);
+                        retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+                    }
+                }
+                DecisionRoute::Apply => {
+                    if soft.len() < MAX_SOFT_ACTIONS_PER_CYCLE {
+                        soft.push(decision);
+                    } else {
+                        budget_dropped = true;
+                        demote_for_action_budget(&mut decision);
+                        retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+                    }
+                }
+                DecisionRoute::Recommend => {
+                    observe_floor_gap(&mut floor_gap, &decision);
+                    if !retain_recommendation(&mut recommendations, decision, &mut budget_withheld)
+                    {
+                        budget_dropped = true;
+                    }
+                }
+            }
+        }
+        let decisions = if disruptive.is_empty() {
+            soft
         } else {
+            for mut decision in soft {
+                budget_dropped = true;
+                demote_for_action_budget(&mut decision);
+                retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+            }
             disruptive
         };
-        if selected.len() < candidates.len() {
-            rejections.push(PlanRejection::ActionBudget);
+        if budget_withheld > 0 {
+            budget_dropped = true;
         }
+        if budget_dropped {
+            push_rejection(&mut rejections, PlanRejection::ActionBudget);
+        }
+
+        let outcome = if !decisions.is_empty() || !recommendations.is_empty() {
+            PlanOutcome::Decided
+        } else if let Some(abstention) = abstentions.first() {
+            PlanOutcome::Abstained(abstention.reason)
+        } else {
+            PlanOutcome::Abstained(PlanAbstentionReason::NoCandidate)
+        };
 
         UnifiedPlan {
             identity: state.identity,
-            decisions: selected
-                .into_iter()
-                .map(|candidate| UnifiedDecision {
-                    intent: candidate.nomination.intent.clone(),
-                    source: candidate.nomination.source,
-                    expected: candidate.nomination.expected.clone(),
-                    support: support.clone(),
-                    uncertainty: BoundedProbability::try_new(candidate.uncertainty)
-                        .expect("bounded uncertainty"),
-                })
-                .collect(),
+            decisions,
+            recommendations,
+            abstentions,
             support,
             rejections,
+            outcome,
+            stale_targets,
+            budget_withheld,
+            duplicates_dropped,
+            candidate_capacity_dropped,
+            abstentions_dropped,
+            floor_gap,
         }
     }
 }
 
 struct PlannedCandidate {
     sort_key: String,
+    score: f32,
+    probability: f32,
+    confidence: f32,
     uncertainty: f32,
+    route: DecisionRoute,
+    withhold: Option<WithholdReason>,
+    floor_binding: Option<FloorBinding>,
     nomination: ActionNomination,
+}
+
+impl PlannedCandidate {
+    fn into_decision(self, support: &BoundedSupportSet) -> UnifiedDecision {
+        let mut decision_support = BoundedSupportSet::new();
+        let _ = decision_support.insert(self.nomination.origin);
+        for origin in support.origins() {
+            let _ = decision_support.insert(*origin);
+        }
+        UnifiedDecision {
+            intent: self.nomination.intent,
+            source: self.nomination.source,
+            expected: self.nomination.expected,
+            support: decision_support,
+            probability: bounded_probability(self.probability),
+            producer_probability: self.nomination.producer_probability,
+            confidence: bounded_probability(self.confidence),
+            producer_confidence: self.nomination.producer_confidence,
+            uncertainty: bounded_probability(self.uncertainty),
+            route: self.route,
+            withhold: self.withhold,
+            floor_binding: self.floor_binding,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionRoute {
+    Apply,
+    Recommend,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanAbstentionReason {
+    NoCandidate,
+    DecisiveVeto,
+    UncertainContext,
+    LowProbability,
+    LowConfidence,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanOutcome {
+    Decided,
+    Abstained(PlanAbstentionReason),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -325,7 +902,12 @@ pub enum PlanRejection {
     DuplicateIntent,
     DecisiveVeto,
     UncertainContext,
+    LowProbability,
+    LowConfidence,
+    NominationCapacity,
+    CandidateCapacity,
     ActionBudget,
+    UnsupportedActuator,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -334,15 +916,635 @@ pub struct UnifiedDecision {
     pub source: crate::engine::cognitive_contract::NominationSource,
     pub expected: crate::engine::cognitive_contract::ExpectedOutcome,
     pub support: BoundedSupportSet,
+    pub probability: BoundedProbability,
+    pub producer_probability: BoundedProbability,
+    pub confidence: BoundedProbability,
+    pub producer_confidence: BoundedProbability,
     pub uncertainty: BoundedProbability,
+    pub route: DecisionRoute,
+    /// Why this decision stopped before materialization. Apply decisions have
+    /// none: they still have to cross rollout, materialization, and execution.
+    pub withhold: Option<WithholdReason>,
+    /// Which score component kept a below-floor recommendation from Apply.
+    /// Absent unless `withhold` is `BelowApplyFloor`.
+    pub floor_binding: Option<FloorBinding>,
+}
+
+/// The component that left a bridged nomination under the apply floor.
+///
+/// These are mutually exclusive and ordered by cause: a producer that never
+/// cleared the floor is not blamed on a later cap, and a calibration ceiling
+/// is not blamed on authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorBinding {
+    /// The producer's own probability or confidence is already under the floor.
+    ProducerBelowFloor,
+    /// Current-state freshness raised uncertainty above the nomination's own.
+    UncertaintyCap,
+    /// Generation/learning authority pulled the estimate under the floor.
+    AuthorityCap,
+    /// RLCD or predictable-block memory lowered the nomination before routing.
+    CalibrationCap,
+}
+
+/// Signed distance of emitted below-floor recommendations to their apply floor.
+///
+/// `distance = min((p - p_floor) / p_floor, (c - c_floor) / c_floor)`.
+/// The buckets are the distribution requested for the floor diagnosis.
+/// Floors themselves are not stored here and are not changed by recording.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ApplyFloorGap {
+    pub producer: u64,
+    pub uncertainty: u64,
+    pub authority: u64,
+    pub calibration: u64,
+    pub distance_lt_neg_50: u64,
+    pub distance_neg_50_to_neg_20: u64,
+    pub distance_neg_20_to_neg_10: u64,
+    pub distance_neg_10_to_zero: u64,
+    pub distance_zero_to_pos_10: u64,
+    pub distance_pos_10_to_pos_20: u64,
+    pub distance_gt_pos_20: u64,
+    pub family_boost: u64,
+    pub family_throttle: u64,
+    pub family_freeze: u64,
+    pub family_qos: u64,
+    pub family_prewarm: u64,
+    pub family_other: u64,
+    /// Observed probability bins for below-floor recommendations.
+    /// `[0.70, 0.75)` is the legacy bronze prior `1 - 0.30`.
+    pub score_50: u64,
+    pub score_55: u64,
+    pub score_60: u64,
+    pub score_65: u64,
+    pub score_70: u64,
+    pub score_75: u64,
+    pub score_80: u64,
+}
+
+impl ApplyFloorGap {
+    pub fn observe(
+        &mut self,
+        binding: FloorBinding,
+        gap: f32,
+        intent: &UnifiedIntent,
+        probability: f32,
+    ) {
+        let binding_slot = match binding {
+            FloorBinding::ProducerBelowFloor => &mut self.producer,
+            FloorBinding::UncertaintyCap => &mut self.uncertainty,
+            FloorBinding::AuthorityCap => &mut self.authority,
+            FloorBinding::CalibrationCap => &mut self.calibration,
+        };
+        *binding_slot = binding_slot.saturating_add(1);
+        let distance_slot = if gap < -0.50 {
+            &mut self.distance_lt_neg_50
+        } else if gap < -0.20 {
+            &mut self.distance_neg_50_to_neg_20
+        } else if gap < -0.10 {
+            &mut self.distance_neg_20_to_neg_10
+        } else if gap < 0.0 {
+            &mut self.distance_neg_10_to_zero
+        } else if gap < 0.10 {
+            &mut self.distance_zero_to_pos_10
+        } else if gap < 0.20 {
+            &mut self.distance_pos_10_to_pos_20
+        } else {
+            &mut self.distance_gt_pos_20
+        };
+        *distance_slot = distance_slot.saturating_add(1);
+        let family_slot = match intent {
+            UnifiedIntent::ProcessBoost(_) => &mut self.family_boost,
+            UnifiedIntent::ProcessThrottle(_) => &mut self.family_throttle,
+            UnifiedIntent::ProcessFreeze(_) => &mut self.family_freeze,
+            UnifiedIntent::ThreadQos(_) => &mut self.family_qos,
+            UnifiedIntent::Prewarm(_) => &mut self.family_prewarm,
+            _ => &mut self.family_other,
+        };
+        *family_slot = family_slot.saturating_add(1);
+        let score_slot = if probability < 0.55 {
+            &mut self.score_50
+        } else if probability < 0.60 {
+            &mut self.score_55
+        } else if probability < 0.65 {
+            &mut self.score_60
+        } else if probability < 0.70 {
+            &mut self.score_65
+        } else if probability < 0.75 {
+            &mut self.score_70
+        } else if probability < 0.80 {
+            &mut self.score_75
+        } else {
+            &mut self.score_80
+        };
+        *score_slot = score_slot.saturating_add(1);
+    }
+
+    pub fn saturating_add(&mut self, other: &Self) {
+        self.producer = self.producer.saturating_add(other.producer);
+        self.uncertainty = self.uncertainty.saturating_add(other.uncertainty);
+        self.authority = self.authority.saturating_add(other.authority);
+        self.calibration = self.calibration.saturating_add(other.calibration);
+        self.distance_lt_neg_50 = self
+            .distance_lt_neg_50
+            .saturating_add(other.distance_lt_neg_50);
+        self.distance_neg_50_to_neg_20 = self
+            .distance_neg_50_to_neg_20
+            .saturating_add(other.distance_neg_50_to_neg_20);
+        self.distance_neg_20_to_neg_10 = self
+            .distance_neg_20_to_neg_10
+            .saturating_add(other.distance_neg_20_to_neg_10);
+        self.distance_neg_10_to_zero = self
+            .distance_neg_10_to_zero
+            .saturating_add(other.distance_neg_10_to_zero);
+        self.distance_zero_to_pos_10 = self
+            .distance_zero_to_pos_10
+            .saturating_add(other.distance_zero_to_pos_10);
+        self.distance_pos_10_to_pos_20 = self
+            .distance_pos_10_to_pos_20
+            .saturating_add(other.distance_pos_10_to_pos_20);
+        self.distance_gt_pos_20 = self
+            .distance_gt_pos_20
+            .saturating_add(other.distance_gt_pos_20);
+        self.family_boost = self.family_boost.saturating_add(other.family_boost);
+        self.family_throttle = self.family_throttle.saturating_add(other.family_throttle);
+        self.family_freeze = self.family_freeze.saturating_add(other.family_freeze);
+        self.family_qos = self.family_qos.saturating_add(other.family_qos);
+        self.family_prewarm = self.family_prewarm.saturating_add(other.family_prewarm);
+        self.family_other = self.family_other.saturating_add(other.family_other);
+        self.score_50 = self.score_50.saturating_add(other.score_50);
+        self.score_55 = self.score_55.saturating_add(other.score_55);
+        self.score_60 = self.score_60.saturating_add(other.score_60);
+        self.score_65 = self.score_65.saturating_add(other.score_65);
+        self.score_70 = self.score_70.saturating_add(other.score_70);
+        self.score_75 = self.score_75.saturating_add(other.score_75);
+        self.score_80 = self.score_80.saturating_add(other.score_80);
+    }
+
+    pub fn binding_total(&self) -> u64 {
+        self.producer
+            .saturating_add(self.uncertainty)
+            .saturating_add(self.authority)
+            .saturating_add(self.calibration)
+    }
+
+    pub fn distance_total(&self) -> u64 {
+        self.distance_lt_neg_50
+            .saturating_add(self.distance_neg_50_to_neg_20)
+            .saturating_add(self.distance_neg_20_to_neg_10)
+            .saturating_add(self.distance_neg_10_to_zero)
+            .saturating_add(self.distance_zero_to_pos_10)
+            .saturating_add(self.distance_pos_10_to_pos_20)
+            .saturating_add(self.distance_gt_pos_20)
+    }
+
+    pub fn family_total(&self) -> u64 {
+        self.family_boost
+            .saturating_add(self.family_throttle)
+            .saturating_add(self.family_freeze)
+            .saturating_add(self.family_qos)
+            .saturating_add(self.family_prewarm)
+            .saturating_add(self.family_other)
+    }
+}
+
+/// Terminal reason for a nomination that was seen and did not become Apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WithholdReason {
+    BelowApplyFloor,
+    NoBridge,
+    UnsupportedFamily,
+    /// Cleared the apply floor, then lost the per-cycle action slot. It is not
+    /// an Apply and it is not a below-floor recommendation.
+    ActionBudget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnifiedAbstention {
+    pub intent: UnifiedIntent,
+    pub source: crate::engine::cognitive_contract::NominationSource,
+    pub probability: BoundedProbability,
+    pub confidence: BoundedProbability,
+    pub uncertainty: BoundedProbability,
+    pub reason: PlanAbstentionReason,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedPlan {
     pub identity: crate::engine::cognitive_contract::CognitiveIdentity,
     pub decisions: Vec<UnifiedDecision>,
+    pub recommendations: Vec<UnifiedDecision>,
+    pub abstentions: Vec<UnifiedAbstention>,
     pub support: BoundedSupportSet,
     pub rejections: Vec<PlanRejection>,
+    pub outcome: PlanOutcome,
+    pub stale_targets: u32,
+    pub budget_withheld: u32,
+    pub duplicates_dropped: u32,
+    pub candidate_capacity_dropped: u32,
+    pub abstentions_dropped: u32,
+    /// Binding cause and distance buckets for recommendations emitted because
+    /// they sit under the apply floor. One observation per emitted recommendation.
+    pub floor_gap: ApplyFloorGap,
+}
+
+impl UnifiedPlan {
+    /// Every nomination that entered planning has exactly one terminal slot.
+    pub fn terminals_account_for(&self, nominations_considered: usize) -> bool {
+        let accounted = self.decisions.len()
+            + self.recommendations.len()
+            + self.abstentions.len()
+            + self.stale_targets as usize
+            + self.budget_withheld as usize
+            + self.duplicates_dropped as usize
+            + self.candidate_capacity_dropped as usize
+            + self.abstentions_dropped as usize;
+        accounted == nominations_considered
+    }
+}
+
+fn observe_floor_gap(floor_gap: &mut ApplyFloorGap, decision: &UnifiedDecision) {
+    if decision.withhold != Some(WithholdReason::BelowApplyFloor) {
+        return;
+    }
+    let Some(binding) = decision.floor_binding else {
+        return;
+    };
+    floor_gap.observe(
+        binding,
+        relative_floor_gap(
+            decision.probability.get(),
+            decision.confidence.get(),
+            &decision.intent,
+        ),
+        &decision.intent,
+        decision.probability.get(),
+    );
+}
+
+fn demote_for_action_budget(decision: &mut UnifiedDecision) {
+    decision.route = DecisionRoute::Recommend;
+    decision.withhold = Some(WithholdReason::ActionBudget);
+    decision.floor_binding = None;
+}
+
+/// Keeps a terminal recommendation inside the cycle cap.
+///
+/// A nomination that already cleared the apply floor is preferred over one
+/// that was only below the floor, because the floor miss is already in
+/// `floor_gap`. Returns whether the decision itself was stored.
+fn retain_recommendation(
+    recommendations: &mut Vec<UnifiedDecision>,
+    decision: UnifiedDecision,
+    budget_withheld: &mut u32,
+) -> bool {
+    if recommendations.len() < MAX_RECOMMENDATIONS_PER_CYCLE {
+        recommendations.push(decision);
+        return true;
+    }
+    if decision.withhold == Some(WithholdReason::ActionBudget) {
+        if let Some(index) = recommendations
+            .iter()
+            .position(|kept| kept.withhold == Some(WithholdReason::BelowApplyFloor))
+        {
+            recommendations.remove(index);
+            *budget_withheld = budget_withheld.saturating_add(1);
+            recommendations.push(decision);
+            return true;
+        }
+    }
+    *budget_withheld = budget_withheld.saturating_add(1);
+    false
+}
+
+fn estimate_decision(
+    nomination: &ActionNomination,
+    uncertainty: f32,
+    action_authority: BoundedProbability,
+) -> (f32, f32) {
+    let confidence = nomination
+        .confidence
+        .get()
+        .min((1.0 - uncertainty).clamp(0.0, 1.0));
+    // Authority adjusts how much observed uncertainty should count against the
+    // expected benefit. It may reduce a producer's calibrated probability, but
+    // it cannot manufacture more certainty than the nomination supplied.
+    let authority = action_authority.get();
+    let authority_adjusted = (1.0 - uncertainty * (1.5 - authority)).clamp(0.0, 1.0);
+    let probability = nomination.probability.get().min(authority_adjusted);
+    (probability, confidence)
+}
+
+fn decision_quality(probability: f32, confidence: f32, uncertainty: f32) -> f32 {
+    probability * confidence * (1.0 - uncertainty).clamp(0.0, 1.0)
+}
+
+pub(crate) fn apply_floor_probability(intent: &UnifiedIntent) -> f32 {
+    apply_floors(intent).0
+}
+
+fn apply_floors(intent: &UnifiedIntent) -> (f32, f32) {
+    if is_disruptive(intent) {
+        (
+            DISRUPTIVE_APPLY_PROBABILITY_FLOOR,
+            DISRUPTIVE_APPLY_CONFIDENCE_FLOOR,
+        )
+    } else {
+        (SOFT_APPLY_PROBABILITY_FLOOR, SOFT_APPLY_CONFIDENCE_FLOOR)
+    }
+}
+
+fn relative_floor_gap(probability: f32, confidence: f32, intent: &UnifiedIntent) -> f32 {
+    let (probability_floor, confidence_floor) = apply_floors(intent);
+    let probability_gap = (probability - probability_floor) / probability_floor;
+    let confidence_gap = (confidence - confidence_floor) / confidence_floor;
+    probability_gap.min(confidence_gap)
+}
+
+fn floor_binding(
+    nomination: &ActionNomination,
+    probability: f32,
+    confidence: f32,
+    uncertainty: f32,
+    _authority: f32,
+) -> FloorBinding {
+    let (probability_floor, confidence_floor) = apply_floors(&nomination.intent);
+    let producer_probability = nomination.producer_probability.get();
+    let producer_confidence = nomination.producer_confidence.get();
+    if producer_probability < probability_floor || producer_confidence < confidence_floor {
+        return FloorBinding::ProducerBelowFloor;
+    }
+    if nomination.probability.get() + f32::EPSILON < producer_probability
+        || nomination.confidence.get() + f32::EPSILON < producer_confidence
+    {
+        return FloorBinding::CalibrationCap;
+    }
+    if uncertainty > nomination.uncertainty.get() + 1.0e-4 {
+        return FloorBinding::UncertaintyCap;
+    }
+    let _ = (probability, confidence);
+    FloorBinding::AuthorityCap
+}
+
+fn route_decision(
+    intent: &UnifiedIntent,
+    probability: f32,
+    confidence: f32,
+) -> Option<DecisionRoute> {
+    let (probability_floor, confidence_floor) = apply_floors(intent);
+    if probability >= probability_floor && confidence >= confidence_floor {
+        Some(DecisionRoute::Apply)
+    } else if probability >= RECOMMEND_PROBABILITY_FLOOR && confidence >= RECOMMEND_CONFIDENCE_FLOOR
+    {
+        Some(DecisionRoute::Recommend)
+    } else {
+        None
+    }
+}
+
+/// Production materialization capability known by the Unified planner.
+///
+/// This is deliberately narrower than the intent vocabulary. The contract can
+/// describe future actions before Apollo has a safe host bridge for them, but
+/// such intents must stay recommendation-only until that bridge exists.
+/// Markov Prewarm is the one non-root special bridge currently owned by the
+/// daemon cycle; all other live bridges project through `materialize_unified`.
+pub fn intent_has_live_actuator_bridge(source: NominationSource, intent: &UnifiedIntent) -> bool {
+    matches!(
+        intent,
+        UnifiedIntent::ProcessBoost(_)
+            | UnifiedIntent::ProcessThrottle(_)
+            | UnifiedIntent::ProcessFreeze(_)
+            | UnifiedIntent::ProcessUnfreeze(_)
+            | UnifiedIntent::ThreadQos(_)
+            | UnifiedIntent::KernelTuning(_)
+            | UnifiedIntent::MemoryPolicy(_)
+            | UnifiedIntent::Spotlight(_)
+            | UnifiedIntent::Quarantine(_)
+    ) || (source == NominationSource::Markov && matches!(intent, UnifiedIntent::Prewarm(_)))
+}
+
+fn withhold_for_missing_bridge(intent: &UnifiedIntent) -> WithholdReason {
+    match intent {
+        UnifiedIntent::Prewarm(_) => WithholdReason::NoBridge,
+        _ => WithholdReason::UnsupportedFamily,
+    }
+}
+
+enum RankedInsert {
+    Kept,
+    Duplicate,
+    Capacity,
+}
+
+fn insert_ranked_candidate(
+    candidates: &mut Vec<PlannedCandidate>,
+    candidate: PlannedCandidate,
+    rejections: &mut Vec<PlanRejection>,
+) -> RankedInsert {
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|existing| existing.sort_key == candidate.sort_key)
+    {
+        push_rejection(rejections, PlanRejection::DuplicateIntent);
+        if candidate_order(&candidate, existing) == Ordering::Less {
+            *existing = candidate;
+            candidates.sort_by(candidate_order);
+        }
+        return RankedInsert::Duplicate;
+    }
+
+    candidates.push(candidate);
+    candidates.sort_by(candidate_order);
+    if candidates.len() > MAX_RANKED_CANDIDATES {
+        candidates.pop();
+        push_rejection(rejections, PlanRejection::CandidateCapacity);
+        return RankedInsert::Capacity;
+    }
+    RankedInsert::Kept
+}
+
+fn candidate_order(left: &PlannedCandidate, right: &PlannedCandidate) -> Ordering {
+    right
+        .score
+        .partial_cmp(&left.score)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.sort_key.cmp(&right.sort_key))
+        .then_with(|| {
+            right
+                .probability
+                .partial_cmp(&left.probability)
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| {
+            right
+                .confidence
+                .partial_cmp(&left.confidence)
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| {
+            left.uncertainty
+                .partial_cmp(&right.uncertainty)
+                .unwrap_or(Ordering::Equal)
+        })
+        .then_with(|| {
+            evidence_tier_rank(right.nomination.tier).cmp(&evidence_tier_rank(left.nomination.tier))
+        })
+        .then_with(|| {
+            nomination_source_rank(left.nomination.source)
+                .cmp(&nomination_source_rank(right.nomination.source))
+        })
+        .then_with(|| {
+            left.nomination
+                .expected
+                .objective
+                .cmp(&right.nomination.expected.objective)
+        })
+        .then_with(|| {
+            outcome_direction_rank(left.nomination.expected.direction)
+                .cmp(&outcome_direction_rank(right.nomination.expected.direction))
+        })
+        .then_with(|| {
+            left.nomination
+                .expected
+                .horizon_cycles
+                .cmp(&right.nomination.expected.horizon_cycles)
+        })
+        .then_with(|| {
+            left.nomination
+                .origin
+                .episode
+                .cmp(&right.nomination.origin.episode)
+        })
+        .then_with(|| {
+            signal_family_rank(left.nomination.origin.signal_family)
+                .cmp(&signal_family_rank(right.nomination.origin.signal_family))
+        })
+        .then_with(|| {
+            expert_rank(left.nomination.origin.producer)
+                .cmp(&expert_rank(right.nomination.origin.producer))
+        })
+        .then_with(|| {
+            left.nomination
+                .origin
+                .correlation_group
+                .cmp(&right.nomination.origin.correlation_group)
+        })
+}
+
+fn evidence_tier_rank(tier: EvidenceTier) -> u8 {
+    match tier {
+        EvidenceTier::Bronze => 0,
+        EvidenceTier::Silver => 1,
+        EvidenceTier::Gold => 2,
+    }
+}
+
+fn nomination_source_rank(source: NominationSource) -> u8 {
+    match source {
+        NominationSource::NativeTargeting => 0,
+        NominationSource::LearnedPolicy => 1,
+        NominationSource::Markov => 2,
+        NominationSource::WorldModel => 3,
+        NominationSource::Jepa => 4,
+        NominationSource::Nars => 5,
+        NominationSource::Mpc => 6,
+        NominationSource::Causal => 7,
+        NominationSource::Survival => 8,
+        NominationSource::Companion => 9,
+        NominationSource::Reflex => 10,
+        NominationSource::SysctlGovernor => 11,
+        NominationSource::IoGovernor => 12,
+        NominationSource::NetworkGovernor => 13,
+        NominationSource::EnergyGovernor => 14,
+        NominationSource::LegacyAdapter => 15,
+    }
+}
+
+fn outcome_direction_rank(direction: OutcomeDirection) -> u8 {
+    match direction {
+        OutcomeDirection::Improve => 0,
+        OutcomeDirection::Preserve => 1,
+        OutcomeDirection::Recover => 2,
+    }
+}
+
+fn signal_family_rank(family: SignalFamily) -> u8 {
+    match family {
+        SignalFamily::Representation => 0,
+        SignalFamily::Dynamics => 1,
+        SignalFamily::Temporal => 2,
+        SignalFamily::Belief => 3,
+        SignalFamily::Causal => 4,
+        SignalFamily::Value => 5,
+        SignalFamily::Planning => 6,
+        SignalFamily::Survival => 7,
+        SignalFamily::Memory => 8,
+        SignalFamily::Scheduling => 9,
+        SignalFamily::Network => 10,
+        SignalFamily::Energy => 11,
+        SignalFamily::Interaction => 12,
+    }
+}
+
+fn expert_rank(expert: ExpertId) -> u8 {
+    match expert {
+        ExpertId::Native => 0,
+        ExpertId::WorldModel => 1,
+        ExpertId::Jepa => 2,
+        ExpertId::Nars => 3,
+        ExpertId::Markov => 4,
+        ExpertId::Mpc => 5,
+        ExpertId::Causal => 6,
+        ExpertId::Survival => 7,
+        ExpertId::Companion => 8,
+        ExpertId::LearnedPolicy => 9,
+        ExpertId::DeterministicOracle => 10,
+    }
+}
+
+fn push_abstention(
+    abstentions: &mut Vec<UnifiedAbstention>,
+    nomination: &ActionNomination,
+    probability: f32,
+    confidence: f32,
+    uncertainty: f32,
+    reason: PlanAbstentionReason,
+) -> bool {
+    if abstentions.len() >= MAX_ABSTENTIONS_PER_CYCLE {
+        return false;
+    }
+    abstentions.push(UnifiedAbstention {
+        intent: nomination.intent.clone(),
+        source: nomination.source,
+        probability: bounded_probability(probability),
+        confidence: bounded_probability(confidence),
+        uncertainty: bounded_probability(uncertainty),
+        reason,
+    });
+    true
+}
+
+fn push_rejection(rejections: &mut Vec<PlanRejection>, rejection: PlanRejection) {
+    if rejections.len() < MAX_PLAN_REJECTIONS && !rejections.contains(&rejection) {
+        rejections.push(rejection);
+    }
+}
+
+fn rejection_for_abstention(reason: PlanAbstentionReason) -> PlanRejection {
+    match reason {
+        PlanAbstentionReason::UncertainContext => PlanRejection::UncertainContext,
+        PlanAbstentionReason::LowProbability => PlanRejection::LowProbability,
+        PlanAbstentionReason::LowConfidence => PlanRejection::LowConfidence,
+        PlanAbstentionReason::NoCandidate | PlanAbstentionReason::DecisiveVeto => {
+            PlanRejection::DecisiveVeto
+        }
+    }
+}
+
+fn bounded_probability(value: f32) -> BoundedProbability {
+    BoundedProbability::try_new(value.clamp(0.0, 1.0))
+        .expect("derived cognitive probability is finite and bounded")
 }
 
 fn semantic_sort_key(key: &IntentSemanticKey) -> String {
@@ -387,5 +1589,92 @@ fn relevant_uncertainty(intent: &UnifiedIntent, state: &UnifiedState) -> f32 {
             .memory
             .max(freshness.scheduling)
             .max(freshness.temporal_causal),
+    }
+}
+
+#[cfg(test)]
+mod ux_expansion_tests {
+    use super::*;
+    use crate::engine::latency_monitor::LATENCY_MIN_SAMPLES;
+
+    fn canary_ready_without_ux() -> HeadParityEvidence {
+        HeadParityEvidence {
+            shadow_eligible: MIN_ABSORPTION_CASES,
+            shadow_within_tolerance: MIN_ABSORPTION_CASES,
+            canary_eligible: MIN_ABSORPTION_CASES,
+            canary_within_tolerance: MIN_ABSORPTION_CASES,
+            healthy_millis: MIN_HEALTHY_MILLIS,
+            deadlines_total: 1_000,
+            deadlines_met: 1_000,
+            protected_or_identity_violations: 0,
+            unhandled_rollback_failures: 0,
+            abstention_checks: 4,
+            calibrated_abstentions: 4,
+            baseline_p95_ms: Some(40.0),
+            candidate_p95_ms: Some(42.0),
+            resource_budget_ok: true,
+            quality_budget_ok: true,
+            utility_parity: true,
+            parent_rollback_verified: true,
+            specialist_decision_required: false,
+            specialist_hot_path_enabled: true,
+            ux_scored: 0,
+            ux_healthy_streak: 0,
+            ux_regressions: 0,
+        }
+    }
+
+    #[test]
+    fn shadow_can_enter_canary_before_ux_is_measured() {
+        let evidence = canary_ready_without_ux();
+        assert!(evidence.shadow_gate_ready());
+        assert!(!evidence.absorption_gate_ready());
+        assert_eq!(
+            next_absorption_state(AbsorptionState::Shadow, &evidence),
+            AbsorptionState::Canary
+        );
+        assert_eq!(
+            next_absorption_state(AbsorptionState::Canary, &evidence),
+            AbsorptionState::Canary
+        );
+    }
+
+    #[test]
+    fn scored_healthy_ux_is_required_before_expansion() {
+        let mut evidence = canary_ready_without_ux();
+        for _ in 0..(LATENCY_MIN_SAMPLES - 1) {
+            evidence.record_scored_ux(false);
+        }
+        assert!(!evidence.absorption_gate_ready());
+        evidence.record_scored_ux(false);
+        assert!(evidence.absorption_gate_ready());
+        assert_eq!(
+            next_absorption_state(AbsorptionState::Canary, &evidence),
+            AbsorptionState::Absorbed
+        );
+        assert_eq!(LATENCY_MIN_SAMPLES, 3);
+    }
+
+    #[test]
+    fn negative_ux_stops_expansion_until_a_new_healthy_streak() {
+        let mut evidence = canary_ready_without_ux();
+        for _ in 0..LATENCY_MIN_SAMPLES {
+            evidence.record_scored_ux(false);
+        }
+        assert!(evidence.absorption_gate_ready());
+        evidence.record_scored_ux(true);
+        assert_eq!(evidence.ux_regressions, 1);
+        assert_eq!(evidence.ux_healthy_streak, 0);
+        assert!(!evidence.absorption_gate_ready());
+        assert_eq!(
+            next_absorption_state(AbsorptionState::Canary, &evidence),
+            AbsorptionState::Canary
+        );
+        for _ in 0..(LATENCY_MIN_SAMPLES - 1) {
+            evidence.record_scored_ux(false);
+        }
+        assert!(!evidence.absorption_gate_ready());
+        evidence.record_scored_ux(false);
+        assert!(evidence.absorption_gate_ready());
     }
 }

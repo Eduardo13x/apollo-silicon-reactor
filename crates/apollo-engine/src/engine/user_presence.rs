@@ -257,31 +257,31 @@ pub fn user_presence_modulator_narrowed_no_counter(
 /// Extends [`user_presence_modulator`] with two binary signals from
 /// [`UserContext`](super::user_context::UserContext):
 ///
-///   * `audio_active`        — coreaudiod is producing output OR CoreAudio
-///                             reports the default output device running
-///   * `has_sleep_assertion` — some non-Apollo process holds an IOKit
-///                             `PreventUserIdle*Sleep` assertion (after Step 1,
-///                             that includes `PreventUserIdleDisplaySleep`)
+/// * `audio_active` — coreaudiod is producing output OR CoreAudio
+///   reports the default output device running
+/// * `has_sleep_assertion` — some non-Apollo process holds an IOKit
+///   `PreventUserIdle*Sleep` assertion (after Step 1,
+///   that includes `PreventUserIdleDisplaySleep`)
 ///
 /// Tier rules (first match wins):
-///   1. `current_arousal >= CRISIS_AROUSAL_THRESHOLD` → 1.0 (survival > UX,
-///      identical to the base modulator)
-///   2. `audio_active || has_sleep_assertion` → 1.0
-///      (passive-content override: the user is consuming media or an app
-///      has explicitly asked the kernel to preserve wakefulness — throttling
-///      now is not a UX win, it's a stutter. Note: this returns 1.0, **not**
-///      a suppression multiplier — Apollo can still act on non-Observe
-///      votes, just without the extra penalty for "user is at keyboard".)
-///   3. else → delegate to [`user_presence_modulator`] (base band logic)
+/// 1. `current_arousal >= CRISIS_AROUSAL_THRESHOLD` → 1.0 (survival > UX,
+///    identical to the base modulator)
+/// 2. `audio_active || has_sleep_assertion` → 1.0
+///    (passive-content override: the user is consuming media or an app
+///    has explicitly asked the kernel to preserve wakefulness — throttling
+///    now is not a UX win, it's a stutter. Note: this returns 1.0, **not**
+///    a suppression multiplier — Apollo can still act on non-Observe
+///    votes, just without the extra penalty for "user is at keyboard".)
+/// 3. else → delegate to [`user_presence_modulator`] (base band logic)
 ///
 /// Why "passive content" wins over "active user":
-///   The base modulator treats `idle < 5s` + high HID rate as "active typing"
-///   and damps to 0.5. But a user watching a movie on the external display
-///   is `idle = 0s` (cursor still warm), `hid_rate = low`, and `audio_active
-///   = true`. Damping to 0.5 there penalises the very workload that needs
-///   smooth playback. The passive override returns 1.0 — no suppression of
-///   the throttle-class actions that keep memory healthy underneath the
-///   media playback.
+/// The base modulator treats `idle < 5s` + high HID rate as "active typing"
+/// and damps to 0.5. But a user watching a movie on the external display
+/// is `idle = 0s` (cursor still warm), `hid_rate = low`, and `audio_active
+/// = true`. Damping to 0.5 there penalises the very workload that needs
+/// smooth playback. The passive override returns 1.0 — no suppression of
+/// the throttle-class actions that keep memory healthy underneath the
+/// media playback.
 ///
 /// Why crisis still beats passive:
 ///   In a true OOM-imminent state (arousal ≥ 0.80), continued audio playback
@@ -336,9 +336,7 @@ mod tests {
         let m = user_presence_modulator(120.0, 0.0, 0.2);
         assert!(
             (m - IDLE_MULTIPLIER).abs() < f64::EPSILON,
-            "expected {} (idle), got {}",
-            IDLE_MULTIPLIER,
-            m
+            "expected {IDLE_MULTIPLIER} (idle), got {m}"
         );
     }
 
@@ -348,9 +346,7 @@ mod tests {
         let m = user_presence_modulator(1.5, 60.0, 0.3);
         assert!(
             (m - ACTIVE_MULTIPLIER).abs() < f64::EPSILON,
-            "expected {} (active), got {}",
-            ACTIVE_MULTIPLIER,
-            m
+            "expected {ACTIVE_MULTIPLIER} (active), got {m}"
         );
     }
 
@@ -361,9 +357,7 @@ mod tests {
         let m = user_presence_modulator(20.0, 2.0, 0.3);
         assert!(
             (m - SEMI_ACTIVE_MULTIPLIER).abs() < f64::EPSILON,
-            "expected {} (semi-active), got {}",
-            SEMI_ACTIVE_MULTIPLIER,
-            m
+            "expected {SEMI_ACTIVE_MULTIPLIER} (semi-active), got {m}"
         );
     }
 
@@ -376,16 +370,13 @@ mod tests {
         let m = user_presence_modulator(1.0, 80.0, 0.85);
         assert!(
             (m - IDLE_MULTIPLIER).abs() < f64::EPSILON,
-            "crisis must override suppression: expected {}, got {}",
-            IDLE_MULTIPLIER,
-            m
+            "crisis must override suppression: expected {IDLE_MULTIPLIER}, got {m}"
         );
         // Boundary check: exactly at the Crisis threshold also overrides.
         let m_boundary = user_presence_modulator(1.0, 80.0, CRISIS_AROUSAL_THRESHOLD);
         assert!(
             (m_boundary - IDLE_MULTIPLIER).abs() < f64::EPSILON,
-            "boundary arousal must override: got {}",
-            m_boundary
+            "boundary arousal must override: got {m_boundary}"
         );
     }
 
@@ -401,8 +392,7 @@ mod tests {
         let m = user_presence_modulator(45.0, 50.0, 0.3);
         assert!(
             (m - ACTIVE_MULTIPLIER).abs() < f64::EPSILON,
-            "high HID rate must trigger active suppression even with stale idle: got {}",
-            m
+            "high HID rate must trigger active suppression even with stale idle: got {m}"
         );
     }
 
@@ -617,11 +607,7 @@ mod tests {
                     let m = user_presence_modulator(idle, events, arousal);
                     assert!(
                         (ACTIVE_MULTIPLIER..=IDLE_MULTIPLIER).contains(&m),
-                        "multiplier out of bounds for idle={}, events={}, arousal={}: {}",
-                        idle,
-                        events,
-                        arousal,
-                        m
+                        "multiplier out of bounds for idle={idle}, events={events}, arousal={arousal}: {m}"
                     );
                 }
             }

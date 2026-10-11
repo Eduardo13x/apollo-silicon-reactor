@@ -3,9 +3,10 @@
 //! Locks semantics from docs/superpowers/plans/2026-10-01-apollo-robust-architecture.md §4.
 
 use apollo_engine::engine::recovery_contracts::{
-    ActionReceipt, Evaluation, EvaluationState, ExecutionState, MetricDirection, MetricState,
-    MetricUnit, MetricValue, ScopeWindow, SchemaVersion, reject_receipt_as_evaluation_benefit,
-    validate_evaluation, validate_metric_value, validate_receipt_not_evaluation, validate_scope,
+    reject_receipt_as_evaluation_benefit, validate_evaluation, validate_metric_value,
+    validate_receipt_not_evaluation, validate_scope, ActionReceipt, Evaluation, EvaluationState,
+    ExecutionState, MetricDirection, MetricState, MetricUnit, MetricValue, SchemaVersion,
+    ScopeWindow,
 };
 
 #[test]

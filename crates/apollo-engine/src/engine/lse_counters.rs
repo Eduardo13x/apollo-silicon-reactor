@@ -514,8 +514,9 @@ pub struct LockFreeMetrics {
     pub companion_affinity_alignments_total: AtomicU64,
 
     /// Sprint 13 Pressure-Router Gate (2026-05-30). Incremented every
-    /// cycle the daemon main loop SKIPPED the `companion_graph.observe_cycle`
-    /// + Phase 3.3 propagation block because `memory_pressure < mid_entry`
+    /// cycle the daemon main loop SKIPPED the
+    /// `companion_graph.observe_cycle` plus Phase 3.3 propagation block
+    /// because `memory_pressure < mid_entry`
     /// AND `cycle_count % 4 != 0`. Mirrors the existing 4-subsystem
     /// adaptive router gate at signal_intelligence.rs:404-424 (MoR-style
     /// conditional compute) and the Sprint 12 G12 `bus_saturated`
@@ -737,10 +738,12 @@ pub struct LockFreeMetrics {
     /// effect-decay watchdog. Bumps every time `execute_actions` Boost
     /// or SetThreadQoS arm declined to enroll a `PendingObservation`
     /// because the Mach mutation precondition chain failed:
-    ///   - dry_run mode (not counted — by design)
-    ///   - caps.can_taskpolicy = false
-    ///   - qos_mgr = None
-    ///   - set_tier / apply_raw returned success = false
+    ///
+    /// - dry_run mode (not counted — by design)
+    /// - caps.can_taskpolicy = false
+    /// - qos_mgr = None
+    /// - set_tier / apply_raw returned success = false
+    ///
     /// Stays at 0 on a fully-capable production daemon when every
     /// emitted Boost completes its syscall. A non-zero value signals
     /// either a degraded capability surface (build/host config) or a
@@ -750,11 +753,12 @@ pub struct LockFreeMetrics {
     pub effect_decay_phantom_enroll_skipped_total: AtomicU64,
     /// WarmBand pre-stage observability (commit 5346513 + audit F-03):
     /// `warm_band_fires` counts cycles where compute_warm_boost() returned
-    /// > 0.0 (i.e. the trend or absolute-temp trigger fired). `warm_boost_sum_x1000`
-    /// > accumulates the boost values (×1000 so we can publish f32 in an integer
-    /// > counter without float atomics) — divide by 1000 at the consumer to
-    /// > recover the f32 average. If these stay 0 over thousands of cycles
-    /// > under load, F-06 is confirmed — WarmBand is dead in practice.
+    /// greater than 0.0 (i.e. the trend or absolute-temp trigger fired).
+    /// `warm_boost_sum_x1000` accumulates the boost values (×1000 so we can
+    /// publish f32 in an integer counter without float atomics) — divide by
+    /// 1000 at the consumer to recover the f32 average. If these stay 0 over
+    /// thousands of cycles under load, F-06 is confirmed — WarmBand is dead
+    /// in practice.
     pub warm_band_fires: AtomicU64,
     pub warm_boost_sum_x1000: AtomicU64,
 }
@@ -1160,7 +1164,6 @@ impl LockFreeMetrics {
     }
 
     #[inline(always)]
-
     pub fn inc_hw_warning(&self) {
         self.hw_warnings.fetch_add(1, Ordering::Relaxed);
     }

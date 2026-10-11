@@ -74,6 +74,7 @@ fn context(adapted: &Adapted, unadapted: bool) -> ActionContext {
         is_on_battery: Some(unadapted),
         wakeups_per_sec: Some(if unadapted { 4_000.0 } else { 1.0 }),
         ctx_switches_per_sec: Some(if unadapted { 90_000.0 } else { 10.0 }),
+        distill_tick_scale: None,
     }
 }
 

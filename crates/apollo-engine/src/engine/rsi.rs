@@ -49,6 +49,42 @@ const MIN_REPLAY_EPISODES: usize = 4;
 // the causal unit; EvidencePromotion still refuses a single unpaired sample.
 const MIN_CANARY_ARMS: u64 = 1;
 const MIN_CANARY_WINDOWS: usize = 2;
+/// Same pressure abort the daemon already uses before overlay work.
+const RSI_OPTIONAL_PRESSURE: f64 = 0.65;
+
+/// Split observe from admit so a running canary can collect windows under
+/// Continuity Protected (media, `max_workers > 0`, speculation off) without
+/// unparking Foundry/JEPA-forecast admits or lowering [`MIN_CANARY_WINDOWS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RsiWorkGates {
+    pub observe: bool,
+    pub admit: bool,
+    pub keep_canary_live: bool,
+}
+
+pub fn rsi_work_gates(
+    enabled: bool,
+    memory_pressure: f64,
+    kill_switch: bool,
+    sleeping: bool,
+    speculation_allowed: bool,
+    max_workers: usize,
+    canary_running: bool,
+) -> RsiWorkGates {
+    let observe = enabled
+        && memory_pressure < RSI_OPTIONAL_PRESSURE
+        && !kill_switch
+        && !sleeping
+        && max_workers > 0;
+    RsiWorkGates {
+        observe,
+        admit: observe && speculation_allowed,
+        keep_canary_live: observe && canary_running,
+    }
+}
+
+/// Live-host promotion ceiling. Shared by MutationAuthority and the daemon.
+pub const PROMOTION_P95_MS: f64 = 75.0;
 const CANDIDATE_TTL_CYCLES: u64 = 10_000;
 const MAX_GENERATION_DEPTH: u64 = 8;
 /// Theseus Figure 2: the last green frame (improve the improver) stays gray.
@@ -252,6 +288,56 @@ pub struct RsiClock {
     pub unix_ms: u64,
 }
 
+/// Live survival snapshot presented to [`MutationAuthority`]. None of these
+/// values can invent evidence; they can only refuse a promotion.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PromotionGuards {
+    pub p95_ms: f64,
+    pub thermal: bool,
+    pub fluidity_degraded: bool,
+    pub swap_danger: bool,
+    pub survival_health_ok: bool,
+    /// A newly accepted C6 EvidencePromotion exists that has not already been
+    /// consumed by a committed RSI generation. This is a necessary guard only:
+    /// it does not alter canary grade, causal attribution, Survival, or hashes.
+    pub promoted_evidence_available: bool,
+}
+
+impl PromotionGuards {
+    pub fn nominal() -> Self {
+        Self {
+            p95_ms: 40.0,
+            thermal: false,
+            fluidity_degraded: false,
+            swap_danger: false,
+            survival_health_ok: true,
+            promoted_evidence_available: true,
+        }
+    }
+
+    fn promotion_reason(self) -> Option<&'static str> {
+        if !self.p95_ms.is_finite() || self.p95_ms >= PROMOTION_P95_MS {
+            return Some("p95-guard");
+        }
+        if self.thermal {
+            return Some("thermal-guard");
+        }
+        if self.fluidity_degraded {
+            return Some("fluidity-guard");
+        }
+        if self.swap_danger {
+            return Some("swap-guard");
+        }
+        if !self.survival_health_ok {
+            return Some("survival-not-ready");
+        }
+        if !self.promoted_evidence_available {
+            return Some("promoted-evidence-missing");
+        }
+        None
+    }
+}
+
 impl RsiClock {
     /// A durable clock must survive a daemon restart. Monotonic uptime is only
     /// valid inside one process and would otherwise make restored RSI state
@@ -335,6 +421,8 @@ pub struct CanaryWindow {
     pub control_thermal: bool,
     pub treatment_fluidity: f64,
     pub control_fluidity: f64,
+    #[serde(default)]
+    pub created_cycle: u64,
 }
 
 impl Default for CanaryWindow {
@@ -351,6 +439,7 @@ impl Default for CanaryWindow {
             control_thermal: false,
             treatment_fluidity: 0.0,
             control_fluidity: 0.0,
+            created_cycle: 0,
         }
     }
 }
@@ -368,6 +457,10 @@ pub struct CanarySample {
     pub control_thermal: bool,
     pub treatment_fluidity: f64,
     pub control_fluidity: f64,
+    /// Stratum shared by every arm sample currently accumulated. If the host
+    /// crosses pressure/thermal/interaction strata before an arm resolves, the
+    /// partial pair is censored instead of mixing unlike treatment/control data.
+    pub active_stratum: Option<u64>,
     pub last_arm_treatment: Option<bool>,
     pub experiment_id: String,
     pub windows: Vec<CanaryWindow>,
@@ -386,6 +479,7 @@ impl Default for CanarySample {
             control_thermal: false,
             treatment_fluidity: 0.0,
             control_fluidity: 0.0,
+            active_stratum: None,
             last_arm_treatment: None,
             experiment_id: String::new(),
             windows: Vec::new(),
@@ -514,6 +608,12 @@ pub struct RsiAttribution {
     pub control_cycles: u64,
     pub confounders: Vec<String>,
     pub created_cycle: u64,
+    #[serde(default)]
+    pub candidate_id: u64,
+    #[serde(default)]
+    pub artifact_hash: u64,
+    #[serde(default)]
+    pub parent_generation: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -548,6 +648,46 @@ pub struct RsiStatus {
     pub experience_need: String,
     pub strategy_family: String,
     pub dream: DreamReplayStatus,
+    /// Open candidate identity. Zero when idle.
+    #[serde(default)]
+    pub candidate_id: u64,
+    #[serde(default)]
+    pub canary_windows: u64,
+    #[serde(default)]
+    pub canary_windows_needed: u64,
+    /// Completed paired-canary evidence only. These exclude the in-progress
+    /// arm so consumers never mistake a half-window for benchmark evidence.
+    #[serde(default)]
+    pub canary_treatment_cycles: u64,
+    #[serde(default)]
+    pub canary_control_cycles: u64,
+    #[serde(default)]
+    pub canary_treatment_p95_ms: f64,
+    #[serde(default)]
+    pub canary_control_p95_ms: f64,
+    #[serde(default)]
+    pub canary_treatment_fluidity: f64,
+    #[serde(default)]
+    pub canary_control_fluidity: f64,
+    #[serde(default)]
+    pub canary_treatment_thermal: bool,
+    #[serde(default)]
+    pub canary_control_thermal: bool,
+    /// `pending` until attribution exists; then `supported`.
+    #[serde(default)]
+    pub causal: String,
+    #[serde(default)]
+    pub bounded: bool,
+    #[serde(default)]
+    pub survival_ok: bool,
+    #[serde(default)]
+    pub shadow_ok: bool,
+    #[serde(default)]
+    pub artifact_hash_ok: bool,
+    /// Why a running canary is not closing a window. Empty once a real
+    /// optional-work arm is credited. Never a substitute for a window.
+    #[serde(default)]
+    pub canary_hold: String,
 }
 
 impl Default for RsiStatus {
@@ -576,6 +716,23 @@ impl Default for RsiStatus {
             experience_need: String::new(),
             strategy_family: "none".to_string(),
             dream: DreamReplayStatus::default(),
+            candidate_id: 0,
+            canary_windows: 0,
+            canary_windows_needed: MIN_CANARY_WINDOWS as u64,
+            canary_treatment_cycles: 0,
+            canary_control_cycles: 0,
+            canary_treatment_p95_ms: 0.0,
+            canary_control_p95_ms: 0.0,
+            canary_treatment_fluidity: 0.0,
+            canary_control_fluidity: 0.0,
+            canary_treatment_thermal: false,
+            canary_control_thermal: false,
+            causal: "pending".to_string(),
+            bounded: false,
+            survival_ok: false,
+            shadow_ok: false,
+            artifact_hash_ok: false,
+            canary_hold: String::new(),
         }
     }
 }
@@ -597,6 +754,8 @@ struct PersistedRsi {
     compile_budget_remaining: u8,
     last_causal_improvement: Option<u64>,
     last_rejection: String,
+    #[serde(default)]
+    promoted_evidence_consumed_total: u64,
     #[serde(default)]
     episodes: Vec<ReplayEpisode>,
 }
@@ -711,7 +870,7 @@ impl CoreKnobs {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RsiRuntime {
     enabled: bool,
     active: GenerationId,
@@ -726,6 +885,10 @@ pub struct RsiRuntime {
     compile_budget_remaining: u8,
     last_causal_improvement: Option<u64>,
     last_rejection: String,
+    /// Monotonic count of accepted EvidencePromotion records already consumed
+    /// by committed generations. Durable so restart cannot reuse one promotion
+    /// as authority for another generation.
+    promoted_evidence_consumed_total: u64,
     foundry: SelfImprovementFoundry,
     canary: MicroCanary,
     episodes: Vec<ReplayEpisode>,
@@ -733,6 +896,10 @@ pub struct RsiRuntime {
     environment_pressure: f64,
     dream: DreamReplay,
     dream_admission_allowed: bool,
+    /// Live SurvE health. Not persisted: a restored runtime re-reads it.
+    survival_health_ok: bool,
+    /// Diagnostic only. Not persisted and not a window.
+    canary_hold: String,
 }
 
 impl Default for RsiRuntime {
@@ -771,6 +938,7 @@ impl RsiRuntime {
             compile_budget_remaining: 0,
             last_causal_improvement: None,
             last_rejection: String::new(),
+            promoted_evidence_consumed_total: 0,
             foundry: SelfImprovementFoundry::default(),
             canary,
             episodes: Vec::new(),
@@ -778,7 +946,13 @@ impl RsiRuntime {
             environment_pressure: 0.0,
             dream: DreamReplay::default(),
             dream_admission_allowed: false,
+            survival_health_ok: true,
+            canary_hold: String::new(),
         }
+    }
+
+    pub fn set_survival_health_ok(&mut self, ok: bool) {
+        self.survival_health_ok = ok;
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
@@ -842,6 +1016,36 @@ impl RsiRuntime {
 
     pub fn active_generation(&self) -> GenerationId {
         self.active
+    }
+
+    pub fn promoted_evidence_consumed_total(&self) -> u64 {
+        self.promoted_evidence_consumed_total
+    }
+
+    /// Bind a successful MutationAuthority transaction to the C6 promotion
+    /// inventory observed immediately before it. Callers must invoke this
+    /// before the same atomic RSI checkpoint that commits the generation.
+    pub fn consume_promoted_evidence_through(&mut self, accepted_total: u64) {
+        self.promoted_evidence_consumed_total =
+            self.promoted_evidence_consumed_total.max(accepted_total);
+    }
+
+    pub fn next_generation_id(&self) -> GenerationId {
+        GenerationId(
+            self.generations
+                .iter()
+                .map(|generation| generation.id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        )
+    }
+
+    pub fn rollback_target(&self) -> Option<GenerationId> {
+        self.generations
+            .iter()
+            .find(|generation| generation.id == self.active)
+            .and_then(|generation| generation.rollback_target)
     }
 
     pub fn is_enabled(&self) -> bool {
@@ -1498,6 +1702,14 @@ impl RsiRuntime {
         if clock.cycle <= self.candidates[index].proposal.created_cycle {
             return Err("stale-canary-window");
         }
+        if !sample.p95_ms.is_finite()
+            || !sample.optional_cost_ms.is_finite()
+            || !sample.fluidity.is_finite()
+            || !sample.pressure.is_finite()
+        {
+            self.touch(index, clock);
+            return Ok(self.candidates[index].lifecycle);
+        }
         if sample.pressure >= self.candidates[index].proposal.abort_if_pressure
             || (self.candidates[index].proposal.abort_if_thermal && sample.thermal)
         {
@@ -1505,11 +1717,18 @@ impl RsiRuntime {
             return Ok(RsiLifecycle::Rejected);
         }
         let window_stratum = sample.window_stratum();
-        if !sample.competing_actuation {
+        if !sample.competing_actuation && sample.optional_work_ran {
             let previous_arm = self.candidates[index].canary.last_arm_treatment;
             if let Some(treatment) = previous_arm {
-                self.accumulate_arm(index, treatment, &sample);
-                self.candidates[index].canary.last_arm_treatment = None;
+                let active_stratum = self.candidates[index].canary.active_stratum;
+                if active_stratum.is_some_and(|active| active != window_stratum) {
+                    reset_arm_totals(&mut self.candidates[index].canary);
+                    self.candidates[index].canary.last_arm_treatment = None;
+                } else {
+                    self.candidates[index].canary.active_stratum = Some(window_stratum);
+                    self.accumulate_arm(index, treatment, &sample);
+                    self.candidates[index].canary.last_arm_treatment = None;
+                }
             }
             let offer_stratum = opaque_stratum_hash(&["rsi-overlay", "optional-cadence"]);
             let offer = self.canary.offer_with_stratum(
@@ -1523,9 +1742,13 @@ impl RsiRuntime {
             );
             match offer {
                 ArmDecision::Treatment { .. } => {
+                    self.canary_hold.clear();
+                    self.candidates[index].canary.active_stratum = Some(window_stratum);
                     self.candidates[index].canary.last_arm_treatment = Some(true);
                 }
                 ArmDecision::WithholdAsControl { .. } => {
+                    self.canary_hold.clear();
+                    self.candidates[index].canary.active_stratum = Some(window_stratum);
                     self.candidates[index].canary.last_arm_treatment = Some(false);
                     self.canary.confirm_control_honoured();
                 }
@@ -1547,7 +1770,8 @@ impl RsiRuntime {
                 let _ = self.arm_private_canary(index, &intent_id, clock);
             } else {
                 let surface = self.candidates[index].proposal.surface;
-                let window = snapshot_window(&self.candidates[index].canary, window_stratum);
+                let window =
+                    snapshot_window(&self.candidates[index].canary, window_stratum, clock.cycle);
                 self.candidates[index].canary.windows.push(window);
                 reset_arm_totals(&mut self.candidates[index].canary);
                 let needed = self.required_windows(surface);
@@ -1571,11 +1795,18 @@ impl RsiRuntime {
     ) -> Result<RsiLifecycle, &'static str> {
         self.observe_clock(clock)?;
         let index = self.index_of(candidate_id)?;
-        if self.candidates[index].lifecycle != RsiLifecycle::EvidencePending
-            && self.candidates[index].lifecycle != RsiLifecycle::SurvivalPending
-        {
-            return Err("not-evidence-pending");
+        match self.candidates[index].lifecycle {
+            RsiLifecycle::EvidencePending => self.attribute_at(index, clock),
+            RsiLifecycle::SurvivalPending => self.survive_at(index, clock),
+            _ => Err("not-evidence-pending"),
         }
+    }
+
+    fn attribute_at(
+        &mut self,
+        index: usize,
+        clock: RsiClock,
+    ) -> Result<RsiLifecycle, &'static str> {
         let generating = self.candidates[index].proposal.generating_signal;
         let surface = self.candidates[index].proposal.surface;
         let nucleus_surface = surface.is_bounded_meta() || surface.is_bounded_core();
@@ -1711,6 +1942,11 @@ impl RsiRuntime {
         if treatment_fluidity + 0.02 < control_fluidity {
             confounders.push("fluidity".to_string());
         }
+        let artifact_hash = self.candidates[index]
+            .artifact
+            .as_ref()
+            .map(|artifact| artifact.artifact_hash)
+            .unwrap_or(0);
         self.candidates[index].attribution = Some(RsiAttribution {
             experiment_id: canary.experiment_id.clone(),
             metric_name: metric_name.to_string(),
@@ -1720,14 +1956,55 @@ impl RsiRuntime {
             control_cycles,
             confounders,
             created_cycle: clock.cycle,
+            candidate_id: self.candidates[index].proposal.candidate_id.0,
+            artifact_hash,
+            parent_generation: self.candidates[index].proposal.parent_generation.0,
         });
-        self.candidates[index].survival_ok = true;
         self.candidates[index].grade = RsiEvidenceGrade::CausallySupported;
-        self.candidates[index].lifecycle = RsiLifecycle::PromotionPending;
         if self.candidates[index]
             .artifact
             .as_ref()
             .is_some_and(|a| a.manifest.is_admissible())
+            && self.generations.iter().any(|g| g.id == self.active)
+        {
+            self.candidates[index].grade = RsiEvidenceGrade::Bounded;
+        }
+        self.touch(index, clock);
+        Ok(self.candidates[index].lifecycle)
+    }
+
+    fn survive_at(&mut self, index: usize, clock: RsiClock) -> Result<RsiLifecycle, &'static str> {
+        if self.candidates[index].attribution.is_none() {
+            self.fail(
+                index,
+                RsiLifecycle::Rejected,
+                "causal-support-missing",
+                clock,
+            );
+            return Ok(RsiLifecycle::Rejected);
+        }
+        if self.candidates[index].regression || !self.candidates[index].independent_metric_ok {
+            self.fail(index, RsiLifecycle::Rejected, "survival-incomplete", clock);
+            return Ok(RsiLifecycle::Rejected);
+        }
+        if !self.survival_health_ok {
+            self.candidates[index].survival_ok = false;
+            self.last_rejection = "survival-not-ready".to_string();
+            self.touch(index, clock);
+            return Ok(RsiLifecycle::SurvivalPending);
+        }
+        let treatment_cycles: u64 = self.candidates[index]
+            .canary
+            .windows
+            .iter()
+            .map(|window| window.treatment_cycles)
+            .sum();
+        self.candidates[index].survival_ok = true;
+        if self.candidates[index].grade == RsiEvidenceGrade::CausallySupported
+            && self.candidates[index]
+                .artifact
+                .as_ref()
+                .is_some_and(|a| a.manifest.is_admissible())
             && self.generations.iter().any(|g| g.id == self.active)
         {
             self.candidates[index].grade = RsiEvidenceGrade::Bounded;
@@ -1743,6 +2020,7 @@ impl RsiRuntime {
         {
             self.candidates[index].grade = RsiEvidenceGrade::Promotable;
         }
+        self.candidates[index].lifecycle = RsiLifecycle::PromotionPending;
         self.touch(index, clock);
         Ok(self.candidates[index].lifecycle)
     }
@@ -1809,6 +2087,67 @@ impl RsiRuntime {
     pub fn status(&self) -> RsiStatus {
         let open = self.open_candidate();
         let (hci, hci_basis) = self.headroom_closed_index();
+        let candidate_id = open.map(|c| c.proposal.candidate_id.0).unwrap_or(0);
+        let canary_windows = open.map(|c| c.canary.windows.len() as u64).unwrap_or(0);
+        let surface = open.map(|c| c.proposal.surface);
+        let causal_supported = open.is_some_and(|c| c.attribution.is_some());
+        let bounded = open.is_some_and(|c| {
+            c.artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.manifest.is_admissible())
+        }) && self.generations.iter().any(|g| g.id == self.active);
+        let survival_ok = open.is_some_and(|c| c.survival_ok);
+        let shadow_ok = open.is_some_and(|c| c.shadow_recorded);
+        let artifact_hash_ok = open.is_some_and(|c| {
+            c.artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.artifact_hash != 0)
+        });
+        let canary_windows_needed = surface
+            .map(|s| self.required_windows(s) as u64)
+            .unwrap_or(MIN_CANARY_WINDOWS as u64);
+        let (
+            canary_treatment_cycles,
+            canary_control_cycles,
+            canary_treatment_p95_ms,
+            canary_control_p95_ms,
+            canary_treatment_fluidity,
+            canary_control_fluidity,
+            canary_treatment_thermal,
+            canary_control_thermal,
+        ) = open
+            .filter(|candidate| !candidate.canary.windows.is_empty())
+            .map(|candidate| {
+                let windows = &candidate.canary.windows;
+                let window_count = windows.len() as f64;
+                (
+                    windows.iter().map(|window| window.treatment_cycles).sum(),
+                    windows.iter().map(|window| window.control_cycles).sum(),
+                    windows
+                        .iter()
+                        .map(|window| mean(window.treatment_p95_ms, window.treatment_cycles))
+                        .sum::<f64>()
+                        / window_count,
+                    windows
+                        .iter()
+                        .map(|window| mean(window.control_p95_ms, window.control_cycles))
+                        .sum::<f64>()
+                        / window_count,
+                    windows
+                        .iter()
+                        .map(|window| mean(window.treatment_fluidity, window.treatment_cycles))
+                        .sum::<f64>()
+                        / window_count,
+                    windows
+                        .iter()
+                        .map(|window| mean(window.control_fluidity, window.control_cycles))
+                        .sum::<f64>()
+                        / window_count,
+                    windows.iter().any(|window| window.treatment_thermal),
+                    windows.iter().any(|window| window.control_thermal),
+                )
+            })
+            .unwrap_or((0, 0, 0.0, 0.0, 0.0, 0.0, false, false));
         RsiStatus {
             enabled: self.enabled,
             active_generation: self.active.0,
@@ -1850,7 +2189,39 @@ impl RsiRuntime {
             experience_need: self.experience_need(),
             strategy_family: self.strategy_family(),
             dream: self.dream.status(),
+            candidate_id,
+            canary_windows,
+            canary_windows_needed,
+            canary_treatment_cycles,
+            canary_control_cycles,
+            canary_treatment_p95_ms,
+            canary_control_p95_ms,
+            canary_treatment_fluidity,
+            canary_control_fluidity,
+            canary_treatment_thermal,
+            canary_control_thermal,
+            causal: if causal_supported {
+                "supported".to_string()
+            } else {
+                "pending".to_string()
+            },
+            bounded,
+            survival_ok,
+            shadow_ok,
+            artifact_hash_ok,
+            canary_hold: self.canary_hold.clone(),
         }
+    }
+
+    /// Record why the running canary received no scoreable arm.
+    /// A credited arm clears it. This does not open a window.
+    pub fn note_canary_hold(&mut self, reason: &'static str) {
+        self.canary_hold = match reason {
+            "" | "overhead-budget" | "no-optional-work" | "competing-actuation" | "continuity" => {
+                reason.to_string()
+            }
+            _ => "other".to_string(),
+        };
     }
 
     fn operating_autonomy(&self) -> RsiAutonomyLevel {
@@ -1977,20 +2348,82 @@ impl RsiRuntime {
         if self.active.0 > 0 {
             return String::new();
         }
-        if let Some(candidate) = self.open_candidate() {
-            if candidate.lifecycle == RsiLifecycle::PromotionPending
-                && candidate.grade == RsiEvidenceGrade::Promotable
-            {
-                return "await-auth".to_string();
+        let Some(candidate) = self.open_candidate() else {
+            return self.last_rejection.clone();
+        };
+        let needed = self.required_windows(candidate.proposal.surface);
+        match candidate.lifecycle {
+            RsiLifecycle::Proposed | RsiLifecycle::Materializing => {
+                let need = self.experience_need();
+                if !need.is_empty() {
+                    need
+                } else {
+                    "materializing".to_string()
+                }
             }
-            return String::new();
+            RsiLifecycle::Shadow => "shadow-registration-missing".to_string(),
+            RsiLifecycle::CanaryPending => {
+                if candidate.shadow_recorded {
+                    "canary-pending".to_string()
+                } else {
+                    "shadow-registration-missing".to_string()
+                }
+            }
+            RsiLifecycle::CanaryRunning => {
+                if candidate.canary.windows.len() < needed {
+                    "insufficient-canary-windows".to_string()
+                } else {
+                    "causal-support-missing".to_string()
+                }
+            }
+            RsiLifecycle::EvidencePending => "causal-support-missing".to_string(),
+            RsiLifecycle::SurvivalPending => "survival-not-ready".to_string(),
+            RsiLifecycle::PromotionPending => {
+                if candidate.grade != RsiEvidenceGrade::Promotable {
+                    if candidate.attribution.is_none() {
+                        "causal-support-missing".to_string()
+                    } else if !candidate.shadow_recorded {
+                        "shadow-registration-missing".to_string()
+                    } else if !candidate.survival_ok {
+                        "survival-not-ready".to_string()
+                    } else if candidate.proposal.parent_generation != self.active {
+                        "generation-mismatch".to_string()
+                    } else if candidate
+                        .artifact
+                        .as_ref()
+                        .map(|artifact| artifact.artifact_hash == 0)
+                        .unwrap_or(true)
+                    {
+                        "artifact-hash-mismatch".to_string()
+                    } else {
+                        "not-promotable".to_string()
+                    }
+                } else if matches!(
+                    self.last_rejection.as_str(),
+                    "p95-guard"
+                        | "thermal-guard"
+                        | "swap-guard"
+                        | "fluidity-guard"
+                        | "survival-not-ready"
+                        | "mutation-budget"
+                        | "generation-depth"
+                        | "parent-mismatch"
+                        | "artifact-hash-mismatch"
+                        | "promoted-evidence-missing"
+                        | "scarred-mutation"
+                ) {
+                    self.last_rejection.clone()
+                } else {
+                    "await-auth".to_string()
+                }
+            }
+            _ => self.last_rejection.clone(),
         }
-        self.last_rejection.clone()
     }
 
     /// Cheap identity of the durable RSI checkpoint. The daemon persists when
     /// this changes so a crash cannot drop a promotion, rollback, or episode.
-    pub fn checkpoint_token(&self) -> (bool, u64, u64, String, String, usize) {
+    pub fn checkpoint_token(&self) -> (bool, u64, u64, String, String, u64) {
         let status = self.status();
         (
             self.enabled,
@@ -1998,10 +2431,11 @@ impl RsiRuntime {
             status.rollbacks,
             status.lifecycle,
             status.last_rejection,
-            // Episodes are a bounded replay cache. Their growth must not turn
-            // into an fsync on the control loop; lifecycle changes above are
-            // the durable state that needs immediate recovery.
-            0,
+            // Episodes are a bounded replay cache and stay intentionally out of
+            // this token. Promoted-evidence consumption is authority state,
+            // though: losing it on crash would let one C6 promotion authorize
+            // more than one committed generation.
+            self.promoted_evidence_consumed_total,
         )
     }
 
@@ -2130,6 +2564,7 @@ impl RsiRuntime {
             compile_budget_remaining: self.compile_budget_remaining,
             last_causal_improvement: self.last_causal_improvement,
             last_rejection: self.last_rejection.clone(),
+            promoted_evidence_consumed_total: self.promoted_evidence_consumed_total,
             episodes: self.episodes.clone(),
         };
         let bytes = serde_json::to_vec(&persisted)
@@ -2204,6 +2639,7 @@ impl RsiRuntime {
         runtime.compile_budget_remaining = persisted.compile_budget_remaining;
         runtime.last_causal_improvement = persisted.last_causal_improvement;
         runtime.last_rejection = persisted.last_rejection;
+        runtime.promoted_evidence_consumed_total = persisted.promoted_evidence_consumed_total;
         runtime.episodes = persisted.episodes;
         runtime.dream = DreamReplay::load(&path.with_extension("dream.json")).unwrap_or_default();
         // Per-process monotonic clock: a restart must not inherit the previous
@@ -2254,62 +2690,74 @@ impl RsiRuntime {
         Ok(runtime)
     }
 
+    fn refuse_authority(&mut self, reason: &'static str) -> Result<GenerationId, &'static str> {
+        self.last_rejection = reason.to_string();
+        Err(reason)
+    }
+
     fn promote_from_authority(
         &mut self,
         candidate_id: CandidateId,
         expected_hash: u64,
         clock: RsiClock,
+        guards: PromotionGuards,
     ) -> Result<GenerationId, &'static str> {
         self.observe_clock(clock)?;
         if !self.enabled {
-            return Err("rsi-disabled");
+            return self.refuse_authority("rsi-disabled");
         }
         if self.generations.len() as u64 >= MAX_GENERATION_DEPTH {
-            return Err("generation-depth");
+            return self.refuse_authority("generation-depth");
         }
         self.refresh_hour(clock);
         if self.mutations_this_hour >= 1 {
-            return Err("mutation-budget");
+            return self.refuse_authority("mutation-budget");
         }
-        let index = self.index_of(candidate_id)?;
+        let index = match self.index_of(candidate_id) {
+            Ok(index) => index,
+            Err(reason) => return self.refuse_authority(reason),
+        };
         let candidate = &self.candidates[index];
         if candidate.lifecycle != RsiLifecycle::PromotionPending {
-            return Err("not-promotion-pending");
+            return self.refuse_authority("not-promotion-pending");
         }
         if candidate.grade != RsiEvidenceGrade::Promotable {
-            return Err("not-promotable");
+            return self.refuse_authority("not-promotable");
         }
         if candidate.regression || !candidate.survival_ok || !candidate.independent_metric_ok {
-            return Err("survival-incomplete");
+            return self.refuse_authority("survival-incomplete");
         }
         if candidate.proposal.parent_generation != self.active {
-            return Err("parent-mismatch");
+            return self.refuse_authority("parent-mismatch");
         }
         let Some(artifact) = candidate.artifact.as_ref() else {
-            return Err("missing-artifact");
+            return self.refuse_authority("missing-artifact");
         };
         if artifact.artifact_hash != expected_hash {
-            return Err("artifact-hash-mismatch");
+            return self.refuse_authority("artifact-hash-mismatch");
         }
         if !artifact.build_ok || !artifact.tests_ok || !artifact.manifest.is_admissible() {
-            return Err("artifact-inadmissible");
+            return self.refuse_authority("artifact-inadmissible");
         }
         if candidate.canary.windows.len() < self.required_windows(candidate.proposal.surface) {
-            return Err("canary-incomplete");
+            return self.refuse_authority("canary-incomplete");
         }
         if candidate.attribution.is_none() {
-            return Err("attribution-missing");
+            return self.refuse_authority("attribution-missing");
         }
         if self
             .scars
             .iter()
             .any(|scar| scar.artifact_hash == artifact.artifact_hash)
         {
-            return Err("scarred-mutation");
+            return self.refuse_authority("scarred-mutation");
+        }
+        if let Some(reason) = guards.promotion_reason() {
+            return self.refuse_authority(reason);
         }
         let mutation = MutationId(self.next_mutation);
         self.next_mutation = self.next_mutation.saturating_add(1);
-        let new_id = GenerationId(self.active.0.saturating_add(1));
+        let new_id = self.next_generation_id();
         let generation = RsiGeneration {
             id: new_id,
             parent: Some(self.active),
@@ -2341,6 +2789,7 @@ impl RsiRuntime {
         self.candidates[index].mutation_id = Some(mutation);
         self.mutations_this_hour = self.mutations_this_hour.saturating_add(1);
         self.last_causal_improvement = Some(clock.cycle);
+        self.last_rejection.clear();
         self.touch(index, clock);
         Ok(new_id)
     }
@@ -2543,6 +2992,9 @@ pub struct CanaryTickSample {
     pub pressure: f64,
     pub competing_actuation: bool,
     pub interaction_active: bool,
+    /// False when optional jobs did not run this cycle. Zero-work samples
+    /// must not close a canary window (anti-inflation).
+    pub optional_work_ran: bool,
 }
 
 impl CanaryTickSample {
@@ -2555,6 +3007,7 @@ impl CanaryTickSample {
             pressure,
             competing_actuation: false,
             interaction_active: false,
+            optional_work_ran: true,
         }
     }
 
@@ -2575,7 +3028,7 @@ impl CanaryTickSample {
     }
 }
 
-fn snapshot_window(canary: &CanarySample, stratum: u64) -> CanaryWindow {
+fn snapshot_window(canary: &CanarySample, stratum: u64, created_cycle: u64) -> CanaryWindow {
     CanaryWindow {
         stratum,
         treatment_cycles: canary.treatment_cycles,
@@ -2588,6 +3041,7 @@ fn snapshot_window(canary: &CanarySample, stratum: u64) -> CanaryWindow {
         control_thermal: canary.control_thermal,
         treatment_fluidity: canary.treatment_fluidity,
         control_fluidity: canary.control_fluidity,
+        created_cycle,
     }
 }
 
@@ -2602,6 +3056,7 @@ fn reset_arm_totals(canary: &mut CanarySample) {
     canary.control_thermal = false;
     canary.treatment_fluidity = 0.0;
     canary.control_fluidity = 0.0;
+    canary.active_stratum = None;
 }
 
 fn mean(sum: f64, n: u64) -> f64 {
@@ -2623,8 +3078,9 @@ impl MutationAuthority {
         candidate_id: CandidateId,
         expected_hash: u64,
         clock: RsiClock,
+        guards: PromotionGuards,
     ) -> Result<GenerationId, &'static str> {
-        runtime.promote_from_authority(candidate_id, expected_hash, clock)
+        runtime.promote_from_authority(candidate_id, expected_hash, clock, guards)
     }
 
     /// Live matcher table writer. The matcher file never names this type.
@@ -3006,6 +3462,15 @@ mod tests {
         }
     }
 
+    fn consider_nominal(
+        runtime: &mut RsiRuntime,
+        id: CandidateId,
+        hash: u64,
+        clock: RsiClock,
+    ) -> Result<GenerationId, &'static str> {
+        MutationAuthority::consider(runtime, id, hash, clock, PromotionGuards::nominal())
+    }
+
     fn drive_to_promotable(runtime: &mut RsiRuntime, start: u64) -> (CandidateId, u64) {
         let id = runtime
             .ingest_proposal(foundry_proposal(start, -0.10), clock(start))
@@ -3030,8 +3495,11 @@ mod tests {
         );
         let mut cycle = start + 5;
         let mut pending = false;
-        for i in 0..28 {
-            let pressure = if i < 10 { 0.20 } else { 0.45 };
+        // Give each pressure stratum enough dwell to close a matched
+        // treatment/control window. A stratum transition now correctly resets
+        // partial arm totals instead of pairing observations across regimes.
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
             let sample = if runtime.optional_budget_scale() < 0.999 {
                 let mut sample = CanaryTickSample::overlay(16.0, 6.0, pressure);
                 sample.fluidity = 0.82;
@@ -3050,6 +3518,11 @@ mod tests {
             pending,
             "micro-canary must complete a real treatment/control pair"
         );
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        cycle += 1;
         assert_eq!(
             runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
             RsiLifecycle::PromotionPending
@@ -3071,8 +3544,7 @@ mod tests {
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
         assert_eq!(runtime.active, GenerationId(0));
         assert_eq!(runtime.status().promotion_blocker, "await-auth");
-        let generation =
-            MutationAuthority::consider(&mut runtime, id, hash, clock(40)).expect("promote");
+        let generation = consider_nominal(&mut runtime, id, hash, clock(40)).expect("promote");
         assert_eq!(generation, GenerationId(1));
         assert_eq!(runtime.active, GenerationId(1));
         assert!(runtime.optional_budget_scale() < 1.0);
@@ -3083,7 +3555,14 @@ mod tests {
     fn a_wrong_hash_cannot_promote() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        let err = MutationAuthority::consider(&mut runtime, id, hash ^ 1, clock(40)).unwrap_err();
+        let err = MutationAuthority::consider(
+            &mut runtime,
+            id,
+            hash ^ 1,
+            clock(40),
+            PromotionGuards::nominal(),
+        )
+        .unwrap_err();
         assert_eq!(err, "artifact-hash-mismatch");
         assert_eq!(runtime.active, GenerationId(0));
     }
@@ -3141,8 +3620,8 @@ mod tests {
         );
         let mut cycle = start + 5;
         let mut pending = false;
-        for i in 0..28 {
-            let pressure = if i < 10 { 0.20 } else { 0.45 };
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
             let lifecycle = runtime
                 .canary_tick(
                     id,
@@ -3157,6 +3636,11 @@ mod tests {
             }
         }
         assert!(pending, "policies canary must close two strata");
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        cycle += 1;
         assert_eq!(
             runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
             RsiLifecycle::PromotionPending
@@ -3176,8 +3660,7 @@ mod tests {
         let mut matcher = ReflexMatcher::new();
         assert_eq!(matcher.policy_count(), 0);
         let (id, hash) = drive_reflex_policy_to_promotable(&mut runtime, 10);
-        let generation =
-            MutationAuthority::consider(&mut runtime, id, hash, clock(40)).expect("promote");
+        let generation = consider_nominal(&mut runtime, id, hash, clock(40)).expect("promote");
         MutationAuthority::install_reflex_policy(&mut matcher, &runtime, generation)
             .expect("install live policy");
         assert_eq!(matcher.policy_count(), 1);
@@ -3193,14 +3676,21 @@ mod tests {
         runtime.materialize(id, clock(2), None).unwrap();
         runtime.replay(id, &replay_episodes(3), clock(3)).unwrap();
         assert_eq!(runtime.active, GenerationId(0));
-        assert!(MutationAuthority::consider(&mut runtime, id, 1, clock(4)).is_err());
+        assert!(MutationAuthority::consider(
+            &mut runtime,
+            id,
+            1,
+            clock(4),
+            PromotionGuards::nominal()
+        )
+        .is_err());
     }
 
     #[test]
     fn rollback_keeps_the_scar() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         let target = runtime
             .rollback(RollbackReason::Thermal, clock(41))
             .unwrap();
@@ -3209,10 +3699,14 @@ mod tests {
         assert_eq!(runtime.scars.len(), 1);
         assert_eq!(runtime.scars[0].reason, RollbackReason::Thermal);
         assert_eq!(runtime.scars[0].artifact_hash, hash);
+        assert_eq!(
+            runtime.next_generation_id(),
+            GenerationId(2),
+            "rollback must not make the retired generation id reusable"
+        );
         let (again, hash2) = drive_to_promotable(&mut runtime, 10_000);
         assert_eq!(hash2, hash);
-        let err =
-            MutationAuthority::consider(&mut runtime, again, hash2, clock(10_040)).unwrap_err();
+        let err = consider_nominal(&mut runtime, again, hash2, clock(10_040)).unwrap_err();
         assert_eq!(err, "scarred-mutation");
         assert_eq!(runtime.active, GenerationId(0));
     }
@@ -3221,7 +3715,7 @@ mod tests {
     fn restart_does_not_lose_a_promoted_generation() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         let path = std::env::temp_dir().join(format!("apollo-rsi-{}-gen.json", std::process::id()));
         let _ = fs::remove_file(&path);
         runtime.persist_atomic(&path).unwrap();
@@ -3287,7 +3781,7 @@ mod tests {
             runtime.candidates[runtime.index_of(id).unwrap()].lifecycle,
             RsiLifecycle::PromotionPending
         );
-        MutationAuthority::consider(&mut runtime, id, hash, clock(81)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(81)).unwrap();
         assert_eq!(runtime.active, GenerationId(1));
     }
 
@@ -3302,8 +3796,8 @@ mod tests {
         let mut restored = RsiRuntime::load(&path).unwrap();
         let _ = fs::remove_file(&path);
         assert_eq!(restored.active, GenerationId(0));
-        let generation = MutationAuthority::consider(&mut restored, id, hash, clock(40))
-            .expect("promote after restart");
+        let generation =
+            consider_nominal(&mut restored, id, hash, clock(40)).expect("promote after restart");
         assert_eq!(generation, GenerationId(1));
     }
 
@@ -3357,6 +3851,59 @@ mod tests {
     }
 
     #[test]
+    fn work_gates_observe_a_running_canary_without_admitting_under_protected() {
+        let parked = rsi_work_gates(true, 0.17, false, false, false, 1, true);
+        assert!(parked.observe);
+        assert!(parked.keep_canary_live);
+        assert!(!parked.admit);
+        let quiescent = rsi_work_gates(true, 0.17, false, false, false, 0, true);
+        assert!(!quiescent.observe);
+        assert!(!quiescent.keep_canary_live);
+        assert!(!quiescent.admit);
+        let open = rsi_work_gates(true, 0.17, false, false, true, 4, false);
+        assert!(open.observe);
+        assert!(open.admit);
+        assert!(!open.keep_canary_live);
+    }
+
+    #[test]
+    fn canary_hold_names_a_missing_window_without_opening_one() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 1);
+        runtime.note_canary_hold("overhead-budget");
+        assert_eq!(runtime.status().canary_hold, "overhead-budget");
+        assert_eq!(runtime.status().canary_windows, 0);
+        assert_eq!(runtime.active, GenerationId(0));
+        let mut idle = CanaryTickSample::overlay(16.0, 0.0, 0.20);
+        idle.optional_work_ran = false;
+        runtime.canary_tick(id, idle, clock(6)).unwrap();
+        assert_eq!(runtime.status().canary_hold, "overhead-budget");
+        assert_eq!(runtime.status().canary_windows, 0);
+        runtime
+            .canary_tick(id, CanaryTickSample::overlay(16.0, 6.0, 0.20), clock(7))
+            .unwrap();
+        assert!(runtime.status().canary_hold.is_empty());
+        assert_eq!(runtime.status().canary_windows, 0);
+        assert_eq!(runtime.active, GenerationId(0));
+    }
+
+    #[test]
+    fn idle_zero_work_samples_are_not_scored() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 1);
+        let mut idle = CanaryTickSample::overlay(16.0, 0.0, 0.20);
+        idle.optional_work_ran = false;
+        for cycle in 6..12 {
+            runtime.canary_tick(id, idle, clock(cycle)).unwrap();
+        }
+        let canary = &runtime.candidates[runtime.index_of(id).unwrap()].canary;
+        assert_eq!(canary.treatment_cycles, 0);
+        assert_eq!(canary.control_cycles, 0);
+        assert_eq!(canary.windows.len(), 0);
+        assert_eq!(runtime.active, GenerationId(0));
+    }
+
+    #[test]
     fn competing_actuation_is_not_scored() {
         let mut runtime = RsiRuntime::new();
         let id = start_running(&mut runtime, 1);
@@ -3389,6 +3936,90 @@ mod tests {
         assert!(candidate.canary.windows.len() < 2);
         assert_ne!(candidate.lifecycle, RsiLifecycle::EvidencePending);
         assert_eq!(runtime.active, GenerationId(0));
+    }
+
+    #[test]
+    fn canary_never_closes_pair_across_pressure_strata() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 1);
+        let low = CanaryTickSample::overlay(16.0, 6.0, 0.20);
+        let high = CanaryTickSample::overlay(24.0, 8.0, 0.45);
+        let index = runtime.index_of(id).unwrap();
+        {
+            let canary = &mut runtime.candidates[index].canary;
+            canary.active_stratum = Some(low.window_stratum());
+            canary.treatment_cycles = 1;
+            canary.treatment_optional_cost = 6.0;
+            canary.treatment_p95_ms = 16.0;
+            canary.treatment_fluidity = 0.80;
+            // The next sample would have completed the control arm if the
+            // runtime incorrectly allowed an arm to cross strata.
+            canary.last_arm_treatment = Some(false);
+        }
+
+        runtime.canary_tick(id, high, clock(6)).unwrap();
+        let canary = &runtime.candidates[index].canary;
+        assert!(canary.windows.is_empty());
+        assert_eq!(canary.treatment_cycles, 0);
+        assert_eq!(canary.control_cycles, 0);
+    }
+
+    #[test]
+    fn canary_never_closes_pair_across_interaction_strata() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 1);
+        let idle = CanaryTickSample::overlay(16.0, 6.0, 0.20);
+        let mut interactive = CanaryTickSample::overlay(24.0, 8.0, 0.20);
+        interactive.interaction_active = true;
+        let index = runtime.index_of(id).unwrap();
+        {
+            let canary = &mut runtime.candidates[index].canary;
+            canary.active_stratum = Some(idle.window_stratum());
+            canary.treatment_cycles = 1;
+            canary.treatment_optional_cost = 6.0;
+            canary.treatment_p95_ms = 16.0;
+            canary.treatment_fluidity = 0.80;
+            canary.last_arm_treatment = Some(false);
+        }
+
+        runtime.canary_tick(id, interactive, clock(6)).unwrap();
+        let canary = &runtime.candidates[index].canary;
+        assert!(canary.windows.is_empty());
+        assert_eq!(canary.treatment_cycles, 0);
+        assert_eq!(canary.control_cycles, 0);
+    }
+
+    #[test]
+    fn distinct_window_count_uses_matched_arm_strata() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 1);
+        let mut reached_evidence = false;
+        for cycle in 6..60 {
+            let pressure = if cycle < 24 { 0.20 } else { 0.45 };
+            let sample = if runtime.optional_budget_scale() < 0.999 {
+                CanaryTickSample::overlay(16.0, 6.0, pressure)
+            } else {
+                CanaryTickSample::overlay(24.0, 8.0, pressure)
+            };
+            if runtime.canary_tick(id, sample, clock(cycle)).unwrap()
+                == RsiLifecycle::EvidencePending
+            {
+                reached_evidence = true;
+                break;
+            }
+        }
+        assert!(
+            reached_evidence,
+            "two matched strata should satisfy the existing window minimum"
+        );
+        let windows = &runtime.candidates[runtime.index_of(id).unwrap()]
+            .canary
+            .windows;
+        assert!(windows.len() >= MIN_CANARY_WINDOWS);
+        assert_ne!(windows[0].stratum, windows[1].stratum);
+        assert!(windows.iter().all(|window| {
+            window.treatment_cycles >= MIN_CANARY_ARMS && window.control_cycles >= MIN_CANARY_ARMS
+        }));
     }
 
     #[test]
@@ -3545,7 +4176,7 @@ mod tests {
         assert_eq!(runtime.status().hci_basis, "open");
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
         assert_eq!(runtime.status().autonomy, "l3-experience");
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         let status = runtime.status();
         assert_eq!(status.autonomy, "l4-deployment");
         assert_eq!(status.hci, 20);
@@ -3646,8 +4277,8 @@ mod tests {
         );
         let mut cycle = start + 5;
         let mut pending = false;
-        for i in 0..28 {
-            let pressure = if i < 10 { 0.20 } else { 0.45 };
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
             let lifecycle = runtime
                 .canary_tick(
                     id,
@@ -3665,6 +4296,11 @@ mod tests {
             pending,
             "L5 canary must complete two strata without job shrink"
         );
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        cycle += 1;
         assert_eq!(
             runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
             RsiLifecycle::PromotionPending
@@ -3721,7 +4357,7 @@ mod tests {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_meta_to_promotable(&mut runtime, 10);
         assert_eq!(runtime.status().autonomy, "l5-meta");
-        MutationAuthority::consider(&mut runtime, id, hash, clock(50)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(50)).unwrap();
         assert_eq!(runtime.status().autonomy, "l5-meta");
         assert_eq!(runtime.status().hci, 50);
         assert_eq!(runtime.optional_budget_scale(), 1.0);
@@ -3742,7 +4378,7 @@ mod tests {
     fn theseus_l4_withholds_overlay_when_environment_aborts() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         assert!(runtime.optional_budget_scale() < 1.0);
         runtime.note_environment(true, 0.20);
         assert_eq!(runtime.optional_budget_scale(), 1.0);
@@ -3756,7 +4392,7 @@ mod tests {
     fn theseus_l5_meta_proposal_follows_a_scar() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         runtime
             .rollback(RollbackReason::Thermal, clock(41))
             .unwrap();
@@ -3800,8 +4436,8 @@ mod tests {
         );
         let mut cycle = start + 5;
         let mut pending = false;
-        for i in 0..28 {
-            let pressure = if i < 10 { 0.20 } else { 0.45 };
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
             let lifecycle = runtime
                 .canary_tick(
                     id,
@@ -3818,6 +4454,11 @@ mod tests {
         assert!(pending, "core canary must complete two strata");
         assert_eq!(
             runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        cycle += 1;
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
             RsiLifecycle::PromotionPending
         );
         let candidate = runtime
@@ -3827,6 +4468,30 @@ mod tests {
             .unwrap();
         let hash = candidate.artifact.as_ref().unwrap().artifact_hash;
         (id, hash)
+    }
+
+    #[test]
+    fn status_exposes_completed_paired_canary_benchmark() {
+        let mut runtime = RsiRuntime::new();
+        let empty = runtime.status();
+        assert_eq!(empty.canary_windows, 0);
+        assert_eq!(empty.canary_treatment_cycles, 0);
+        assert_eq!(empty.canary_control_cycles, 0);
+        assert_eq!(empty.canary_treatment_p95_ms, 0.0);
+        assert_eq!(empty.canary_control_p95_ms, 0.0);
+
+        let _ = drive_core_to_promotable(&mut runtime, 10);
+        let status = runtime.status();
+        assert!(status.candidate_id > 0);
+        assert!(status.canary_windows >= status.canary_windows_needed);
+        assert!(status.canary_treatment_cycles > 0);
+        assert!(status.canary_control_cycles > 0);
+        assert!(status.canary_treatment_p95_ms > 0.0);
+        assert!(status.canary_control_p95_ms > 0.0);
+        assert!((0.0..=1.0).contains(&status.canary_treatment_fluidity));
+        assert!((0.0..=1.0).contains(&status.canary_control_fluidity));
+        assert!(!status.canary_treatment_thermal);
+        assert!(!status.canary_control_thermal);
     }
 
     #[test]
@@ -3847,7 +4512,7 @@ mod tests {
     fn theseus_core_knobs_apply_after_authority() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_core_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(50)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(50)).unwrap();
         let knobs = runtime.core_knobs();
         assert!(knobs.lambda_cost_add > 0.0);
         assert!(knobs.lambda_unc_add > 0.0);
@@ -3863,10 +4528,10 @@ mod tests {
     fn theseus_core_keeps_foundry_scale() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         assert!(runtime.optional_budget_scale() < 1.0);
         let (core_id, core_hash) = drive_core_to_promotable(&mut runtime, 80);
-        MutationAuthority::consider(&mut runtime, core_id, core_hash, clock(1_400)).unwrap();
+        consider_nominal(&mut runtime, core_id, core_hash, clock(1_400)).unwrap();
         assert!(runtime.optional_budget_scale() < 1.0);
         assert!(runtime.core_knobs().is_active());
         assert_eq!(runtime.status().strategy_family, "scoring");
@@ -3876,7 +4541,7 @@ mod tests {
     fn theseus_core_proposal_follows_a_scar() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
-        MutationAuthority::consider(&mut runtime, id, hash, clock(40)).unwrap();
+        consider_nominal(&mut runtime, id, hash, clock(40)).unwrap();
         runtime
             .rollback(RollbackReason::Thermal, clock(41))
             .unwrap();
@@ -3884,5 +4549,131 @@ mod tests {
         assert_eq!(proposal.surface, EvolvableSurface::Scoring);
         assert!(proposal.rust_source.is_none());
         assert!(proposal.core_target.is_none());
+    }
+
+    #[test]
+    fn canary_running_reports_insufficient_windows_instead_of_an_empty_blocker() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 10);
+        let _ = runtime.canary_tick(id, CanaryTickSample::overlay(16.0, 6.0, 0.20), clock(16));
+        let status = runtime.status();
+        assert_eq!(status.lifecycle, "canary-running");
+        assert_eq!(status.evidence_grade, "promising");
+        assert_eq!(status.promotion_blocker, "insufficient-canary-windows");
+        assert!(status.canary_windows < status.canary_windows_needed);
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+    }
+
+    #[test]
+    fn one_canary_window_cannot_reach_authority() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 10);
+        let mut cycle = 16;
+        for _ in 0..16 {
+            let lifecycle = runtime
+                .canary_tick(id, CanaryTickSample::overlay(16.0, 6.0, 0.20), clock(cycle))
+                .unwrap();
+            cycle += 1;
+            if runtime.status().canary_windows >= 1 {
+                assert_ne!(lifecycle, RsiLifecycle::EvidencePending);
+                break;
+            }
+        }
+        assert_eq!(runtime.status().canary_windows, 1);
+        assert_eq!(
+            runtime.status().promotion_blocker,
+            "insufficient-canary-windows"
+        );
+        assert!(MutationAuthority::consider(
+            &mut runtime,
+            id,
+            1,
+            clock(cycle),
+            PromotionGuards::nominal()
+        )
+        .is_err());
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+    }
+
+    #[test]
+    fn p95_guard_refuses_a_promotable_candidate_and_keeps_g0() {
+        let mut runtime = RsiRuntime::new();
+        let (id, hash) = drive_to_promotable(&mut runtime, 10);
+        let mut guards = PromotionGuards::nominal();
+        guards.p95_ms = PROMOTION_P95_MS;
+        let err =
+            MutationAuthority::consider(&mut runtime, id, hash, clock(40), guards).unwrap_err();
+        assert_eq!(err, "p95-guard");
+        assert_eq!(runtime.status().promotion_blocker, "p95-guard");
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+    }
+
+    #[test]
+    fn promoted_evidence_guard_refuses_a_promotable_candidate_and_keeps_g0() {
+        let mut runtime = RsiRuntime::new();
+        let (id, hash) = drive_to_promotable(&mut runtime, 10);
+        let mut guards = PromotionGuards::nominal();
+        guards.promoted_evidence_available = false;
+
+        let err =
+            MutationAuthority::consider(&mut runtime, id, hash, clock(40), guards).unwrap_err();
+
+        assert_eq!(err, "promoted-evidence-missing");
+        assert_eq!(
+            runtime.status().promotion_blocker,
+            "promoted-evidence-missing"
+        );
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+        assert_eq!(runtime.promoted_evidence_consumed_total(), 0);
+    }
+
+    #[test]
+    fn survival_health_regression_holds_before_promotable() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 10);
+        let mut cycle = 16;
+        let mut pending = false;
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
+            let sample = if runtime.optional_budget_scale() < 0.999 {
+                let mut sample = CanaryTickSample::overlay(16.0, 6.0, pressure);
+                sample.fluidity = 0.82;
+                sample
+            } else {
+                CanaryTickSample::overlay(24.0, 8.0, pressure)
+            };
+            let lifecycle = runtime.canary_tick(id, sample, clock(cycle)).unwrap();
+            cycle += 1;
+            if lifecycle == RsiLifecycle::EvidencePending {
+                pending = true;
+                break;
+            }
+        }
+        assert!(pending);
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        runtime.set_survival_health_ok(false);
+        cycle += 1;
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        assert_eq!(runtime.status().promotion_blocker, "survival-not-ready");
+        assert!(!runtime.status().survival_ok);
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+    }
+
+    #[test]
+    fn non_finite_canary_samples_are_not_evidence() {
+        let mut runtime = RsiRuntime::new();
+        let id = start_running(&mut runtime, 10);
+        let mut sample = CanaryTickSample::overlay(16.0, 6.0, 0.20);
+        sample.p95_ms = f64::NAN;
+        runtime.canary_tick(id, sample, clock(16)).unwrap();
+        let canary = &runtime.candidates[runtime.index_of(id).unwrap()].canary;
+        assert_eq!(canary.treatment_cycles + canary.control_cycles, 0);
+        assert_eq!(canary.windows.len(), 0);
     }
 }

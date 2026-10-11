@@ -47,6 +47,8 @@
 //! Every mutable cross-cycle carrier is passed in by `&mut` from the
 //! caller — nothing is smuggled through globals or statics.
 
+#![allow(clippy::too_many_arguments)]
+
 use crate::cognitive_tick::{self, CognitiveDecision, CognitiveState, CognitiveTickInputs};
 use apollo_engine::engine::meta_cognition::SubsystemId;
 use apollo_engine::engine::neuromodulator::NeuroSignals;
