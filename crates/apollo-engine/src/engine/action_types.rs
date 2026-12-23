@@ -195,7 +195,8 @@ pub enum RootAction {
     SetThreadQoS {
         pid: u32,
         name: String,
-        thread_index: u32,
+        #[serde(default)] // Legacy thread_index was an array offset, never an identity.
+        thread_id: u64,
         /// "interactive", "background", or "utility"
         tier: String,
         reason: String,

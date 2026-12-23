@@ -136,19 +136,18 @@ impl VmPageStats {
 
     /// Memory pressure as 0.0–1.0 (1.0 = fully pressured).
     ///
-    /// Matches `memory_pressure -Q` output: pressure = 1.0 - free_percentage.
-    /// Free percentage includes free + inactive + speculative pages (reclaimable).
+    /// Local estimate, not the kernel pressure level. XNU free_count already
+    /// includes speculative_count (mach/vm_statistics.h).
     pub fn pressure(&self) -> f64 {
         let total_pages = self.free_pages
             + self.active_pages
             + self.inactive_pages
-            + self.speculative_pages
             + self.wired_pages
             + self.compressor_pages;
         if total_pages == 0 {
             return 0.0;
         }
-        // Available = free + inactive + speculative + partial active + partial compressor.
+        // Available = free + inactive + partial active + partial compressor.
         // Wired is truly locked. Active pages may be demoted to inactive under
         // pressure — treat as 50% available. Compressor pages are partially
         // reclaimable: kernel can discard purgeable compressed pages without I/O
@@ -157,7 +156,6 @@ impl VmPageStats {
         // 59% free (0.41 pressure). The 0.30 weight closes 40% of that gap.
         let available = self.free_pages as f64
             + self.inactive_pages as f64
-            + self.speculative_pages as f64
             + self.active_pages as f64 * 0.50
             + self.compressor_pages as f64 * 0.30;
         (1.0 - available / total_pages as f64).clamp(0.0, 1.0)
@@ -173,39 +171,38 @@ const HOST_VM_INFO64: i32 = 4;
 // Fields are `natural_t` (u32) for counts, `uint64_t` for cumulative totals.
 #[repr(C)]
 #[derive(Default)]
-struct VmStatistics64 {
-    free_count: u32,
-    active_count: u32,
-    inactive_count: u32,
-    wire_count: u32,
+pub(crate) struct VmStatistics64 {
+    pub(crate) free_count: u32,
+    pub(crate) active_count: u32,
+    pub(crate) inactive_count: u32,
+    pub(crate) wire_count: u32,
     zero_fill_count: u64,
     reactivations: u64,
-    pageins: u64,
+    pub(crate) pageins: u64,
     pageouts: u64,
     faults: u64,
     cow_faults: u64,
     lookups: u64,
     hits: u64,
     purges: u64,
-    purgeable_count: u32,
+    pub(crate) purgeable_count: u32,
     speculative_count: u32,
-    decompressions: u64,
+    pub(crate) decompressions: u64,
     compressions: u64,
-    swapins: u64,
+    pub(crate) swapins: u64,
     swapouts: u64,
-    compressor_page_count: u32,
+    pub(crate) compressor_page_count: u32,
     throttled_count: u32,
     external_page_count: u32,
     internal_page_count: u32,
-    total_uncompressed_pages_in_compressor: u64,
+    pub(crate) total_uncompressed_pages_in_compressor: u64,
 }
-
 type MachPortT = u32;
 type KernReturnT = i32;
 
 #[allow(clashing_extern_declarations)]
 extern "C" {
-    fn mach_host_self() -> MachPortT;
+
     fn host_statistics64(
         host: MachPortT,
         flavor: i32,
@@ -216,24 +213,35 @@ extern "C" {
 
 const KERN_SUCCESS: i32 = 0;
 
-/// Read VM page statistics via Mach `host_statistics64`.
-///
-/// Returns `None` only if the Mach call fails (should not happen on macOS).
+const VM_WORDS: u32 = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<i32>()) as u32;
+
+fn valid_vm_page_size(count: u32, page_size: i64) -> Option<u64> {
+    let bytes = u64::try_from(page_size).ok()?;
+    (count >= VM_WORDS && bytes.is_power_of_two()).then_some(bytes)
+}
+
+/// One ABI and completeness check for both the collector and VM flow statistics.
 #[cfg(target_os = "macos")]
-pub fn read_vm_stats() -> Option<VmPageStats> {
+pub(crate) fn read_vm_counters() -> Option<(VmStatistics64, u64)> {
     let mut info = VmStatistics64::default();
-    // Count is in units of `integer_t` (i32), not bytes.
-    let mut count = (std::mem::size_of::<VmStatistics64>() / std::mem::size_of::<i32>()) as u32;
-
-    let kr = unsafe { host_statistics64(mach_host_self(), HOST_VM_INFO64, &mut info, &mut count) };
-
+    let mut count = VM_WORDS;
+    let host = super::host_port::HostPort::acquire();
+    let kr = unsafe { host_statistics64(host.raw(), HOST_VM_INFO64, &mut info, &mut count) };
     if kr != KERN_SUCCESS {
         return None;
     }
+    let page_size = valid_vm_page_size(count, unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as i64)?;
+    Some((info, page_size))
+}
 
-    // Page size on ARM64 macOS is always 16384.
-    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as u64 };
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn read_vm_counters() -> Option<(VmStatistics64, u64)> {
+    None
+}
 
+/// Do not publish zero-initialized trailing fields from a short Mach read.
+pub fn read_vm_stats() -> Option<VmPageStats> {
+    let (info, page_size) = read_vm_counters()?;
     Some(VmPageStats {
         free_pages: info.free_count as u64,
         active_pages: info.active_count as u64,
@@ -253,11 +261,6 @@ pub fn read_vm_stats() -> Option<VmPageStats> {
         reactivations: info.reactivations,
         purges: info.purges,
     })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn read_vm_stats() -> Option<VmPageStats> {
-    None
 }
 
 /// Trigger kernel page reclaim via `sync()` + memory pressure sysctl.
@@ -317,6 +320,28 @@ pub fn get_swap_total_bytes() -> u64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn rejects_short_mach_results_and_invalid_sizes() {
+        assert!(valid_vm_page_size(VM_WORDS - 1, 16384).is_none());
+        for size in [-1, 0, 12288] {
+            assert!(valid_vm_page_size(VM_WORDS, size).is_none());
+        }
+        for size in [4096, 16384, 65536] {
+            assert_eq!(valid_vm_page_size(VM_WORDS, size), Some(size as u64));
+        }
+    }
+    #[test]
+    fn speculative_is_a_subset_of_free() {
+        let mut vm = VmPageStats {
+            free_pages: 100,
+            active_pages: 30,
+            wired_pages: 70,
+            ..Default::default()
+        };
+        let expected = vm.pressure();
+        vm.speculative_pages = 85;
+        assert_eq!(vm.pressure(), expected);
+    }
     #[cfg(target_os = "macos")]
     #[test]
     fn vm_stats_reads_successfully() {

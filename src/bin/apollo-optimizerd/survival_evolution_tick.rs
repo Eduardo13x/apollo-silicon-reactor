@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,7 @@ use apollo_engine::engine::daemon_helpers::{
 use apollo_engine::engine::daemon_state::MetricsState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId, DecisionLifecycle,
-    ExecutionDisposition, ResolvedDecisionEpisode, SurvivalSupportTag,
+    ExecutionDisposition, ReceiptAttribution, ResolvedDecisionEpisode, SurvivalSupportTag,
 };
 use apollo_engine::engine::evidence::EvidenceCandidate;
 use apollo_engine::engine::exploration_scheduler::ActionClass;
@@ -28,7 +30,9 @@ use apollo_engine::engine::survival_evolution::{
     SURVIVAL_MODEL_SOURCE_MPC, SURVIVAL_MODEL_SOURCE_NARS, SURVIVAL_MODEL_SOURCE_WORLD,
 };
 use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
-use apollo_engine::engine::value_scheduler::{JobCompletionStatus, JobPermit};
+use apollo_engine::engine::value_scheduler::{
+    CompletionDisposition, JobCompletionStatus, JobId, JobPermit,
+};
 use apollo_engine::engine::world_model::{UtilityAssessment, UtilityImagined, UtilityPrior};
 use apollo_engine::engine::world_state::WorldStateSnapshot;
 
@@ -37,6 +41,7 @@ use crate::daemon_markov_tick::MarkovSurvivalEvidence;
 const SURVIVAL_WORKER_CAPACITY: usize = 1;
 const SURVIVAL_REQUEST_DEADLINE_MS: u64 = 1_000;
 const SURVIVAL_PAIR_GOLD_QUEUE_CAPACITY: usize = 16;
+const SURVIVAL_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct SurvivalWorldEvidence {
@@ -595,6 +600,8 @@ pub struct SurvivalPermitCompletion {
     pub permit: JobPermit,
     pub elapsed_us: u32,
     pub status: JobCompletionStatus,
+    /// Physical completion, not the cycle that happened to poll the channel.
+    pub completed_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -612,26 +619,79 @@ pub struct SurvivalRuntimeTickOutput {
 
 #[derive(Debug, Clone)]
 struct WorkerResult {
-    /// When the worker finished, on the daemon's monotonic clock. Kept apart
-    /// from the moment the daemon drained the channel: the deadline is about
-    /// how long the search took, and charging it the queue delay would reject
-    /// work that was well inside its budget.
+    execution_id: u64,
+    key: SurvivalJobKey,
+    /// Real completion measured from the ORIGINAL enqueue instant; queue
+    /// latency consumes a short-lived deadline too. Poll time is distinct.
     completed_mono_ms: u64,
-    result: VerifiedSurvivalSimulation,
+    completed_at: Instant,
+    /// Native microsecond duration: do not truncate before checking the
+    /// scheduler's microsecond-denominated execution grant.
+    elapsed_us: u32,
+    /// None means the physical permit expired or was revoked; no partial
+    /// oracle answer or fabricated successful ACK can escape the worker.
+    result: Option<VerifiedSurvivalSimulation>,
+}
+
+/// One bounded, identity-ordered completion slot. The worker is serial, so a
+/// newer execution replaces a cancelled old result rather than being dropped
+/// behind it in a full sync_channel(1). This does not ACK either execution.
+fn publish_worker_result(mailbox: &Mutex<Option<WorkerResult>>, result: WorkerResult) {
+    let mut current = mailbox.lock_recover();
+    if current
+        .as_ref()
+        .is_none_or(|existing| result.execution_id > existing.execution_id)
+    {
+        *current = Some(result);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkerExecutionGrant {
+    execution_id: u64,
+    deadline_at: Instant,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl WorkerExecutionGrant {
+    fn live_at(&self, now: Instant) -> bool {
+        !self.cancelled.load(Ordering::Acquire) && now < self.deadline_at
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 enum WorkerCommand {
-    Simulate(Box<SurvivalSimulationRequest>),
+    Simulate {
+        request: Box<SurvivalSimulationRequest>,
+        captured_at: Instant,
+        grant: WorkerExecutionGrant,
+    },
     Shutdown,
 }
 
 #[derive(Debug, Clone)]
 struct InFlightPermit {
     permit: JobPermit,
+    grant: WorkerExecutionGrant,
     submitted_mono_ms: u64,
+    deadline_mono_ms: u64,
     /// Which job this permit was granted for. Checked before the permit is
     /// spent, so a late result from a cancelled run cannot consume it.
     key: SurvivalJobKey,
+}
+
+/// One verified worker reply, held in memory until the actual scheduler
+/// acknowledges its exact running grant. No Survival strategy is persisted
+/// or credited before that ACK; historical accepted results are never replayed.
+struct AwaitingSimulationAck {
+    permit: JobPermit,
+    result: VerifiedSurvivalSimulation,
+    available_source_mask: u16,
+    consumed_source_mask: u16,
+    decisive_source_mask: u16,
 }
 
 /// Runtime-only evidence awaiting a terminal Ledger projection or Survival
@@ -651,10 +711,14 @@ pub struct SurvivalEvolutionRuntime {
     installation_id: InstallationId,
     capability_revision: u64,
     checkpointed_revision: u64,
+    last_checkpoint_attempt: Option<Instant>,
+    checkpoint_failures_seen: u64,
     worker_tx: Option<SyncSender<WorkerCommand>>,
     worker_handle: Option<thread::JoinHandle<()>>,
-    result_rx: Receiver<WorkerResult>,
+    result_mailbox: Arc<Mutex<Option<WorkerResult>>>,
     in_flight_permit: Option<InFlightPermit>,
+    awaiting_scheduler_ack: Option<AwaitingSimulationAck>,
+    next_execution_id: u64,
     submitted_total: u64,
     dropped_total: u64,
     stale_total: u64,
@@ -713,36 +777,63 @@ impl SurvivalEvolutionRuntime {
         capability_revision: u64,
     ) -> Self {
         let (worker_tx, worker_rx) = mpsc::sync_channel(SURVIVAL_WORKER_CAPACITY);
-        let (result_tx, result_rx) = mpsc::sync_channel(SURVIVAL_WORKER_CAPACITY);
+        let result_mailbox = Arc::new(Mutex::new(None));
+        let worker_results = Arc::clone(&result_mailbox);
         let worker_handle = thread::Builder::new()
             .name("apollo-survival-sim".to_string())
             .spawn(move || {
                 while let Ok(command) = worker_rx.recv() {
                     match command {
-                        WorkerCommand::Simulate(request) => {
+                        WorkerCommand::Simulate {
+                            request,
+                            captured_at,
+                            grant,
+                        } => {
                             let request = *request;
                             let started = Instant::now();
                             let captured_mono_ms = request.captured_mono_ms;
-                            let mut result = VerifiedSurvivalSimulation::run(request);
-                            // Stamped by the worker, so the deadline is checked
-                            // against how long the search took rather than how
-                            // long the daemon took to notice it was done.
-                            let completed_mono_ms = captured_mono_ms.saturating_add(
-                                started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                            let key = SurvivalJobKey::for_request(&request);
+                            // Revalidate on the actual worker, not just at
+                            // enqueue. A queued expired/revoked permit cannot
+                            // start CPU work; long searches check each phase.
+                            let mut result =
+                                VerifiedSurvivalSimulation::run_guarded(request, || {
+                                    grant.live_at(Instant::now())
+                                });
+                            // Charge the actual worker compute duration, but
+                            // deadline liveness includes time in the bounded
+                            // queue. A delayed queued job cannot masquerade
+                            // as a 2ms completion inside a 6ms grant.
+                            let elapsed_us =
+                                started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+                            let completed_at = Instant::now();
+                            let completed_mono_ms = completion_from_capture(
+                                captured_mono_ms,
+                                captured_at,
+                                completed_at,
                             );
                             // The engine checks the budget too, and until now
                             // it had only the receive timestamp to check it
                             // with. Carrying the figure on the result is what
                             // makes the two agree; the engine still clamps it
                             // to the interval it can verify.
-                            result.set_completion_time(completed_mono_ms);
-                            match result_tx.try_send(WorkerResult {
-                                completed_mono_ms,
-                                result,
-                            }) {
-                                Ok(()) | Err(TrySendError::Full(_)) => {}
-                                Err(TrySendError::Disconnected(_)) => break,
+                            if !grant.live_at(completed_at) {
+                                result = None;
                             }
+                            if let Some(result) = result.as_mut() {
+                                result.set_completion_time(completed_mono_ms);
+                            }
+                            publish_worker_result(
+                                &worker_results,
+                                WorkerResult {
+                                    execution_id: grant.execution_id,
+                                    key,
+                                    completed_mono_ms,
+                                    completed_at,
+                                    elapsed_us,
+                                    result,
+                                },
+                            );
                         }
                         WorkerCommand::Shutdown => break,
                     }
@@ -755,11 +846,15 @@ impl SurvivalEvolutionRuntime {
             installation_id,
             capability_revision,
             checkpointed_revision: engine.persistence_revision(),
+            last_checkpoint_attempt: None,
+            checkpoint_failures_seen: 0,
             engine,
             worker_tx: Some(worker_tx),
             worker_handle: Some(worker_handle),
-            result_rx,
+            result_mailbox,
             in_flight_permit: None,
+            awaiting_scheduler_ack: None,
+            next_execution_id: 0,
             submitted_total: 0,
             dropped_total: 0,
             stale_total: 0,
@@ -769,7 +864,15 @@ impl SurvivalEvolutionRuntime {
     }
 
     pub fn pending_simulation(&self) -> bool {
-        self.engine.pending_simulation_episode_id().is_some() && self.in_flight_permit.is_none()
+        self.engine.pending_simulation_episode_id().is_some()
+            && self.in_flight_permit.is_none()
+            && self.awaiting_scheduler_ack.is_none()
+    }
+
+    /// Pending inventory is not permission to spend a compute slot while
+    /// handling another incident. The tick rechecks this after admission.
+    pub fn simulation_ready(&self) -> bool {
+        self.pending_simulation() && self.engine.status().lifecycle == SurvivalLifecycle::Idle
     }
 
     pub fn status(&self) -> SurvivalEvolutionStatus {
@@ -1056,6 +1159,9 @@ impl SurvivalEvolutionRuntime {
     ) -> SurvivalShutdownFlush {
         let mut completions = Vec::with_capacity(1);
         self.pending_pair_gold.clear();
+        if self.awaiting_scheduler_ack.take().is_some() {
+            self.engine.cancel_in_flight_simulation();
+        }
         self.cancel_in_flight(monotonic_ms, &mut completions);
         let worker_stopped = self.shutdown_worker(timeout);
         self.engine.invalidate(CensorReason::Shutdown);
@@ -1074,9 +1180,48 @@ impl SurvivalEvolutionRuntime {
         }
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, input: SurvivalRuntimeTickInput<'_>) -> SurvivalRuntimeTickOutput {
+        self.tick_with_scheduler_deadline(input, None)
+    }
+
+    /// A permit with no externally witnessed scheduler deadline can observe
+    /// its episode but may NOT dispatch an asynchronous simulation.
+    #[cfg(test)]
+    pub fn tick_with_scheduler_deadline(
+        &mut self,
+        input: SurvivalRuntimeTickInput<'_>,
+        scheduler_deadline_at: Option<Instant>,
+    ) -> SurvivalRuntimeTickOutput {
+        // Non-live callers have no independently witnessed earlier clock
+        // anchor. The actual daemon uses the explicit capture-bound variant.
+        self.tick_with_scheduler_deadline_from_capture(input, scheduler_deadline_at, Instant::now())
+    }
+
+    /// The physical timestamp paired with input.monotonic_ms is preserved
+    /// through dispatch, queue and completion. A scheduler deadline may never
+    /// be re-anchored to an earlier model timebase to make late work succeed.
+    pub fn tick_with_scheduler_deadline_from_capture(
+        &mut self,
+        input: SurvivalRuntimeTickInput<'_>,
+        scheduler_deadline_at: Option<Instant>,
+        captured_at: Instant,
+    ) -> SurvivalRuntimeTickOutput {
         let mut completions = Vec::with_capacity(2);
+        // The caller must consume the scheduler ACK during the same cycle.
+        // Lost callbacks cannot carry authority into an unrelated owner tick.
+        self.discard_unacknowledged_result();
         self.poll_prior_result(input.world, input.monotonic_ms, &mut completions);
+        // A dropped worker/channel response must not keep the sole simulation
+        // permit held forever. Any late reply still fails the exact job key.
+        if self
+            .in_flight_permit
+            .as_ref()
+            .is_some_and(|in_flight| input.monotonic_ms > in_flight.deadline_mono_ms)
+        {
+            self.cancel_in_flight(input.monotonic_ms, &mut completions);
+            self.stale_total = self.stale_total.saturating_add(1);
+        }
 
         self.engine.observe_associative_shadow(
             input.world,
@@ -1098,45 +1243,101 @@ impl SurvivalEvolutionRuntime {
             observation.status.lifecycle,
             SurvivalLifecycle::Active | SurvivalLifecycle::Recovering
         );
-        if active_or_recovering || input.world.identity.kill_switch || input.world.identity.sleeping
+        if active_or_recovering
+            || self.engine.health_regression_this_cycle()
+            || input.world.identity.kill_switch
+            || input.world.identity.sleeping
         {
+            // A worker may have finished before this incident was observed.
+            // Its ACK is not authority to insert a strategy during a newly
+            // active/recovering incident, even with an identical world token.
+            self.discard_unacknowledged_result();
             self.cancel_in_flight(input.monotonic_ms, &mut completions);
         }
 
         if let Some(permit) = input.permit {
             if active_or_recovering
+                || self.engine.health_regression_this_cycle()
                 || input.world.identity.kill_switch
                 || input.world.identity.sleeping
                 || self.in_flight_permit.is_some()
             {
                 completions.push(cancelled_completion(permit, None, input.monotonic_ms));
-            } else if let Some(request) = self.engine.take_simulation_request(
+            } else if let Some(deadline_mono_ms) = simulation_deadline_for_permit(
+                &permit,
                 input.world,
-                input.monotonic_ms,
-                input
-                    .monotonic_ms
-                    .saturating_add(SURVIVAL_REQUEST_DEADLINE_MS),
-                &simulation_candidates(),
+                self.engine.generation(),
+                Instant::now()
+                    .checked_duration_since(captured_at)
+                    .and_then(|elapsed| {
+                        input.monotonic_ms.checked_add(
+                            elapsed
+                                .as_micros()
+                                .saturating_add(999)
+                                .saturating_div(1_000)
+                                .min(u128::from(u64::MAX)) as u64,
+                        )
+                    })
+                    .unwrap_or(u64::MAX),
+                scheduler_deadline_at
+                    .and_then(|deadline| deadline.checked_duration_since(Instant::now()))
+                    .map(|left| left.as_micros().min(u128::from(u64::MAX)) as u64)
+                    .unwrap_or(0),
             ) {
-                let submitted_key = SurvivalJobKey::for_request(&request);
-                match self
-                    .worker_tx
-                    .as_ref()
-                    .map(|worker_tx| worker_tx.try_send(WorkerCommand::Simulate(Box::new(request))))
-                {
-                    Some(Ok(())) => {
-                        self.in_flight_permit = Some(InFlightPermit {
-                            permit,
-                            submitted_mono_ms: input.monotonic_ms,
-                            key: submitted_key,
-                        });
-                        self.submitted_total = self.submitted_total.saturating_add(1);
+                if let Some(request) = self.engine.take_simulation_request(
+                    input.world,
+                    input.monotonic_ms,
+                    deadline_mono_ms,
+                    &simulation_candidates(),
+                ) {
+                    let submitted_key = SurvivalJobKey::for_request(&request);
+                    let enqueued_at = Instant::now();
+                    let grant_still_live = scheduler_deadline_at
+                        .and_then(|deadline| deadline.checked_duration_since(enqueued_at))
+                        .is_some_and(|remaining| remaining >= Duration::from_millis(1));
+                    let grant = self.next_execution_id.checked_add(1).and_then(|id| {
+                        scheduler_deadline_at.map(|deadline_at| WorkerExecutionGrant {
+                            execution_id: id,
+                            deadline_at,
+                            cancelled: Arc::new(AtomicBool::new(false)),
+                        })
+                    });
+                    match self
+                        .worker_tx
+                        .as_ref()
+                        .filter(|_| grant_still_live)
+                        .zip(grant.as_ref())
+                        .map(|(worker_tx, grant)| {
+                            worker_tx.try_send(WorkerCommand::Simulate {
+                                request: Box::new(request),
+                                captured_at,
+                                grant: grant.clone(),
+                            })
+                        }) {
+                        Some(Ok(())) => {
+                            let grant = grant.expect("worker dispatch requires live grant");
+                            self.next_execution_id = grant.execution_id;
+                            self.in_flight_permit = Some(InFlightPermit {
+                                permit,
+                                grant,
+                                submitted_mono_ms: input.monotonic_ms,
+                                deadline_mono_ms,
+                                key: submitted_key,
+                            });
+                            self.submitted_total = self.submitted_total.saturating_add(1);
+                        }
+                        Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
+                            self.engine.cancel_in_flight_simulation();
+                            self.dropped_total = self.dropped_total.saturating_add(1);
+                            completions.push(cancelled_completion(
+                                permit,
+                                None,
+                                input.monotonic_ms,
+                            ));
+                        }
                     }
-                    Some(Err(TrySendError::Full(_) | TrySendError::Disconnected(_))) | None => {
-                        self.engine.cancel_in_flight_simulation();
-                        self.dropped_total = self.dropped_total.saturating_add(1);
-                        completions.push(cancelled_completion(permit, None, input.monotonic_ms));
-                    }
+                } else {
+                    completions.push(cancelled_completion(permit, None, input.monotonic_ms));
                 }
             } else {
                 completions.push(cancelled_completion(permit, None, input.monotonic_ms));
@@ -1183,24 +1384,23 @@ impl SurvivalEvolutionRuntime {
 
     fn poll_prior_result(
         &mut self,
-        world: &WorldStateSnapshot,
+        _world: &WorldStateSnapshot,
         monotonic_ms: u64,
         completions: &mut Vec<SurvivalPermitCompletion>,
     ) {
-        match self.result_rx.try_recv() {
-            Ok(worker) => {
+        let received = self.result_mailbox.lock_recover().take();
+        match received {
+            Some(worker) => {
                 // Compare the key before spending anything. This used to take
                 // the permit first: a late result from a cancelled run would
                 // then consume the permit belonging to a *newer* job — the old
                 // result was rejected as stale, but the fresh permit had
                 // already been taken and closed as cancelled, and the work it
                 // was granted for could never complete.
-                let arriving = SurvivalJobKey::for_result(worker.result.result());
-                if self
-                    .in_flight_permit
-                    .as_ref()
-                    .is_none_or(|in_flight| in_flight.key != arriving)
-                {
+                if self.in_flight_permit.as_ref().is_none_or(|in_flight| {
+                    in_flight.key != worker.key
+                        || in_flight.grant.execution_id != worker.execution_id
+                }) {
                     self.stale_total = self.stale_total.saturating_add(1);
                     return;
                 }
@@ -1208,41 +1408,114 @@ impl SurvivalEvolutionRuntime {
                     self.dropped_total = self.dropped_total.saturating_add(1);
                     return;
                 };
-                let available_source_mask = worker.result.result().available_source_mask;
-                let consumed_source_mask = worker.result.result().consumed_source_mask;
-                let decisive_source_mask = worker.result.result().decisive_source_mask;
-                let accepted =
-                    self.engine
-                        .accept_verified_simulation(world, monotonic_ms, worker.result);
-                if !accepted {
+                let Some(result) = worker.result else {
+                    self.engine.cancel_in_flight_simulation();
                     self.stale_total = self.stale_total.saturating_add(1);
+                    completions.push(SurvivalPermitCompletion {
+                        permit: in_flight.permit,
+                        completed_at: worker.completed_at,
+                        elapsed_us: worker.elapsed_us,
+                        status: JobCompletionStatus::Cancelled,
+                    });
+                    return;
+                };
+                let available_source_mask = result.result().available_source_mask;
+                let consumed_source_mask = result.result().consumed_source_mask;
+                let decisive_source_mask = result.result().decisive_source_mask;
+                let execution_within_grant = worker.completed_mono_ms <= in_flight.deadline_mono_ms
+                    && worker.completed_mono_ms >= in_flight.submitted_mono_ms
+                    && worker.completed_at <= in_flight.grant.deadline_at
+                    && !in_flight.grant.cancelled.load(Ordering::Acquire)
+                    && u64::from(worker.elapsed_us)
+                        <= in_flight
+                            .permit
+                            .deadline_mono_us
+                            .saturating_sub(in_flight.permit.submitted_mono_us);
+                if execution_within_grant {
+                    self.awaiting_scheduler_ack = Some(AwaitingSimulationAck {
+                        permit: in_flight.permit.clone(),
+                        result,
+                        available_source_mask,
+                        consumed_source_mask,
+                        decisive_source_mask,
+                    });
                 } else {
-                    self.model_advice_status.last_available_source_mask = available_source_mask;
-                    self.model_advice_status.last_consumed_source_mask = consumed_source_mask;
-                    self.model_advice_status.last_decisive_source_mask = decisive_source_mask;
+                    self.engine.cancel_in_flight_simulation();
+                    self.stale_total = self.stale_total.saturating_add(1);
                 }
                 completions.push(SurvivalPermitCompletion {
                     permit: in_flight.permit,
-                    // Execution, not execution plus however long the daemon
-                    // took to drain the channel. The one-second budget is
-                    // about the search; charging it the receipt delay would
-                    // reject work that finished well inside it.
-                    elapsed_us: elapsed_since_submission_us(
-                        in_flight.submitted_mono_ms,
-                        worker.completed_mono_ms.max(in_flight.submitted_mono_ms),
-                    ),
-                    status: if accepted {
+                    completed_at: worker.completed_at,
+                    // Charge exact measured worker duration to the same
+                    // microsecond grant the scheduler issued before execution.
+                    elapsed_us: worker.elapsed_us,
+                    status: if execution_within_grant {
                         JobCompletionStatus::Succeeded
                     } else {
-                        JobCompletionStatus::Cancelled
+                        JobCompletionStatus::TimedOut
                     },
                 });
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
+            None if self
+                .worker_handle
+                .as_ref()
+                .is_some_and(|handle| handle.is_finished()) =>
+            {
                 self.cancel_in_flight(monotonic_ms, completions);
             }
+            None => {}
         }
+    }
+
+    /// A worker's completion is not an engine-accepted strategy. The main
+    /// daemon first consumes the exact scheduler permit and passes the actual
+    /// disposition back here. Any missing/mismatching ACK cancels the in-flight
+    /// result and requeues the previously closed episode for a future permit.
+    pub fn finalize_scheduler_ack(
+        &mut self,
+        permit: &JobPermit,
+        disposition: CompletionDisposition,
+        world: Option<&WorldStateSnapshot>,
+        monotonic_ms: u64,
+    ) -> bool {
+        if self
+            .awaiting_scheduler_ack
+            .as_ref()
+            .is_none_or(|pending| pending.permit != *permit)
+        {
+            return false;
+        }
+        let Some(pending) = self.awaiting_scheduler_ack.take() else {
+            return false;
+        };
+        if disposition != CompletionDisposition::Accepted
+            || world.is_none_or(|snapshot| {
+                snapshot.identity.kill_switch
+                    || snapshot.identity.sleeping
+                    || self.engine.current_identity() != Some(snapshot.identity)
+                    || self.engine.generation() != pending.result.result().generation
+                    || !matches!(self.engine.status().lifecycle, SurvivalLifecycle::Idle)
+                    || self.engine.health_regression_this_cycle()
+            })
+        {
+            self.engine.cancel_in_flight_simulation();
+            self.stale_total = self.stale_total.saturating_add(1);
+            return false;
+        }
+        let accepted = self.engine.accept_verified_simulation(
+            world.expect("world existence checked above"),
+            monotonic_ms,
+            pending.result,
+        );
+        if accepted {
+            self.model_advice_status.last_available_source_mask = pending.available_source_mask;
+            self.model_advice_status.last_consumed_source_mask = pending.consumed_source_mask;
+            self.model_advice_status.last_decisive_source_mask = pending.decisive_source_mask;
+            self.checkpoint_if_dirty();
+        } else {
+            self.stale_total = self.stale_total.saturating_add(1);
+        }
+        accepted
     }
 
     fn cancel_in_flight(
@@ -1251,12 +1524,20 @@ impl SurvivalEvolutionRuntime {
         completions: &mut Vec<SurvivalPermitCompletion>,
     ) {
         if let Some(in_flight) = self.in_flight_permit.take() {
+            in_flight.grant.cancel();
             self.engine.cancel_in_flight_simulation();
             completions.push(cancelled_completion(
                 in_flight.permit,
                 Some(in_flight.submitted_mono_ms),
                 monotonic_ms,
             ));
+        }
+    }
+
+    fn discard_unacknowledged_result(&mut self) {
+        if self.awaiting_scheduler_ack.take().is_some() {
+            self.engine.cancel_in_flight_simulation();
+            self.stale_total = self.stale_total.saturating_add(1);
         }
     }
 
@@ -1280,22 +1561,42 @@ impl SurvivalEvolutionRuntime {
     }
 
     fn checkpoint_if_dirty(&mut self) {
+        self.checkpoint_if_dirty_at(Instant::now());
+    }
+
+    fn checkpoint_if_dirty_at(&mut self, now: Instant) -> bool {
         let revision = self.engine.persistence_revision();
-        if revision == self.checkpointed_revision {
-            return;
+        let failures = self.checkpoint_writer.failure_total();
+        if revision == self.checkpointed_revision && failures == self.checkpoint_failures_seen {
+            return false;
+        }
+        // Dirty state can advance on every frame. Coalesce it before cloning
+        // or serializing; shutdown_flush still persists the final state.
+        if self
+            .last_checkpoint_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) < SURVIVAL_CHECKPOINT_INTERVAL)
+        {
+            return false;
         }
         // Ask for the slot before building the thing that would fill it.
         // `persisted_state_for` clones the engine's whole persisted state and
         // the writer then compacts it; doing that first meant every dirty
         // cycle with a busy writer paid for both and discarded both.
+        self.last_checkpoint_attempt = Some(now);
         let Some(reservation) = self.checkpoint_writer.try_reserve_checkpoint() else {
-            return;
+            return false;
         };
         let state = self
             .engine
             .persisted_state_for(self.installation_id, self.capability_revision);
         if reservation.submit(state) {
             self.checkpointed_revision = revision;
+            // A failure reported after submission must keep this revision
+            // eligible for retry even when no new observations arrive.
+            self.checkpoint_failures_seen = failures;
+            true
+        } else {
+            false
         }
     }
 }
@@ -1313,6 +1614,63 @@ fn elapsed_since_submission_us(submitted_mono_ms: u64, now_mono_ms: u64) -> u32 
         .min(u64::from(u32::MAX)) as u32
 }
 
+/// Preserve the entire source-capture → prequeue → queue → worker interval.
+/// Counting only from enqueue backdates a delayed physical completion.
+fn completion_from_capture(
+    captured_mono_ms: u64,
+    captured_at: Instant,
+    completed_at: Instant,
+) -> u64 {
+    let Some(duration) = completed_at.checked_duration_since(captured_at) else {
+        return u64::MAX;
+    };
+    captured_mono_ms.saturating_add(
+        duration
+            .as_micros()
+            .saturating_add(999)
+            .saturating_div(1_000)
+            .min(u128::from(u64::MAX)) as u64,
+    )
+}
+
+/// The scheduler, not Survival, owns the optional work budget. Never turn a
+/// 6ms grant into a 1s execution window. Floor to whole milliseconds so that
+/// there is no positive rounding that could authorize excess work.
+fn simulation_deadline_for_permit(
+    permit: &JobPermit,
+    world: &WorldStateSnapshot,
+    generation: u64,
+    submitted_mono_ms: u64,
+    remaining_grant_us: u64,
+) -> Option<u64> {
+    if !permit.should_execute
+        || permit.job != JobId::SurvivalSimulation
+        // The near-dispatch issuer checks this FULL world identity. The
+        // asynchronous receiver must do the same before starting any worker:
+        // an otherwise same-epoch permit from a previous revision, thermal
+        // envelope or PID census is not an executable grant.
+        || !apollo_engine::engine::optional_admission::permit_matches(
+            world.identity,
+            permit.identity(),
+        )
+        || world.identity.kill_switch
+        || world.identity.sleeping
+        || permit.generation == 0
+        || permit.model_revision != generation
+    {
+        return None;
+    }
+    let budget_ms = permit
+        .deadline_mono_us
+        .checked_sub(permit.submitted_mono_us)?
+        .min(remaining_grant_us)
+        / 1_000;
+    if budget_ms == 0 {
+        return None;
+    }
+    submitted_mono_ms.checked_add(budget_ms.min(SURVIVAL_REQUEST_DEADLINE_MS))
+}
+
 fn cancelled_completion(
     permit: JobPermit,
     submitted_mono_ms: Option<u64>,
@@ -1324,6 +1682,7 @@ fn cancelled_completion(
             .map(|submitted| elapsed_since_submission_us(submitted, now_mono_ms))
             .unwrap_or(0),
         status: JobCompletionStatus::Cancelled,
+        completed_at: Instant::now(),
     }
 }
 
@@ -1365,20 +1724,35 @@ fn projected_authority_eligible(
     episode: &ResolvedDecisionEpisode,
     disposition: DecisionDisposition,
 ) -> bool {
+    // A saved terminal receipt can remain descriptive even after restore
+    // detects conflicting owners of its DecisionId. It cannot regain causal
+    // component authority through a stale Applied flag or Reverted receipt.
+    if !episode.coherent_terminal_receipt() {
+        return false;
+    }
     match disposition {
-        DecisionDisposition::Applied => episode.authority_eligible,
-        DecisionDisposition::Reverted => {
-            episode.envelope.receipt.as_ref().is_some_and(|receipt| {
-                receipt
-                    .attribution
-                    .as_ref()
-                    .is_some_and(|attribution| attribution.grants_local_authority())
-            }) && episode
-                .envelope
-                .exploration
-                .as_ref()
-                .is_some_and(|exploration| exploration.clean_treatment())
-        }
+        DecisionDisposition::Applied => episode.authority_eligible
+            && episode.envelope.lifecycle == DecisionLifecycle::Applied
+            && episode.envelope.receipt.as_ref().is_some_and(|receipt| {
+                receipt.disposition == ExecutionDisposition::Applied
+                    && receipt
+                        .attribution
+                        .as_ref()
+                        .is_some_and(ReceiptAttribution::grants_local_authority)
+            })
+            && episode.envelope.exploration.as_ref().is_none_or(
+                apollo_engine::engine::exploration_scheduler::ExplorationMetadata::clean_treatment,
+            ),
+        // `Reverted` says the OWNER reported an undo, not that every mutated
+        // effect was verified restored or that a parent Applied DecisionId
+        // and independent recovery measurement have been authenticated. The
+        // Ledger intentionally retains local recoveries as empirical records,
+        // but a clean ExplorationMetadata + local receipt alone is NOT an
+        // EffectLedger or broker ACK. The Survival component authority path
+        // lacks the exact per-effect parent/restore join; keep these terminal
+        // recoveries descriptive until that join exists instead of upgrading
+        // a partial/standalone Reverted into causal support after a restart.
+        DecisionDisposition::Reverted => false,
         DecisionDisposition::Blocked
         | DecisionDisposition::Failed
         | DecisionDisposition::NoOp
@@ -1459,6 +1833,7 @@ fn simulation_candidates() -> [StrategyStep; 6] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use apollo_engine::engine::cycle_snapshot::SnapshotId;
     use apollo_engine::engine::daemon_helpers::load_survival_evolution_state;
     use apollo_engine::engine::decision_ledger::{
         ActuatorDecisionEvent, DecisionEnvelope, ExecutionReceipt, ReceiptAttribution,
@@ -1488,6 +1863,50 @@ mod tests {
         );
 
         assert!(metrics.try_lock().is_ok());
+    }
+
+    #[test]
+    fn pending_survival_work_waits_for_recovery_before_requesting_a_permit() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut runtime = SurvivalEvolutionRuntime::load_or_new(
+            directory.path().join("survival.json"),
+            InstallationId(77),
+            3,
+        );
+        assert!(!runtime.simulation_ready());
+        let recovery = apollo_engine::engine::survival_evolution::RECOVERY_MS;
+        let signal = IncidentSignal::new(IncidentKind::Memory, 0.9, 1.0, 9, 10).unwrap();
+        for (cycle, mono, active) in [
+            (1, 10, true),
+            (2, 11, false),
+            (3, 11 + recovery, false),
+            (4, 12 + recovery, true),
+            (5, 13 + recovery, false),
+            (6, 13 + 2 * recovery, false),
+        ] {
+            let snapshot = world(cycle);
+            let signals = if active {
+                std::slice::from_ref(&signal)
+            } else {
+                &[]
+            };
+            runtime.tick(SurvivalRuntimeTickInput {
+                world: &snapshot,
+                cycle,
+                monotonic_ms: mono,
+                p95_ms: 30.0,
+                health: SurvivalHealthSnapshot::default(),
+                signals,
+                sources: SurvivalSourceAvailability::default(),
+                permit: None,
+            });
+            if cycle == 3 || cycle == 6 {
+                assert!(runtime.pending_simulation());
+                assert!(runtime.simulation_ready());
+            } else {
+                assert!(!runtime.simulation_ready());
+            }
+        }
     }
 
     fn world(revision: u64) -> WorldStateSnapshot {
@@ -1577,6 +1996,7 @@ mod tests {
             effect_micros: 17,
             effective: true,
             harmful: false,
+            prospective_partition: None,
         }
     }
 
@@ -1946,6 +2366,539 @@ mod tests {
         assert_eq!(elapsed_since_submission_us(4_000, 4_000), 0);
         assert_eq!(elapsed_since_submission_us(4_000, 4_025), 25_000);
         assert_eq!(elapsed_since_submission_us(4_025, 4_000), 0);
+    }
+
+    fn simulation_test_permit(generation: u64, budget_us: u64) -> JobPermit {
+        JobPermit {
+            job: JobId::SurvivalSimulation,
+            snapshot_id: SnapshotId::new(9, 11),
+            workload_id: 11,
+            capability_revision: 3,
+            thermal_power_revision: 5,
+            process_identity_revision: 7,
+            generation: 1,
+            model_revision: generation,
+            submitted_mono_us: 100_000,
+            deadline_mono_us: 100_000 + budget_us,
+            predicted_us: budget_us,
+            value_q: 1,
+            score_q: 1,
+            dependencies: &[],
+            should_execute: true,
+        }
+    }
+
+    #[test]
+    fn survival_simulation_deadline_cannot_exceed_exact_scheduler_grant() {
+        let snapshot = world(11);
+        let permit = simulation_test_permit(7, 6_000);
+        assert_eq!(
+            simulation_deadline_for_permit(&permit, &snapshot, 7, 4000, 6_000),
+            Some(4006),
+            "6ms budget never becomes the former 1000ms internal deadline"
+        );
+        assert_eq!(
+            simulation_deadline_for_permit(
+                &simulation_test_permit(7, 5_999),
+                &snapshot,
+                7,
+                4000,
+                5_999
+            ),
+            Some(4005),
+            "fractional milliseconds must round DOWN"
+        );
+        assert_eq!(
+            simulation_deadline_for_permit(
+                &simulation_test_permit(7, 999),
+                &snapshot,
+                7,
+                4000,
+                999
+            ),
+            None,
+            "insufficient interval cannot silently mint a full millisecond"
+        );
+        let mut denied = permit.clone();
+        denied.should_execute = false;
+        assert_eq!(
+            simulation_deadline_for_permit(&denied, &snapshot, 7, 4000, 6_000),
+            None
+        );
+        denied = permit.clone();
+        denied.model_revision = 8;
+        assert_eq!(
+            simulation_deadline_for_permit(&denied, &snapshot, 7, 4000, 6_000),
+            None
+        );
+        denied = permit.clone();
+        denied.workload_id = 100;
+        assert_eq!(
+            simulation_deadline_for_permit(&denied, &snapshot, 7, 4000, 6_000),
+            None
+        );
+        denied = permit.clone();
+        denied.job = JobId::HardwarePrediction;
+        assert_eq!(
+            simulation_deadline_for_permit(&denied, &snapshot, 7, 4000, 6_000),
+            None
+        );
+        // Same epoch, model and budget still cannot make an older scheduler
+        // world snapshot executable in a newer cycle or under new thermal/PID
+        // identity. The worker must not run merely to receive a stale ACK.
+        for break_scope in 0..=5 {
+            denied = permit.clone();
+            match break_scope {
+                0 => denied.snapshot_id = SnapshotId::new(9, 10),
+                1 => denied.thermal_power_revision += 1,
+                2 => denied.process_identity_revision += 1,
+                3 => denied.capability_revision += 1,
+                4 => denied.snapshot_id = SnapshotId::new(10, 11),
+                _ => denied.generation = 0,
+            }
+            assert_eq!(
+                simulation_deadline_for_permit(&denied, &snapshot, 7, 4000, 6_000),
+                None,
+                "incompatible permit scope {break_scope} must never dispatch"
+            );
+        }
+        let mut killed = snapshot.clone();
+        killed.identity.kill_switch = true;
+        assert_eq!(
+            simulation_deadline_for_permit(&permit, &killed, 7, 4000, 6_000),
+            None
+        );
+        assert_eq!(
+            simulation_deadline_for_permit(&permit, &snapshot, 7, 4000, 1_900),
+            Some(4001),
+            "late grant can spend only its remaining whole millisecond"
+        );
+        assert_eq!(
+            simulation_deadline_for_permit(&permit, &snapshot, 7, 4000, 0),
+            None,
+            "a physically expired permit cannot reissue a fresh window"
+        );
+    }
+
+    #[test]
+    fn survival_worker_queue_time_is_part_of_real_completion_deadline() {
+        let now = Instant::now();
+        let enqueued_at = now - Duration::from_millis(50);
+        // A 2ms job waiting 50ms in the queue is 52ms old, not a
+        // retrospectively successful 2ms submission under a 6ms grant.
+        let finished_at = now + Duration::from_millis(2);
+        let actual = completion_from_capture(4_000, enqueued_at, finished_at);
+        assert!(actual >= 4_052);
+        assert!(actual > 4_006);
+        // Future/inconsistent physical clocks never become successful.
+        assert_eq!(completion_from_capture(4_000, now, enqueued_at), u64::MAX);
+    }
+
+    #[test]
+    fn cancelled_stale_worker_result_cannot_block_newer_exact_completion() {
+        let mailbox = Mutex::new(None);
+        let key = SurvivalJobKey {
+            episode_id: 5,
+            generation: 9,
+            deadline_mono_ms: 2_000,
+            advice_digest: 77,
+        };
+        let reply = |execution_id| WorkerResult {
+            execution_id,
+            key,
+            completed_mono_ms: 1_006,
+            completed_at: Instant::now(),
+            elapsed_us: 200,
+            result: None,
+        };
+        // A was cancelled but its worker reply occupied the old capacity-one
+        // result channel. B must replace it, never be silently discarded.
+        publish_worker_result(&mailbox, reply(1));
+        publish_worker_result(&mailbox, reply(2));
+        // A late/stale publisher is not allowed to overwrite B either.
+        publish_worker_result(&mailbox, reply(1));
+        assert_eq!(mailbox.lock_recover().take().unwrap().execution_id, 2);
+        assert!(mailbox.lock_recover().is_none());
+        // Neither publishing nor taking a reply is scheduler acceptance.
+    }
+
+    #[test]
+    fn survival_prequeue_delay_is_never_backdated_to_worker_enqueue() {
+        // T is original incident acquisition, the grant arrives at T+20ms,
+        // and the queue/worker finishes at T+22ms. The model must not
+        // pretend the result physically completed at T+2ms.
+        let done = Instant::now();
+        let captured_at = done - Duration::from_millis(22);
+        let enqueued_at = done - Duration::from_millis(2);
+        let real_completion = completion_from_capture(1_000, captured_at, done);
+        let invalid_reanchor = completion_from_capture(1_000, enqueued_at, done);
+        assert!(real_completion >= 1_022);
+        assert!(real_completion > 1_006);
+        assert_eq!(invalid_reanchor, 1_002);
+        let immediate =
+            completion_from_capture(1_000, enqueued_at, enqueued_at + Duration::from_millis(2));
+        assert_eq!(immediate, 1_002);
+    }
+
+    #[test]
+    fn lost_worker_receipt_expires_permit_and_clears_inflight_status() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let snapshot = world(1);
+        // Exercise bounded recovery when the result channel stays Empty:
+        // an absent worker receipt can never hold this optional slot forever.
+        runtime.in_flight_permit = Some(InFlightPermit {
+            permit: simulation_test_permit(runtime.engine.generation(), 6_000),
+            grant: WorkerExecutionGrant {
+                execution_id: 1,
+                deadline_at: Instant::now() - Duration::from_millis(1),
+                cancelled: Arc::new(AtomicBool::new(false)),
+            },
+            submitted_mono_ms: 100,
+            deadline_mono_ms: 106,
+            // A timeout merely discards this opaque key; no result carrying
+            // these values could be admitted as a real simulation.
+            key: SurvivalJobKey {
+                episode_id: 0,
+                generation: 0,
+                deadline_mono_ms: 0,
+                advice_digest: 0,
+            },
+        });
+        let output = runtime.tick(SurvivalRuntimeTickInput {
+            world: &snapshot,
+            cycle: 1,
+            monotonic_ms: 107,
+            p95_ms: 30.0,
+            health: SurvivalHealthSnapshot::default(),
+            signals: &[],
+            sources: SurvivalSourceAvailability::default(),
+            permit: None,
+        });
+        assert!(runtime.in_flight_permit.is_none());
+        assert_eq!(output.completions.len(), 1);
+        assert_eq!(output.completions[0].status, JobCompletionStatus::Cancelled);
+        assert_eq!(output.stale_total, 1);
+    }
+
+    #[test]
+    fn rejected_scheduler_ack_never_commits_survival_strategy_or_spends_foreign_permit() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let recovery = apollo_engine::engine::survival_evolution::RECOVERY_MS;
+        let signal = IncidentSignal::new(IncidentKind::Memory, 0.9, 1.0, 9, 10).unwrap();
+        for (cycle, monotonic_ms, active) in
+            [(1, 10, true), (2, 11, false), (3, 11 + recovery, false)]
+        {
+            let snapshot = world(cycle);
+            let signals = if active {
+                std::slice::from_ref(&signal)
+            } else {
+                &[]
+            };
+            runtime.tick(SurvivalRuntimeTickInput {
+                world: &snapshot,
+                cycle,
+                monotonic_ms,
+                p95_ms: 30.0,
+                health: SurvivalHealthSnapshot::default(),
+                signals,
+                sources: SurvivalSourceAvailability::default(),
+                permit: None,
+            });
+        }
+        let snapshot = world(3);
+        let captured_mono_ms = 11 + recovery;
+        let generation = runtime.engine.generation();
+        let request = runtime
+            .engine
+            .take_simulation_request(
+                &snapshot,
+                captured_mono_ms,
+                captured_mono_ms + 6,
+                &simulation_candidates(),
+            )
+            .expect("real closed episode is pending");
+        let result = VerifiedSurvivalSimulation::run(request);
+        let permit = simulation_test_permit(generation, 6_000);
+        runtime.awaiting_scheduler_ack = Some(AwaitingSimulationAck {
+            permit: permit.clone(),
+            available_source_mask: result.result().available_source_mask,
+            consumed_source_mask: result.result().consumed_source_mask,
+            decisive_source_mask: result.result().decisive_source_mask,
+            result,
+        });
+        let mut wrong_permit = permit.clone();
+        wrong_permit.generation += 1;
+        assert!(!runtime.finalize_scheduler_ack(
+            &wrong_permit,
+            CompletionDisposition::Accepted,
+            Some(&snapshot),
+            captured_mono_ms + 1,
+        ));
+        assert!(runtime.awaiting_scheduler_ack.is_some());
+        assert!(runtime.engine.has_in_flight_simulation());
+        assert!(!runtime.finalize_scheduler_ack(
+            &permit,
+            CompletionDisposition::Stale,
+            Some(&snapshot),
+            captured_mono_ms + 1,
+        ));
+        assert!(runtime.awaiting_scheduler_ack.is_none());
+        assert!(!runtime.engine.has_in_flight_simulation());
+        assert!(runtime.engine.pending_simulation_episode_id().is_some());
+        assert!(runtime.engine.strategies().is_empty());
+    }
+
+    fn pending_closed_survival_request(
+        runtime: &mut SurvivalEvolutionRuntime,
+    ) -> (WorldStateSnapshot, SurvivalSimulationRequest) {
+        let recovery = apollo_engine::engine::survival_evolution::RECOVERY_MS;
+        let signal = IncidentSignal::new(IncidentKind::Memory, 0.9, 1.0, 9, 10).unwrap();
+        for (cycle, mono, active) in [(1, 10, true), (2, 11, false), (3, 11 + recovery, false)] {
+            runtime.tick(SurvivalRuntimeTickInput {
+                world: &world(cycle),
+                cycle,
+                monotonic_ms: mono,
+                p95_ms: 30.0,
+                health: SurvivalHealthSnapshot::default(),
+                signals: if active {
+                    std::slice::from_ref(&signal)
+                } else {
+                    &[]
+                },
+                sources: SurvivalSourceAvailability::default(),
+                permit: None,
+            });
+        }
+        let snapshot = world(3);
+        let request = runtime
+            .engine
+            .take_simulation_request(
+                &snapshot,
+                11 + recovery,
+                17 + recovery,
+                &simulation_candidates(),
+            )
+            .expect("closed episode is eligible for a later real grant");
+        (snapshot, request)
+    }
+
+    #[test]
+    fn expired_or_revoked_worker_grant_never_starts_queued_oracle() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let (_snapshot, request) = pending_closed_survival_request(&mut runtime);
+        let key = SurvivalJobKey::for_request(&request);
+        let expired = WorkerExecutionGrant {
+            execution_id: 42,
+            deadline_at: Instant::now() - Duration::from_millis(10),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        runtime
+            .worker_tx
+            .as_ref()
+            .unwrap()
+            .try_send(WorkerCommand::Simulate {
+                request: Box::new(request.clone()),
+                captured_at: Instant::now() - Duration::from_millis(50),
+                grant: expired,
+            })
+            .unwrap();
+        let started = Instant::now();
+        let rejected = loop {
+            if let Some(reply) = runtime.result_mailbox.lock_recover().take() {
+                break reply;
+            }
+            assert!(started.elapsed() < Duration::from_secs(1));
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(rejected.key, key);
+        assert_eq!(rejected.execution_id, 42);
+        assert!(rejected.result.is_none(), "expired queue work must not run");
+
+        let mut checks = 0;
+        assert!(
+            VerifiedSurvivalSimulation::run_guarded(request, || {
+                checks += 1;
+                checks < 3
+            })
+            .is_none(),
+            "revocation during the bounded search discards the entire answer"
+        );
+        assert!(checks >= 3);
+        assert!(runtime.engine.strategies().is_empty());
+    }
+
+    #[test]
+    fn new_incident_discards_completed_survival_result_before_scheduler_ack() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let (_snapshot, request) = pending_closed_survival_request(&mut runtime);
+        let permit = simulation_test_permit(runtime.engine.generation(), 6_000);
+        let result = VerifiedSurvivalSimulation::run(request);
+        runtime.awaiting_scheduler_ack = Some(AwaitingSimulationAck {
+            permit: permit.clone(),
+            available_source_mask: result.result().available_source_mask,
+            consumed_source_mask: result.result().consumed_source_mask,
+            decisive_source_mask: result.result().decisive_source_mask,
+            result,
+        });
+        let signal = IncidentSignal::new(IncidentKind::Memory, 0.95, 1.0, 9, 100).unwrap();
+        let next = world(4);
+        runtime.tick(SurvivalRuntimeTickInput {
+            world: &next,
+            cycle: 4,
+            monotonic_ms: 12 + apollo_engine::engine::survival_evolution::RECOVERY_MS,
+            p95_ms: 30.0,
+            health: SurvivalHealthSnapshot::default(),
+            signals: &[signal],
+            sources: SurvivalSourceAvailability::default(),
+            permit: None,
+        });
+        assert_eq!(runtime.engine.status().lifecycle, SurvivalLifecycle::Active);
+        assert!(runtime.awaiting_scheduler_ack.is_none());
+        assert!(!runtime.finalize_scheduler_ack(
+            &permit,
+            CompletionDisposition::Accepted,
+            Some(&next),
+            12 + apollo_engine::engine::survival_evolution::RECOVERY_MS,
+        ));
+        assert!(runtime.engine.strategies().is_empty());
+        assert!(!runtime.engine.has_in_flight_simulation());
+        assert!(runtime.engine.pending_simulation_episode_id().is_some());
+    }
+
+    #[test]
+    fn foreign_epoch_and_duplicate_ack_never_admit_a_survival_result() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let (snapshot, request) = pending_closed_survival_request(&mut runtime);
+        let permit = simulation_test_permit(runtime.engine.generation(), 6_000);
+        let result = VerifiedSurvivalSimulation::run(request);
+        runtime.awaiting_scheduler_ack = Some(AwaitingSimulationAck {
+            permit: permit.clone(),
+            available_source_mask: result.result().available_source_mask,
+            consumed_source_mask: result.result().consumed_source_mask,
+            decisive_source_mask: result.result().decisive_source_mask,
+            result,
+        });
+        let mut foreign = snapshot.clone();
+        foreign.identity.daemon_epoch += 1;
+        assert!(!runtime.finalize_scheduler_ack(
+            &permit,
+            CompletionDisposition::Accepted,
+            Some(&foreign),
+            15,
+        ));
+        assert!(!runtime.finalize_scheduler_ack(
+            &permit,
+            CompletionDisposition::Accepted,
+            Some(&snapshot),
+            15,
+        ));
+        assert!(runtime.engine.strategies().is_empty());
+        assert!(runtime.engine.pending_simulation_episode_id().is_some());
+    }
+
+    #[test]
+    fn fresh_optional_grant_is_cancelled_before_worker_on_current_health_regression() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let (_closed, _request) = pending_closed_survival_request(&mut runtime);
+        runtime.engine.cancel_in_flight_simulation();
+        let mut permit = simulation_test_permit(runtime.engine.generation(), 6_000);
+        permit.snapshot_id = SnapshotId::new(9, 4);
+        let now_ms = 12 + apollo_engine::engine::survival_evolution::RECOVERY_MS;
+        let output = runtime.tick_with_scheduler_deadline(
+            SurvivalRuntimeTickInput {
+                world: &world(4),
+                cycle: 4,
+                monotonic_ms: now_ms,
+                p95_ms: 30.0,
+                health: SurvivalHealthSnapshot {
+                    failures_total: 1,
+                    ..SurvivalHealthSnapshot::default()
+                },
+                signals: &[],
+                sources: SurvivalSourceAvailability::default(),
+                permit: Some(permit.clone()),
+            },
+            Some(Instant::now() + Duration::from_millis(200)),
+        );
+        assert_eq!(output.status.blocker, SurvivalBlocker::HealthRegression);
+        assert_eq!(output.submitted_total, 0, "no optional CPU work dispatched");
+        assert_eq!(output.completions.len(), 1);
+        assert_eq!(output.completions[0].permit, permit);
+        assert_eq!(output.completions[0].status, JobCompletionStatus::Cancelled);
+        assert!(runtime.in_flight_permit.is_none());
+        assert!(runtime.engine.pending_simulation_episode_id().is_some());
+        assert!(runtime.engine.strategies().is_empty());
+
+        // A later safe tick does not inherit the old health regression and
+        // may legitimately request a NEW, separately issued physical grant.
+        let mut retry_permit = simulation_test_permit(runtime.engine.generation(), 6_000);
+        retry_permit.snapshot_id = SnapshotId::new(9, 5);
+        let retry = runtime.tick_with_scheduler_deadline(
+            SurvivalRuntimeTickInput {
+                world: &world(5),
+                cycle: 5,
+                monotonic_ms: now_ms + 1,
+                p95_ms: 30.0,
+                health: SurvivalHealthSnapshot {
+                    failures_total: 1,
+                    ..SurvivalHealthSnapshot::default()
+                },
+                signals: &[],
+                sources: SurvivalSourceAvailability::default(),
+                permit: Some(retry_permit),
+            },
+            Some(Instant::now() + Duration::from_millis(200)),
+        );
+        assert_eq!(retry.submitted_total, 1, "new valid grant may retry safely");
+        assert!(
+            runtime.engine.strategies().is_empty(),
+            "a submitted worker is not an accepted strategy or forged ACK"
+        );
+    }
+
+    #[test]
+    fn current_health_regression_revokes_prior_worker_grant_and_retains_scar() {
+        let mut runtime = SurvivalEvolutionRuntime::new();
+        let (_closed, request) = pending_closed_survival_request(&mut runtime);
+        let permit = simulation_test_permit(runtime.engine.generation(), 6_000);
+        let token = WorkerExecutionGrant {
+            execution_id: 17,
+            deadline_at: Instant::now() + Duration::from_secs(1),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+        let submitted = 11 + apollo_engine::engine::survival_evolution::RECOVERY_MS;
+        runtime.in_flight_permit = Some(InFlightPermit {
+            permit: permit.clone(),
+            grant: token.clone(),
+            key: SurvivalJobKey::for_request(&request),
+            submitted_mono_ms: submitted,
+            deadline_mono_ms: submitted + 6,
+        });
+        let output = runtime.tick(SurvivalRuntimeTickInput {
+            world: &world(4),
+            cycle: 4,
+            monotonic_ms: submitted + 1,
+            p95_ms: 30.0,
+            health: SurvivalHealthSnapshot {
+                rollback_failures_total: 1,
+                ..SurvivalHealthSnapshot::default()
+            },
+            signals: &[],
+            sources: SurvivalSourceAvailability::default(),
+            permit: None,
+        });
+        assert!(token.cancelled.load(Ordering::Acquire));
+        assert!(runtime.in_flight_permit.is_none());
+        assert_eq!(output.completions.len(), 1);
+        assert_eq!(output.completions[0].permit, permit);
+        assert_eq!(output.completions[0].status, JobCompletionStatus::Cancelled);
+        assert!(runtime.engine.pending_simulation_episode_id().is_some());
+        assert!(!runtime.finalize_scheduler_ack(
+            &permit,
+            CompletionDisposition::Accepted,
+            Some(&world(4)),
+            submitted + 1,
+        ));
     }
 
     #[test]
@@ -2336,7 +3289,7 @@ mod tests {
     }
 
     #[test]
-    fn reverted_projection_requires_local_receipt_attribution_and_clean_treatment() {
+    fn reverted_projection_never_creates_unverified_effect_level_authority() {
         let mut local_clean = resolved_episode(
             DecisionLifecycle::Failed,
             Some(ExecutionReceipt {
@@ -2348,10 +3301,27 @@ mod tests {
         );
         local_clean.envelope.exploration = Some(committed_interaction_treatment());
         assert!(
-            project_resolved_decision(&local_clean)
+            !project_resolved_decision(&local_clean)
                 .unwrap()
                 .authority_eligible
         );
+
+        // Even the stronger-looking combination of a nonzero local receipt,
+        // committed treatment, and a claimed parent is not proof of all
+        // required effect-level rollbacks or broker ACKs. Preserve the
+        // distinct terminal Reverted for audit but forbid Survival credit.
+        let mut apparently_restored = local_clean.clone();
+        apparently_restored.envelope.lifecycle = DecisionLifecycle::Reverted;
+        apparently_restored
+            .envelope
+            .receipt
+            .as_mut()
+            .unwrap()
+            .receipt_id = 431;
+        apparently_restored.envelope.hierarchy.parent = Some(DecisionId(42));
+        let projected = project_resolved_decision(&apparently_restored).unwrap();
+        assert_eq!(projected.disposition, DecisionDisposition::Reverted);
+        assert!(!projected.authority_eligible);
 
         let mut imported = local_clean.clone();
         imported.envelope.receipt.as_mut().unwrap().attribution =
@@ -2403,24 +3373,115 @@ mod tests {
     #[test]
     fn applied_projection_follows_ledger_authority_eligibility() {
         let receipt = ExecutionReceipt {
+            receipt_id: 491,
             disposition: ExecutionDisposition::Applied,
             observed_cycle: 17,
+            attribution: Some(ReceiptAttribution::local("actuation-broker")),
             ..ExecutionReceipt::default()
         };
-        let authoritative = resolved_episode(DecisionLifecycle::Failed, Some(receipt.clone()));
+        let authoritative = resolved_episode(DecisionLifecycle::Applied, Some(receipt.clone()));
         assert!(
             project_resolved_decision(&authoritative)
                 .unwrap()
                 .authority_eligible
         );
 
-        let mut descriptive = resolved_episode(DecisionLifecycle::Failed, Some(receipt));
+        let mut descriptive = resolved_episode(DecisionLifecycle::Applied, Some(receipt));
         descriptive.authority_eligible = false;
         assert!(
             !project_resolved_decision(&descriptive)
                 .unwrap()
                 .authority_eligible
         );
+    }
+
+    #[test]
+    fn survival_projection_revalidates_local_applied_after_conflicting_checkpoint_or_replay() {
+        let valid = resolved_episode(
+            DecisionLifecycle::Applied,
+            Some(ExecutionReceipt {
+                receipt_id: 728,
+                disposition: ExecutionDisposition::Applied,
+                observed_cycle: 17,
+                attribution: Some(ReceiptAttribution::local("actuation-broker")),
+                ..ExecutionReceipt::default()
+            }),
+        );
+        assert!(
+            project_resolved_decision(&valid)
+                .unwrap()
+                .authority_eligible
+        );
+        for issue in 0..7 {
+            let mut bad = valid.clone();
+            match issue {
+                0 => bad.envelope.lifecycle = DecisionLifecycle::Blocked,
+                1 => {
+                    bad.envelope.receipt.as_mut().unwrap().disposition = ExecutionDisposition::NoOp
+                }
+                2 => bad.envelope.receipt.as_mut().unwrap().receipt_id = 0,
+                3 => {
+                    bad.envelope.receipt.as_mut().unwrap().attribution =
+                        Some(ReceiptAttribution::Imported)
+                }
+                4 => bad.settled_cycle = 16,
+                5 => bad.envelope.id = DecisionId(valid.id.0 + 1),
+                _ => bad.lifecycle = DecisionLifecycle::Executing,
+            }
+            let projected = project_resolved_decision(&bad).unwrap();
+            assert!(
+                !projected.authority_eligible,
+                "invalid applied proof {issue}"
+            );
+        }
+        let mut missing = valid;
+        missing.envelope.receipt = None;
+        assert!(
+            !project_resolved_decision(&missing)
+                .unwrap()
+                .authority_eligible
+        );
+    }
+
+    #[test]
+    fn restored_empirical_conflict_denies_applied_and_reverted_survival_authority() {
+        let mut applied = resolved_episode(
+            DecisionLifecycle::Applied,
+            Some(ExecutionReceipt {
+                disposition: ExecutionDisposition::Applied,
+                observed_cycle: 17,
+                attribution: Some(ReceiptAttribution::local("actuation-broker")),
+                ..ExecutionReceipt::default()
+            }),
+        );
+        applied.authority_eligible = true; // stale copy from before reconciliation
+        applied.envelope.empirical_conflict = true;
+        let applied_projection = project_resolved_decision(&applied).unwrap();
+        assert_eq!(applied_projection.disposition, DecisionDisposition::Applied);
+        assert!(!applied_projection.authority_eligible);
+
+        let mut reverted = resolved_episode(
+            DecisionLifecycle::Reverted,
+            Some(ExecutionReceipt {
+                disposition: ExecutionDisposition::Reverted,
+                observed_cycle: 17,
+                attribution: Some(ReceiptAttribution::local("actuation-broker")),
+                ..ExecutionReceipt::default()
+            }),
+        );
+        reverted.envelope.exploration = Some(committed_interaction_treatment());
+        assert!(
+            !project_resolved_decision(&reverted)
+                .unwrap()
+                .authority_eligible
+        );
+        reverted.envelope.empirical_conflict = true;
+        let reverted_projection = project_resolved_decision(&reverted).unwrap();
+        assert_eq!(
+            reverted_projection.disposition,
+            DecisionDisposition::Reverted
+        );
+        assert!(!reverted_projection.authority_eligible);
     }
 
     fn resolved_episode(
@@ -2461,6 +3522,12 @@ mod tests {
             permit: None,
         });
 
+        // Put the writer in its cooldown explicitly: opening an incident
+        // alone need not advance the persisted closed-episode revision.
+        runtime.checkpointed_revision = runtime.engine.persistence_revision().wrapping_sub(1);
+        assert!(runtime.checkpoint_if_dirty_at(Instant::now()));
+        assert!(!runtime.checkpoint_if_dirty_at(Instant::now()));
+
         let shutdown = runtime.shutdown_flush(11, Duration::from_secs(1));
         assert!(shutdown.persisted);
         assert!(shutdown.worker_stopped);
@@ -2476,5 +3543,63 @@ mod tests {
             restored.episodes[0].closure,
             Some(EpisodeClosure::Censored(CensorReason::Shutdown))
         );
+    }
+
+    #[test]
+    fn survival_checkpoints_coalesce_continuously_dirty_cycles() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("survival.json");
+        let mut runtime = SurvivalEvolutionRuntime::load_or_new(&path, InstallationId(77), 3);
+        let started = Instant::now();
+        runtime.checkpointed_revision = u64::MAX;
+        assert!(runtime.checkpoint_if_dirty_at(started));
+        // Flush is a worker barrier so the assertion below exercises the
+        // cadence guard, rather than depending on a busy writer's timing.
+        assert!(runtime.checkpoint_writer.flush(
+            runtime.engine.persisted_state_for(InstallationId(77), 3),
+            Duration::from_secs(1),
+        ));
+        for millis in (100..60_000).step_by(100) {
+            runtime.checkpointed_revision = u64::MAX;
+            assert!(!runtime.checkpoint_if_dirty_at(started + Duration::from_millis(millis)));
+        }
+        assert!(runtime.checkpoint_if_dirty_at(started + SURVIVAL_CHECKPOINT_INTERVAL));
+        assert!(
+            runtime
+                .shutdown_flush(60_000, Duration::from_secs(1))
+                .persisted
+        );
+        assert!(!runtime.checkpoint_if_dirty_at(started + Duration::from_secs(120)));
+    }
+
+    #[test]
+    fn survival_checkpoint_retries_failed_write_without_a_new_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("blocked");
+        std::fs::write(&parent, b"not a directory").unwrap();
+        let path = parent.join("survival.json");
+        let mut runtime = SurvivalEvolutionRuntime::load_or_new(&path, InstallationId(77), 3);
+        let started = Instant::now();
+        runtime.checkpointed_revision = u64::MAX;
+        assert!(runtime.checkpoint_if_dirty_at(started));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while runtime.checkpoint_writer.failure_total() == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(runtime.checkpoint_writer.failure_total(), 1);
+        assert_eq!(
+            runtime.checkpointed_revision,
+            runtime.engine.persistence_revision()
+        );
+        assert!(!runtime.checkpoint_if_dirty_at(started + Duration::from_secs(59)));
+        std::fs::remove_file(&parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+        assert!(runtime.checkpoint_if_dirty_at(started + SURVIVAL_CHECKPOINT_INTERVAL));
+        assert!(
+            runtime
+                .shutdown_flush(60_000, Duration::from_secs(1))
+                .persisted
+        );
+        assert!(path.is_file());
     }
 }

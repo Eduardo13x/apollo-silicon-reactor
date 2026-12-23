@@ -23,9 +23,7 @@
 //!   observation source (today: kqueue NOTE_EXIT).
 //! - `tick_cleanup()` — periodic safety-net pass; caller controls cadence.
 //!
-//! Semantics-preserving over Fase 1: same TTL (180s default), same
-//! capacity (5000), same prefix-tolerance, same start_sec=0 fallback for
-//! validation, same cache-key behavior. Only the *owner* changes.
+//! Cache entries can avoid a name lookup, but cannot prove liveness or birth.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -54,14 +52,8 @@ impl IdentityCacheManager {
     /// Cache-aware identity verification. Returns `true` iff the process at
     /// `pid` still matches the supplied identity tuple.
     ///
-    /// Mirrors the old `pid_identity_still_valid` semantics exactly:
-    /// 1. Composite-key cache lookup for actions carrying `start_sec`.
-    /// 2. Cache miss → `ProcessIdentity::from_pid` + `matches` (Fase 1
-    ///    single source of truth) + insert under cacheable key.
-    ///
-    /// Actions with `start_sec == 0` must take the syscall path every time:
-    /// there is no birth timestamp to prove a cached PID still names the same
-    /// process if an exit notification was missed.
+    /// Even a cache hit must recheck birth against the kernel. A missed exit
+    /// notification cannot turn a fresh cache TTL into process authority.
     pub fn verify(
         &self,
         pid: u32,
@@ -70,6 +62,9 @@ impl IdentityCacheManager {
         start_usec: u64,
         lf_metrics: &LockFreeMetrics,
     ) -> bool {
+        if ProcessIdentity::birth_for_pid(pid) != Some((start_sec, start_usec)) {
+            return false;
+        }
         let key = IdentityKey {
             pid,
             start_sec,
@@ -98,30 +93,17 @@ impl IdentityCacheManager {
             Some(id) => id,
             None => return false,
         };
-        if !current.matches(expected_name, start_sec, start_usec) {
+        if !current.matches_exact(expected_name, start_sec, start_usec) {
             return false;
         }
 
-        // Insert under a cacheable key. start_sec=0 actions get the
-        // freshly-fetched start_sec/start_usec so future PID-only lookups
-        // succeed (Sprint 3 calibration fix preserved).
         let path_hash = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             current.name.hash(&mut hasher);
             hasher.finish()
         };
-        let cacheable_key = if start_sec == 0 {
-            IdentityKey {
-                pid,
-                start_sec: current.start_sec,
-                start_usec: current.start_usec,
-            }
-        } else {
-            key
-        };
-        self.cache
-            .validate_or_refresh(cacheable_key, Some(path_hash));
+        self.cache.validate_or_refresh(key, Some(path_hash));
         true
     }
 
@@ -190,16 +172,16 @@ mod tests {
         let m = IdentityCacheManager::new();
         let lf = LockFreeMetrics::new();
         assert!(!m.verify(99_999, Some("anything"), 0, 0, &lf));
-        // Counters: 1 miss + 1 proc_pidpath call, no hits.
+        // Rejected before consulting the cache or reading the name.
         assert_eq!(lf.identity_cache_hits.load(Ordering::Relaxed), 0);
-        assert_eq!(lf.identity_cache_misses.load(Ordering::Relaxed), 1);
-        assert_eq!(lf.identity_proc_pidpath_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(lf.identity_cache_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(lf.identity_proc_pidpath_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
     fn verify_self_caches_for_subsequent_full_identity_lookup() {
         // Self pid is alive; first verify misses + inserts; second verify
-        // with the full identity tuple should hit without another syscall.
+        // with the full identity tuple should hit without another name lookup.
         let m = IdentityCacheManager::new();
         let lf = LockFreeMetrics::new();
         let me = std::process::id();
@@ -228,11 +210,29 @@ mod tests {
         assert!(m.verify(me, Some(&id.name), id.start_sec, id.start_usec, &lf));
         let calls_after_seed = lf.identity_proc_pidpath_calls.load(Ordering::Relaxed);
 
-        assert!(m.verify(me, Some(&id.name), 0, 0, &lf));
-        assert!(
-            lf.identity_proc_pidpath_calls.load(Ordering::Relaxed) > calls_after_seed,
-            "start_sec=0 must not trust a cached PID-only entry"
+        assert!(!m.verify(me, Some(&id.name), 0, 0, &lf));
+        assert_eq!(
+            lf.identity_proc_pidpath_calls.load(Ordering::Relaxed),
+            calls_after_seed
         );
+    }
+
+    #[test]
+    fn cached_birth_does_not_authorize_a_previous_occupant() {
+        let manager = IdentityCacheManager::new();
+        let metrics = LockFreeMetrics::new();
+        let pid = std::process::id();
+        let (start_sec, usec) = ProcessIdentity::birth_for_pid(pid).unwrap();
+        let start_usec = (usec + 1) % 1_000_000;
+        manager.cache.validate_or_refresh(
+            IdentityKey {
+                pid,
+                start_sec,
+                start_usec,
+            },
+            Some(1),
+        );
+        assert!(!manager.verify(pid, None, start_sec, start_usec, &metrics));
     }
 
     #[test]

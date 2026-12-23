@@ -1,7 +1,46 @@
 #!/bin/sh
 
-# Pure post-deploy health policy. The caller owns sampling and rollback; this
-# function only classifies one coherent snapshot.
+# Classify live post-deploy progress independently of AIS. Compare epochs as
+# integers so adjacent 64-bit identities cannot collapse to the same float.
+apollo_deploy_progress_verdict() {
+    /usr/bin/python3 - "$1" "$2" "$3" <<'PY'
+import json
+import sys
+
+def load(path):
+    with open(path) as stream:
+        return json.load(stream)
+
+def verdict():
+    try:
+        pre, first, current = (load(path) for path in sys.argv[1:])
+    except (OSError, ValueError):
+        return "fail-telemetry"
+    if not all(isinstance(m, dict) for m in (pre, first, current)):
+        return "fail-telemetry"
+    for m in (first, current):
+        for key, minimum in (("daemon_epoch", 1), ("cycles", 0), ("failures", 0)):
+            if type(m.get(key)) is not int or m[key] < minimum:
+                return "fail-telemetry"
+        if m["failures"]:
+            return "fail-failures"
+        if "last_error" not in m:
+            return "fail-telemetry"
+        if m["last_error"] not in (None, ""):
+            return "fail-last-error"
+    epoch = current["daemon_epoch"]
+    if first["daemon_epoch"] != epoch or pre.get("daemon_epoch") == epoch:
+        return "fail-epoch"
+    if current["cycles"] < first["cycles"]:
+        return "fail-cycles"
+    return "progress" if current["cycles"] > first["cycles"] else "wait-progress"
+
+print(verdict())
+PY
+}
+
+# Score AIS only after independently proving progress. Failures and errors
+# stay authoritative even at the first cycle.
 apollo_deploy_health_verdict() {
     pre_ais=$1
     post_ais=$2
@@ -13,10 +52,7 @@ apollo_deploy_health_verdict() {
     case "$cycles" in ''|*[!0-9]*) echo fail-cycles; return ;; esac
     case "$failures" in ''|*[!0-9]*) echo fail-failures; return ;; esac
     [ "$cycles" -gt 0 ] || { echo fail-cycles; return; }
-    [ "$cycles" -ge "${APOLLO_DEPLOY_MIN_CYCLES:-800}" ] || {
-        echo fail-warmup
-        return
-    }
+
     [ "$failures" -eq 0 ] || { echo fail-failures; return; }
     case "$last_error" in None|null|'') ;; *) echo fail-last-error; return ;; esac
 

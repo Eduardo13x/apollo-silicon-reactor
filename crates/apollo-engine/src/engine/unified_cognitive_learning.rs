@@ -1,13 +1,15 @@
 //! Canonical, bounded learning records derived from closed ledger episodes.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::engine::cognitive_contract::{
-    ActionNomination, BoundedProbability, BoundedSupportSet, CognitiveIdentity, UnifiedIntent,
+    ActionNomination, BoundedProbability, BoundedSupportSet, CognitiveIdentity, IntentSemanticKey,
+    UnifiedIntent,
 };
 use crate::engine::credit_assignment::AttributionConfidence;
 use crate::engine::decision_ledger::{DecisionLifecycle, ResolvedDecisionEpisode};
@@ -28,6 +30,7 @@ const MAX_GATE_MEMORY_RECORDS: usize = 64;
 const PREDICTABLE_BLOCK_STREAK: u16 = 3;
 const PREDICTABLE_BLOCK_MAX_REVISION_AGE: u64 = 64;
 const PREDICTABLE_BLOCK_PROBABILITY_CEILING: f32 = 0.50;
+const DEFAULT_ACTION_AUTHORITY: f32 = 0.5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 struct ProcessedDecision {
@@ -101,7 +104,7 @@ pub struct RlcdOutcomeFeedback {
     pub quality: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum RlcdActionFamily {
     ProcessBoost,
@@ -213,15 +216,39 @@ struct RlcdMemoryRecord {
     brier_count: u32,
     last_sequence: u64,
     /// World that produced the masses. Absent on records restored from before
-    /// this stamp existed. Those records may still cap a nomination. They
-    /// cannot grant authority, because their scope and revision are unknown.
+    /// this stamp existed. They remain descriptive history: neither caps nor
+    /// authority can be attributed while their scope and revision are unknown.
     #[serde(default)]
     evidence_identity: Option<CognitiveIdentity>,
+    /// Pure coefficients, rebuilt only at learning/restore, never authority.
+    #[serde(skip)]
+    compiled: RlcdCompiledBounds,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct RlcdCompiledBounds {
+    probability_ceiling: f32,
+    confidence_ceiling: f32,
+}
+
+impl RlcdMemoryRecord {
+    fn compile_bounds(&mut self) {
+        self.compiled = RlcdCompiledBounds {
+            probability_ceiling: effectiveness_ceiling(self),
+            confidence_ceiling: if self.brier_count >= RLCD_MIN_OBSERVATIONS {
+                (1.0 - self.brier_ema).clamp(0.50, 1.0)
+            } else {
+                1.0
+            },
+        };
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct GateMemoryRecord {
     key: String,
+    #[serde(skip)]
+    compiled_key: Option<Arc<IntentSemanticKey>>,
     identity: CognitiveIdentity,
     streak: u16,
     total: u32,
@@ -238,13 +265,198 @@ pub struct RlcdMemorySummary {
     pub mean_utility: f32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RlcdLookupOutcome {
+    #[default]
+    NoEvidence,
+    FamilyMismatch,
+    ObjectiveMismatch,
+    PressureMismatch,
+    HorizonMismatch,
+    Legacy,
+    ScopeMismatch,
+    Stale,
+    Immature,
+    Ready,
+}
+
+impl RlcdLookupOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NoEvidence => "no-evidence",
+            Self::FamilyMismatch => "family",
+            Self::ObjectiveMismatch => "objective",
+            Self::PressureMismatch => "pressure",
+            Self::HorizonMismatch => "horizon",
+            Self::Legacy => "legacy",
+            Self::ScopeMismatch => "scope",
+            Self::Stale => "age",
+            Self::Immature => "immature",
+            Self::Ready => "ready",
+        }
+    }
+}
+
+/// Diagnostic differences only; never a substitute for the authority checks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LearningScopeMismatch {
+    pub generation: bool,
+    pub daemon_epoch: bool,
+    pub workload: bool,
+    pub capabilities: bool,
+    pub thermal: bool,
+    pub processes: bool,
+    pub session: bool,
+    pub kill_switch: bool,
+    pub sleeping: bool,
+    pub future_revision: bool,
+}
+
+impl LearningScopeMismatch {
+    pub fn between(evidence: CognitiveIdentity, current: CognitiveIdentity) -> Self {
+        Self {
+            generation: evidence.generation != current.generation,
+            daemon_epoch: evidence.world.daemon_epoch != current.world.daemon_epoch,
+            workload: evidence.world.workload_id != current.world.workload_id,
+            capabilities: evidence.world.capability_revision != current.world.capability_revision,
+            thermal: evidence.world.thermal_revision != current.world.thermal_revision,
+            processes: evidence.world.process_revision != current.world.process_revision,
+            session: evidence.world.session_revision != current.world.session_revision,
+            kill_switch: evidence.world.kill_switch != current.world.kill_switch,
+            sleeping: evidence.world.sleeping != current.world.sleeping,
+            future_revision: evidence.world.revision > current.world.revision,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Primary boundary for compact views; all concurrent differences are kept.
+    pub fn label(self) -> &'static str {
+        [
+            (self.daemon_epoch, "boot"),
+            (self.generation, "generation"),
+            (self.capabilities, "capabilities"),
+            (self.session, "session"),
+            (self.kill_switch, "pause"),
+            (self.sleeping, "sleep"),
+            (self.workload, "workload"),
+            (self.processes, "processes"),
+            (self.thermal, "thermal"),
+            (self.future_revision, "future-revision"),
+        ]
+        .into_iter()
+        .find_map(|(changed, label)| changed.then_some(label))
+        .unwrap_or("unknown")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LearningScopeStatus {
+    pub schema_version: u8,
+    pub total: u64,
+    pub generation: u64,
+    pub daemon_epoch: u64,
+    pub workload: u64,
+    pub capabilities: u64,
+    pub thermal: u64,
+    pub processes: u64,
+    pub session: u64,
+    pub kill_switch: u64,
+    pub sleeping: u64,
+    pub future_revision: u64,
+    pub unknown: u64,
+    pub last: LearningScopeMismatch,
+}
+
+impl LearningScopeStatus {
+    pub fn record(&mut self, mismatch: LearningScopeMismatch) {
+        self.schema_version = 1;
+        self.total = self.total.saturating_add(1);
+        self.last = mismatch;
+        for (counter, changed) in [
+            (&mut self.generation, mismatch.generation),
+            (&mut self.daemon_epoch, mismatch.daemon_epoch),
+            (&mut self.workload, mismatch.workload),
+            (&mut self.capabilities, mismatch.capabilities),
+            (&mut self.thermal, mismatch.thermal),
+            (&mut self.processes, mismatch.processes),
+            (&mut self.session, mismatch.session),
+            (&mut self.kill_switch, mismatch.kill_switch),
+            (&mut self.sleeping, mismatch.sleeping),
+            (&mut self.future_revision, mismatch.future_revision),
+            (&mut self.unknown, mismatch.is_empty()),
+        ] {
+            *counter = counter.saturating_add(u64::from(changed));
+        }
+    }
+}
+
+/// Session-local nomination lookups, not retained observations or new authority.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RlcdLookupStatus {
+    pub schema_version: u8,
+    pub evaluated: u64,
+    pub no_evidence: u64,
+    pub family_mismatch: u64,
+    pub objective_mismatch: u64,
+    pub pressure_mismatch: u64,
+    pub horizon_mismatch: u64,
+    pub legacy: u64,
+    pub scope_mismatch: u64,
+    pub stale: u64,
+    pub immature: u64,
+    pub ready: u64,
+    pub last: RlcdLookupOutcome,
+    pub scope: LearningScopeStatus,
+}
+
+impl RlcdLookupStatus {
+    pub fn record(&mut self, outcome: RlcdLookupOutcome) {
+        self.record_with_scope(outcome, LearningScopeMismatch::default());
+    }
+
+    pub fn record_with_scope(&mut self, outcome: RlcdLookupOutcome, scope: LearningScopeMismatch) {
+        self.schema_version = 2;
+        self.evaluated = self.evaluated.saturating_add(1);
+        self.last = outcome;
+        let counter = match outcome {
+            RlcdLookupOutcome::NoEvidence => &mut self.no_evidence,
+            RlcdLookupOutcome::FamilyMismatch => &mut self.family_mismatch,
+            RlcdLookupOutcome::ObjectiveMismatch => &mut self.objective_mismatch,
+            RlcdLookupOutcome::PressureMismatch => &mut self.pressure_mismatch,
+            RlcdLookupOutcome::HorizonMismatch => &mut self.horizon_mismatch,
+            RlcdLookupOutcome::Legacy => &mut self.legacy,
+            RlcdLookupOutcome::ScopeMismatch => &mut self.scope_mismatch,
+            RlcdLookupOutcome::Stale => &mut self.stale,
+            RlcdLookupOutcome::Immature => &mut self.immature,
+            RlcdLookupOutcome::Ready => &mut self.ready,
+        };
+        *counter = counter.saturating_add(1);
+        if outcome == RlcdLookupOutcome::ScopeMismatch {
+            self.scope.record(scope);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NominationCalibrationAudit {
     pub gate_memory_capped: bool,
     pub rlcd_record_matched: bool,
     pub rlcd_record_mature: bool,
+    /// Reads of coefficients already compiled from measured evidence.
+    pub rlcd_compiled_bounds_used: bool,
+    /// Historical records without provenance are visible, never a live veto.
+    pub rlcd_legacy_ignored: bool,
     pub rlcd_probability_capped: bool,
     pub rlcd_confidence_capped: bool,
+    pub rlcd_lookup: RlcdLookupOutcome,
+    pub rlcd_scope_mismatch: LearningScopeMismatch,
 }
 
 impl NominationCalibrationAudit {
@@ -267,15 +479,36 @@ impl LearningEpisode {
         if resolved.id.0 == 0 {
             return Err("resolved decision needs an identity");
         }
-        let gate = match resolved.envelope.lifecycle {
-            DecisionLifecycle::Blocked => GateOutcome::Blocked,
-            DecisionLifecycle::Rejected => GateOutcome::Rejected,
-            DecisionLifecycle::Vetoed => GateOutcome::Vetoed,
-            DecisionLifecycle::Expired => GateOutcome::Expired,
-            DecisionLifecycle::Failed => GateOutcome::Failed,
-            DecisionLifecycle::Reverted => GateOutcome::Reverted,
-            DecisionLifecycle::NoOp => GateOutcome::NoOp,
-            _ => GateOutcome::Admitted,
+        // An archived Applied/Reverted can contain an old positive authority
+        // bit even when its receipt, settlement clock or outer DecisionId no
+        // longer agrees with the terminal envelope. Such a record is a failed
+        // handoff, never an admitted actuator observation or Gold candidate.
+        let positive_or_recovery_claim =
+            matches!(
+                resolved.envelope.lifecycle,
+                DecisionLifecycle::Applied | DecisionLifecycle::Reverted
+            ) || resolved.envelope.receipt.as_ref().is_some_and(|receipt| {
+                matches!(
+                    receipt.disposition,
+                    crate::engine::decision_ledger::ExecutionDisposition::Applied
+                        | crate::engine::decision_ledger::ExecutionDisposition::Reverted
+                )
+            });
+        let invalid_intervention =
+            positive_or_recovery_claim && !resolved.coherent_terminal_receipt();
+        let gate = if invalid_intervention {
+            GateOutcome::Failed
+        } else {
+            match resolved.envelope.lifecycle {
+                DecisionLifecycle::Blocked => GateOutcome::Blocked,
+                DecisionLifecycle::Rejected => GateOutcome::Rejected,
+                DecisionLifecycle::Vetoed => GateOutcome::Vetoed,
+                DecisionLifecycle::Expired => GateOutcome::Expired,
+                DecisionLifecycle::Failed => GateOutcome::Failed,
+                DecisionLifecycle::Reverted => GateOutcome::Reverted,
+                DecisionLifecycle::NoOp => GateOutcome::NoOp,
+                _ => GateOutcome::Admitted,
+            }
         };
         // A successful syscall is not an empirical effect. Preserve the local
         // measured/attributed effect here, but do not grant Gold yet: final
@@ -383,17 +616,20 @@ impl LearningEpisode {
         {
             return Err("actuator evidence is invalid");
         }
+        // A rollback window is not the original action. The only reverted
+        // measurement that may stay Gold is the original window, already
+        // proven harmful. A positive label must not become a reward.
+        let reverted_original_harm = self.gate == GateOutcome::Reverted
+            && evidence.objective != ActuatorObjective::Recovery
+            && evidence.utility.apollo_utility < 0.0;
+        let eligible_gate = self.gate == GateOutcome::Admitted || reverted_original_harm;
         if authoritative_gold
-            && (self.gate != GateOutcome::Admitted
+            && (!eligible_gate
                 || evidence.tier != EvidenceTier::Gold
                 || evidence.provenance != EvidenceProvenance::ObservedLocal)
         {
             return Err("authoritative learning requires observed local Gold");
         }
-        // Recovery after a rollback stays observable, but it is not Gold for
-        // the original proposal. Gold requires an admitted gate and an
-        // authoritative local measurement. A revert cannot clear that bar by
-        // carrying a Gold label forward.
         self.tier = curated_actuator_tier(evidence.tier, authoritative_gold, self.gate);
         if self.tier != EvidenceTier::Gold {
             self.rlcd_feedback = None;
@@ -405,7 +641,10 @@ impl LearningEpisode {
         &mut self,
         feedback: RlcdOutcomeFeedback,
     ) -> Result<(), &'static str> {
-        if self.gate != GateOutcome::Admitted
+        let reverted_original_harm = self.gate == GateOutcome::Reverted
+            && feedback.objective != ActuatorObjective::Recovery
+            && feedback.utility < 0.0;
+        if !(self.gate == GateOutcome::Admitted || reverted_original_harm)
             || self.tier != EvidenceTier::Gold
             || self.attribution != AttributionQuality::Local
         {
@@ -438,6 +677,10 @@ pub struct UnifiedLearningState {
     rlcd_memory: VecDeque<RlcdMemoryRecord>,
     #[serde(default, deserialize_with = "deserialize_gate_memory")]
     gate_memory: VecDeque<GateMemoryRecord>,
+    /// At most one entry per closed action-family enum variant. Only fresh
+    /// local harms without counterfactual calibration use this fail-safe.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    uncalibrated_harm: BTreeMap<RlcdActionFamily, CognitiveIdentity>,
 }
 
 fn deserialize_processed_decisions<'de, D>(
@@ -501,10 +744,11 @@ where
             let mut records = VecDeque::with_capacity(
                 MAX_RLCD_MEMORY_RECORDS.min(sequence.size_hint().unwrap_or(0)),
             );
-            while let Some(record) = sequence.next_element()? {
+            while let Some(mut record) = sequence.next_element::<RlcdMemoryRecord>()? {
                 if records.len() == MAX_RLCD_MEMORY_RECORDS {
                     return Err(A::Error::invalid_length(MAX_RLCD_MEMORY_RECORDS + 1, &self));
                 }
+                record.compile_bounds();
                 records.push_back(record);
             }
             Ok(records)
@@ -537,10 +781,11 @@ where
             let mut records = VecDeque::with_capacity(
                 MAX_GATE_MEMORY_RECORDS.min(sequence.size_hint().unwrap_or(0)),
             );
-            while let Some(record) = sequence.next_element()? {
+            while let Some(mut record) = sequence.next_element::<GateMemoryRecord>()? {
                 if records.len() == MAX_GATE_MEMORY_RECORDS {
                     return Err(A::Error::invalid_length(MAX_GATE_MEMORY_RECORDS + 1, &self));
                 }
+                record.compiled_key = compile_gate_key(&record.key);
                 records.push_back(record);
             }
             Ok(records)
@@ -553,12 +798,13 @@ where
 impl Default for UnifiedLearningState {
     fn default() -> Self {
         Self {
-            action_authority: 0.5,
+            action_authority: DEFAULT_ACTION_AUTHORITY,
             representation_observations: 0,
             processed_decisions: VecDeque::with_capacity(MAX_PROCESSED_DECISIONS),
             rlcd_sequence: 0,
             rlcd_memory: VecDeque::with_capacity(MAX_RLCD_MEMORY_RECORDS),
             gate_memory: VecDeque::with_capacity(MAX_GATE_MEMORY_RECORDS),
+            uncalibrated_harm: BTreeMap::new(),
         }
     }
 }
@@ -570,8 +816,10 @@ impl UnifiedLearningState {
 
     /// Authority weight for one nomination.
     ///
-    /// The stored global authority only falls, and it stays the answer when
-    /// this family has no mature non-negative evidence. A family whose own
+    /// The global authority only falls, but its unscoped historical penalties
+    /// cannot govern reversible families without matching current evidence.
+    /// Those start from the existing prior; the generation cap still applies.
+    /// A family whose own
     /// measured effectiveness already clears the unchanged apply floor is
     /// weighted at the prior `0.5` for the uncertainty penalty. That does not
     /// write a higher global authority, and a negative utility does not
@@ -581,28 +829,48 @@ impl UnifiedLearningState {
         nomination: &ActionNomination,
         pressure: Option<f32>,
     ) -> f32 {
+        let record = self.current_record(
+            nomination,
+            pressure,
+            &mut NominationCalibrationAudit::default(),
+        );
+        self.authority_from_record(nomination, record)
+    }
+
+    fn authority_from_record(
+        &self,
+        nomination: &ActionNomination,
+        current: Option<&RlcdMemoryRecord>,
+    ) -> f32 {
         let global = self.action_authority;
-        let key = RlcdMemoryKey {
-            family: RlcdActionFamily::from_intent(&nomination.intent),
-            objective: nomination.expected.objective,
-            pressure: RlcdPressureBand::from_fraction(pressure),
-            horizon: RlcdHorizonBand::from_cycles(nomination.expected.horizon_cycles as u64),
-        };
-        let Some(record) = self.rlcd_memory.iter().find(|record| record.key == key) else {
-            return global;
-        };
-        if evidence_applicability(record, nomination) != EvidenceApplicability::Current {
+        let family = RlcdActionFamily::from_intent(&nomination.intent);
+        if self.uncalibrated_harm.get(&family).is_some_and(|identity| {
+            identity.generation == nomination.identity.generation
+                && identity.world.accepts_recent_result_for(
+                    nomination.identity.world,
+                    PREDICTABLE_BLOCK_MAX_REVISION_AGE,
+                )
+        }) {
             return global;
         }
+        let unscoped_fallback = match &nomination.intent {
+            UnifiedIntent::ProcessBoost(_)
+            | UnifiedIntent::ThreadQos(_)
+            | UnifiedIntent::Prewarm(_) => DEFAULT_ACTION_AUTHORITY,
+            _ => global,
+        };
+        let Some(record) = current else {
+            return unscoped_fallback;
+        };
         let evidence_mass = record.effective_mass + record.ineffective_mass;
-        if record.observations < RLCD_MIN_OBSERVATIONS
-            || evidence_mass < RLCD_MIN_EVIDENCE_MASS
-            || record.utility_ema < 0.0
-        {
+        if record.utility_ema < 0.0 {
             return global;
+        }
+        if record.observations < RLCD_MIN_OBSERVATIONS || evidence_mass < RLCD_MIN_EVIDENCE_MASS {
+            return unscoped_fallback;
         }
         let apply_floor = apply_floor_probability(&nomination.intent);
-        if effectiveness_ceiling(record) + f32::EPSILON < apply_floor {
+        if record.compiled.probability_ceiling + f32::EPSILON < apply_floor {
             return global;
         }
         global.max(0.5)
@@ -670,43 +938,91 @@ impl UnifiedLearningState {
         nomination: &mut ActionNomination,
         pressure: Option<f32>,
     ) -> NominationCalibrationAudit {
-        let mut audit = NominationCalibrationAudit {
-            gate_memory_capped: self.apply_predictable_block_feedback(nomination),
-            ..NominationCalibrationAudit::default()
-        };
+        self.calibrate_from_memory(nomination, pressure).0
+    }
+
+    /// One scoped lookup, even on a miss. Generation and machine uncertainty
+    /// still cap this learned weight in the runtime.
+    pub fn calibrate_and_authorize(
+        &self,
+        nomination: &mut ActionNomination,
+        pressure: Option<f32>,
+    ) -> (NominationCalibrationAudit, f32) {
+        let (audit, record) = self.calibrate_from_memory(nomination, pressure);
+        (audit, self.authority_from_record(nomination, record))
+    }
+
+    fn current_record(
+        &self,
+        nomination: &ActionNomination,
+        pressure: Option<f32>,
+        audit: &mut NominationCalibrationAudit,
+    ) -> Option<&RlcdMemoryRecord> {
         let key = RlcdMemoryKey {
             family: RlcdActionFamily::from_intent(&nomination.intent),
             objective: nomination.expected.objective,
             pressure: RlcdPressureBand::from_fraction(pressure),
             horizon: RlcdHorizonBand::from_cycles(nomination.expected.horizon_cycles as u64),
         };
-        let Some(record) = self.rlcd_memory.iter().find(|record| record.key == key) else {
-            return audit;
+        let record = match self.lookup_rlcd_record(key) {
+            Ok(record) => record,
+            Err(outcome) => {
+                audit.rlcd_lookup = outcome;
+                return None;
+            }
         };
-        if evidence_applicability(record, nomination) == EvidenceApplicability::Foreign {
-            return audit;
+        match evidence_applicability(record, nomination) {
+            EvidenceApplicability::Current => {}
+            EvidenceApplicability::Legacy => {
+                audit.rlcd_legacy_ignored = true;
+                audit.rlcd_lookup = RlcdLookupOutcome::Legacy;
+                return None;
+            }
+            EvidenceApplicability::Foreign(scope) => {
+                audit.rlcd_lookup = RlcdLookupOutcome::ScopeMismatch;
+                audit.rlcd_scope_mismatch = scope;
+                return None;
+            }
+            EvidenceApplicability::Stale => {
+                audit.rlcd_lookup = RlcdLookupOutcome::Stale;
+                return None;
+            }
         }
+        Some(record)
+    }
+
+    fn calibrate_from_memory(
+        &self,
+        nomination: &mut ActionNomination,
+        pressure: Option<f32>,
+    ) -> (NominationCalibrationAudit, Option<&RlcdMemoryRecord>) {
+        let mut audit = NominationCalibrationAudit {
+            gate_memory_capped: self.apply_predictable_block_feedback(nomination),
+            ..NominationCalibrationAudit::default()
+        };
+        let Some(record) = self.current_record(nomination, pressure, &mut audit) else {
+            return (audit, None);
+        };
         audit.rlcd_record_matched = true;
         let evidence_mass = record.effective_mass + record.ineffective_mass;
         audit.rlcd_record_mature =
             record.observations >= RLCD_MIN_OBSERVATIONS && evidence_mass >= RLCD_MIN_EVIDENCE_MASS;
         if !audit.rlcd_record_mature {
-            return audit;
+            audit.rlcd_lookup = RlcdLookupOutcome::Immature;
+            return (audit, Some(record));
         }
+        audit.rlcd_lookup = RlcdLookupOutcome::Ready;
 
         // Beta(1,1) posterior with a one-sided 95% bound. We cap against the
         // upper credible effectiveness rate so sparse failures cannot make one
         // surprising episode permanently suppress an action.
-        let probability_ceiling = effectiveness_ceiling(record);
+        let probability_ceiling = record.compiled.probability_ceiling;
+        audit.rlcd_compiled_bounds_used = true;
 
         let original_probability = nomination.probability.get();
         let original_confidence = nomination.confidence.get();
         let calibrated_probability = original_probability.min(probability_ceiling);
-        let mut confidence_ceiling = if record.brier_count >= RLCD_MIN_OBSERVATIONS {
-            (1.0 - record.brier_ema).clamp(0.50, 1.0)
-        } else {
-            1.0
-        };
+        let mut confidence_ceiling = record.compiled.confidence_ceiling;
         // Brier is prediction error, not effectiveness. Its ceiling can sit
         // under the apply floor even when the measured effectiveness bound
         // has already cleared that same floor. Do not let that second scale
@@ -727,14 +1043,50 @@ impl UnifiedLearningState {
             nomination.confidence = BoundedProbability::try_new(calibrated_confidence)
                 .expect("RLCD confidence ceiling is finite and bounded");
         }
-        audit
+        (audit, Some(record))
+    }
+
+    fn lookup_rlcd_record(
+        &self,
+        key: RlcdMemoryKey,
+    ) -> Result<&RlcdMemoryRecord, RlcdLookupOutcome> {
+        let mut depth = 0;
+        for record in &self.rlcd_memory {
+            if record.key.family != key.family {
+                continue;
+            }
+            depth = depth.max(1);
+            if record.key.objective != key.objective {
+                continue;
+            }
+            depth = depth.max(2);
+            if record.key.pressure != key.pressure {
+                continue;
+            }
+            depth = depth.max(3);
+            if record.key.horizon == key.horizon {
+                return Ok(record);
+            }
+        }
+        Err(match depth {
+            0 if self.rlcd_memory.is_empty() => RlcdLookupOutcome::NoEvidence,
+            0 => RlcdLookupOutcome::FamilyMismatch,
+            1 => RlcdLookupOutcome::ObjectiveMismatch,
+            2 => RlcdLookupOutcome::PressureMismatch,
+            _ => RlcdLookupOutcome::HorizonMismatch,
+        })
     }
 
     fn apply_predictable_block_feedback(&self, nomination: &mut ActionNomination) -> bool {
-        let Some(key) = intent_gate_key(&nomination.intent) else {
+        if self.gate_memory.is_empty() {
             return false;
-        };
-        let Some(record) = self.gate_memory.iter().find(|record| record.key == key) else {
+        }
+        let key = nomination.intent.semantic_key();
+        let Some(record) = self
+            .gate_memory
+            .iter()
+            .find(|record| record.compiled_key.as_deref() == Some(&key))
+        else {
             return false;
         };
         if record.streak < PREDICTABLE_BLOCK_STREAK
@@ -769,6 +1121,9 @@ impl UnifiedLearningState {
             || self.processed_decisions.len() > MAX_PROCESSED_DECISIONS
             || self.rlcd_memory.len() > MAX_RLCD_MEMORY_RECORDS
             || self.gate_memory.len() > MAX_GATE_MEMORY_RECORDS
+            || self.uncalibrated_harm.values().any(|identity| {
+                CognitiveIdentity::try_new(identity.world, identity.generation).is_err()
+            })
             || self
                 .processed_decisions
                 .iter()
@@ -872,11 +1227,20 @@ impl UnifiedLearningState {
             .position(|record| record.key == key)
             .and_then(|position| self.rlcd_memory.remove(position))
             .filter(|record| {
-                record.evidence_identity.is_none_or(|stored| {
+                // A fresh local sample cannot certify an unscoped legacy
+                // aggregate. Delayed feedback may arrive in either revision
+                // order; authority boundaries still have to match.
+                record.evidence_identity.is_some_and(|stored| {
                     stored.generation == identity.generation
-                        && stored.world.shares_authority_with(identity.world)
+                        && (stored.world.shares_authority_with(identity.world)
+                            || identity.world.shares_authority_with(stored.world))
                 })
             });
+        let newest_identity = existing
+            .as_ref()
+            .and_then(|record| record.evidence_identity)
+            .filter(|stored| stored.world.revision > identity.world.revision)
+            .unwrap_or(identity);
         if existing.is_none() && self.rlcd_memory.len() >= MAX_RLCD_MEMORY_RECORDS {
             self.rlcd_memory.pop_front();
         }
@@ -894,6 +1258,7 @@ impl UnifiedLearningState {
             brier_count: 0,
             last_sequence: self.rlcd_sequence,
             evidence_identity: None,
+            compiled: RlcdCompiledBounds::default(),
         });
         let first_observation = record.observations == 0;
         record.observations = record.observations.saturating_add(1);
@@ -937,7 +1302,8 @@ impl UnifiedLearningState {
             record.brier_count = record.brier_count.saturating_add(1);
         }
         record.last_sequence = self.rlcd_sequence;
-        record.evidence_identity = Some(identity);
+        record.evidence_identity = Some(newest_identity);
+        record.compile_bounds();
         self.rlcd_memory.push_back(record);
         Ok(())
     }
@@ -950,9 +1316,18 @@ impl UnifiedLearningState {
             self.gate_memory.retain(|record| record.key != key);
             return;
         }
-        if episode.gate != GateOutcome::Blocked
-            || !predictable_block_reason(&episode.terminal_reason)
-        {
+        let repeatable = match episode.gate {
+            GateOutcome::Blocked => predictable_block_reason(&episode.terminal_reason),
+            // A world-model utility veto is a repeated dispatch decision, not a
+            // measured effect. The same streak and ceiling as a predictable
+            // block keep the next nomination from being selected again.
+            GateOutcome::Vetoed => episode
+                .terminal_reason
+                .to_ascii_lowercase()
+                .contains("world-model-utility-veto"),
+            _ => false,
+        };
+        if !repeatable {
             return;
         }
         if let Some(index) = self.gate_memory.iter().position(|record| record.key == key) {
@@ -992,6 +1367,7 @@ impl UnifiedLearningState {
         }
         self.gate_memory.push_back(GateMemoryRecord {
             key,
+            compiled_key: Some(Arc::new(episode.proposed.semantic_key())),
             identity: episode.identity,
             streak: 1,
             total: 1,
@@ -1004,15 +1380,48 @@ fn intent_gate_key(intent: &UnifiedIntent) -> Option<String> {
     (key.len() <= 2048).then_some(key)
 }
 
+fn compile_gate_key(key: &str) -> Option<Arc<IntentSemanticKey>> {
+    if key.len() > 2048 {
+        return None;
+    }
+    let mut compiled: IntentSemanticKey = serde_json::from_str(key).ok()?;
+    restore_gate_discriminants(&mut compiled);
+    // Preserve exact legacy matching: malformed or noncanonical JSON must not
+    // acquire a suppression capability by being normalized during restore.
+    (serde_json::to_string(&compiled).ok()?.as_str() == key).then(|| Arc::new(compiled))
+}
+
+fn restore_gate_discriminants(key: &mut IntentSemanticKey) {
+    match key {
+        IntentSemanticKey::Process {
+            kind: crate::engine::cognitive_contract::ProcessSemanticKind::ThreadQos,
+            affinity_tag,
+            ..
+        } if affinity_tag.is_none() => {
+            // JSON null cannot distinguish None from Some(None). The process
+            // kind supplies the missing discriminant used by semantic_key().
+            *affinity_tag = Some(None);
+        }
+        IntentSemanticKey::Coordinated(steps) => {
+            for step in steps {
+                restore_gate_discriminants(step);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvidenceApplicability {
     /// Stamped evidence still describes this nomination's world.
     Current,
-    /// Restored before evidence carried an identity. A cap is still safe.
-    /// A grant is not, because the scope and revision cannot be checked.
+    /// Restored without identity. Descriptive only: neither a grant nor a
+    /// permanent veto can be attributed to this machine/context.
     Legacy,
-    /// Different machine, generation, or a revision older than the gate window.
-    Foreign,
+    /// Different machine, generation, configuration or context boundary.
+    Foreign(LearningScopeMismatch),
+    /// Same authority, but outside the existing revision-age window.
+    Stale,
 }
 
 fn evidence_applicability(
@@ -1022,16 +1431,26 @@ fn evidence_applicability(
     let Some(evidence) = record.evidence_identity else {
         return EvidenceApplicability::Legacy;
     };
-    if evidence.generation == nomination.identity.generation
-        && evidence.world.accepts_recent_result_for(
-            nomination.identity.world,
-            PREDICTABLE_BLOCK_MAX_REVISION_AGE,
-        )
+    let mut same_revision = nomination.identity.world;
+    same_revision.revision = evidence.world.revision;
+    if evidence.generation != nomination.identity.generation
+        || !evidence.world.shares_authority_with(same_revision)
     {
-        EvidenceApplicability::Current
-    } else {
-        EvidenceApplicability::Foreign
+        return EvidenceApplicability::Foreign(LearningScopeMismatch::between(
+            evidence,
+            CognitiveIdentity {
+                world: same_revision,
+                generation: nomination.identity.generation,
+            },
+        ));
     }
+    if !evidence.world.accepts_recent_result_for(
+        nomination.identity.world,
+        PREDICTABLE_BLOCK_MAX_REVISION_AGE,
+    ) {
+        return EvidenceApplicability::Stale;
+    }
+    EvidenceApplicability::Current
 }
 
 fn effectiveness_ceiling(record: &RlcdMemoryRecord) -> f32 {
@@ -1062,16 +1481,42 @@ fn predictable_block_reason(reason: &str) -> bool {
     .any(|needle| reason.contains(needle))
 }
 
-/// Gold is only the admitted, authoritative measurement. Every other Gold
-/// label, including a revert, is kept as Silver so rollback cannot mint a
-/// positive actuator outcome.
+/// Gold the unified learner may consume. A recovery window and a positive
+/// rollback stay out. Imported attribution, a confounder, or an invalid
+/// opening context stay out. The caller supplies whether the medallion still
+/// treats the evidence as trainable Gold.
+pub fn authoritative_actuator_gold(
+    gate: GateOutcome,
+    attribution: AttributionQuality,
+    evidence_trains: bool,
+    objective: ActuatorObjective,
+    apollo_utility: f64,
+    confounder_count: u8,
+    context_valid: bool,
+) -> bool {
+    let reverted_original_harm = gate == GateOutcome::Reverted
+        && objective != ActuatorObjective::Recovery
+        && apollo_utility < 0.0;
+    (gate == GateOutcome::Admitted || reverted_original_harm)
+        && evidence_trains
+        && attribution == AttributionQuality::Local
+        && confounder_count == 0
+        && context_valid
+}
+
+/// Gold stays Gold only for an admitted measurement, or for a reverted
+/// measurement the caller has already restricted to original harm.
+/// `authoritative_gold` is that restriction: a recovery window or a positive
+/// rollback label must pass `false` and remain Silver.
 pub(crate) fn curated_actuator_tier(
     evidence_tier: EvidenceTier,
     authoritative_gold: bool,
     gate: GateOutcome,
 ) -> EvidenceTier {
     match (evidence_tier, authoritative_gold, gate) {
-        (EvidenceTier::Gold, true, GateOutcome::Admitted) => EvidenceTier::Gold,
+        (EvidenceTier::Gold, true, GateOutcome::Admitted | GateOutcome::Reverted) => {
+            EvidenceTier::Gold
+        }
         (EvidenceTier::Gold, _, _) => EvidenceTier::Silver,
         (tier, _, _) => tier,
     }
@@ -1099,11 +1544,18 @@ impl UnifiedLearner {
             GateOutcome::Admitted => None,
             other => Some(other),
         };
+        // The raw window can move opposite the Apollo lesson. Reverted harm is
+        // the lesson RLCD already accepted, not the sign of that window.
+        let reverted_original_harm = episode.gate == GateOutcome::Reverted
+            && episode.effect.is_some()
+            && episode.rlcd_feedback.is_some_and(|feedback| {
+                feedback.objective != ActuatorObjective::Recovery && feedback.utility < 0.0
+            });
         Ok(HeadUpdate {
             gate_context,
             actuator_effect: (episode.tier == EvidenceTier::Gold
                 && episode.attribution == AttributionQuality::Local
-                && episode.gate == GateOutcome::Admitted)
+                && (episode.gate == GateOutcome::Admitted || reverted_original_harm))
                 .then_some(episode.effect)
                 .flatten(),
             authority_delta: 0.0,
@@ -1125,14 +1577,29 @@ impl UnifiedLearner {
                 return Err("measured effect is invalid");
             }
             // RLCD is a contextual probability/confidence ceiling, never an
-            // authority escalator. Preserve the older fail-safe behavior where
-            // a genuinely negative local measured effect may reduce global
-            // action authority, but positive evidence cannot raise it.
-            update.authority_delta =
-                (effect.utility_delta.min(0.0) * effect.confidence * 0.05).clamp(-0.05, 0.0);
+            // authority escalator. The one-way ratchet follows the Apollo
+            // lesson when the medallion attached one. The raw window delta
+            // stays on the effect and is only the fail-safe when that lesson
+            // is absent. A positive raw delta cannot hide an Apollo harm, and
+            // a negative raw delta cannot punish an Apollo gain or a tie.
+            let lesson = episode
+                .rlcd_feedback
+                .map(|feedback| feedback.utility)
+                .unwrap_or(effect.utility_delta);
+            update.authority_delta = (lesson.min(0.0) * effect.confidence * 0.05).clamp(-0.05, 0.0);
         }
         if episode.rlcd_feedback.is_some() && update.actuator_effect.is_none() {
             return Err("rlcd feedback cannot train an ineligible actuator effect");
+        }
+        if (update.actuator_effect.is_some() || episode.rlcd_feedback.is_some())
+            && matches!(episode.gate, GateOutcome::Admitted | GateOutcome::Reverted)
+            && (episode.materialization_id.is_none()
+                || episode.admission_id.is_none()
+                || episode.execution_id.is_none())
+        {
+            return Err(
+                "actuator learning requires materialization, admission, and execution lineage",
+            );
         }
         // Commit only after all validation above: partial head updates are forbidden.
         let mut next = state.clone();
@@ -1140,6 +1607,12 @@ impl UnifiedLearner {
         if update.actuator_effect.is_some() {
             next.action_authority =
                 (next.action_authority + update.authority_delta).clamp(0.0, 1.0);
+            if update.authority_delta < 0.0 && episode.rlcd_feedback.is_none() {
+                next.uncalibrated_harm.insert(
+                    RlcdActionFamily::from_intent(&episode.proposed),
+                    episode.identity,
+                );
+            }
         } else if episode.gate != GateOutcome::Expired {
             // A decided non-effect still records that this state was seen.
             // Expired is a lost wait, not a transition: restart drops it
@@ -1163,8 +1636,8 @@ impl UnifiedLearner {
 #[cfg(test)]
 mod tests {
     use super::{
-        curated_actuator_tier, AttributionQuality, GateOutcome, LearningEpisode, UnifiedLearner,
-        UnifiedLearningState,
+        authoritative_actuator_gold, curated_actuator_tier, AttributionQuality, GateOutcome,
+        LearningEpisode, MeasuredEffect, RlcdOutcomeFeedback, UnifiedLearner, UnifiedLearningState,
     };
     use crate::engine::audit_types::DecisionReason;
     use crate::engine::cognitive_contract::{
@@ -1173,8 +1646,81 @@ mod tests {
     };
     use crate::engine::decision_ledger::DecisionId;
     use crate::engine::rsi::GenerationId;
+    use crate::engine::telemetry_medallion::ActuatorObjective;
     use crate::engine::telemetry_medallion::EvidenceTier;
+    use crate::engine::unified_cognitive_heads::{
+        DISRUPTIVE_APPLY_PROBABILITY_FLOOR, SOFT_APPLY_PROBABILITY_FLOOR,
+    };
     use crate::engine::world_state::WorldIdentity;
+
+    #[test]
+    fn gold_trains_only_a_local_unconfounded_measurement() {
+        let admitted = authoritative_actuator_gold(
+            GateOutcome::Admitted,
+            AttributionQuality::Local,
+            true,
+            ActuatorObjective::Responsiveness,
+            0.20,
+            0,
+            true,
+        );
+        assert!(admitted);
+        assert!(!authoritative_actuator_gold(
+            GateOutcome::Admitted,
+            AttributionQuality::ImportedOrUnknown,
+            true,
+            ActuatorObjective::Responsiveness,
+            0.20,
+            0,
+            true,
+        ));
+        assert!(!authoritative_actuator_gold(
+            GateOutcome::Admitted,
+            AttributionQuality::Local,
+            true,
+            ActuatorObjective::Responsiveness,
+            0.20,
+            1,
+            true,
+        ));
+        assert!(!authoritative_actuator_gold(
+            GateOutcome::Admitted,
+            AttributionQuality::Local,
+            false,
+            ActuatorObjective::Responsiveness,
+            0.20,
+            0,
+            true,
+        ));
+        assert!(!authoritative_actuator_gold(
+            GateOutcome::Reverted,
+            AttributionQuality::Local,
+            true,
+            ActuatorObjective::Recovery,
+            -0.25,
+            0,
+            true,
+        ));
+        assert!(!authoritative_actuator_gold(
+            GateOutcome::Reverted,
+            AttributionQuality::Local,
+            true,
+            ActuatorObjective::Responsiveness,
+            0.20,
+            0,
+            true,
+        ));
+        assert!(authoritative_actuator_gold(
+            GateOutcome::Reverted,
+            AttributionQuality::Local,
+            true,
+            ActuatorObjective::Responsiveness,
+            -0.02,
+            0,
+            true,
+        ));
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+    }
 
     fn waiting_episode(gate: GateOutcome) -> LearningEpisode {
         LearningEpisode {
@@ -1228,10 +1774,14 @@ mod tests {
     }
 
     #[test]
-    fn reverted_gold_label_does_not_stay_gold() {
+    fn reverted_gold_stays_gold_only_when_the_caller_proved_original_harm() {
+        assert_eq!(
+            curated_actuator_tier(EvidenceTier::Gold, false, GateOutcome::Reverted),
+            EvidenceTier::Silver
+        );
         assert_eq!(
             curated_actuator_tier(EvidenceTier::Gold, true, GateOutcome::Reverted),
-            EvidenceTier::Silver
+            EvidenceTier::Gold
         );
         assert_eq!(
             curated_actuator_tier(EvidenceTier::Gold, false, GateOutcome::Admitted),
@@ -1245,5 +1795,167 @@ mod tests {
             curated_actuator_tier(EvidenceTier::Bronze, true, GateOutcome::Reverted),
             EvidenceTier::Bronze
         );
+    }
+
+    fn harmful_reverted_episode(decision: u64) -> LearningEpisode {
+        let mut episode = waiting_episode(GateOutcome::Reverted);
+        episode.decision_id = crate::engine::decision_ledger::DecisionId(decision);
+        episode.tier = EvidenceTier::Gold;
+        episode.attribution = AttributionQuality::Local;
+        episode.effect = Some(MeasuredEffect {
+            utility_delta: -0.25,
+            confidence: 0.90,
+        });
+        episode.materialization_id = Some(1);
+        episode.admission_id = Some(2);
+        episode.execution_id = Some(3);
+        episode.execution_result = "reverted".into();
+        episode
+    }
+
+    #[test]
+    fn reverted_original_harm_updates_rlcd_and_recovery_does_not() {
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+        assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
+        let mut harm = harmful_reverted_episode(1);
+        harm.attach_rlcd_feedback(RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 3,
+            pressure_before: 0.30,
+            effective: false,
+            utility: -0.25,
+            quality: 0.90,
+        })
+        .expect("original harm is a local Gold lesson");
+        let mut state = UnifiedLearningState::default();
+        let before = state.action_authority();
+        UnifiedLearner
+            .apply(&mut state, harm)
+            .expect("reverted original harm trains");
+        assert!(state.action_authority() < before);
+        assert!(state.action_authority() <= 0.5);
+        let summary = state.rlcd_summary();
+        assert_eq!(summary.harmful_observations, 1);
+        assert_eq!(summary.useful_observations, 0);
+
+        let mut recovery = harmful_reverted_episode(2);
+        assert!(recovery
+            .attach_rlcd_feedback(RlcdOutcomeFeedback {
+                objective: ActuatorObjective::Recovery,
+                horizon_cycles: 3,
+                pressure_before: 0.30,
+                effective: true,
+                utility: 0.40,
+                quality: 0.90,
+            })
+            .is_err());
+        let mut positive = harmful_reverted_episode(3);
+        positive.effect = Some(MeasuredEffect {
+            utility_delta: 0.20,
+            confidence: 0.90,
+        });
+        assert!(positive
+            .attach_rlcd_feedback(RlcdOutcomeFeedback {
+                objective: ActuatorObjective::Responsiveness,
+                horizon_cycles: 3,
+                pressure_before: 0.30,
+                effective: true,
+                utility: 0.20,
+                quality: 0.90,
+            })
+            .is_err());
+        assert_eq!(state.rlcd_summary().harmful_observations, 1);
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+        assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
+    }
+
+    fn admitted_with_window(decision: u64, raw_delta: f32) -> LearningEpisode {
+        let mut episode = harmful_reverted_episode(decision);
+        episode.gate = GateOutcome::Admitted;
+        episode.effect = Some(MeasuredEffect {
+            utility_delta: raw_delta,
+            confidence: 0.90,
+        });
+        episode.execution_result = "applied".into();
+        episode
+    }
+
+    fn apollo_feedback(utility: f32) -> RlcdOutcomeFeedback {
+        RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 3,
+            pressure_before: 0.30,
+            effective: utility > 0.0,
+            utility,
+            quality: 0.90,
+        }
+    }
+
+    #[test]
+    fn authority_follows_apollo_utility_when_the_raw_window_disagrees() {
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+        assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
+
+        let mut hidden_harm = admitted_with_window(11, 0.20);
+        hidden_harm
+            .attach_rlcd_feedback(apollo_feedback(-0.25))
+            .expect("apollo harm attaches on an admitted gold window");
+        let mut harmed = UnifiedLearningState::default();
+        let before = harmed.action_authority();
+        let update = UnifiedLearner
+            .apply(&mut harmed, hidden_harm)
+            .expect("apollo harm trains");
+        let expected = (-0.25_f32 * 0.90 * 0.05).clamp(-0.05, 0.0);
+        assert!((update.authority_delta - expected).abs() < f32::EPSILON);
+        assert!((harmed.action_authority() - (before + expected)).abs() < 1e-6);
+        assert!(harmed.action_authority() < before);
+        assert!(harmed.action_authority() <= 0.5);
+        assert_eq!(harmed.rlcd_summary().harmful_observations, 1);
+        assert_eq!(harmed.rlcd_summary().useful_observations, 0);
+
+        let mut raw_loss = admitted_with_window(12, -0.25);
+        raw_loss
+            .attach_rlcd_feedback(apollo_feedback(0.20))
+            .expect("apollo gain attaches");
+        let mut gained = UnifiedLearningState::default();
+        let gained_before = gained.action_authority();
+        let gain_update = UnifiedLearner
+            .apply(&mut gained, raw_loss)
+            .expect("apollo gain trains the ceiling only");
+        assert_eq!(gain_update.authority_delta, 0.0);
+        assert_eq!(gained.action_authority(), gained_before);
+        assert_eq!(gained.rlcd_summary().useful_observations, 1);
+        assert_eq!(gained.rlcd_summary().harmful_observations, 0);
+
+        let mut tie = admitted_with_window(13, -0.25);
+        tie.attach_rlcd_feedback(apollo_feedback(0.0))
+            .expect("a zero apollo lesson still attaches");
+        let mut tied = UnifiedLearningState::default();
+        let tied_before = tied.action_authority();
+        UnifiedLearner
+            .apply(&mut tied, tie)
+            .expect("a tie trains ineffective mass without authority");
+        assert_eq!(tied.action_authority(), tied_before);
+        assert_eq!(tied.rlcd_summary().observations, 1);
+        assert_eq!(tied.rlcd_summary().useful_observations, 0);
+        assert_eq!(tied.rlcd_summary().harmful_observations, 0);
+
+        let mut reverted = harmful_reverted_episode(14);
+        reverted.effect = Some(MeasuredEffect {
+            utility_delta: 0.20,
+            confidence: 0.90,
+        });
+        reverted
+            .attach_rlcd_feedback(apollo_feedback(-0.25))
+            .expect("reverted apollo harm does not depend on the raw sign");
+        let mut reverted_state = UnifiedLearningState::default();
+        let reverted_before = reverted_state.action_authority();
+        UnifiedLearner
+            .apply(&mut reverted_state, reverted)
+            .expect("reverted apollo harm trains");
+        assert!(reverted_state.action_authority() < reverted_before);
+        assert_eq!(reverted_state.rlcd_summary().harmful_observations, 1);
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+        assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
     }
 }

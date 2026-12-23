@@ -118,12 +118,26 @@ apollo-optimizerctl status
 # Dashboard TUI live (rendering diferencial 4-10Hz, zero flicker)
 apollo-optimizerctl dashboard
 
+# Auditoría nativa de pronósticos, de sólo lectura (3 ventanas de 20 minutos)
+apollo-optimizerctl evaluate --windows 3 --minutes 20
+
 # Snapshot one-shot
 apollo-optimizer snapshot --output system_snapshot.json
 
 # Desinstalar + restaurar
 sudo ./scripts/uninstall-root-daemon.sh
 ```
+
+Durante `evaluate`, usa el equipo normalmente sin suspenderlo. El cliente
+compara el error absoluto medio (MAE) contra el último valor, salvo
+`Ens5s-vs-previo`, que compara contra el pronóstico anterior del motor.
+`Ens-` mide ventanas sin actuación; `Act-` mide la respuesta a decisiones
+Gold. Las filas de sombra no son acciones. Para declarar menor error, cada
+ventana debe tener al menos ocho cambios y favorecer al selector. Para marcar
+`probado` (o `refutado`), la prueba secuencial *anytime-valid* por ventanas
+exige un *e-value* >= `ejes / 0.05` (FWER <= 0.05) y un efecto relativo >= 2%.
+Una mejora predictiva no prueba ahorro de energía ni una mejora causal de
+fluidez.
 
 ## Disciplina de deploy
 

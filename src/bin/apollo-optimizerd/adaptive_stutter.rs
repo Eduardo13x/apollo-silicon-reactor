@@ -38,6 +38,22 @@ const NORMALIZERS: [f64; SIGNAL_COUNT] = [
 ];
 const THRESHOLD_FLOORS: [f32; SIGNAL_COUNT] =
     [0.10, 0.10, 0.10, 0.10, 0.50, 0.35, 0.25, 0.55, 0.20];
+/// Host-visible stutter. CPU busy and Apollo's own cycle p95 are cost, not a
+/// missed frame. They still feed the overhead level through their own
+/// predicates; they do not, by themselves, become `overhead-budget:stutter`.
+const HOST_VISIBLE: [bool; SIGNAL_COUNT] =
+    [true, true, true, true, false, false, true, false, true];
+const SIGNAL_CAUSES: [&str; SIGNAL_COUNT] = [
+    "refault",
+    "stall",
+    "swap",
+    "thrash",
+    "cpu",
+    "gpu",
+    "compositor",
+    "cycle-p95",
+    "fluidity",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkloadRegime {
@@ -137,6 +153,24 @@ impl EnvelopeRisk {
     }
 }
 
+fn risk_from(max_ratio: f32, breaches: usize, rapid_rises: usize) -> EnvelopeRisk {
+    if max_ratio >= CONSTRAINED_RATIO || breaches >= 3 {
+        EnvelopeRisk::Constrained
+    } else if max_ratio >= GUARDED_RATIO || breaches >= 2 || rapid_rises >= 2 {
+        EnvelopeRisk::Guarded
+    } else {
+        EnvelopeRisk::Nominal
+    }
+}
+
+struct Classification {
+    risk: EnvelopeRisk,
+    host_risk: EnvelopeRisk,
+    host_cause: &'static str,
+    host_score: f32,
+    score: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct StutterObservation {
     pub p95_cycle_ms: f64,
@@ -231,6 +265,13 @@ impl StutterObservation {
 pub struct EnvelopeDecision {
     pub phase: EnvelopePhase,
     pub risk: EnvelopeRisk,
+    /// Risk counted only on host-visible signals. `Nominal` when the only
+    /// breach is Apollo's cycle time or CPU busy.
+    pub host_risk: EnvelopeRisk,
+    /// Dominant host-visible signal when `host_risk` is not nominal.
+    pub host_cause: &'static str,
+    /// Threshold ratio restricted to host-visible signals, for incident severity.
+    pub host_score: f64,
     pub regime: WorkloadRegime,
     pub would_guard: bool,
     pub score: f64,
@@ -270,32 +311,50 @@ impl RegimeEnvelope {
         }
     }
 
-    fn classify(&self, current: [f32; SIGNAL_COUNT]) -> (EnvelopeRisk, f32) {
+    fn classify(&self, current: [f32; SIGNAL_COUNT]) -> Classification {
         let mut breaches = 0usize;
         let mut max_ratio = 0.0_f32;
         let mut rapid_rises = 0usize;
+        let mut host_breaches = 0usize;
+        let mut host_max_ratio = 0.0_f32;
+        let mut host_rapid_rises = 0usize;
+        let mut host_cause = "";
         for index in 0..SIGNAL_COUNT {
             let threshold = self.thresholds[index].max(0.001);
             let ratio = current[index] / threshold;
             max_ratio = max_ratio.max(ratio);
-            breaches += usize::from(ratio > 1.0);
+            let breached = ratio > 1.0;
+            breaches += usize::from(breached);
+            let mut rapid = false;
             if let Some(previous) = self.previous {
                 let rise_floor = (threshold * 0.35).max(0.10);
-                rapid_rises += usize::from(
-                    current[index] > threshold * 0.80
-                        && current[index] - previous[index] > rise_floor,
-                );
+                rapid = current[index] > threshold * 0.80
+                    && current[index] - previous[index] > rise_floor;
+                rapid_rises += usize::from(rapid);
+            }
+            if HOST_VISIBLE[index] {
+                host_max_ratio = host_max_ratio.max(ratio);
+                host_breaches += usize::from(breached);
+                host_rapid_rises += usize::from(rapid);
+                if (breached || rapid) && ratio >= host_max_ratio - f32::EPSILON {
+                    host_cause = SIGNAL_CAUSES[index];
+                }
             }
         }
 
-        let risk = if max_ratio >= CONSTRAINED_RATIO || breaches >= 3 {
-            EnvelopeRisk::Constrained
-        } else if max_ratio >= GUARDED_RATIO || breaches >= 2 || rapid_rises >= 2 {
-            EnvelopeRisk::Guarded
-        } else {
-            EnvelopeRisk::Nominal
-        };
-        (risk, max_ratio)
+        Classification {
+            risk: risk_from(max_ratio, breaches, rapid_rises),
+            host_risk: risk_from(host_max_ratio, host_breaches, host_rapid_rises),
+            host_score: host_max_ratio,
+            host_cause: if risk_from(host_max_ratio, host_breaches, host_rapid_rises)
+                == EnvelopeRisk::Nominal
+            {
+                ""
+            } else {
+                host_cause
+            },
+            score: max_ratio,
+        }
     }
 
     fn admit_baseline(
@@ -409,6 +468,9 @@ impl AdaptiveStutterEnvelope {
             return EnvelopeDecision {
                 phase,
                 risk: EnvelopeRisk::Nominal,
+                host_risk: EnvelopeRisk::Nominal,
+                host_cause: "",
+                host_score: 0.0,
                 regime,
                 would_guard: false,
                 score: 0.0,
@@ -416,29 +478,47 @@ impl AdaptiveStutterEnvelope {
             };
         };
 
-        let (candidate, score) = if phase == EnvelopePhase::ColdStart {
-            (EnvelopeRisk::Nominal, 0.0)
+        let classification = if phase == EnvelopePhase::ColdStart {
+            Classification {
+                risk: EnvelopeRisk::Nominal,
+                host_risk: EnvelopeRisk::Nominal,
+                host_cause: "",
+                host_score: 0.0,
+                score: 0.0,
+            }
         } else {
             state.classify(current)
         };
         if phase == EnvelopePhase::Shadow {
             state.shadow_observations = state.shadow_observations.saturating_add(1);
         }
-        if state.admit_baseline(observation, current, candidate) {
+        if state.admit_baseline(observation, current, classification.risk) {
             state.push(current);
         }
         state.previous = Some(current);
+        let active = phase == EnvelopePhase::Active;
 
         EnvelopeDecision {
             phase,
-            risk: if phase == EnvelopePhase::Active {
-                candidate
+            risk: if active {
+                classification.risk
             } else {
                 EnvelopeRisk::Nominal
             },
+            host_risk: if active {
+                classification.host_risk
+            } else {
+                EnvelopeRisk::Nominal
+            },
+            host_cause: if active {
+                classification.host_cause
+            } else {
+                ""
+            },
+            host_score: f64::from(classification.host_score),
             regime,
-            would_guard: candidate != EnvelopeRisk::Nominal,
-            score: f64::from(score),
+            would_guard: classification.risk != EnvelopeRisk::Nominal,
+            score: f64::from(classification.score),
             samples: state.samples.len() as u64,
         }
     }
@@ -678,7 +758,72 @@ mod tests {
         assert_eq!(decision.phase, EnvelopePhase::Active);
         assert!(decision.would_guard);
         assert_ne!(decision.risk, EnvelopeRisk::Nominal);
+        assert_ne!(decision.host_risk, EnvelopeRisk::Nominal);
+        assert_eq!(decision.host_cause, "refault");
         assert!(spike.refault_bytes_per_sec < HARD_REFAULT_GUARD_BPS);
+    }
+
+    #[test]
+    fn cycle_latency_inside_the_cognitive_budget_is_not_host_stutter() {
+        let mut envelope = AdaptiveStutterEnvelope::default();
+        let sample = stable(WorkloadRegime::Quiet);
+        warm_to_active(&mut envelope, sample);
+        let mut spike = sample;
+        // Above the 60ms overhead Guarded line and above the stutter normalizer,
+        // still a measurement of Apollo's own cycle. No host-visible signal moved.
+        spike.p95_cycle_ms = 200.0;
+
+        let decision = envelope.observe(spike);
+
+        assert_eq!(decision.phase, EnvelopePhase::Active);
+        assert!(decision.would_guard);
+        assert_eq!(decision.host_risk, EnvelopeRisk::Nominal);
+        assert_eq!(decision.host_cause, "");
+    }
+
+    #[test]
+    fn daemon_wires_host_stutter_instead_of_internal_cost_to_protection_and_scars() {
+        let daemon = include_str!("main.rs");
+        for assignment in [
+            "stutter_risk: adaptive_stutter_decision.",
+            "stutter_active: adaptive_stutter_decision.",
+        ] {
+            let (_, expression) = daemon.split_once(assignment).expect("production consumer");
+            assert!(
+                expression.starts_with("host_risk"),
+                "{assignment} uses internal cost"
+            );
+        }
+        assert!(daemon.contains("stutter_score: adaptive_stutter_decision.host_score"));
+        assert!(daemon.contains("stutter_risk: metrics.metrics.adaptive_stutter_host_risk"));
+    }
+
+    #[test]
+    fn internal_cost_does_not_inflate_the_severity_of_a_host_warning() {
+        let mut envelope = AdaptiveStutterEnvelope::default();
+        let sample = stable(WorkloadRegime::Quiet);
+        warm_to_active(&mut envelope, sample);
+        let mut spike = sample;
+        spike.compositor_cpu_pct = 20.0;
+        spike.p95_cycle_ms = 500.0;
+        let decision = envelope.observe(spike);
+        assert_eq!(decision.risk, EnvelopeRisk::Constrained);
+        assert_eq!(decision.host_risk, EnvelopeRisk::Guarded);
+        assert!(decision.host_score < decision.score);
+        assert!(normalized_stutter_severity(decision.host_score) < 1.0);
+        assert_eq!(normalized_stutter_severity(decision.score), 1.0);
+    }
+
+    #[test]
+    fn host_score_is_neutral_when_the_pressure_sample_is_stale() {
+        let mut envelope = AdaptiveStutterEnvelope::default();
+        let mut sample = stable(WorkloadRegime::Quiet);
+        warm_to_active(&mut envelope, sample);
+        sample.pressure_sample_stale = true;
+        sample.compositor_cpu_pct = 100.0;
+        let decision = envelope.observe(sample);
+        assert_eq!(decision.host_risk, EnvelopeRisk::Nominal);
+        assert_eq!(decision.host_score, 0.0);
     }
 
     #[test]

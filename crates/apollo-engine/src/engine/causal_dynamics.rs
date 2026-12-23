@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::engine::credit_assignment::AttributionConfidence;
 use crate::engine::evidence::EvidenceId;
@@ -20,13 +20,24 @@ use crate::engine::evidence_promotion::EvidencePromotion;
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::telemetry_medallion::{
     EvidenceProvenance, HardwareRegime, TelemetryContextSummary, WorldStateDelta,
+    WORLD_AXIS_APOLLO_COST, WORLD_AXIS_APOLLO_FAILURE, WORLD_AXIS_COMPRESSOR, WORLD_AXIS_CPU,
+    WORLD_AXIS_ENERGY, WORLD_AXIS_FLUIDITY, WORLD_AXIS_GPU, WORLD_AXIS_IO_ACTIVITY,
+    WORLD_AXIS_JITTER, WORLD_AXIS_LATENCY, WORLD_AXIS_NET_DROP, WORLD_AXIS_NET_RETRANSMIT,
+    WORLD_AXIS_OOM, WORLD_AXIS_PRESSURE, WORLD_AXIS_REFAULT, WORLD_AXIS_STALL,
+    WORLD_AXIS_SWAP_RATE, WORLD_AXIS_THERMAL, WORLD_AXIS_THRASHING, WORLD_AXIS_WINDOWSERVER,
+    WORLD_STATE_DIM,
 };
 
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 const LEGACY_STATE_DIM: usize = 7;
-const STATE_DIM: usize = 8;
+const V1_STATE_DIM: usize = 8;
+const STATE_DIM: usize = WORLD_STATE_DIM;
 const LEGACY_FEATURE_DIM: usize = 12;
-const FEATURE_DIM: usize = 13;
+const V1_FEATURE_DIM: usize = 13;
+// Keep the historic 13 columns in-place, append 12 new resource values and
+// one explicit availability bit per output. This stays linear/bounded and
+// avoids an O(N²) feature-cross explosion.
+const FEATURE_DIM: usize = V1_FEATURE_DIM + (STATE_DIM - V1_STATE_DIM) + STATE_DIM + 3;
 const ENSEMBLE_SIZE: usize = 5;
 const MAX_ACTION_MODELS: usize = 256;
 const MAX_BASELINE_MODELS: usize = 16;
@@ -54,6 +65,30 @@ const MAX_EDGE_EVIDENCE_IDS: usize = 16;
 const MAX_EDGE_PASSIVE_SAMPLES: usize = 32;
 const MIN_INTERVENTIONAL_CONFIDENCE: f64 = 0.75;
 
+fn systemic_support_eligible(supported_axes: u32) -> bool {
+    let experience_or_stability = WorldStateDelta::axis_bit(WORLD_AXIS_FLUIDITY)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_LATENCY)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_JITTER)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_WINDOWSERVER)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_STALL)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_OOM)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_APOLLO_FAILURE);
+    let resource_or_cost = WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_COMPRESSOR)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_SWAP_RATE)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_REFAULT)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_CPU)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_THERMAL)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_THRASHING)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_IO_ACTIVITY)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_NET_RETRANSMIT)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_NET_DROP)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_GPU)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_ENERGY)
+        | WorldStateDelta::axis_bit(WORLD_AXIS_APOLLO_COST);
+    supported_axes & experience_or_stability != 0 && supported_axes & resource_or_cost != 0
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DynamicsAuthorityPhase {
     #[default]
@@ -77,50 +112,178 @@ impl DynamicsAuthorityPhase {
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct DynamicsState {
     values: [f64; STATE_DIM],
+    available_axes: u32,
 }
 
 impl DynamicsState {
     pub(crate) fn from_context(context: &TelemetryContextSummary) -> Self {
+        let mut available_axes = 0_u32;
+        let mut mark = |axis: usize, available: bool| {
+            if available {
+                available_axes |= WorldStateDelta::axis_bit(axis);
+            }
+        };
+        let pressure_available = context.collector_pressure_alive;
+        mark(WORLD_AXIS_PRESSURE, pressure_available);
+        mark(WORLD_AXIS_FLUIDITY, context.fluidity_score.is_finite());
+        mark(WORLD_AXIS_LATENCY, context.perceptual_latency_available);
+        mark(WORLD_AXIS_ENERGY, context.package_watts.is_some());
+        mark(WORLD_AXIS_CPU, context.cpu_core_count > 0);
+        mark(WORLD_AXIS_THERMAL, context.thermal_available);
+        mark(WORLD_AXIS_THRASHING, pressure_available);
+        mark(WORLD_AXIS_STALL, context.stall_fraction.is_finite());
+        mark(WORLD_AXIS_COMPRESSOR, pressure_available);
+        mark(WORLD_AXIS_SWAP_RATE, pressure_available);
+        mark(WORLD_AXIS_REFAULT, pressure_available);
+        mark(WORLD_AXIS_JITTER, context.scheduler_jitter_available);
+        mark(WORLD_AXIS_WINDOWSERVER, context.windowserver_cpu_available);
+        mark(
+            WORLD_AXIS_IO_ACTIVITY,
+            context.sampled_process_io_mbps.is_some(),
+        );
+        mark(WORLD_AXIS_NET_RETRANSMIT, context.network_count > 0);
+        mark(WORLD_AXIS_NET_DROP, context.network_count > 0);
+        mark(WORLD_AXIS_GPU, context.gpu_active_residency.is_some());
+        mark(WORLD_AXIS_OOM, context.signal_p_oom_30s_available);
+        mark(
+            WORLD_AXIS_APOLLO_COST,
+            context.apollo_cycle_p95_ms.is_some(),
+        );
+        mark(
+            WORLD_AXIS_APOLLO_FAILURE,
+            context.apollo_failure_rate.is_some(),
+        );
+        let signed_swap =
+            (context.swap_delta_bytes_per_sec / (256.0 * 1024.0 * 1024.0)).clamp(-1.0, 1.0);
         Self {
             values: [
                 context.memory_pressure.clamp(0.0, 1.0),
                 context.fluidity_score.clamp(0.0, 1.0),
                 context.perceptual_latency_score.clamp(0.0, 1.0),
-                (context.package_watts.unwrap_or(0.0) / 50.0).clamp(0.0, 1.0),
+                context
+                    .package_watts
+                    .map_or(0.0, |watts| (watts / 50.0).clamp(0.0, 1.0)),
                 context.cpu_max_busy.clamp(0.0, 1.0),
                 context.thermal_score.clamp(0.0, 1.0),
                 (context.thrashing_score / 50_000.0).clamp(0.0, 1.0),
                 context.stall_fraction.clamp(0.0, 1.0),
+                context.compressor_pressure.clamp(0.0, 1.0),
+                signed_swap,
+                (context.refault_delta_per_sec / 10_000.0).clamp(0.0, 1.0),
+                (context.scheduler_jitter_p95_ms / 20.0).clamp(0.0, 1.0),
+                context.windowserver_cpu_fraction.clamp(0.0, 1.0),
+                context
+                    .sampled_process_io_mbps
+                    .map_or(0.0, |mbps| (mbps / 250.0).clamp(0.0, 1.0)),
+                (context.network_retransmits_per_k / 100.0).clamp(0.0, 1.0),
+                context.network_listen_drop_rate.clamp(0.0, 1.0),
+                context.gpu_active_residency.unwrap_or(0.0).clamp(0.0, 1.0),
+                context.signal_p_oom_30s.clamp(0.0, 1.0),
+                context
+                    .apollo_cycle_p95_ms
+                    .map_or(0.0, |ms| (ms / 75.0).clamp(0.0, 1.0)),
+                context.apollo_failure_rate.unwrap_or(0.0).clamp(0.0, 1.0),
             ],
+            available_axes,
         }
     }
 
     pub(crate) fn apply(self, delta: WorldStateDelta) -> Self {
-        let delta = delta_to_array(delta);
+        let observed_axes = delta.observed_axes;
+        let delta_values = delta_to_array(delta);
         let mut values = self.values;
-        for (value, change) in values.iter_mut().zip(delta) {
-            *value = (*value + change).clamp(0.0, 1.0);
+        for (index, (value, change)) in values.iter_mut().zip(delta_values).enumerate() {
+            if observed_axes & WorldStateDelta::axis_bit(index) != 0 && self.is_available(index) {
+                let next = *value + change;
+                *value = if index == WORLD_AXIS_SWAP_RATE {
+                    next.clamp(-1.0, 1.0)
+                } else {
+                    next.clamp(0.0, 1.0)
+                };
+            }
         }
-        Self { values }
+        Self {
+            values,
+            available_axes: self.available_axes,
+        }
     }
 
     pub(crate) fn delta_from(self, baseline: Self) -> WorldStateDelta {
-        array_to_delta(std::array::from_fn(|index| {
-            self.values[index] - baseline.values[index]
-        }))
+        let observed_axes = self.available_axes & baseline.available_axes;
+        array_to_delta_with_axes(
+            std::array::from_fn(|index| self.values[index] - baseline.values[index]),
+            observed_axes,
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn utility(self) -> f64 {
-        let [pressure, fluidity, latency, energy, cpu, thermal, thrashing, stall] = self.values;
-        (0.22 * (1.0 - pressure)
-            + 0.22 * fluidity
-            + 0.05 * (1.0 - latency)
-            + 0.12 * (1.0 - energy)
-            + 0.08 * (1.0 - cpu)
-            + 0.11 * (1.0 - thermal)
-            + 0.10 * (1.0 - thrashing)
-            + 0.10 * (1.0 - stall))
-            .clamp(0.0, 1.0)
+        self.utility_on_axes(self.available_axes)
+    }
+
+    pub(crate) fn utility_on_axes(self, axes: u32) -> f64 {
+        // Utility is computed only from measured axes. Missing dimensions do
+        // not vote as healthy; the denominator contains only observed weight.
+        const WEIGHTS: [f64; STATE_DIM] = [
+            0.15, 0.15, 0.08, 0.07, 0.05, 0.07, 0.06, 0.06, 0.04, 0.035, 0.04, 0.05, 0.04, 0.025,
+            0.02, 0.02, 0.025, 0.06, 0.035, 0.025,
+        ];
+        let mut weighted = 0.0;
+        let mut weight = 0.0;
+        for (index, axis_weight) in WEIGHTS.into_iter().enumerate() {
+            if !self.is_available(index) || axes & WorldStateDelta::axis_bit(index) == 0 {
+                continue;
+            }
+            let value = self.values[index];
+            let health = if index == WORLD_AXIS_FLUIDITY {
+                value
+            } else if index == WORLD_AXIS_SWAP_RATE {
+                1.0 - value.max(0.0)
+            } else {
+                1.0 - value
+            }
+            .clamp(0.0, 1.0);
+            weighted += axis_weight * health;
+            weight += axis_weight;
+        }
+        if weight <= f64::EPSILON {
+            0.5
+        } else {
+            (weighted / weight).clamp(0.0, 1.0)
+        }
+    }
+
+    fn is_available(self, index: usize) -> bool {
+        index < STATE_DIM && self.available_axes & WorldStateDelta::axis_bit(index) != 0
+    }
+
+    pub(crate) fn available_axes(self) -> u32 {
+        self.available_axes
+    }
+
+    pub(crate) fn axis_burden(self, index: usize) -> Option<f64> {
+        if !self.is_available(index) {
+            return None;
+        }
+        let value = self.values[index];
+        Some(
+            if index == WORLD_AXIS_FLUIDITY {
+                1.0 - value
+            } else if index == WORLD_AXIS_SWAP_RATE {
+                value.max(0.0)
+            } else {
+                value
+            }
+            .clamp(0.0, 1.0),
+        )
+    }
+
+    pub(crate) fn delta_from_on_axes(self, baseline: Self, axes: u32) -> WorldStateDelta {
+        let observed_axes = self.available_axes & baseline.available_axes & axes;
+        array_to_delta_with_axes(
+            std::array::from_fn(|index| self.values[index] - baseline.values[index]),
+            observed_axes,
+        )
     }
 }
 
@@ -140,6 +303,14 @@ pub struct DynamicsForecast {
     pub validation_samples: u32,
     pub validation_mae: f64,
     pub validation_coverage: f64,
+    /// Output dimensions backed by real observed transition evidence.
+    pub supported_axes: u32,
+    /// Effective real-sample support normalized to [0,1].
+    pub empirical_support: f64,
+    /// Empirical prediction calibration risk, separate from uncertainty.
+    pub calibration_risk: f64,
+    /// Current feature vector falls outside empirical training support.
+    pub out_of_support: bool,
     pub scope: DynamicsEvidenceScope,
     pub ranking_eligible: bool,
     pub authoritative: bool,
@@ -272,14 +443,17 @@ impl CausalEdge {
         self.hardware_regime = hardware_regime;
         // Passive support never creates causal trust.
         self.trusted = self.interventional_support > 0
+            && self.interventional_effect.is_some()
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
             && self.contradiction_count < self.interventional_support;
     }
 
     fn promote(&mut self, promotion: &EvidencePromotion, now_unix: i64) -> bool {
         let sample_id = promotion.candidate.intervention().action_id();
+        let observed_effect = promotion.candidate.observed_effect();
         if !self.passive_sample_ids.contains(&sample_id)
             || self.evidence_ids.contains(&promotion.evidence_id)
+            || observed_effect.observed_count() == 0
         {
             return false;
         }
@@ -296,9 +470,10 @@ impl CausalEdge {
         self.confidence = (0.70 * self.confidence + 0.30 * earned).clamp(0.0, 1.0);
         self.last_verified = promotion.last_verified_unix;
         self.decay = 1.0;
-        self.interventional_effect = Some(promotion.candidate.observed_effect());
+        self.interventional_effect = Some(observed_effect);
         self.trusted = self.passive_support > 0
             && self.interventional_support > 0
+            && self.interventional_effect.is_some()
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
             && self.contradiction_count < self.interventional_support;
         true
@@ -355,7 +530,7 @@ impl CausalEdge {
             .passive_support
             .saturating_add(self.interventional_support);
         if let Some(effect) = self.interventional_effect {
-            if effect.is_finite() {
+            if effect.is_finite() && effect.observed_count() > 0 {
                 self.interventional_effect = Some(effect.clamped(-1.0, 1.0));
             } else {
                 self.interventional_effect = None;
@@ -363,6 +538,7 @@ impl CausalEdge {
         }
         self.trusted = self.passive_support > 0
             && self.interventional_support > 0
+            && self.interventional_effect.is_some()
             && self.confidence >= MIN_INTERVENTIONAL_CONFIDENCE
             && self.contradiction_count < self.interventional_support;
         true
@@ -374,6 +550,7 @@ impl CausalEdge {
 struct EnsembleMember {
     #[serde(
         default = "default_weights",
+        serialize_with = "serialize_state_weights",
         deserialize_with = "deserialize_state_weights"
     )]
     weights: [[f64; FEATURE_DIM]; STATE_DIM],
@@ -384,6 +561,47 @@ fn default_weights() -> [[f64; FEATURE_DIM]; STATE_DIM] {
     [[0.0; FEATURE_DIM]; STATE_DIM]
 }
 
+fn serialize_state_weights<S>(
+    weights: &[[f64; FEATURE_DIM]; STATE_DIM],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    let rows: Vec<Vec<f64>> = weights.iter().map(|row| row.to_vec()).collect();
+    rows.serialize(serializer)
+}
+
+fn default_feature_vector() -> [f64; FEATURE_DIM] {
+    [0.0; FEATURE_DIM]
+}
+
+fn serialize_feature_vector<S>(
+    values: &[f64; FEATURE_DIM],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    values.as_slice().serialize(serializer)
+}
+
+fn deserialize_feature_vector<'de, D>(deserializer: D) -> Result<[f64; FEATURE_DIM], D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let values = Vec::<f64>::deserialize(deserializer)?;
+    if values.len() != FEATURE_DIM {
+        return Err(serde::de::Error::custom(format!(
+            "expected {FEATURE_DIM} feature-envelope values, got {}",
+            values.len()
+        )));
+    }
+    let mut out = [0.0; FEATURE_DIM];
+    out.copy_from_slice(&values);
+    Ok(out)
+}
+
 fn deserialize_state_weights<'de, D>(
     deserializer: D,
 ) -> Result<[[f64; FEATURE_DIM]; STATE_DIM], D::Error>
@@ -391,18 +609,18 @@ where
     D: Deserializer<'de>,
 {
     let rows = Vec::<Vec<f64>>::deserialize(deserializer)?;
-    if !matches!(rows.len(), LEGACY_STATE_DIM | STATE_DIM) {
+    if !matches!(rows.len(), LEGACY_STATE_DIM | V1_STATE_DIM | STATE_DIM) {
         return Err(serde::de::Error::custom(format!(
-            "expected {LEGACY_STATE_DIM} or {STATE_DIM} state rows, got {}",
+            "expected {LEGACY_STATE_DIM}, {V1_STATE_DIM} or {STATE_DIM} state rows, got {}",
             rows.len()
         )));
     }
     let mut weights = default_weights();
     let legacy = rows.len() == LEGACY_STATE_DIM;
     for (output, row) in rows.into_iter().enumerate() {
-        if !matches!(row.len(), LEGACY_FEATURE_DIM | FEATURE_DIM) {
+        if !matches!(row.len(), LEGACY_FEATURE_DIM | V1_FEATURE_DIM | FEATURE_DIM) {
             return Err(serde::de::Error::custom(format!(
-                "expected {LEGACY_FEATURE_DIM} or {FEATURE_DIM} features in state row, got {}",
+                "expected {LEGACY_FEATURE_DIM}, {V1_FEATURE_DIM} or {FEATURE_DIM} features in state row, got {}",
                 row.len()
             )));
         }
@@ -427,18 +645,18 @@ where
     D: Deserializer<'de>,
 {
     let values = Vec::<f64>::deserialize(deserializer)?;
-    if !matches!(values.len(), LEGACY_STATE_DIM | STATE_DIM) {
+    if !matches!(values.len(), LEGACY_STATE_DIM | V1_STATE_DIM | STATE_DIM) {
         return Err(serde::de::Error::custom(format!(
-            "expected {LEGACY_STATE_DIM} or {STATE_DIM} state variances, got {}",
+            "expected {LEGACY_STATE_DIM}, {V1_STATE_DIM} or {STATE_DIM} state variances, got {}",
             values.len()
         )));
     }
     let mut migrated = default_state_variance();
     if values.len() == LEGACY_STATE_DIM {
         migrated[..2].copy_from_slice(&values[..2]);
-        migrated[3..].copy_from_slice(&values[2..]);
+        migrated[3..(3 + LEGACY_STATE_DIM - 2)].copy_from_slice(&values[2..]);
     } else {
-        migrated.copy_from_slice(&values);
+        migrated[..values.len()].copy_from_slice(&values);
     }
     Ok(migrated)
 }
@@ -468,6 +686,7 @@ impl EnsembleMember {
         &mut self,
         features: &[f64; FEATURE_DIM],
         target: &[f64; STATE_DIM],
+        observed_axes: u32,
         bootstrap_weight: f64,
     ) {
         let prediction = self.predict(features);
@@ -475,6 +694,9 @@ impl EnsembleMember {
         let anneal = 1.0 / (1.0 + self.updates as f64 / 256.0).sqrt();
         let step = (0.16 * anneal * bootstrap_weight / norm).clamp(0.002, 0.20);
         for output in 0..STATE_DIM {
+            if observed_axes & WorldStateDelta::axis_bit(output) == 0 {
+                continue;
+            }
             let error = (target[output] - prediction[output]).clamp(-1.0, 1.0);
             for (weight, feature) in self.weights[output].iter_mut().zip(features) {
                 *weight = (*weight + step * error * feature).clamp(-2.0, 2.0);
@@ -508,11 +730,32 @@ struct DynamicsRegressor {
     validation_samples: u32,
     validation_mae_ema: f64,
     validation_coverage_ema: f64,
+    /// Effective real-transition support per output. Legacy checkpoints omit
+    /// this field and therefore restore with no output authority.
+    output_evidence_mass: [f64; STATE_DIM],
+    output_validation_samples: [u32; STATE_DIM],
+    output_validation_mae_ema: [f64; STATE_DIM],
+    output_validation_coverage_ema: [f64; STATE_DIM],
     #[serde(
         default = "default_state_variance",
         deserialize_with = "deserialize_state_variance"
     )]
     residual_variance_ema: [f64; STATE_DIM],
+    /// Empirical feature envelope. A v1 checkpoint has no envelope and stays
+    /// shadow-only until fresh v2 observations establish one.
+    #[serde(
+        default = "default_feature_vector",
+        serialize_with = "serialize_feature_vector",
+        deserialize_with = "deserialize_feature_vector"
+    )]
+    feature_min: [f64; FEATURE_DIM],
+    #[serde(
+        default = "default_feature_vector",
+        serialize_with = "serialize_feature_vector",
+        deserialize_with = "deserialize_feature_vector"
+    )]
+    feature_max: [f64; FEATURE_DIM],
+    feature_support_samples: u32,
     mean_horizon_cycles: f64,
     last_observed_unix: i64,
     hardware_regime: HardwareRegime,
@@ -529,7 +772,14 @@ impl Default for DynamicsRegressor {
             validation_samples: 0,
             validation_mae_ema: 0.0,
             validation_coverage_ema: 0.0,
+            output_evidence_mass: [0.0; STATE_DIM],
+            output_validation_samples: [0; STATE_DIM],
+            output_validation_mae_ema: [0.0; STATE_DIM],
+            output_validation_coverage_ema: [0.0; STATE_DIM],
             residual_variance_ema: [0.0; STATE_DIM],
+            feature_min: [0.0; FEATURE_DIM],
+            feature_max: [0.0; FEATURE_DIM],
+            feature_support_samples: 0,
             mean_horizon_cycles: 1.0,
             last_observed_unix: 0,
             hardware_regime: HardwareRegime::default(),
@@ -561,38 +811,81 @@ impl DynamicsRegressor {
             *self = Self::default();
         }
 
-        let target = delta_to_array(target.clamped(-1.0, 1.0));
+        let target_delta = target.clamped(-1.0, 1.0);
+        let observed_axes = target_delta.observed_axes;
+        let target = delta_to_array(target_delta);
         if self.observations >= 4 {
             let prediction = self.predict_arrays(features);
             let mut mae = 0.0;
             let mut covered = 0_u32;
+            let mut measured = 0_u32;
             for (output, target_value) in target.iter().copied().enumerate() {
+                if observed_axes & WorldStateDelta::axis_bit(output) == 0 {
+                    continue;
+                }
                 let error = (target_value - prediction.mean[output]).abs();
                 mae += error;
                 let radius = 2.0
                     * (prediction.variance[output] + self.residual_variance_ema[output] + 1e-5)
                         .sqrt();
                 covered = covered.saturating_add(u32::from(error <= radius.max(0.01)));
+                measured = measured.saturating_add(1);
                 self.residual_variance_ema[output] = (0.90 * self.residual_variance_ema[output]
                     + 0.10 * error * error)
                     .clamp(0.0, 1.0);
+                let axis_samples = self.output_validation_samples[output];
+                self.output_validation_mae_ema[output] = if axis_samples == 0 {
+                    error
+                } else {
+                    0.90 * self.output_validation_mae_ema[output] + 0.10 * error
+                };
+                let axis_covered = if error <= radius.max(0.01) { 1.0 } else { 0.0 };
+                self.output_validation_coverage_ema[output] = if axis_samples == 0 {
+                    axis_covered
+                } else {
+                    0.90 * self.output_validation_coverage_ema[output] + 0.10 * axis_covered
+                };
+                self.output_validation_samples[output] = axis_samples.saturating_add(1);
             }
-            mae /= STATE_DIM as f64;
-            let coverage = covered as f64 / STATE_DIM as f64;
-            if self.validation_samples == 0 {
-                self.validation_mae_ema = mae;
-                self.validation_coverage_ema = coverage;
-            } else {
-                self.validation_mae_ema = 0.90 * self.validation_mae_ema + 0.10 * mae;
-                self.validation_coverage_ema =
-                    0.90 * self.validation_coverage_ema + 0.10 * coverage;
+            if measured > 0 {
+                mae /= f64::from(measured);
+                let coverage = f64::from(covered) / f64::from(measured);
+                if self.validation_samples == 0 {
+                    self.validation_mae_ema = mae;
+                    self.validation_coverage_ema = coverage;
+                } else {
+                    self.validation_mae_ema = 0.90 * self.validation_mae_ema + 0.10 * mae;
+                    self.validation_coverage_ema =
+                        0.90 * self.validation_coverage_ema + 0.10 * coverage;
+                }
+                self.validation_samples = self.validation_samples.saturating_add(1);
             }
-            self.validation_samples = self.validation_samples.saturating_add(1);
         }
 
         for (index, member) in self.members.iter_mut().enumerate() {
-            member.update(features, &target, bootstrap_weight(sample_id, index as u64));
+            member.update(
+                features,
+                &target,
+                observed_axes,
+                bootstrap_weight(sample_id, index as u64),
+            );
         }
+        for output in 0..STATE_DIM {
+            if observed_axes & WorldStateDelta::axis_bit(output) != 0 {
+                self.output_evidence_mass[output] =
+                    (self.output_evidence_mass[output] + 1.0).min(EVIDENCE_CAP);
+            }
+        }
+        if self.feature_support_samples == 0 {
+            self.feature_min = *features;
+            self.feature_max = *features;
+        } else {
+            for (index, value) in features.iter().copied().enumerate() {
+                self.feature_min[index] = self.feature_min[index].min(value);
+                self.feature_max[index] = self.feature_max[index].max(value);
+            }
+        }
+        self.feature_support_samples = self.feature_support_samples.saturating_add(1);
         self.observations = self.observations.saturating_add(1);
         self.evidence_mass =
             (if same_epoch { self.evidence_mass } else { 0.0 } + 1.0).min(EVIDENCE_CAP);
@@ -620,6 +913,39 @@ impl DynamicsRegressor {
         (self.evidence_mass * 0.5_f64.powf(age / MODEL_HALF_LIFE_SECS)).clamp(0.0, EVIDENCE_CAP)
     }
 
+    fn output_effective_evidence_at(&self, output: usize, now_unix: i64) -> f64 {
+        if output >= STATE_DIM || self.last_observed_unix <= 0 || now_unix < self.last_observed_unix
+        {
+            return 0.0;
+        }
+        let age = (now_unix - self.last_observed_unix) as f64;
+        (self.output_evidence_mass[output] * 0.5_f64.powf(age / MODEL_HALF_LIFE_SECS))
+            .clamp(0.0, EVIDENCE_CAP)
+    }
+
+    fn supported_axes_at(&self, now_unix: i64) -> u32 {
+        let mut axes = 0_u32;
+        for output in 0..STATE_DIM {
+            if self.output_effective_evidence_at(output, now_unix) >= MIN_PREDICTION_EVIDENCE {
+                axes |= WorldStateDelta::axis_bit(output);
+            }
+        }
+        axes
+    }
+
+    fn features_out_of_support(&self, features: &[f64; FEATURE_DIM]) -> bool {
+        if self.feature_support_samples < 4 {
+            return true;
+        }
+        features.iter().enumerate().any(|(index, value)| {
+            let min = self.feature_min[index];
+            let max = self.feature_max[index];
+            let span = (max - min).abs();
+            let margin = (span * 0.20).max(0.10);
+            *value < min - margin || *value > max + margin
+        })
+    }
+
     fn ready_for(
         &self,
         context: &TelemetryContextSummary,
@@ -644,17 +970,59 @@ impl DynamicsRegressor {
         }
         let prediction = self.predict_arrays(features);
         let evidence = self.effective_evidence_at(context.timestamp_unix).max(1.0);
-        let ensemble_variance = prediction.variance.iter().sum::<f64>() / STATE_DIM as f64;
-        let residual_variance = self.residual_variance_ema.iter().sum::<f64>() / STATE_DIM as f64;
+        let supported_axes = self.supported_axes_at(context.timestamp_unix);
+        let supported_count = supported_axes.count_ones();
+        if supported_count == 0 {
+            return None;
+        }
+        let mut ensemble_variance = 0.0;
+        let mut residual_variance = 0.0;
+        let mut support_sum = 0.0;
+        let mut calibration_mae = 0.0;
+        let mut calibration_coverage = 0.0;
+        let mut calibration_count = 0_u32;
+        for output in 0..STATE_DIM {
+            if supported_axes & WorldStateDelta::axis_bit(output) == 0 {
+                continue;
+            }
+            ensemble_variance += prediction.variance[output];
+            residual_variance += self.residual_variance_ema[output];
+            support_sum += self.output_effective_evidence_at(output, context.timestamp_unix);
+            if self.output_validation_samples[output] > 0 {
+                calibration_mae += self.output_validation_mae_ema[output];
+                calibration_coverage += self.output_validation_coverage_ema[output];
+                calibration_count = calibration_count.saturating_add(1);
+            }
+        }
+        ensemble_variance /= f64::from(supported_count);
+        residual_variance /= f64::from(supported_count);
+        let empirical_support =
+            (support_sum / f64::from(supported_count) / MIN_AUTHORITATIVE_EVIDENCE).clamp(0.0, 1.0);
+        let (calibration_mae, calibration_coverage) = if calibration_count == 0 {
+            (1.0, 0.0)
+        } else {
+            (
+                calibration_mae / f64::from(calibration_count),
+                calibration_coverage / f64::from(calibration_count),
+            )
+        };
+        let calibration_risk = (0.55 * (calibration_mae / MAX_RANKING_MAE).clamp(0.0, 1.0)
+            + 0.45 * (1.0 - calibration_coverage).clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+        let out_of_support = self.features_out_of_support(features);
+        let systemic_support = systemic_support_eligible(supported_axes);
         let cold_start = 0.01 / evidence.sqrt();
         let uncertainty = (ensemble_variance + residual_variance).sqrt() + cold_start;
         let uncertainty = uncertainty.clamp(0.0, 1.0);
-        let ranking_eligible = evidence >= MIN_RANKING_EVIDENCE
+        let ranking_eligible = !out_of_support
+            && systemic_support
+            && evidence >= MIN_RANKING_EVIDENCE
             && self.validation_samples >= MIN_RANKING_VALIDATIONS
             && self.quality_ema >= MIN_AUTHORITATIVE_QUALITY
             && self.validation_mae_ema <= MAX_RANKING_MAE
             && self.validation_coverage_ema >= MIN_RANKING_COVERAGE
-            && uncertainty <= MAX_RANKING_UNCERTAINTY;
+            && uncertainty <= MAX_RANKING_UNCERTAINTY
+            && calibration_risk <= 0.65;
         let authoritative = scope != DynamicsEvidenceScope::Family
             && ranking_eligible
             && evidence >= MIN_AUTHORITATIVE_EVIDENCE
@@ -662,15 +1030,23 @@ impl DynamicsRegressor {
             && self.quality_ema >= MIN_AUTHORITATIVE_QUALITY
             && self.validation_mae_ema <= MAX_AUTHORITATIVE_MAE
             && self.validation_coverage_ema >= MIN_AUTHORITATIVE_COVERAGE
-            && uncertainty <= MAX_AUTHORITATIVE_UNCERTAINTY;
+            && uncertainty <= MAX_AUTHORITATIVE_UNCERTAINTY
+            && calibration_risk <= 0.40;
         Some(DynamicsForecast {
-            mean_delta: array_to_delta(prediction.mean).clamped(-1.0, 1.0),
-            member_deltas: prediction.members.map(array_to_delta),
+            mean_delta: array_to_delta_with_axes(prediction.mean, supported_axes)
+                .clamped(-1.0, 1.0),
+            member_deltas: prediction
+                .members
+                .map(|member| array_to_delta_with_axes(member, supported_axes)),
             uncertainty,
             effective_evidence: evidence,
             validation_samples: self.validation_samples,
             validation_mae: self.validation_mae_ema,
             validation_coverage: self.validation_coverage_ema,
+            supported_axes,
+            empirical_support,
+            calibration_risk,
+            out_of_support,
             scope,
             ranking_eligible,
             authoritative,
@@ -714,6 +1090,20 @@ impl DynamicsRegressor {
                 .residual_variance_ema
                 .iter()
                 .any(|value| !value.is_finite())
+            || self
+                .output_evidence_mass
+                .iter()
+                .any(|value| !value.is_finite())
+            || self
+                .output_validation_mae_ema
+                .iter()
+                .any(|value| !value.is_finite())
+            || self
+                .output_validation_coverage_ema
+                .iter()
+                .any(|value| !value.is_finite())
+            || self.feature_min.iter().any(|value| !value.is_finite())
+            || self.feature_max.iter().any(|value| !value.is_finite())
             || self.members.iter_mut().any(|member| !member.sanitize())
         {
             return false;
@@ -726,7 +1116,33 @@ impl DynamicsRegressor {
         for variance in &mut self.residual_variance_ema {
             *variance = variance.clamp(0.0, 1.0);
         }
+        for value in &mut self.output_evidence_mass {
+            *value = value.clamp(0.0, EVIDENCE_CAP);
+        }
+        for value in &mut self.output_validation_mae_ema {
+            *value = value.clamp(0.0, 1.0);
+        }
+        for value in &mut self.output_validation_coverage_ema {
+            *value = value.clamp(0.0, 1.0);
+        }
         true
+    }
+
+    fn reset_legacy_authority(&mut self) {
+        self.observations = 0;
+        self.evidence_mass = 0.0;
+        self.quality_ema = 0.0;
+        self.validation_samples = 0;
+        self.validation_mae_ema = 0.0;
+        self.validation_coverage_ema = 0.0;
+        self.output_evidence_mass = [0.0; STATE_DIM];
+        self.output_validation_samples = [0; STATE_DIM];
+        self.output_validation_mae_ema = [0.0; STATE_DIM];
+        self.output_validation_coverage_ema = [0.0; STATE_DIM];
+        self.residual_variance_ema = [0.0; STATE_DIM];
+        self.feature_min = [0.0; FEATURE_DIM];
+        self.feature_max = [0.0; FEATURE_DIM];
+        self.feature_support_samples = 0;
     }
 }
 
@@ -1017,7 +1433,12 @@ impl CausalDynamicsModel {
             }
         }
         if updated {
-            self.revision = self.revision.wrapping_add(1);
+            // Trust changes must reach consumers even if no more passive
+            // observations arrive. Ordinary sample updates remain batched.
+            self.revision = self
+                .publication_revision()
+                .saturating_mul(PUBLICATION_CADENCE)
+                .saturating_add(1);
         }
         updated
     }
@@ -1148,12 +1569,29 @@ impl CausalDynamicsModel {
         installation_id: InstallationId,
         same_origin: bool,
     ) -> Self {
+        let legacy_schema = self.schema_version == 1;
         if !same_origin
-            || self.schema_version != SCHEMA_VERSION
+            || !matches!(self.schema_version, 1 | SCHEMA_VERSION)
             || !installation_id.is_known()
             || self.installation_id != installation_id
         {
             return Self::new(installation_id);
+        }
+        if legacy_schema {
+            // v1 persisted weights but had no per-axis availability/support.
+            // Keep those weights only as shadow priors; all authority must be
+            // re-earned from fresh v2 observed transitions.
+            for model in self
+                .action_models
+                .values_mut()
+                .chain(self.baseline_models.values_mut())
+            {
+                model.reset_legacy_authority();
+            }
+            for edge in self.causal_edges.values_mut() {
+                edge.trusted = false;
+                edge.interventional_effect = None;
+            }
         }
         self.action_models.retain(|key, model| {
             key.len() <= MAX_MODEL_KEY_BYTES
@@ -1192,28 +1630,71 @@ impl CausalDynamicsModel {
 }
 
 fn encode(context: &TelemetryContextSummary, state: DynamicsState) -> [f64; FEATURE_DIM] {
-    let [pressure, fluidity, latency, energy, cpu, thermal, thrashing, stall] = state.values;
-    [
-        1.0,
-        pressure * 2.0 - 1.0,
-        fluidity * 2.0 - 1.0,
-        energy * 2.0 - 1.0,
-        cpu * 2.0 - 1.0,
-        thermal * 2.0 - 1.0,
-        thrashing * 2.0 - 1.0,
-        stall * 2.0 - 1.0,
-        (pressure * thrashing) * 2.0 - 1.0,
-        (cpu * thermal) * 2.0 - 1.0,
-        (context.signal_pressure_velocity * 5.0).clamp(-1.0, 1.0),
-        if context.app_launching || context.window_op_active {
-            1.0
-        } else if context.foreground_idle {
-            -1.0
+    let centered = |axis: usize| {
+        if !state.is_available(axis) {
+            0.0
+        } else if axis == WORLD_AXIS_SWAP_RATE {
+            state.values[axis]
+        } else {
+            state.values[axis] * 2.0 - 1.0
+        }
+    };
+    let mut features = [0.0; FEATURE_DIM];
+    // Keep the v1 columns stable for checkpoint migration.
+    features[0] = 1.0;
+    features[1] = centered(WORLD_AXIS_PRESSURE);
+    features[2] = centered(WORLD_AXIS_FLUIDITY);
+    features[3] = centered(WORLD_AXIS_ENERGY);
+    features[4] = centered(WORLD_AXIS_CPU);
+    features[5] = centered(WORLD_AXIS_THERMAL);
+    features[6] = centered(WORLD_AXIS_THRASHING);
+    features[7] = centered(WORLD_AXIS_STALL);
+    features[8] =
+        if state.is_available(WORLD_AXIS_PRESSURE) && state.is_available(WORLD_AXIS_THRASHING) {
+            (state.values[WORLD_AXIS_PRESSURE] * state.values[WORLD_AXIS_THRASHING]) * 2.0 - 1.0
         } else {
             0.0
-        },
-        latency * 2.0 - 1.0,
-    ]
+        };
+    features[9] = if state.is_available(WORLD_AXIS_CPU) && state.is_available(WORLD_AXIS_THERMAL) {
+        (state.values[WORLD_AXIS_CPU] * state.values[WORLD_AXIS_THERMAL]) * 2.0 - 1.0
+    } else {
+        0.0
+    };
+    features[10] = if context.collector_pressure_alive {
+        (context.signal_pressure_velocity * 5.0).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    features[11] = if context.app_launching || context.window_op_active {
+        1.0
+    } else if context.foreground_idle {
+        -1.0
+    } else {
+        0.0
+    };
+    features[12] = centered(WORLD_AXIS_LATENCY);
+
+    // Append the twelve new resource values in output order 8..19.
+    for axis in V1_STATE_DIM..STATE_DIM {
+        features[V1_FEATURE_DIM + axis - V1_STATE_DIM] = centered(axis);
+    }
+    let availability_start = V1_FEATURE_DIM + (STATE_DIM - V1_STATE_DIM);
+    for axis in 0..STATE_DIM {
+        features[availability_start + axis] = if state.is_available(axis) { 1.0 } else { -1.0 };
+    }
+    let context_start = availability_start + STATE_DIM;
+    features[context_start] = if context.user_call_in_progress {
+        1.0
+    } else {
+        -1.0
+    };
+    features[context_start + 1] = if context.user_audio_active { 1.0 } else { -1.0 };
+    features[context_start + 2] = if context.user_has_sleep_assertion {
+        1.0
+    } else {
+        -1.0
+    };
+    features
 }
 
 fn observation_valid(
@@ -1225,6 +1706,7 @@ fn observation_valid(
     installation_id: InstallationId,
 ) -> bool {
     target.is_finite()
+        && target.observed_count() > 0
         && quality.is_finite()
         && quality >= MIN_PREDICTION_QUALITY
         && timestamp_unix >= before.timestamp_unix
@@ -1272,29 +1754,11 @@ fn bootstrap_weight(sample_id: u64, member: u64) -> f64 {
 }
 
 fn delta_to_array(delta: WorldStateDelta) -> [f64; STATE_DIM] {
-    [
-        delta.pressure,
-        delta.fluidity,
-        delta.latency,
-        delta.energy,
-        delta.cpu,
-        delta.thermal,
-        delta.thrashing,
-        delta.stall,
-    ]
+    delta.values()
 }
 
-fn array_to_delta(values: [f64; STATE_DIM]) -> WorldStateDelta {
-    WorldStateDelta {
-        pressure: values[0],
-        fluidity: values[1],
-        latency: values[2],
-        energy: values[3],
-        cpu: values[4],
-        thermal: values[5],
-        thrashing: values[6],
-        stall: values[7],
-    }
+fn array_to_delta_with_axes(values: [f64; STATE_DIM], observed_axes: u32) -> WorldStateDelta {
+    WorldStateDelta::from_values(values, observed_axes)
 }
 
 #[cfg(test)]
@@ -1314,6 +1778,7 @@ mod tests {
             package_watts: Some(8.0 + pressure * 4.0),
             cpu_max_busy: 0.30 + pressure * 0.20,
             thermal_score: 0.20,
+            thermal_available: true,
             thrashing_score: pressure * 1_000.0,
             stall_fraction: pressure * 0.02,
             total_ram_bytes: 16 * 1024 * 1024 * 1024,
@@ -1333,6 +1798,7 @@ mod tests {
             cpu: pressure * 0.4,
             ..WorldStateDelta::default()
         }
+        .with_observed_axes((1_u32 << V1_STATE_DIM) - 1)
     }
 
     #[test]
@@ -1366,9 +1832,189 @@ mod tests {
         }))
         .expect("legacy variance must migrate");
         assert_eq!(
-            regressor.residual_variance_ema,
-            [0.1, 0.2, 0.0, 0.3, 0.4, 0.5, 0.6, 0.7]
+            &regressor.residual_variance_ema[..V1_STATE_DIM],
+            &[0.1, 0.2, 0.0, 0.3, 0.4, 0.5, 0.6, 0.7]
         );
+        assert!(regressor.residual_variance_ema[V1_STATE_DIM..]
+            .iter()
+            .all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn v1_eight_dimensional_models_migrate_with_new_axes_unlearned() {
+        let v1_weights: Vec<Vec<f64>> = (0..V1_STATE_DIM)
+            .map(|output| {
+                (0..V1_FEATURE_DIM)
+                    .map(|feature| output as f64 * 100.0 + feature as f64)
+                    .collect()
+            })
+            .collect();
+        let member: EnsembleMember = serde_json::from_value(serde_json::json!({
+            "weights": v1_weights,
+            "updates": 23
+        }))
+        .expect("v1 member must migrate");
+
+        assert_eq!(member.updates, 23);
+        for output in 0..V1_STATE_DIM {
+            assert_eq!(member.weights[output][0], output as f64 * 100.0);
+            assert_eq!(
+                member.weights[output][V1_FEATURE_DIM - 1],
+                output as f64 * 100.0 + (V1_FEATURE_DIM - 1) as f64
+            );
+            assert!(member.weights[output][V1_FEATURE_DIM..]
+                .iter()
+                .all(|weight| *weight == 0.0));
+        }
+        assert!(member.weights[V1_STATE_DIM..]
+            .iter()
+            .flatten()
+            .all(|weight| *weight == 0.0));
+
+        let regressor: DynamicsRegressor = serde_json::from_value(serde_json::json!({
+            "residual_variance_ema": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+        }))
+        .expect("v1 variance must migrate");
+        assert_eq!(
+            &regressor.residual_variance_ema[..V1_STATE_DIM],
+            &[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]
+        );
+        assert!(regressor.residual_variance_ema[V1_STATE_DIM..]
+            .iter()
+            .all(|value| *value == 0.0));
+        assert!(regressor
+            .output_evidence_mass
+            .iter()
+            .all(|value| *value == 0.0));
+        assert!(regressor
+            .output_validation_samples
+            .iter()
+            .all(|value| *value == 0));
+    }
+
+    #[test]
+    fn v2_roundtrip_preserves_support_masks_and_forecast() {
+        let mut model = CausalDynamicsModel::new(LOCAL_ID);
+        for sample in 0..32 {
+            let before = context(sample, 0.25 + (sample % 8) as f64 * 0.04, "coding");
+            let target = WorldStateDelta {
+                pressure: -0.03,
+                fluidity: 0.04,
+                cpu: -0.02,
+                swap_rate: -0.05,
+                ..WorldStateDelta::default()
+            }
+            .with_observed_axes(
+                WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE)
+                    | WorldStateDelta::axis_bit(WORLD_AXIS_FLUIDITY)
+                    | WorldStateDelta::axis_bit(WORLD_AXIS_CPU)
+                    | WorldStateDelta::axis_bit(WORLD_AXIS_SWAP_RATE),
+            );
+            model.observe_action(
+                "boost:Editor",
+                "boost",
+                "coding",
+                &before,
+                target,
+                4,
+                0.98,
+                before.timestamp_unix + 4,
+                HardwareRegime::from_context(&before),
+                LOCAL_ID,
+                sample,
+            );
+        }
+        let now = context(40, 0.45, "coding");
+        let before = model
+            .predict_action("boost:Editor", "coding", &now, LOCAL_ID)
+            .expect("forecast before roundtrip");
+        let json = serde_json::to_vec(&model).expect("serialize v2");
+        let restored: CausalDynamicsModel = serde_json::from_slice(&json).expect("deserialize v2");
+        let restored = restored.sanitized_for_restore(LOCAL_ID, true);
+        let after = restored
+            .predict_action("boost:Editor", "coding", &now, LOCAL_ID)
+            .expect("forecast after roundtrip");
+
+        assert_eq!(restored.schema_version, SCHEMA_VERSION);
+        assert_eq!(after.supported_axes, before.supported_axes);
+        assert_eq!(
+            after.mean_delta.observed_axes,
+            before.mean_delta.observed_axes
+        );
+        assert!(after.mean_delta.roundtrip_equivalent(before.mean_delta));
+        assert_eq!(after.ranking_eligible, before.ranking_eligible);
+        assert_eq!(after.authoritative, before.authoritative);
+    }
+
+    #[test]
+    fn schema_one_restore_keeps_weights_only_as_shadow_prior() {
+        let mut model = CausalDynamicsModel::new(LOCAL_ID);
+        for sample in 0..24 {
+            let before = context(sample, 0.35, "coding");
+            model.observe_action(
+                "boost:Editor",
+                "boost",
+                "coding",
+                &before,
+                target(-0.03, 0.03),
+                4,
+                0.98,
+                before.timestamp_unix + 4,
+                HardwareRegime::from_context(&before),
+                LOCAL_ID,
+                sample,
+            );
+        }
+        let key = "coding|boost:Editor";
+        let prior_weight = model.action_models[key].members[0].weights[0][0];
+        assert_ne!(prior_weight, 0.0);
+        model.schema_version = 1;
+
+        let restored = model.sanitized_for_restore(LOCAL_ID, true);
+        let regressor = restored
+            .action_models
+            .get(key)
+            .expect("legacy weights retained as prior");
+        assert_eq!(regressor.members[0].weights[0][0], prior_weight);
+        assert_eq!(regressor.observations, 0);
+        assert_eq!(regressor.evidence_mass, 0.0);
+        assert_eq!(regressor.validation_samples, 0);
+        assert_eq!(regressor.feature_support_samples, 0);
+        assert!(regressor
+            .output_evidence_mass
+            .iter()
+            .all(|value| *value == 0.0));
+        let now = context(30, 0.35, "coding");
+        assert!(
+            restored
+                .predict_action("boost:Editor", "coding", &now, LOCAL_ID)
+                .is_none(),
+            "legacy prior must re-earn fresh v2 support before ranking"
+        );
+    }
+
+    #[test]
+    fn future_schema_and_wrong_dimensions_fail_conservatively() {
+        let mut future = CausalDynamicsModel::new(LOCAL_ID);
+        future.schema_version = SCHEMA_VERSION + 1;
+        future
+            .action_models
+            .insert("boost:Editor".to_string(), DynamicsRegressor::default());
+        let restored = future.sanitized_for_restore(LOCAL_ID, true);
+        assert_eq!(restored.schema_version, SCHEMA_VERSION);
+        assert!(restored.action_models.is_empty());
+
+        let wrong_rows = serde_json::json!({
+            "weights": vec![vec![0.0; V1_FEATURE_DIM]; V1_STATE_DIM + 1],
+            "updates": 1
+        });
+        assert!(serde_json::from_value::<EnsembleMember>(wrong_rows).is_err());
+
+        let wrong_width = serde_json::json!({
+            "weights": vec![vec![0.0; V1_FEATURE_DIM + 1]; V1_STATE_DIM],
+            "updates": 1
+        });
+        assert!(serde_json::from_value::<EnsembleMember>(wrong_width).is_err());
     }
 
     #[test]
@@ -1382,11 +2028,17 @@ mod tests {
             thermal: 0.0,
             thrashing: -0.01,
             stall: -0.02,
-        };
-        assert_eq!(array_to_delta(delta_to_array(delta)), delta);
+            ..WorldStateDelta::default()
+        }
+        .with_observed_axes((1_u32 << V1_STATE_DIM) - 1);
+        assert_eq!(
+            array_to_delta_with_axes(delta_to_array(delta), delta.observed_axes),
+            delta
+        );
 
         let mut responsive = context(1, 0.30, "coding");
         responsive.perceptual_latency_score = 0.10;
+        responsive.perceptual_latency_available = true;
         let mut sluggish = responsive.clone();
         sluggish.perceptual_latency_score = 0.80;
         assert!(
@@ -1426,6 +2078,44 @@ mod tests {
         let metrics = model.metrics(Some(&now));
         assert_eq!(metrics.ranking_eligible_models, 3);
         assert_eq!(metrics.authoritative_models, 2);
+    }
+
+    #[test]
+    fn same_domain_resource_axes_alone_never_gain_systemic_ranking_authority() {
+        let mut model = CausalDynamicsModel::new(LOCAL_ID);
+        for sample in 0..48 {
+            let before = context(sample, 0.35 + (sample % 6) as f64 * 0.02, "coding");
+            let target = WorldStateDelta {
+                compressor: -0.03,
+                swap_rate: -0.04,
+                ..WorldStateDelta::default()
+            }
+            .with_observed_axes(
+                WorldStateDelta::axis_bit(WORLD_AXIS_COMPRESSOR)
+                    | WorldStateDelta::axis_bit(WORLD_AXIS_SWAP_RATE),
+            );
+            model.observe_action(
+                "memorystatus:worker",
+                "memorystatus",
+                "coding",
+                &before,
+                target,
+                4,
+                0.98,
+                before.timestamp_unix + 4,
+                HardwareRegime::from_context(&before),
+                LOCAL_ID,
+                sample,
+            );
+        }
+        let now = context(60, 0.45, "coding");
+        let forecast = model
+            .predict_action("memorystatus:worker", "coding", &now, LOCAL_ID)
+            .expect("mature resource-only forecast remains inspectable");
+
+        assert_eq!(forecast.supported_axes.count_ones(), 2);
+        assert!(!forecast.ranking_eligible);
+        assert!(!forecast.authoritative);
     }
 
     #[test]
@@ -1813,6 +2503,20 @@ mod tests {
             pair_effect, before.mean_delta,
             "the pair comparison is not the passive Gold mean"
         );
+        // All cadence offsets must publish a trust-changing promotion. It
+        // cannot depend on unrelated future observational samples arriving.
+        for offset in 0..PUBLICATION_CADENCE {
+            let mut candidate_model = model.clone();
+            candidate_model.revision = 40 + offset;
+            let published = candidate_model.publication_revision();
+            assert!(
+                candidate_model.promote_interventional(&promotion, promotion.last_verified_unix)
+            );
+            assert!(
+                candidate_model.publication_revision() > published,
+                "cadence offset {offset}"
+            );
+        }
         assert!(model.promote_interventional(&promotion, promotion.last_verified_unix));
 
         let after = model

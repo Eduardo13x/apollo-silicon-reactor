@@ -17,6 +17,7 @@
 //!     another process with shared port / IPC patterns, we skip the freeze.
 //!   - Requires root for `proc_pidinfo` on other processes.
 
+use super::process_identity::{BirthReadError, ProcessIdentity};
 use std::collections::HashSet;
 
 #[cfg(target_os = "macos")]
@@ -29,9 +30,9 @@ const PROC_PIDLISTTHREADS: i32 = 6;
 #[cfg(target_os = "macos")]
 const _TH_STATE_RUNNING: i32 = 1;
 #[cfg(target_os = "macos")]
-const TH_STATE_WAITING: i32 = 2;
+const TH_STATE_STOPPED: i32 = 2;
 #[cfg(target_os = "macos")]
-const _TH_STATE_STOPPED: i32 = 3;
+const TH_STATE_WAITING: i32 = 3;
 
 #[cfg(target_os = "macos")]
 const PROC_PIDTHREADINFO: i32 = 5;
@@ -73,6 +74,9 @@ pub struct ProcessWaitState {
 /// Cost: ~100 μs per process (list threads + query each).
 #[cfg(target_os = "macos")]
 pub fn query_wait_state(pid: u32) -> Option<ProcessWaitState> {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
     unsafe {
         // Step 1: get thread IDs
         let mut thread_ids = [0u64; 256];
@@ -84,7 +88,7 @@ pub fn query_wait_state(pid: u32) -> Option<ProcessWaitState> {
             thread_ids.as_mut_ptr() as *mut c_void,
             buf_size,
         );
-        if ret <= 0 {
+        if ret <= 0 || ret >= buf_size || ret as usize % std::mem::size_of::<u64>() != 0 {
             return None;
         }
         let thread_count = ret as usize / std::mem::size_of::<u64>();
@@ -103,12 +107,12 @@ pub fn query_wait_state(pid: u32) -> Option<ProcessWaitState> {
                 &mut info as *mut _ as *mut c_void,
                 info_size,
             );
-            if ret <= 0 {
-                continue;
+            if ret != info_size {
+                return None;
             }
             if info.pth_run_state == TH_STATE_WAITING {
                 waiting += 1;
-            } else if info.pth_run_state == _TH_STATE_STOPPED {
+            } else if info.pth_run_state == TH_STATE_STOPPED {
                 stopped += 1;
             }
         }
@@ -136,33 +140,45 @@ pub fn query_wait_state(_pid: u32) -> Option<ProcessWaitState> {
 ///
 /// Returns `true` if freezing is safe, `false` if it should be skipped.
 pub fn is_freeze_safe(candidate_pid: u32, frozen_pids: &HashSet<u32>) -> bool {
+    is_freeze_safe_with(candidate_pid, frozen_pids, |pid| {
+        if let Some(state) = query_wait_state(pid) {
+            Ok(Some(state))
+        } else if ProcessIdentity::probe_birth(pid) == Err(BirthReadError::Gone) {
+            Ok(None)
+        } else {
+            Err(())
+        }
+    })
+}
+
+fn is_freeze_safe_with(
+    candidate_pid: u32,
+    frozen_pids: &HashSet<u32>,
+    mut read: impl FnMut(u32) -> Result<Option<ProcessWaitState>, ()>,
+) -> bool {
     if frozen_pids.is_empty() {
         return true;
     }
 
     // Check: does the candidate have running threads that might hold locks?
-    let candidate_state = match query_wait_state(candidate_pid) {
-        Some(s) => s,
-        None => return true, // process already exited, safe to skip
+    let candidate_state = match read(candidate_pid) {
+        Ok(Some(s)) => s,
+        Ok(None) => return true, // Exit was independently confirmed.
+        Err(()) => return false,
     };
 
-    // If the candidate itself is all-waiting, freezing it is low-risk.
+    // With a complete sample, an inactive candidate does not trigger this
+    // heuristic, but unavailable dependency evidence still blocks it.
     let candidate_active = candidate_state.total_threads
         - candidate_state.waiting_threads
         - candidate_state.stopped_threads;
-    if candidate_active == 0 {
-        return true;
-    }
-
     // Check frozen processes: if any have waiting threads, the candidate
     // might be their lock holder.
     for &frozen_pid in frozen_pids {
-        if let Some(frozen_state) = query_wait_state(frozen_pid) {
-            if frozen_state.waiting_threads > 0 {
-                // Conservative: a frozen process is waiting, and the candidate
-                // has active threads — could be the holder.  Skip the freeze.
-                return false;
-            }
+        match read(frozen_pid) {
+            Ok(Some(state)) if state.waiting_threads > 0 && candidate_active > 0 => return false,
+            Err(()) => return false,
+            _ => {}
         }
     }
 
@@ -301,6 +317,48 @@ mod tests {
         {
             assert!(result.is_none());
         }
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_parked_thread_is_waiting_not_stopped() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            let _ = finish_rx.recv_timeout(std::time::Duration::from_secs(2));
+        });
+        ready_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(35));
+        let state = query_wait_state(std::process::id());
+        finish_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let state = state.expect("process thread states readable");
+        assert!(state.waiting_threads > 0);
+        assert_eq!(state.stopped_threads, 0);
+    }
+
+    #[test]
+    fn unreadable_is_not_proven_gone() {
+        let frozen = HashSet::from([200]);
+        let running = ProcessWaitState {
+            pid: 100,
+            total_threads: 1,
+            waiting_threads: 0,
+            stopped_threads: 0,
+        };
+        assert!(!is_freeze_safe_with(100, &frozen, |_| Err(())));
+        assert!(is_freeze_safe_with(100, &frozen, |_| Ok(None)));
+        assert!(!is_freeze_safe_with(100, &frozen, |pid| {
+            if pid == 100 {
+                Ok(Some(running.clone()))
+            } else {
+                Err(())
+            }
+        }));
+        assert!(is_freeze_safe_with(100, &frozen, |pid| {
+            Ok((pid == 100).then(|| running.clone()))
+        }));
     }
 
     #[test]

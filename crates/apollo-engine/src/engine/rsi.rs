@@ -38,7 +38,7 @@ use crate::engine::self_improvement_foundry::{
 };
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
-const RSI_SCHEMA_VERSION: u16 = 1;
+const RSI_SCHEMA_VERSION: u16 = 2;
 const MAX_PERSISTED_BYTES: u64 = 256 * 1024;
 const MAX_GENERATIONS: usize = 8;
 const MAX_CANDIDATES: usize = 16;
@@ -301,6 +301,10 @@ pub struct PromotionGuards {
     /// consumed by a committed RSI generation. This is a necessary guard only:
     /// it does not alter canary grade, causal attribution, Survival, or hashes.
     pub promoted_evidence_available: bool,
+    /// Scored host UX has a healthy streak at the unchanged latency minimum.
+    /// Unmeasured and regressed UX both refuse promotion. This does not change
+    /// canary window or evidence minima.
+    pub ux_expansion_ready: bool,
 }
 
 impl PromotionGuards {
@@ -312,6 +316,7 @@ impl PromotionGuards {
             swap_danger: false,
             survival_health_ok: true,
             promoted_evidence_available: true,
+            ux_expansion_ready: true,
         }
     }
 
@@ -333,6 +338,9 @@ impl PromotionGuards {
         }
         if !self.promoted_evidence_available {
             return Some("promoted-evidence-missing");
+        }
+        if !self.ux_expansion_ready {
+            return Some("ux-guard");
         }
         None
     }
@@ -462,6 +470,7 @@ pub struct CanarySample {
     /// partial pair is censored instead of mixing unlike treatment/control data.
     pub active_stratum: Option<u64>,
     pub last_arm_treatment: Option<bool>,
+    pub arm_issue_cycle: u64,
     pub experiment_id: String,
     pub windows: Vec<CanaryWindow>,
 }
@@ -481,6 +490,7 @@ impl Default for CanarySample {
             control_fluidity: 0.0,
             active_stratum: None,
             last_arm_treatment: None,
+            arm_issue_cycle: 0,
             experiment_id: String::new(),
             windows: Vec::new(),
         }
@@ -1018,6 +1028,16 @@ impl RsiRuntime {
         self.active
     }
 
+    pub fn canary_running(&self) -> bool {
+        self.open_candidate()
+            .is_some_and(|c| c.lifecycle == RsiLifecycle::CanaryRunning)
+    }
+
+    fn current_lifecycle(&self) -> &'static str {
+        self.open_candidate()
+            .map_or("idle", |c| c.lifecycle.as_str())
+    }
+
     pub fn promoted_evidence_consumed_total(&self) -> u64 {
         self.promoted_evidence_consumed_total
     }
@@ -1058,6 +1078,31 @@ impl RsiRuntime {
 
     pub fn foundry_mut(&mut self) -> &mut SelfImprovementFoundry {
         &mut self.foundry
+    }
+
+    pub fn canary_arm_key(&self) -> Option<(u64, u64, bool)> {
+        let c = self.open_candidate()?;
+        if c.lifecycle != RsiLifecycle::CanaryRunning {
+            return None;
+        }
+        Some((
+            c.proposal.candidate_id.0,
+            c.canary.arm_issue_cycle,
+            c.canary.last_arm_treatment?,
+        ))
+    }
+
+    pub fn censor_stale_arm(&mut self, cycle: u64, interrupted: bool) {
+        for c in &mut self.candidates {
+            if c.lifecycle == RsiLifecycle::CanaryRunning
+                && (interrupted || cycle.saturating_sub(c.canary.arm_issue_cycle) > 4)
+            {
+                c.canary.last_arm_treatment = None;
+                if interrupted {
+                    reset_arm_totals(&mut c.canary);
+                }
+            }
+        }
     }
 
     pub fn optional_budget_scale(&self) -> f64 {
@@ -1263,7 +1308,7 @@ impl RsiRuntime {
         if !self.enabled || self.open_count() > 0 {
             return None;
         }
-        if !residual_ema.is_finite() || !novelty.is_finite() {
+        if !(0.0..=1.0).contains(&residual_ema) || !(0.0..=1.0).contains(&novelty) {
             return None;
         }
         if residual_ema < 0.20 && !ood {
@@ -1718,6 +1763,14 @@ impl RsiRuntime {
         }
         let window_stratum = sample.window_stratum();
         if !sample.competing_actuation && sample.optional_work_ran {
+            if self.candidates[index]
+                .canary
+                .active_stratum
+                .is_some_and(|previous| previous != window_stratum)
+            {
+                reset_arm_totals(&mut self.candidates[index].canary);
+                self.candidates[index].canary.last_arm_treatment = None;
+            }
             let previous_arm = self.candidates[index].canary.last_arm_treatment;
             if let Some(treatment) = previous_arm {
                 let active_stratum = self.candidates[index].canary.active_stratum;
@@ -1745,11 +1798,13 @@ impl RsiRuntime {
                     self.canary_hold.clear();
                     self.candidates[index].canary.active_stratum = Some(window_stratum);
                     self.candidates[index].canary.last_arm_treatment = Some(true);
+                    self.candidates[index].canary.arm_issue_cycle = clock.cycle;
                 }
                 ArmDecision::WithholdAsControl { .. } => {
                     self.canary_hold.clear();
                     self.candidates[index].canary.active_stratum = Some(window_stratum);
                     self.candidates[index].canary.last_arm_treatment = Some(false);
+                    self.candidates[index].canary.arm_issue_cycle = clock.cycle;
                     self.canary.confirm_control_honoured();
                 }
                 ArmDecision::Proceed => {}
@@ -2021,6 +2076,9 @@ impl RsiRuntime {
             self.candidates[index].grade = RsiEvidenceGrade::Promotable;
         }
         self.candidates[index].lifecycle = RsiLifecycle::PromotionPending;
+        // The survival hold is over. A reason from that hold, or from an
+        // earlier candidate, is not why this one is waiting for authority.
+        self.last_rejection.clear();
         self.touch(index, clock);
         Ok(self.candidates[index].lifecycle)
     }
@@ -2217,9 +2275,13 @@ impl RsiRuntime {
     /// A credited arm clears it. This does not open a window.
     pub fn note_canary_hold(&mut self, reason: &'static str) {
         self.canary_hold = match reason {
-            "" | "overhead-budget" | "no-optional-work" | "competing-actuation" | "continuity" => {
-                reason.to_string()
-            }
+            ""
+            | "work-receipt-missing"
+            | "presentation-unobserved"
+            | "overhead-budget"
+            | "no-optional-work"
+            | "competing-actuation"
+            | "continuity" => reason.to_string(),
             _ => "other".to_string(),
         };
     }
@@ -2398,20 +2460,10 @@ impl RsiRuntime {
                     } else {
                         "not-promotable".to_string()
                     }
-                } else if matches!(
-                    self.last_rejection.as_str(),
-                    "p95-guard"
-                        | "thermal-guard"
-                        | "swap-guard"
-                        | "fluidity-guard"
-                        | "survival-not-ready"
-                        | "mutation-budget"
-                        | "generation-depth"
-                        | "parent-mismatch"
-                        | "artifact-hash-mismatch"
-                        | "promoted-evidence-missing"
-                        | "scarred-mutation"
-                ) {
+                } else if !self.last_rejection.is_empty() {
+                    // Every authority refusal is the blocker. A fixed list
+                    // used to rename the rest to `await-auth`, which reads as
+                    // "still waiting" after the authority already said no.
                     self.last_rejection.clone()
                 } else {
                     "await-auth".to_string()
@@ -2424,13 +2476,12 @@ impl RsiRuntime {
     /// Cheap identity of the durable RSI checkpoint. The daemon persists when
     /// this changes so a crash cannot drop a promotion, rollback, or episode.
     pub fn checkpoint_token(&self) -> (bool, u64, u64, String, String, u64) {
-        let status = self.status();
         (
             self.enabled,
             self.active.0,
-            status.rollbacks,
-            status.lifecycle,
-            status.last_rejection,
+            self.scars.len() as u64,
+            self.current_lifecycle().to_string(),
+            self.last_rejection.clone(),
             // Episodes are a bounded replay cache and stay intentionally out of
             // this token. Promoted-evidence consumption is authority state,
             // though: losing it on crash would let one C6 promotion authorize
@@ -2605,7 +2656,7 @@ impl RsiRuntime {
         }
         let persisted: PersistedRsi = serde_json::from_slice(&fs::read(path)?)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if persisted.schema_version != RSI_SCHEMA_VERSION
+        if !(1..=RSI_SCHEMA_VERSION).contains(&persisted.schema_version)
             || persisted.generations.is_empty()
             || persisted.generations.len() > MAX_GENERATIONS
             || persisted.candidates.len() > MAX_CANDIDATES
@@ -2640,7 +2691,17 @@ impl RsiRuntime {
         runtime.last_causal_improvement = persisted.last_causal_improvement;
         runtime.last_rejection = persisted.last_rejection;
         runtime.promoted_evidence_consumed_total = persisted.promoted_evidence_consumed_total;
-        runtime.episodes = persisted.episodes;
+        // V1 windows measured scheduler selection and inverse pressure, not execution and UX.
+        if persisted.schema_version == RSI_SCHEMA_VERSION {
+            runtime.episodes = persisted.episodes;
+        } else {
+            for candidate in &mut runtime.candidates {
+                if !candidate.lifecycle.is_terminal() {
+                    candidate.lifecycle = RsiLifecycle::Expired;
+                    candidate.discovery_recorded = true;
+                }
+            }
+        }
         runtime.dream = DreamReplay::load(&path.with_extension("dream.json")).unwrap_or_default();
         // Per-process monotonic clock: a restart must not inherit the previous
         // process's elapsed time or every tick fails closed.
@@ -2690,19 +2751,33 @@ impl RsiRuntime {
         Ok(runtime)
     }
 
-    fn refuse_authority(&mut self, reason: &'static str) -> Result<GenerationId, &'static str> {
+    fn refuse_authority<T>(&mut self, reason: &'static str) -> Result<T, &'static str> {
         self.last_rejection = reason.to_string();
         Err(reason)
     }
 
-    fn promote_from_authority(
+    /// Admission check only. Never creates, stages, or consumes a generation.
+    pub fn preflight_promotion(
         &mut self,
         candidate_id: CandidateId,
         expected_hash: u64,
         clock: RsiClock,
         guards: PromotionGuards,
-    ) -> Result<GenerationId, &'static str> {
-        self.observe_clock(clock)?;
+    ) -> Result<(), &'static str> {
+        self.promotion_index(candidate_id, expected_hash, clock, guards)
+            .map(|_| ())
+    }
+
+    fn promotion_index(
+        &mut self,
+        candidate_id: CandidateId,
+        expected_hash: u64,
+        clock: RsiClock,
+        guards: PromotionGuards,
+    ) -> Result<usize, &'static str> {
+        if let Err(reason) = self.observe_clock(clock) {
+            return self.refuse_authority(reason);
+        }
         if !self.enabled {
             return self.refuse_authority("rsi-disabled");
         }
@@ -2755,6 +2830,18 @@ impl RsiRuntime {
         if let Some(reason) = guards.promotion_reason() {
             return self.refuse_authority(reason);
         }
+        Ok(index)
+    }
+
+    fn promote_from_authority(
+        &mut self,
+        candidate_id: CandidateId,
+        expected_hash: u64,
+        clock: RsiClock,
+        guards: PromotionGuards,
+    ) -> Result<GenerationId, &'static str> {
+        let index = self.promotion_index(candidate_id, expected_hash, clock, guards)?;
+        let candidate = &self.candidates[index];
         let mutation = MutationId(self.next_mutation);
         self.next_mutation = self.next_mutation.saturating_add(1);
         let new_id = self.next_generation_id();
@@ -2762,7 +2849,7 @@ impl RsiRuntime {
             id: new_id,
             parent: Some(self.active),
             mutation: Some(mutation),
-            artifact_hash: artifact.artifact_hash,
+            artifact_hash: expected_hash,
             delta: candidate.proposal.proposed_delta,
             surface: candidate.proposal.surface,
             activated_cycle: clock.cycle,
@@ -2985,6 +3072,7 @@ fn measured_discovery_score(windows: &[CanaryWindow]) -> Option<f64> {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CanaryTickSample {
+    pub measurement_scope: u64,
     pub optional_cost_ms: f64,
     pub p95_ms: f64,
     pub fluidity: f64,
@@ -3002,6 +3090,7 @@ impl CanaryTickSample {
         Self {
             optional_cost_ms,
             p95_ms,
+            measurement_scope: 0,
             fluidity: 0.80,
             thermal: false,
             pressure,
@@ -3021,6 +3110,7 @@ impl CanaryTickSample {
         };
         opaque_stratum_hash(&[
             "rsi-window",
+            &self.measurement_scope.to_string(),
             band,
             if self.thermal { "t1" } else { "t0" },
             if self.interaction_active { "i1" } else { "i0" },
@@ -4552,6 +4642,22 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_queries_match_status_before_and_during_canary() {
+        let mut runtime = RsiRuntime::new();
+        for running in [false, true] {
+            if running {
+                let _ = start_running(&mut runtime, 10);
+            }
+            let status = runtime.status();
+            let token = runtime.checkpoint_token();
+            assert_eq!(token.2, status.rollbacks);
+            assert_eq!(token.3, status.lifecycle);
+            assert_eq!(token.4, status.last_rejection);
+            assert_eq!(runtime.canary_running(), running);
+        }
+    }
+
+    #[test]
     fn canary_running_reports_insufficient_windows_instead_of_an_empty_blocker() {
         let mut runtime = RsiRuntime::new();
         let id = start_running(&mut runtime, 10);
@@ -4609,6 +4715,49 @@ mod tests {
     }
 
     #[test]
+    fn v1_proxy_windows_cannot_promote_after_upgrade() {
+        let mut r = RsiRuntime::new();
+        let _ = drive_to_promotable(&mut r, 10);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rsi.json");
+        r.persist_atomic(&path).unwrap();
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data["schema_version"] = 1.into();
+        std::fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        let restored = RsiRuntime::load(&path).unwrap();
+        assert!(restored.promotable_pair().is_none());
+        assert!(restored.episodes.is_empty());
+        assert_eq!(restored.active_generation(), r.active_generation());
+    }
+
+    #[test]
+    fn blocked_preflight_never_prepares_or_consumes_and_commit_rechecks() {
+        let mut runtime = RsiRuntime::new();
+        let (id, hash) = drive_to_promotable(&mut runtime, 10);
+        let mut blocked = PromotionGuards::nominal();
+        blocked.promoted_evidence_available = false;
+        let mut preparations = 0;
+        for cycle in 40..540 {
+            if runtime
+                .preflight_promotion(id, hash, clock(cycle), blocked)
+                .is_ok()
+            {
+                preparations += 1;
+            }
+        }
+        assert_eq!(preparations, 0);
+        assert!(runtime
+            .preflight_promotion(id, hash, clock(540), PromotionGuards::nominal())
+            .is_ok());
+        assert_eq!(
+            MutationAuthority::consider(&mut runtime, id, hash, clock(540), blocked),
+            Err("promoted-evidence-missing")
+        );
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+    }
+
+    #[test]
     fn promoted_evidence_guard_refuses_a_promotable_candidate_and_keeps_g0() {
         let mut runtime = RsiRuntime::new();
         let (id, hash) = drive_to_promotable(&mut runtime, 10);
@@ -4625,6 +4774,20 @@ mod tests {
         );
         assert_eq!(runtime.active_generation(), GenerationId(0));
         assert_eq!(runtime.promoted_evidence_consumed_total(), 0);
+    }
+
+    #[test]
+    fn ux_guard_refuses_a_promotable_candidate_and_keeps_g0() {
+        let mut runtime = RsiRuntime::new();
+        let (id, hash) = drive_to_promotable(&mut runtime, 10);
+        let mut guards = PromotionGuards::nominal();
+        guards.ux_expansion_ready = false;
+        let err =
+            MutationAuthority::consider(&mut runtime, id, hash, clock(40), guards).unwrap_err();
+        assert_eq!(err, "ux-guard");
+        assert_eq!(runtime.status().promotion_blocker, "ux-guard");
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+        assert!(runtime.status().canary_windows >= runtime.status().canary_windows_needed);
     }
 
     #[test]
@@ -4662,6 +4825,37 @@ mod tests {
         );
         assert_eq!(runtime.status().promotion_blocker, "survival-not-ready");
         assert!(!runtime.status().survival_ok);
+        assert_eq!(runtime.active_generation(), GenerationId(0));
+        runtime.set_survival_health_ok(true);
+        cycle += 1;
+        assert_eq!(
+            runtime.attribute_and_survive(id, clock(cycle)).unwrap(),
+            RsiLifecycle::PromotionPending
+        );
+        assert!(
+            runtime.status().last_rejection.is_empty(),
+            "a cleared hold is not a refusal of the promotable candidate"
+        );
+        assert_eq!(runtime.status().promotion_blocker, "await-auth");
+    }
+
+    #[test]
+    fn authority_refusal_is_the_blocker_even_when_it_is_not_a_guard() {
+        let mut runtime = RsiRuntime::new();
+        let (id, hash) = drive_to_promotable(&mut runtime, 80);
+        let index = runtime.index_of(id).unwrap();
+        runtime.candidates[index].attribution = None;
+        let err = MutationAuthority::consider(
+            &mut runtime,
+            id,
+            hash,
+            clock(120),
+            PromotionGuards::nominal(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "attribution-missing");
+        assert_eq!(runtime.status().promotion_blocker, "attribution-missing");
+        assert_eq!(runtime.status().last_rejection, "attribution-missing");
         assert_eq!(runtime.active_generation(), GenerationId(0));
     }
 

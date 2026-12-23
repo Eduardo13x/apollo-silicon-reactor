@@ -27,6 +27,10 @@ pub const PURGE_INHIBITION_WINDOW_MAX: u64 = 12;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MaintenanceState {
+    /// Ticks held by the static maintenance policy, not actuator attempts.
+    #[serde(skip)]
+    pub disabled_policy_cycles: u64,
+
     #[serde(skip)]
     pub swap_delta_window: SwapDeltaWindow,
 

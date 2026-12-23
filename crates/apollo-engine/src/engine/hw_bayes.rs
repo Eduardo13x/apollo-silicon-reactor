@@ -1,18 +1,13 @@
 //! Gaussian Naive Bayes con features de hardware ARM64.
 //!
-//! El clasificador actual de Apollo es un acumulador de pesos — no actualiza
-//! priors ni aprende distribuciones reales. Este módulo implementa NB correcto:
+//! Training labels must come from sources independent of this classifier.
 //!
 //!   log P(workload | hw) ∝ log P(workload)
 //!                         + Σᵢ log P(featureᵢ | workload)
 //!
 //! Features continuas → distribución Gaussiana por (workload, feature).
 //! Update online via algoritmo de Welford (O(1), sin buffer de historia).
-//! Persiste en disco como JSON entre reinicios del daemon.
-//!
-//! Integración con el clasificador existente:
-//!   score_final = score_texto (existente) + log_likelihood_hardware (este módulo)
-
+//! The JSON representation includes the measurement schema version.
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
@@ -41,19 +36,11 @@ fn wl_idx(wl: WorkloadType) -> usize {
 
 const N_FEAT: usize = 3;
 
-/// Feature 0: throughput de instrucciones (MIPS medido con cntvct_el0).
-/// P-cores: ~800-1200. E-cores o bajo carga: ~200-500.
 const F_THROUGHPUT: usize = 0;
-
-/// Feature 1: jitter de scheduling (µs, medido con cntvct_el0).
-/// Sistema nominal: ~0-50. Presión térmica: >200.
 const F_JITTER: usize = 1;
-
-/// Feature 2: tiempo total del pointer-chase de 16 MB (µs).
-/// El timer cntvct_el0 corre a 24 MHz (≈42 ns/tick) — sin resolución de ns.
-/// Nominal: ~3000-9000. Presión de memoria: ~9000-24000. Swap: >24000.
 const F_CACHE: usize = 2;
-
+const MIN_LOCAL_SAMPLES: u64 = 4;
+const MEASUREMENT_SCHEMA: u8 = 2;
 pub struct HwFeatures {
     pub throughput_mips: f64,
     pub jitter_us: f64,
@@ -61,6 +48,14 @@ pub struct HwFeatures {
 }
 
 impl HwFeatures {
+    pub fn is_valid(&self) -> bool {
+        self.as_array()
+            .into_iter()
+            .all(|v| v.is_finite() && v <= u64::MAX as f64)
+            && self.throughput_mips > 0.0
+            && self.cache_latency_us > 0.0
+            && self.jitter_us >= 0.0
+    }
     fn as_array(&self) -> [f64; N_FEAT] {
         [self.throughput_mips, self.jitter_us, self.cache_latency_us]
     }
@@ -81,18 +76,14 @@ pub struct GaussianParams {
 }
 
 impl GaussianParams {
-    fn new(seed_mean: f64, seed_std: f64) -> Self {
-        // Sembramos con observaciones sintéticas basadas en conocimiento del hardware.
-        // count=10 da peso razonable al prior sin dominar las observaciones reales.
-        let seed_count = 10u64;
+    fn new() -> Self {
         Self {
-            mean: seed_mean,
-            m2: seed_std * seed_std * (seed_count - 1) as f64,
-            count: seed_count,
-            min_var: (seed_std * 0.1).powi(2), // mínimo 10% de la desviación seed
+            mean: 0.0,
+            m2: 0.0,
+            count: 0,
+            min_var: 1.0,
         }
     }
-
     /// Varianza estimada de la distribución.
     pub fn variance(&self) -> f64 {
         if self.count < 2 {
@@ -110,8 +101,9 @@ impl GaussianParams {
         self.mean += delta / self.count as f64;
         let delta2 = x - self.mean;
         self.m2 += delta * delta2;
+        // Keep repeated, quantized measurements from collapsing the variance.
+        self.min_var = (self.mean.abs() * 0.05).max(1.0).powi(2);
     }
-
     /// Log-likelihood: log P(x | esta distribución Gaussiana).
     /// log N(x; μ, σ²) = -0.5 * (x-μ)²/σ² - 0.5 * log(2πσ²)
     pub fn log_likelihood(&self, x: f64) -> f64 {
@@ -125,6 +117,7 @@ impl GaussianParams {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HwBayesClassifier {
+    measurement_schema: u8,
     /// params[workload_idx][feature_idx] = distribución Gaussiana.
     params: [[GaussianParams; N_FEAT]; N_WL],
     /// Conteo de observaciones por workload (para prior).
@@ -132,53 +125,39 @@ pub struct HwBayesClassifier {
 }
 
 impl HwBayesClassifier {
-    /// Crea el clasificador con seeds basados en comportamiento conocido del hardware.
-    /// El clasificador mejora automáticamente con cada ciclo de Apollo.
     pub fn new() -> Self {
-        // Seeds: (mean_throughput, std) (mean_jitter, std) (mean_cache, std)
-        // Valores calibrados para Apple Silicon M-series.
-        // cache_mean/std en µs totales del pointer-chase de 16 MB (262 144 accesos).
-        // Conversión: latencia_ns_por_acceso × 262 = µs_totales
-        let seeds: [(f64, f64, f64, f64, f64, f64); N_WL] = [
-            // (tput_mean, tput_std, jitter_mean, jitter_std, cache_mean_us, cache_std_us)
-            (900.0, 200.0, 40.0, 60.0, 9_000.0, 4_000.0), // Coding
-            (650.0, 200.0, 120.0, 80.0, 8_000.0, 4_000.0), // VideoCall
-            (500.0, 150.0, 60.0, 60.0, 6_500.0, 3_000.0), // MediaPlayback
-            (800.0, 200.0, 80.0, 70.0, 16_000.0, 6_000.0), // VideoEdit: alta presión de mem
-            (450.0, 150.0, 40.0, 50.0, 6_000.0, 2_500.0), // OfficeWork
-            (850.0, 200.0, 50.0, 60.0, 10_000.0, 5_000.0), // CommandLine
-            (250.0, 100.0, 20.0, 30.0, 3_000.0, 1_500.0), // Idle: E-cores, caches frías
-            (550.0, 250.0, 60.0, 80.0, 7_000.0, 4_000.0), // General
-        ];
-
-        let mut params: [[GaussianParams; N_FEAT]; N_WL] =
-            std::array::from_fn(|_| std::array::from_fn(|_| GaussianParams::new(0.0, 1.0)));
-
-        for (i, (tm, ts, jm, js, cm, cs)) in seeds.iter().enumerate() {
-            params[i][F_THROUGHPUT] = GaussianParams::new(*tm, *ts);
-            params[i][F_JITTER] = GaussianParams::new(*jm, *js);
-            params[i][F_CACHE] = GaussianParams::new(*cm, *cs);
-        }
-
-        // Prior uniforme inicial.
-        let prior_counts = [10u64; N_WL];
-
         Self {
-            params,
-            prior_counts,
+            measurement_schema: MEASUREMENT_SCHEMA,
+            params: std::array::from_fn(|_| std::array::from_fn(|_| GaussianParams::new())),
+            prior_counts: [0; N_WL],
         }
     }
 
+    fn ready(&self) -> bool {
+        self.prior_counts
+            .iter()
+            .filter(|&&n| n >= MIN_LOCAL_SAMPLES)
+            .count()
+            >= 2
+    }
     /// Calcula log P(workload | hw_features) para todos los workloads.
     ///
-    /// Retorna un array de (WorkloadType, log_posterior) ordenado por probabilidad.
+    /// Retorna (WorkloadType, log_posterior) en el orden de WL_ORDER.
     pub fn log_posteriors(&self, features: &HwFeatures) -> [(WorkloadType, f64); N_WL] {
+        if !features.is_valid() || !self.ready() {
+            // Uniform distribution is not a vote. classify() explicitly abstains.
+            return WL_ORDER.map(|wl| (wl, -(N_WL as f64).ln()));
+        }
         let feat = features.as_array();
         let total_prior: f64 = self.prior_counts.iter().sum::<u64>() as f64;
 
         let mut result = [(WorkloadType::General, 0.0f64); N_WL];
 
         for (wi, wl) in WL_ORDER.iter().enumerate() {
+            if self.prior_counts[wi] < MIN_LOCAL_SAMPLES {
+                result[wi] = (*wl, f64::NEG_INFINITY);
+                continue;
+            }
             // log prior: log P(workload)
             let log_prior =
                 ((self.prior_counts[wi] as f64 + 1.0) / (total_prior + N_WL as f64)).ln();
@@ -200,8 +179,10 @@ impl HwBayesClassifier {
     ///
     /// Normalización via log-sum-exp para estabilidad numérica.
     pub fn classify(&self, features: &HwFeatures) -> (WorkloadType, f64) {
+        if !features.is_valid() || !self.ready() {
+            return (WorkloadType::General, 0.0);
+        }
         let posts = self.log_posteriors(features);
-
         // Log-sum-exp trick: max para estabilidad
         let max_log = posts
             .iter()
@@ -226,7 +207,13 @@ impl HwBayesClassifier {
     /// (ej: foreground app conocida + confidence > 0.70).
     /// Esto mejora el clasificador continuamente en background.
     pub fn observe(&mut self, features: &HwFeatures, workload: WorkloadType) {
+        if !features.is_valid() {
+            return;
+        }
         let wi = wl_idx(workload);
+        if WL_ORDER[wi] != workload {
+            return;
+        }
         let feat = features.as_array();
 
         for (fi, &x) in feat.iter().enumerate() {
@@ -243,9 +230,26 @@ impl HwBayesClassifier {
     /// Restaura parámetros aprendidos desde disco.
     /// Si el JSON es inválido, retorna un clasificador nuevo (no falla).
     pub fn from_json(json: &str) -> Self {
-        serde_json::from_str(json).unwrap_or_else(|_| Self::new())
+        // Legacy parameters mix ten fabricated samples with observations from
+        // an incompatible probe. Do not count those as local measurements.
+        serde_json::from_str::<Self>(json)
+            .ok()
+            .filter(|m| {
+                m.measurement_schema == MEASUREMENT_SCHEMA
+                    && m.prior_counts.iter().zip(&m.params).all(|(&count, row)| {
+                        count <= u64::MAX / (N_WL as u64 + 1)
+                            && row.iter().all(|p| {
+                                p.count == count
+                                    && p.mean.is_finite()
+                                    && p.m2.is_finite()
+                                    && p.m2 >= 0.0
+                                    && p.min_var.is_finite()
+                                    && p.min_var >= 1.0
+                            })
+                    })
+            })
+            .unwrap_or_default()
     }
-
     /// Diagnóstico: muestra qué aprendió el modelo de cada workload.
     pub fn summary(&self) -> Vec<WorkloadSummary> {
         WL_ORDER
@@ -286,45 +290,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seeds_classify_correctly() {
-        let clf = HwBayesClassifier::new();
-
-        // M1 en compilación: P-cores a tope, poco jitter, cache normal
-        let coding_hw = HwFeatures {
-            throughput_mips: 950.0,
+    fn cold_classifier_has_no_synthetic_votes_and_uses_local_labels() {
+        let mut clf = HwBayesClassifier::new();
+        assert!(clf.summary().iter().all(|w| w.observations == 0));
+        let fast = HwFeatures {
+            throughput_mips: 2500.0,
+            jitter_us: 0.0,
+            cache_latency_us: 900.0,
+        };
+        let slow = HwFeatures {
+            throughput_mips: 200.0,
             jitter_us: 30.0,
-            cache_latency_us: 8_400.0,
+            cache_latency_us: 8100.0,
         };
-        let (wl, conf) = clf.classify(&coding_hw);
-        println!("Coding hw → {wl:?} conf={conf:.2}");
-        assert!(
-            matches!(wl, WorkloadType::Coding | WorkloadType::CommandLine),
-            "throughput alto + jitter bajo debe predecir Coding, got {wl:?}"
-        );
-
-        // Sistema idle: E-cores, sin jitter, cache fría
-        let idle_hw = HwFeatures {
-            throughput_mips: 220.0,
-            jitter_us: 15.0,
-            cache_latency_us: 2_900.0,
+        let invalid = HwFeatures {
+            jitter_us: f64::NAN,
+            ..fast
         };
-        let (wl, conf) = clf.classify(&idle_hw);
-        println!("Idle hw    → {wl:?} conf={conf:.2}");
+        clf.observe(&invalid, WorkloadType::Idle);
+        assert_eq!(clf.classify(&fast).1, 0.0);
+        for _ in 0..MIN_LOCAL_SAMPLES {
+            clf.observe(&fast, WorkloadType::Idle);
+        }
+        assert_eq!(clf.classify(&fast).1, 0.0);
+        for _ in 0..MIN_LOCAL_SAMPLES {
+            clf.observe(&slow, WorkloadType::Coding);
+        }
+        assert_eq!(clf.classify(&fast).0, WorkloadType::Idle);
+        assert_eq!(clf.classify(&slow).0, WorkloadType::Coding);
+        assert_eq!(clf.classify(&invalid).1, 0.0);
         assert_eq!(
-            wl,
-            WorkloadType::Idle,
-            "throughput bajo + cache fría debe predecir Idle"
+            clf.prior_counts[wl_idx(WorkloadType::Idle)],
+            MIN_LOCAL_SAMPLES
         );
-
-        // Video edit: P-cores + alta presión de memoria
-        let video_hw = HwFeatures {
-            throughput_mips: 780.0,
-            jitter_us: 90.0,
-            cache_latency_us: 17_000.0,
-        };
-        let (wl, conf) = clf.classify(&video_hw);
-        println!("VideoEdit  → {wl:?} conf={conf:.2}");
-        assert!(matches!(wl, WorkloadType::VideoEdit | WorkloadType::Coding));
+        let mut legacy = serde_json::to_value(&clf).unwrap();
+        legacy.as_object_mut().unwrap().remove("measurement_schema");
+        assert_eq!(
+            HwBayesClassifier::from_json(&legacy.to_string())
+                .classify(&fast)
+                .1,
+            0.0
+        );
     }
 
     #[test]
@@ -347,17 +353,9 @@ mod tests {
         let learned_mean = clf.params[idle_idx][F_THROUGHPUT].mean;
         println!("Idle throughput mean after 20 obs: {learned_mean:.1}");
 
-        // La media debe haberse movido hacia 100 (desde el seed 250)
-        assert!(
-            learned_mean < 250.0,
-            "mean debe bajar hacia 100, got {learned_mean:.1}"
-        );
-        assert!(
-            clf.prior_counts[idle_idx] > 10,
-            "debe haber observaciones acumuladas"
-        );
+        assert_eq!(learned_mean, 100.0);
+        assert_eq!(clf.prior_counts[idle_idx], 20);
     }
-
     #[test]
     fn log_sum_exp_sums_to_one() {
         let clf = HwBayesClassifier::new();

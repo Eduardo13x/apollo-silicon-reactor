@@ -2,7 +2,7 @@ use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::cognitive_contract::{
     BoundedProbability, BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity,
     CognitiveProcessTarget, ExpectedOutcome, IntentRationale, OutcomeDirection, ProcessIntent,
-    UnifiedIntent,
+    ProposalId, UnifiedIntent,
 };
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionEnvelope,
@@ -12,6 +12,175 @@ use apollo_engine::engine::rsi::GenerationId;
 use apollo_engine::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
 use apollo_engine::engine::unified_cognitive_learning::GateOutcome;
 use apollo_engine::engine::world_state::WorldIdentity;
+
+fn dispatch_context(sequence: u32) -> CognitiveDecisionContext {
+    let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
+        identity(),
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.8).unwrap(),
+        BoundedProbability::try_new(0.7).unwrap(),
+        Some(ProposalId::new(identity(), sequence)),
+    )
+    .unwrap();
+    context.stamp_materialization(u64::from(sequence) + 1, "materialized");
+    context.stamp_admission(u64::from(sequence) + 100, "admitted");
+    context
+}
+
+fn dispatch_event() -> ActuatorDecisionEvent {
+    ActuatorDecisionEvent::local(
+        "boost:editor",
+        "Editor",
+        10,
+        ActuatorDecisionOutcome::Applied,
+        "test",
+        "applied",
+    )
+    .with_unified_intent(intent())
+}
+
+#[test]
+fn dispatch_attachment_does_not_reuse_a_prebound_candidate() {
+    let first = dispatch_context(1);
+    let second = dispatch_context(2);
+    let mut completed = first.clone();
+    completed.stamp_execution(500, "applied");
+    let mut events = CycleDecisionEvents::default();
+    events.push(dispatch_event());
+    events.push(dispatch_event().with_cognitive_context(completed));
+    assert_eq!(
+        events.attach_cognitive_contexts(&[first.clone(), second.clone()]),
+        1
+    );
+    assert_eq!(
+        events.as_slice()[0]
+            .proposal
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .proposal_id(),
+        second.proposal_id()
+    );
+    events.stamp_execution_lineage();
+    assert!(events.contains_cognitive_context(&first));
+    assert!(events.contains_cognitive_context(&second));
+    assert!(!events.contains_cognitive_context(&dispatch_context(3)));
+}
+
+#[test]
+fn dispatch_attachment_is_idempotent_with_duplicate_inputs() {
+    let context = dispatch_context(1);
+    let contexts = [context.clone(), context];
+    let mut events = CycleDecisionEvents::default();
+    for _ in 0..3 {
+        events.push(dispatch_event());
+    }
+    assert_eq!(events.attach_cognitive_contexts(&contexts), 1);
+    assert_eq!(events.attach_cognitive_contexts(&contexts), 0);
+    assert_eq!(
+        events
+            .as_slice()
+            .iter()
+            .filter(|event| event.proposal.cognitive_context.is_some())
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn dispatch_attachment_preserves_legacy_admission_identity() {
+    let mut encoded = serde_json::to_value(dispatch_context(1)).unwrap();
+    encoded.as_object_mut().unwrap().remove("proposal_id");
+    let legacy: CognitiveDecisionContext = serde_json::from_value(encoded).unwrap();
+    let mut completed = legacy.clone();
+    completed.stamp_execution(500, "applied");
+    let mut events = CycleDecisionEvents::default();
+    events.push(dispatch_event().with_cognitive_context(completed));
+    events.push(dispatch_event());
+    assert_eq!(
+        events.attach_cognitive_contexts(std::slice::from_ref(&legacy)),
+        0
+    );
+    assert!(events.contains_cognitive_context(&legacy));
+}
+
+#[test]
+fn a_later_projection_does_not_consume_an_earlier_context() {
+    let first_id = ProposalId::new(identity(), 19);
+    let second_id = ProposalId::new(identity(), 20);
+    let first = CognitiveDecisionContext::try_new_scored_with_proposal(
+        identity(),
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.80).unwrap(),
+        BoundedProbability::try_new(0.70).unwrap(),
+        Some(first_id),
+    )
+    .unwrap();
+    let second_intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+        target: CognitiveProcessTarget::try_new(9, "Notes".into(), 8, 0).unwrap(),
+        rationale: IntentRationale {
+            reason: "interactive".into(),
+            decision_reason: DecisionReason::InteractiveFocus,
+        },
+    });
+    let second = CognitiveDecisionContext::try_new_scored_with_proposal(
+        identity(),
+        second_intent,
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.80).unwrap(),
+        BoundedProbability::try_new(0.70).unwrap(),
+        Some(second_id),
+    )
+    .unwrap();
+    let mut contexts = [first.clone(), second.clone()];
+    assert!(
+        apollo_engine::engine::cognitive_contract::stamp_materialization_for_proposal(
+            &mut contexts,
+            second_id,
+            90,
+            "materialized",
+        )
+    );
+    assert!(contexts[0].materialization_id().is_none());
+    assert_eq!(contexts[1].materialization_id(), Some(90));
+    assert!(
+        apollo_engine::engine::cognitive_contract::stamp_materialization_for_proposal(
+            &mut contexts,
+            first_id,
+            80,
+            "materialized",
+        )
+    );
+    assert_eq!(contexts[0].materialization_id(), Some(80));
+    assert_eq!(contexts[0].proposal_id(), Some(first_id));
+    assert_eq!(contexts[1].proposal_id(), Some(second_id));
+    assert!(
+        !apollo_engine::engine::cognitive_contract::stamp_materialization_for_proposal(
+            &mut contexts,
+            second_id,
+            91,
+            "materialized",
+        )
+    );
+    assert_eq!(contexts[1].materialization_id(), Some(90));
+}
 
 #[test]
 fn materialization_stamp_survives_sanitize_restore_and_ledger_ingest() {
@@ -203,6 +372,260 @@ fn scored_cognitive_context_fails_closed_on_hostile_persisted_probability() {
 }
 
 #[test]
+fn proposal_identity_survives_sanitize_serde_and_legacy_restore() {
+    let identity = identity();
+    let proposal_id = ProposalId::new(identity, 7);
+    let context = CognitiveDecisionContext::try_new_scored_with_proposal(
+        identity,
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.73).unwrap(),
+        BoundedProbability::try_new(0.61).unwrap(),
+        Some(proposal_id),
+    )
+    .unwrap();
+
+    let encoded = serde_json::to_value(context).unwrap();
+    let restored: CognitiveDecisionContext = serde_json::from_value(encoded.clone()).unwrap();
+    assert_eq!(restored.proposal_id(), Some(proposal_id));
+    assert_eq!(
+        restored.clone().sanitized().unwrap().proposal_id(),
+        Some(proposal_id)
+    );
+
+    let mut legacy = encoded;
+    legacy.as_object_mut().unwrap().remove("proposal_id");
+    let legacy: CognitiveDecisionContext = serde_json::from_value(legacy).unwrap();
+    assert_eq!(legacy.proposal_id(), None);
+
+    let mut ledger = DecisionLedger::new();
+    let mut events = CycleDecisionEvents::default();
+    events.push(
+        ActuatorDecisionEvent::local(
+            "interaction_qos:boost",
+            "Editor",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "test",
+            "applied",
+        )
+        .with_cognitive_context(restored),
+    );
+    let resolved = ledger.ingest_cycle_events(&mut events).pop().unwrap();
+    assert_eq!(
+        resolved
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .and_then(CognitiveDecisionContext::proposal_id),
+        Some(proposal_id)
+    );
+    assert_eq!(
+        resolved.to_unified_learning_episode().unwrap().decision_id,
+        resolved.id
+    );
+}
+
+#[test]
+fn proposal_lineage_survives_execution_restart_without_fake_learning_handoff() {
+    let proposal_id = ProposalId::new(identity(), 19);
+    let mut proposal_context = CognitiveDecisionContext::try_new_scored_with_proposal(
+        identity(),
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.73).unwrap(),
+        BoundedProbability::try_new(0.61).unwrap(),
+        Some(proposal_id),
+    )
+    .unwrap();
+    proposal_context.stamp_materialization(71, "materialized");
+    proposal_context.stamp_admission(
+        apollo_engine::engine::cognitive_contract::admission_id_for(71, "admitted"),
+        "admitted",
+    );
+
+    let mut events = CycleDecisionEvents::default();
+    events.push(
+        ActuatorDecisionEvent::local(
+            "interaction_qos:boost",
+            "Editor",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "test",
+            "applied",
+        )
+        .with_cognitive_context(proposal_context),
+    );
+    events.stamp_execution_lineage();
+    let execution_context = events.as_slice()[0]
+        .proposal
+        .cognitive_context
+        .as_ref()
+        .expect("execution receipt retains cognitive context");
+    assert_eq!(execution_context.proposal_id(), Some(proposal_id));
+    assert_eq!(execution_context.execution_result(), "applied");
+
+    let mut ledger = DecisionLedger::new();
+    let resolved = ledger.ingest_cycle_events(&mut events).pop().unwrap();
+    let decision_id = resolved.id;
+    assert_eq!(
+        resolved
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .and_then(CognitiveDecisionContext::proposal_id),
+        Some(proposal_id)
+    );
+    assert_eq!(
+        resolved
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .execution_result(),
+        "applied"
+    );
+
+    let encoded = serde_json::to_vec(&ledger).unwrap();
+    let restored: DecisionLedger = serde_json::from_slice(&encoded).unwrap();
+    let restored_context = restored
+        .cognitive_context_for(decision_id)
+        .expect("restart restores durable proposal lineage");
+    assert_eq!(restored_context.proposal_id(), Some(proposal_id));
+    assert_eq!(restored_context.execution_result(), "applied");
+
+    let learning = restored.learning_ready(10);
+    assert!(
+        learning.is_empty(),
+        "execution alone must not become reward before measured outcome or censoring"
+    );
+}
+
+#[test]
+fn proposal_lineage_keeps_every_execution_terminal_bronze_without_measured_truth() {
+    let outcomes = [
+        (ActuatorDecisionOutcome::Applied, GateOutcome::Admitted),
+        (ActuatorDecisionOutcome::Blocked, GateOutcome::Blocked),
+        (ActuatorDecisionOutcome::Failed, GateOutcome::Failed),
+        (ActuatorDecisionOutcome::NoOp, GateOutcome::NoOp),
+        (ActuatorDecisionOutcome::Reverted, GateOutcome::Reverted),
+        (ActuatorDecisionOutcome::Rejected, GateOutcome::Rejected),
+        (ActuatorDecisionOutcome::Vetoed, GateOutcome::Vetoed),
+        (ActuatorDecisionOutcome::Expired, GateOutcome::Expired),
+    ];
+
+    let mut ledger = DecisionLedger::new();
+    let mut events = CycleDecisionEvents::default();
+    let proposal_ids: Vec<_> = outcomes
+        .iter()
+        .enumerate()
+        .map(|(sequence, (outcome, _))| {
+            let proposal_id = ProposalId::new(identity(), sequence as u32);
+            let context = CognitiveDecisionContext::try_new_scored_with_proposal(
+                identity(),
+                intent(),
+                BoundedSupportSet::new(),
+                ExpectedOutcome {
+                    objective: ActuatorObjective::Responsiveness,
+                    direction: OutcomeDirection::Improve,
+                    horizon_cycles: 5,
+                },
+                BoundedProbability::try_new(0.73).unwrap(),
+                BoundedProbability::try_new(0.61).unwrap(),
+                Some(proposal_id),
+            )
+            .unwrap();
+            events.push(
+                ActuatorDecisionEvent::local(
+                    "interaction_qos:boost",
+                    "Editor",
+                    10,
+                    *outcome,
+                    "test",
+                    "terminal-matrix",
+                )
+                .with_cognitive_context(context),
+            );
+            proposal_id
+        })
+        .collect();
+
+    events.stamp_execution_lineage();
+    let episodes = ledger.ingest_cycle_events(&mut events);
+    assert_eq!(episodes.len(), outcomes.len());
+    for ((episode, proposal_id), (_, expected_gate)) in
+        episodes.iter().zip(proposal_ids).zip(outcomes)
+    {
+        let context = episode
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .expect("terminal keeps proposal lineage");
+        assert_eq!(context.proposal_id(), Some(proposal_id));
+        let learning = episode.to_unified_learning_episode().unwrap();
+        assert_eq!(learning.decision_id, episode.id);
+        assert_eq!(learning.gate, expected_gate);
+        assert_eq!(learning.tier, EvidenceTier::Bronze);
+        assert!(learning.effect.is_none());
+        assert!(learning.rlcd_feedback.is_none());
+    }
+}
+
+#[test]
+fn proposal_identity_must_match_the_decision_world_and_generation() {
+    let decision_identity = identity();
+    let foreign_identity = CognitiveIdentity::try_new(
+        decision_identity.world,
+        GenerationId(decision_identity.generation.0.saturating_add(1)),
+    )
+    .unwrap();
+    let result = CognitiveDecisionContext::try_new_scored_with_proposal(
+        decision_identity,
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.73).unwrap(),
+        BoundedProbability::try_new(0.61).unwrap(),
+        Some(ProposalId::new(foreign_identity, 7)),
+    );
+
+    assert_eq!(result.unwrap_err(), "proposal identity mismatch");
+
+    let valid = CognitiveDecisionContext::try_new_scored_with_proposal(
+        decision_identity,
+        intent(),
+        BoundedSupportSet::new(),
+        ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 5,
+        },
+        BoundedProbability::try_new(0.73).unwrap(),
+        BoundedProbability::try_new(0.61).unwrap(),
+        Some(ProposalId::new(decision_identity, 7)),
+    )
+    .unwrap();
+    let mut hostile = serde_json::to_value(valid).unwrap();
+    hostile["proposal_id"]["identity"]["generation"] = serde_json::json!(2);
+    let hostile: CognitiveDecisionContext = serde_json::from_value(hostile).unwrap();
+    assert!(hostile.sanitized().is_none());
+}
+
+#[test]
 fn archived_blocked_decision_trains_the_real_gate_outcome() {
     let mut ledger = DecisionLedger::new();
     let mut events = CycleDecisionEvents::default();
@@ -343,6 +766,153 @@ fn reverted_child_keeps_parent_cognitive_context_without_gaining_applied_authori
         recovery.empirical_intervention_eligible(),
         "a local Reverted intervention may still carry measured recovery evidence"
     );
+    assert!(
+        !ledger.has_learning_pending(recovery.id),
+        "a child undo is not a second unified lesson"
+    );
+    assert!(ledger.has_learning_pending(parent.id));
+}
+
+#[test]
+fn restored_foreign_pending_cannot_supply_cognition_to_physical_undo_child() {
+    let mut ledger = DecisionLedger::new();
+    let authentic = context(3);
+    let foreign = context(9);
+    let mut applied = CycleDecisionEvents::default();
+    applied.push(
+        ActuatorDecisionEvent::local(
+            "boost:background",
+            "pid:412",
+            36,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "applied",
+        )
+        .with_cognitive_context(authentic.clone()),
+    );
+    let parent = ledger.ingest_cycle_events(&mut applied).pop().unwrap();
+    assert_eq!(ledger.cognitive_context_for(parent.id), Some(authentic));
+
+    let mut other = DecisionLedger::new();
+    let mut pending_events = CycleDecisionEvents::default();
+    pending_events.push(
+        ActuatorDecisionEvent::local(
+            "boost:background",
+            "pid:412",
+            37,
+            ActuatorDecisionOutcome::Pending,
+            "actuation-broker",
+            "submitted",
+        )
+        .with_cognitive_context(foreign.clone())
+        .with_correlation(991),
+    );
+    assert!(other.ingest_cycle_events(&mut pending_events).is_empty());
+    let other_json = serde_json::to_value(&other).unwrap();
+    let mut forged = other_json["pending"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    forged["id"] = serde_json::json!(parent.id.0 + 100);
+
+    let mut persisted = serde_json::to_value(&ledger).unwrap();
+    persisted["pending"]
+        .as_object_mut()
+        .unwrap()
+        .insert(parent.id.0.to_string(), forged);
+    persisted["pending_order"] = serde_json::json!([parent.id.0]);
+    let mut restored: DecisionLedger = serde_json::from_value(persisted).unwrap();
+    assert!(restored.cognitive_context_for(parent.id).is_none());
+    assert_eq!(restored.abandon_pending_on_restart(40), 1);
+    assert!(
+        restored.cognitive_context_for(parent.id).is_none(),
+        "the most recent Expired/poisoned owner is not an Applied parent"
+    );
+
+    let mut undo = ActuatorDecisionEvent::local(
+        "boost:effect_reconcile",
+        "pid:412",
+        41,
+        ActuatorDecisionOutcome::Reverted,
+        "effect-ledger-reconcile",
+        "native undo verified",
+    );
+    undo.proposal.hierarchy.parent = Some(parent.id);
+    if let Some(context) = restored.cognitive_context_for(parent.id) {
+        undo = undo.with_cognitive_context(context);
+    }
+    let mut undo_events = CycleDecisionEvents::default();
+    undo_events.push(undo);
+    let child = restored
+        .ingest_cycle_events(&mut undo_events)
+        .pop()
+        .unwrap();
+    assert_eq!(
+        child.envelope.hierarchy.parent,
+        Some(parent.id),
+        "losing cognitive credit never drops the physical undo parent"
+    );
+    assert!(child.envelope.cognitive_context.is_none());
+}
+
+#[test]
+fn a_noop_or_failed_child_is_not_a_second_unified_lesson() {
+    let mut ledger = DecisionLedger::new();
+    let parent_context = context(4);
+    let mut applied = CycleDecisionEvents::default();
+    applied.push(
+        ActuatorDecisionEvent::local(
+            "memorystatus:background",
+            "pid:413",
+            41,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "applied",
+        )
+        .with_cognitive_context(parent_context.clone()),
+    );
+    let parent = ledger.ingest_cycle_events(&mut applied).pop().unwrap();
+
+    for (outcome, detail) in [
+        (
+            ActuatorDecisionOutcome::NoOp,
+            "expired effect reconciliation: JetsamPriority { pid: 413, prior: -1 }",
+        ),
+        (
+            ActuatorDecisionOutcome::Failed,
+            "expired effect reconciliation: jetsam restore failed",
+        ),
+    ] {
+        let mut child = ActuatorDecisionEvent::local(
+            "memorystatus:effect_reconcile",
+            "pid:413",
+            44,
+            outcome,
+            "effect-ledger-reconcile",
+            detail,
+        )
+        .with_cognitive_context(
+            ledger
+                .cognitive_context_for(parent.id)
+                .expect("reconcile inherits the parent context"),
+        );
+        child.proposal.hierarchy.parent = Some(parent.id);
+        let mut events = CycleDecisionEvents::default();
+        events.push(child);
+        let archived = ledger.ingest_cycle_events(&mut events).pop().unwrap();
+        assert_eq!(
+            archived.envelope.cognitive_context,
+            Some(parent_context.clone())
+        );
+        assert!(
+            !ledger.has_learning_pending(archived.id),
+            "effect-ledger child {outcome:?} is not a second lesson"
+        );
+    }
+    assert!(ledger.has_learning_pending(parent.id));
 }
 
 #[test]

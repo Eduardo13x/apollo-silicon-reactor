@@ -16,12 +16,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::engine::iokit_sensors::{HardwareSnapshot, IOKitSensorReader, PowerReading};
+use crate::engine::ioreport::{GpuActiveResidency, GpuResidencySource};
 use crate::engine::lock_ext::LockRecover;
+
+struct PowermetricsSample {
+    power: PowerReading,
+    gpu_active_fraction: Option<f64>,
+}
 
 /// Lightweight powermetrics probe — runs as subprocess (~500ms), parses power watts.
 /// Only called from the SmcReader background thread when IOKit/SMC are blind to power
 /// (typical on Apple Silicon without developer entitlements).
-fn probe_powermetrics() -> Option<PowerReading> {
+fn probe_powermetrics() -> Option<PowermetricsSample> {
     use std::process::Command;
     let output = Command::new("/usr/bin/powermetrics")
         .args([
@@ -37,7 +43,12 @@ fn probe_powermetrics() -> Option<PowerReading> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
+    Some(parse_powermetrics_sample(&String::from_utf8_lossy(
+        &output.stdout,
+    )))
+}
+
+fn parse_powermetrics_sample(text: &str) -> PowermetricsSample {
     let mut cpu_mw: Option<f32> = None;
     let mut gpu_mw: Option<f32> = None;
     let mut combined_mw: Option<f32> = None;
@@ -65,15 +76,84 @@ fn probe_powermetrics() -> Option<PowerReading> {
         }
     }
     // Convert mW → W
-    Some(PowerReading {
-        cpu_watts: cpu_mw.map(|v| v / 1000.0),
-        gpu_watts: gpu_mw.map(|v| v / 1000.0),
-        package_watts: combined_mw.map(|v| v / 1000.0),
-        dram_watts: None,
-        ane_watts: ane_mw.map(|v| v / 1000.0),
-        ane_util_pct: ane_util,
-        ane_tflops,
-    })
+    PowermetricsSample {
+        power: PowerReading {
+            cpu_watts: cpu_mw.map(|v| v / 1000.0),
+            gpu_watts: gpu_mw.map(|v| v / 1000.0),
+            package_watts: combined_mw.map(|v| v / 1000.0),
+            dram_watts: None,
+            ane_watts: ane_mw.map(|v| v / 1000.0),
+            ane_util_pct: ane_util,
+            ane_tflops,
+        },
+        gpu_active_fraction: parse_gpu_active_fraction(text),
+    }
+}
+
+fn parse_gpu_active_fraction(text: &str) -> Option<f64> {
+    let mut lines = text
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("GPU HW active residency:"));
+    let (value, rest) = lines.next()?.split_once('%')?;
+    if lines.next().is_some() || !(rest.trim().is_empty() || rest.trim_start().starts_with('(')) {
+        return None;
+    }
+    let percent: f64 = value.trim().parse().ok()?;
+    (0.0..=100.0).contains(&percent).then_some(percent / 100.0)
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delayed_or_failed_power_probe_is_not_republished_as_live_ane() {
+        let at = Instant::now();
+        let pm = (
+            at,
+            parse_powermetrics_sample("ANE Power: 250 mW\nCPU Power: 1 W").power,
+        );
+        for (dt, source, watts) in [
+            (0, Some(&pm), Some(0.25)),
+            (13, Some(&pm), None),
+            (0, None, None),
+        ] {
+            let mut raw = parse_powermetrics_sample("CPU Power: 3 W").power;
+            enrich_power(&mut raw, source, at + Duration::from_secs(dt));
+            assert_eq!(raw.ane_watts, watts);
+            assert_eq!(raw.cpu_watts, Some(3.0));
+            assert_eq!(raw.ane_util_pct, None);
+        }
+    }
+
+    #[test]
+    fn powermetrics_gpu_residency_parses_only_the_hardware_active_line() {
+        let sample = parse_powermetrics_sample(
+            "GPU Power: 250 mW\nGPU idle residency: 75.00%\n GPU HW active residency: 25.00% (state data)\n",
+        );
+        assert_eq!(sample.power.gpu_watts, Some(0.25));
+        assert_eq!(sample.gpu_active_fraction, Some(0.25));
+        assert_eq!(
+            parse_gpu_active_fraction("GPU HW active residency: 0%"),
+            Some(0.0)
+        );
+        assert_eq!(
+            parse_gpu_active_fraction("GPU HW active residency: 100%"),
+            Some(1.0)
+        );
+        for bad in [
+            "GPU Power: 25 mW\nGPU idle residency: 75%",
+            "GPU HW active residency: 25",
+            "GPU HW active residency: NaN%",
+            "GPU HW active residency: -1%",
+            "GPU HW active residency: 101%",
+            "GPU HW active residency: 25%%",
+            "GPU HW active residency: 25%\nGPU HW active residency: 50%",
+        ] {
+            assert_eq!(parse_gpu_active_fraction(bad), None, "{bad}");
+        }
+    }
 }
 
 /// Parse "CPU Power: 767 mW" → Some(767.0)
@@ -100,10 +180,30 @@ fn parse_percent_line(line: &str) -> Option<f32> {
     num_str.parse().ok()
 }
 
+fn enrich_power(raw: &mut PowerReading, fallback: Option<&(Instant, PowerReading)>, now: Instant) {
+    let Some((_, pm)) = fallback.filter(|(at, _)| {
+        now.checked_duration_since(*at)
+            .is_some_and(|dt| dt <= Duration::from_secs(12))
+    }) else {
+        return;
+    };
+    raw.cpu_watts = raw.cpu_watts.or(pm.cpu_watts);
+    raw.gpu_watts = raw.gpu_watts.or(pm.gpu_watts);
+    raw.package_watts = raw.package_watts.or(pm.package_watts);
+    raw.ane_watts = raw.ane_watts.or(pm.ane_watts);
+    raw.ane_util_pct = raw.ane_util_pct.or(pm.ane_util_pct);
+    raw.ane_tflops = raw.ane_tflops.or(pm.ane_tflops);
+}
+
 /// Cached sensor reader with background polling thread.
 pub struct SmcReader {
     /// Latest successful snapshot.
     cache: Arc<Mutex<Option<HardwareSnapshot>>>,
+    // Independent of the thermal snapshot timestamp. Copying cached power
+    // into a new snapshot does not refresh the GPU measurement.
+    gpu_sample: Arc<Mutex<Option<(f64, Instant)>>>,
+    gpu_power_sample: Arc<Mutex<Option<(f32, Instant)>>>,
+    package_sample: Arc<Mutex<Option<(Instant, f64)>>>,
     /// Timestamp of last successful read.
     last_read_at: Arc<Mutex<Option<Instant>>>,
     /// Number of successful reads.
@@ -123,6 +223,7 @@ impl SmcReader {
     /// Returns immediately; the thread runs until the process exits.
     pub fn spawn(interval: Duration) -> Self {
         let cache: Arc<Mutex<Option<HardwareSnapshot>>> = Arc::new(Mutex::new(None));
+        let gpu_sample = Arc::new(Mutex::new(None));
         let last_read_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let success_count: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
         let error_count: Arc<Mutex<u64>> = Arc::new(Mutex::new(0));
@@ -131,6 +232,11 @@ impl SmcReader {
         let interval_ms = Arc::new(AtomicU64::new(interval.as_millis().max(250) as u64));
 
         let c = cache.clone();
+        let gpu = gpu_sample.clone();
+        let gpu_power_sample = Arc::new(Mutex::new(None));
+        let gpu_power = gpu_power_sample.clone();
+        let package_sample = Arc::new(Mutex::new(None));
+        let package = package_sample.clone();
         let lr = last_read_at.clone();
         let sc = success_count.clone();
         let ec = error_count.clone();
@@ -146,7 +252,8 @@ impl SmcReader {
                 // After first snapshot, if power is all-None, try powermetrics.
                 let mut needs_powermetrics = false;
                 let mut pm_cycle = 0u32;
-                let mut cached_pm: Option<PowerReading> = None;
+                let mut cached_pm = None;
+                let mut pm_gpu_power = None;
                 loop {
                     match reader.snapshot() {
                         Ok(mut hw) => {
@@ -165,29 +272,33 @@ impl SmcReader {
                             // Also serves as CPU/GPU fallback when IOKit is blind.
                             pm_cycle += 1;
                             if pm_cycle % 3 == 1 {
-                                if let Some(pm) = probe_powermetrics() {
-                                    cached_pm = Some(pm);
-                                } else if needs_powermetrics {
+                                let acquisition_start = Instant::now();
+                                let sample = probe_powermetrics();
+                                // A fresh thermal publication must not renew cached power.
+                                *package.lock_recover() = sample
+                                    .as_ref()
+                                    .and_then(|pm| pm.power.package_watts)
+                                    .map(|w| (acquisition_start, f64::from(w)));
+                                *gpu.lock_recover() = sample
+                                    .as_ref()
+                                    .and_then(|pm| pm.gpu_active_fraction)
+                                    .map(|fraction| (fraction, Instant::now()));
+                                pm_gpu_power = sample
+                                    .as_ref()
+                                    .and_then(|s| s.power.gpu_watts)
+                                    .map(|w| (w, Instant::now()));
+                                cached_pm = sample.map(|pm| (Instant::now(), pm.power));
+                                if cached_pm.is_none() && needs_powermetrics {
                                     eprintln!("[smc-reader] powermetrics probe failed");
                                 }
                             }
-                            if let Some(ref pm) = cached_pm {
-                                // CPU/GPU: only fill when IOKit is blind.
-                                if hw.power.cpu_watts.is_none() {
-                                    hw.power.cpu_watts = pm.cpu_watts;
-                                }
-                                if hw.power.gpu_watts.is_none() {
-                                    hw.power.gpu_watts = pm.gpu_watts;
-                                }
-                                if hw.power.package_watts.is_none() {
-                                    hw.power.package_watts = pm.package_watts;
-                                }
-                                // ANE: always enrich (IOKit never provides these).
-                                hw.power.ane_watts = pm.ane_watts;
-                                hw.power.ane_util_pct = pm.ane_util_pct;
-                                hw.power.ane_tflops = pm.ane_tflops;
-                            }
-
+                            // Use the source timestamp, never the republished snapshot's age.
+                            *gpu_power.lock_recover() = hw
+                                .power
+                                .gpu_watts
+                                .map(|w| (w, hw.sampled_at))
+                                .or(pm_gpu_power);
+                            enrich_power(&mut hw.power, cached_pm.as_ref(), Instant::now());
                             *c.lock_recover() = Some(hw);
                             *lr.lock_recover() = Some(Instant::now());
                             *sc.lock_recover() += 1;
@@ -217,6 +328,9 @@ impl SmcReader {
 
         Self {
             cache,
+            gpu_sample,
+            gpu_power_sample,
+            package_sample,
             last_read_at,
             success_count,
             error_count,
@@ -240,6 +354,23 @@ impl SmcReader {
     /// Returns `None` if no successful read has occurred yet.
     pub fn latest(&self) -> Option<HardwareSnapshot> {
         self.cache.lock_recover().clone()
+    }
+
+    pub fn gpu_watts_sample(&self) -> Option<(f32, Instant)> {
+        *self.gpu_power_sample.lock_recover()
+    }
+
+    pub fn package_sample(&self) -> Option<(Instant, f64)> {
+        self.package_sample.try_lock().ok().and_then(|guard| *guard)
+    }
+
+    pub fn gpu_residency(&self) -> Option<GpuActiveResidency> {
+        let (fraction, sampled_at) = (*self.gpu_sample.lock_recover())?;
+        GpuActiveResidency::from_sample(
+            fraction,
+            GpuResidencySource::Powermetrics,
+            sampled_at.elapsed(),
+        )
     }
 
     /// Age of the cached data.  Returns `None` if no data yet.

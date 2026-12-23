@@ -121,10 +121,14 @@ pub enum ContextField {
     AneUtilPct,
     BatteryWatts,
     BatteryPercent,
+    SampledProcessIoMbps,
+    GpuActiveResidency,
+    ApolloCycleP95Ms,
+    ApolloFailureRate,
 }
 
 impl ContextField {
-    pub const ALL: [Self; 47] = [
+    pub const ALL: [Self; 51] = [
         Self::MemoryPressure,
         Self::MemoryPressureRaw,
         Self::CompressorPressure,
@@ -172,6 +176,10 @@ impl ContextField {
         Self::AneUtilPct,
         Self::BatteryWatts,
         Self::BatteryPercent,
+        Self::SampledProcessIoMbps,
+        Self::GpuActiveResidency,
+        Self::ApolloCycleP95Ms,
+        Self::ApolloFailureRate,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -223,6 +231,10 @@ impl ContextField {
             Self::AneUtilPct => "ane_util_pct",
             Self::BatteryWatts => "battery_watts",
             Self::BatteryPercent => "battery_percent",
+            Self::SampledProcessIoMbps => "sampled_process_io_mbps",
+            Self::GpuActiveResidency => "gpu_active_residency",
+            Self::ApolloCycleP95Ms => "apollo_cycle_p95_ms",
+            Self::ApolloFailureRate => "apollo_failure_rate",
         }
     }
 }
@@ -643,6 +655,44 @@ fn validate_optional_numbers(
             ContextField::BatteryPercent,
             ContextReason::OutOfRange,
             context.battery_percent.unwrap_or_default() as f64,
+        );
+    }
+    if let Some(value) = context.sampled_process_io_mbps {
+        finite_min(
+            ContextField::SampledProcessIoMbps,
+            value,
+            0.0,
+            reasons,
+            diagnostics,
+        );
+    }
+    if let Some(value) = context.gpu_active_residency {
+        finite_range(
+            ContextField::GpuActiveResidency,
+            value,
+            0.0,
+            1.0,
+            reasons,
+            diagnostics,
+        );
+    }
+    if let Some(value) = context.apollo_cycle_p95_ms {
+        finite_min(
+            ContextField::ApolloCycleP95Ms,
+            value,
+            0.0,
+            reasons,
+            diagnostics,
+        );
+    }
+    if let Some(value) = context.apollo_failure_rate {
+        finite_range(
+            ContextField::ApolloFailureRate,
+            value,
+            0.0,
+            1.0,
+            reasons,
+            diagnostics,
         );
     }
 }

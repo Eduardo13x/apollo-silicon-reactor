@@ -18,6 +18,9 @@ pub const NOUL_TIE: f64 = 0.15;
 pub const CONFOUND_BLOCK: f64 = 0.65;
 /// World-model imagination abstains below this family prior.
 pub const TICK_ABSTAIN: f64 = 0.40;
+/// Smallest magnitude the medallion already calls an objective effect.
+/// A closed window at least this large is a measurement, not a tie.
+const LOUD_EFFECT: f64 = 0.003;
 const MIN_PRIOR_N: u32 = 3;
 const MAX_PRIOR_FAMILIES: usize = 32;
 
@@ -54,6 +57,9 @@ pub struct GoldDistillFeatures {
     pub ux_visible: f64,
     pub ux_confidence: f64,
     pub who_agrees: f64,
+    /// The empirical window carried a finite effect. This is not agreement,
+    /// confound, or a UX score, and it does not scale the measured quality.
+    pub measurement_loud: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -88,6 +94,7 @@ impl GoldDistillFeatures {
             ux_visible: 1.0,
             ux_confidence: 0.0,
             who_agrees: 0.50,
+            measurement_loud: false,
         }
     }
 
@@ -119,7 +126,8 @@ impl GoldDistillFeatures {
 
     /// Unused judgments must not train: they are a tie, not a teacher.
     pub fn is_unused(&self) -> bool {
-        !used_noul(self.target_visible)
+        !self.measurement_loud
+            && !used_noul(self.target_visible)
             && !used_noul(self.outcome_confounded)
             && self.ux_confidence < CONFIDENCE_USE
             && !used_noul(self.who_agrees)
@@ -173,6 +181,9 @@ pub fn local_features(state: &DistillEpisodeState) -> GoldDistillFeatures {
             || names_agree(&state.matcher_who, &state.target);
         features.who_agrees = if agrees { 0.88 } else { 0.12 };
     }
+    features.measurement_loud = state
+        .measured_utility
+        .is_some_and(|utility| utility.is_finite() && utility.abs() + f64::EPSILON >= LOUD_EFFECT);
     features
 }
 
@@ -268,6 +279,7 @@ mod tests {
             ux_visible: 0.4,
             ux_confidence: 0.62,
             who_agrees: 0.05,
+            measurement_loud: false,
         };
         let decision = features.decision();
         assert!(!decision.admit_gold);
@@ -284,6 +296,7 @@ mod tests {
             ux_visible: 2.0,
             ux_confidence: 0.78,
             who_agrees: 0.94,
+            measurement_loud: false,
         };
         let decision = features.decision();
         assert!(decision.admit_gold);
@@ -324,6 +337,44 @@ mod tests {
         assert!(decision.admit_gold);
         assert!((decision.quality_scale - 1.0).abs() < f64::EPSILON);
         assert!(features.regime.is_empty());
+        assert!(features.is_unused());
+    }
+
+    #[test]
+    fn measured_effect_is_a_used_label_without_inventing_agreement() {
+        let harmful = local_features(&DistillEpisodeState {
+            action_key: "boost:Editor".to_string(),
+            target: "Editor".to_string(),
+            memory_pressure: 0.19,
+            ram_occupancy: 0.36,
+            swap_bytes: 0,
+            measured_utility: Some(-0.25),
+            ..DistillEpisodeState::default()
+        });
+        assert!(harmful.measurement_loud);
+        assert!(!harmful.is_unused());
+        assert!(harmful.decision().admit_gold);
+        assert!((harmful.decision().quality_scale - 1.0).abs() < f64::EPSILON);
+        assert!((harmful.who_agrees - 0.50).abs() < f64::EPSILON);
+        assert!((harmful.target_visible - 0.50).abs() < f64::EPSILON);
+
+        let tie = local_features(&DistillEpisodeState {
+            action_key: "boost:Editor".to_string(),
+            measured_utility: Some(0.0),
+            ..DistillEpisodeState::default()
+        });
+        assert!(!tie.measurement_loud);
+        assert!(tie.is_unused());
+
+        let confounded = local_features(&DistillEpisodeState {
+            action_key: "boost:Editor".to_string(),
+            measured_utility: Some(-0.25),
+            confounder_count: 3,
+            target_present_after: Some(false),
+            ..DistillEpisodeState::default()
+        });
+        assert!(confounded.measurement_loud);
+        assert!(!confounded.decision().admit_gold);
     }
 
     #[test]
@@ -356,6 +407,7 @@ mod tests {
             outcome_confounded: 0.91,
             target_visible: 0.10,
             who_agrees: 0.10,
+            measurement_loud: false,
             ux_visible: 0.4,
             ux_confidence: 0.70,
             ..GoldDistillFeatures::unused()

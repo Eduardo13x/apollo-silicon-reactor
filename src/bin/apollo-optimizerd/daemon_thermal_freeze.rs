@@ -87,6 +87,17 @@ pub fn run_thermal_freeze(
 ) -> ThermalFreezeOutput {
     let mut output = ThermalFreezeOutput::default();
     if thermal_action.freeze_background || thermal_action.freeze_all_non_critical {
+        if let Some(reason) = apollo_engine::engine::mediator::NEW_FREEZE_BLOCKER {
+            output.decision_events.push(ActuatorDecisionEvent::local(
+                "freeze:thermal_prethrottle",
+                "system",
+                cycle,
+                ActuatorDecisionOutcome::Blocked,
+                "thermal-prethrottle",
+                reason,
+            ));
+            return output;
+        }
         let policy_protected = state
             .policy
             .lock_recover()
@@ -234,6 +245,7 @@ pub fn run_thermal_freeze(
                         pressure_at_freeze: memory_pressure,
                         process_name: Some(name.clone()),
                         start_sec: identity.start_sec,
+                        start_usec: Some(identity.start_usec),
                         original_jetsam_priority: None,
                     },
                 );

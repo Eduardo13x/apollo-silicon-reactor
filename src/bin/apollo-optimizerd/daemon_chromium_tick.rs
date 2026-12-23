@@ -46,6 +46,29 @@ pub struct ChromiumTickOutput {
     pub decision_events: CycleDecisionEvents,
 }
 
+fn mach_policy_error_detail(error: &apollo_engine::engine::mediator::BlockReason) -> String {
+    use apollo_engine::engine::mediator::BlockReason;
+    match error {
+        BlockReason::OsError { errno, context } => {
+            format!("Mach policy apply failed: errno={errno}; {context}")
+        }
+        BlockReason::GateRejected { gate } => gate.clone(),
+        BlockReason::ProcessProtected { name } => format!("protected process: {name}"),
+        BlockReason::IdentityMismatch { pid, .. } => format!("identity mismatch: pid:{pid}"),
+        BlockReason::PreconditionViolated { which } => format!("precondition: {which}"),
+        BlockReason::BudgetExhausted { budget_kind } => format!("budget: {budget_kind}"),
+        BlockReason::NoOpDetected => "already-satisfied: Mach policy".to_string(),
+    }
+}
+
+fn is_task_port_denial(error: &apollo_engine::engine::mediator::BlockReason) -> bool {
+    matches!(
+        error,
+        apollo_engine::engine::mediator::BlockReason::OsError { errno, context }
+            if *errno == libc::EPERM && context.starts_with("task_for_pid failed:")
+    )
+}
+
 fn chromium_event(
     action: &ChromiumAction,
     cycle: u64,
@@ -82,7 +105,7 @@ fn chromium_event(
 fn chromium_qos_restore_event(
     action: &ChromiumAction,
     cycle: u64,
-    result: Result<bool, String>,
+    result: Result<bool, apollo_engine::engine::mediator::BlockReason>,
 ) -> ActuatorDecisionEvent {
     let ChromiumAction::ThawRenderer { pid, name } = action else {
         unreachable!("QoS restoration only follows a renderer thaw")
@@ -96,9 +119,17 @@ fn chromium_qos_restore_event(
             ActuatorDecisionOutcome::NoOp,
             "renderer Mach policy already at default".to_string(),
         ),
-        Err(error) => (
+        Err(apollo_engine::engine::mediator::BlockReason::NoOpDetected) => (
+            ActuatorDecisionOutcome::NoOp,
+            "already-satisfied: Mach policy".to_string(),
+        ),
+        Err(error @ apollo_engine::engine::mediator::BlockReason::OsError { .. }) => (
             ActuatorDecisionOutcome::Failed,
-            format!("renderer Mach policy restore failed: {error}"),
+            mach_policy_error_detail(&error),
+        ),
+        Err(error) => (
+            ActuatorDecisionOutcome::Blocked,
+            mach_policy_error_detail(&error),
         ),
     };
     ActuatorDecisionEvent::local(
@@ -210,6 +241,7 @@ pub fn run_chromium_tick(
     world_model: &WorldModel,
     workload: &str,
     continuity_guardian: &mut ContinuityGuardian,
+    wake_profile: &mut Option<super::daemon_wake_handler::WakeProfile>,
 ) -> ChromiumTickOutput {
     let mut output = ChromiumTickOutput::default();
     // Step 2 (2026-05-11): conditional SIGSTOP enablement on crisis only.
@@ -295,9 +327,12 @@ pub fn run_chromium_tick(
             m.metrics.chromium_gate_regime = regime.to_string();
         }
     }
-    let chromium_freeze_disabled = pressure_smooth < pressure_gate as f32
-        && memory_pressure_at_freeze < pressure_gate
-        && thrashing_score < thrashing_gate;
+    // Never rely on comparisons with infinity to disable a capability:
+    // NaN and +infinity would otherwise reopen this branch.
+    let chromium_freeze_disabled = regime == "disabled"
+        || (pressure_smooth < pressure_gate as f32
+            && memory_pressure_at_freeze < pressure_gate
+            && thrashing_score < thrashing_gate);
 
     // Context setters prime thresholds used by update()'s freeze logic.
     // Run unconditionally so state is warm when CHROMIUM_FREEZE_DISABLED is set to false.
@@ -330,20 +365,22 @@ pub fn run_chromium_tick(
         chromium_mgr.set_visible_pids(visible);
     }
 
-    let chromium_assertion_pids = apollo_engine::engine::activity_sensor::pids_with_assertions();
+    super::daemon_wake_handler::mark(wake_profile, "chromium_gate");
     let main_frozen_set: HashSet<u32> = state.frozen_state.lock_recover().keys().copied().collect();
     let proc_list: Vec<(u32, &str, f32, u64)> = proc_snaps
         .iter()
         .map(|p| (p.pid, p.name.as_str(), p.cpu_percent, p.rss_bytes))
         .collect();
 
-    let chromium_actions = chromium_mgr.update(
+    // The only consumer of per-PID power assertions was the disabled
+    // freeze/jetsam pass. Never wait for it or substitute an empty PID set.
+    let chromium_actions = chromium_mgr.update_without_freeze(
         &proc_list,
         foreground_pid,
         foreground_app,
-        &chromium_assertion_pids,
         &main_frozen_set,
     );
+    super::daemon_wake_handler::mark(wake_profile, "renderer_update");
 
     // Call/media safety (2026-06-18): E-core demotion moves a Chromium renderer
     // onto the slow efficiency cores. Meet's GPU / audio / WebRTC helper
@@ -385,10 +422,8 @@ pub fn run_chromium_tick(
         ContextualActionBias::default()
     };
 
-    // Non-SIGSTOP actions run UNCONDITIONALLY. DemoteToEcores uses
-    // PRIO_DARWIN_BG (turnstile-compatible, commit 97410cd) and PurgePurgeable
-    // marks pages volatile via mach_vm_purgable_control — neither triggers the
-    // Brave IPC timeout that motivated CHROMIUM_FREEZE_DISABLED.
+    // Non-SIGSTOP actions retain their normal gates. Background scheduling is
+    // a Mach policy request, not proof of physical E-core residence.
     for action in &chromium_actions {
         match action {
             ChromiumAction::DemoteToEcores { pid, name } => {
@@ -405,6 +440,20 @@ pub fn run_chromium_tick(
                         name = name.as_str(),
                         "chromium: E-core demotion suppressed (audio active — protect Meet)"
                     );
+                    continue;
+                }
+                // An earlier sibling in this batch may have opened the cooldown.
+                if chromium_mgr.ecore_permission_cooling_down(
+                    ChromiumManager::browser_name(name),
+                    std::time::Instant::now(),
+                ) {
+                    chromium_mgr.confirm_ecore_demotion(*pid, false);
+                    output.decision_events.push(chromium_event(
+                        action,
+                        cycle_count,
+                        ActuatorDecisionOutcome::Blocked,
+                        "chromium-task-port-permission-cooldown",
+                    ));
                     continue;
                 }
                 let allowed = contextual_chromium_action_allowed(ecore_bias, pressure_smooth);
@@ -430,7 +479,7 @@ pub fn run_chromium_tick(
                     "chromium: E-core demotion for background renderer"
                 );
                 let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
-                    identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                    identity.matches_exact(Some(name), identity.start_sec, identity.start_usec)
                 }) else {
                     chromium_mgr.confirm_ecore_demotion(*pid, false);
                     output.decision_events.push(chromium_event(
@@ -473,11 +522,14 @@ pub fn run_chromium_tick(
                     policy: apollo_engine::engine::mediator::MachPolicyKind::Background,
                 };
                 let pre = apollo_engine::engine::mediator::PreCondition {
-                    pid_identity: Some((*pid, identity.start_sec)),
+                    pid_identity: Some((*pid, identity.start_sec, identity.start_usec)),
                     require_not_protected: true,
                     ..apollo_engine::engine::mediator::PreCondition::default()
                 };
                 let result = apollo_engine::engine::mediator::mediate(&eff, &pre, &effector);
+                if result.as_ref().is_err_and(is_task_port_denial) {
+                    chromium_mgr.note_ecore_task_port_denial(name, std::time::Instant::now());
+                }
                 let confirmed = result.as_ref().is_ok_and(|receipt| {
                     receipt.after.mach_policy
                         == Some(apollo_engine::engine::mediator::MachPolicyKind::Background)
@@ -486,17 +538,27 @@ pub fn run_chromium_tick(
                 let event_outcome = match &result {
                     Ok(receipt) if confirmed && receipt.no_op => ActuatorDecisionOutcome::NoOp,
                     Ok(_) if confirmed => ActuatorDecisionOutcome::Applied,
-                    _ => ActuatorDecisionOutcome::Failed,
+                    Err(apollo_engine::engine::mediator::BlockReason::OsError { .. }) => {
+                        ActuatorDecisionOutcome::Failed
+                    }
+                    Err(apollo_engine::engine::mediator::BlockReason::NoOpDetected) => {
+                        ActuatorDecisionOutcome::NoOp
+                    }
+                    Err(_) => ActuatorDecisionOutcome::Blocked,
+                    Ok(_) => ActuatorDecisionOutcome::Failed,
+                };
+                let detail = match &result {
+                    Err(error) => mach_policy_error_detail(error),
+                    Ok(_) if event_outcome == ActuatorDecisionOutcome::Failed => {
+                        "Mach policy apply failed".to_string()
+                    }
+                    Ok(_) => "Mach policy receipt".to_string(),
                 };
                 output.decision_events.push(chromium_event(
                     action,
                     cycle_count,
                     event_outcome,
-                    result
-                        .as_ref()
-                        .err()
-                        .map(|error| format!("{error:?}"))
-                        .unwrap_or_else(|| "Mach policy receipt".to_string()),
+                    detail,
                 ));
                 if confirmed {
                     let mut metrics = state.metrics.lock_recover();
@@ -609,7 +671,7 @@ pub fn run_chromium_tick(
                     continue;
                 }
                 let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
-                    identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                    identity.matches_exact(Some(name), identity.start_sec, identity.start_usec)
                 }) else {
                     chromium_mgr.confirm_purge_observation(*pid, false);
                     output.decision_events.push(chromium_event(
@@ -655,7 +717,7 @@ pub fn run_chromium_tick(
                     target_bytes: 0,
                 };
                 let pre = apollo_engine::engine::mediator::PreCondition {
-                    pid_identity: Some((*pid, identity.start_sec)),
+                    pid_identity: Some((*pid, identity.start_sec, identity.start_usec)),
                     require_not_protected: true,
                     ..apollo_engine::engine::mediator::PreCondition::default()
                 };
@@ -710,8 +772,18 @@ pub fn run_chromium_tick(
                     name,
                     estimated_mb,
                 } => {
+                    if let Some(reason) = apollo_engine::engine::mediator::NEW_FREEZE_BLOCKER {
+                        chromium_mgr.confirm_freeze(*pid, false);
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            reason,
+                        ));
+                        continue;
+                    }
                     let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
-                        identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                        identity.matches_exact(Some(name), identity.start_sec, identity.start_usec)
                     }) else {
                         chromium_mgr.confirm_freeze(*pid, false);
                         output.decision_events.push(chromium_event(
@@ -756,7 +828,7 @@ pub fn run_chromium_tick(
                         ));
                         continue;
                     }
-                    let ok = ChromiumManager::freeze_renderer(*pid);
+                    let ok = ChromiumManager::freeze_renderer(&identity);
                     // Confirm or roll back optimistic internal state from update().
                     // Keeps chromium_manager in sync with reality when SIGSTOP fails.
                     chromium_mgr.confirm_freeze(*pid, ok);
@@ -768,7 +840,11 @@ pub fn run_chromium_tick(
                         } else {
                             ActuatorDecisionOutcome::Failed
                         },
-                        "renderer SIGSTOP",
+                        if ok {
+                            "renderer SIGSTOP"
+                        } else {
+                            "renderer SIGSTOP failed"
+                        },
                     ));
                     if ok {
                         let mut fs = state.frozen_state.lock_recover();
@@ -779,6 +855,7 @@ pub fn run_chromium_tick(
                                 pressure_at_freeze: memory_pressure_at_freeze,
                                 process_name: Some(name.clone()),
                                 start_sec: identity.start_sec,
+                                start_usec: Some(identity.start_usec),
                                 original_jetsam_priority: None,
                             });
                             frozen_state_changed = true;
@@ -786,10 +863,18 @@ pub fn run_chromium_tick(
                     }
                 }
                 ChromiumAction::ThawRenderer { pid, name } => {
-                    let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
-                        identity.matches(Some(name), identity.start_sec, identity.start_usec)
+                    let entry = state.frozen_state.lock_recover().get(pid).cloned();
+                    let Some(identity) = entry.as_ref().and_then(|entry| {
+                        apollo_engine::engine::daemon_helpers::frozen_process_identity(*pid, entry)
                     }) else {
-                        chromium_mgr.confirm_thaw(*pid, false);
+                        let stale = entry.as_ref().is_none_or(|e| {
+                            apollo_engine::engine::daemon_helpers::frozen_birth_definitively_stale(
+                                *pid,
+                                e.start_sec,
+                                e.start_usec,
+                            )
+                        });
+                        chromium_mgr.confirm_thaw(*pid, stale);
                         output.decision_events.push(chromium_event(
                             action,
                             cycle_count,
@@ -820,7 +905,7 @@ pub fn run_chromium_tick(
                         name = name.as_str(),
                         "chromium: thawing renderer (became active)"
                     );
-                    let ok = ChromiumManager::thaw_renderer(*pid);
+                    let ok = ChromiumManager::thaw_renderer(&identity);
                     chromium_mgr.confirm_thaw(*pid, ok);
                     output.decision_events.push(chromium_event(
                         action,
@@ -830,7 +915,11 @@ pub fn run_chromium_tick(
                         } else {
                             ActuatorDecisionOutcome::Failed
                         },
-                        "renderer SIGCONT",
+                        if ok {
+                            "renderer SIGCONT"
+                        } else {
+                            "renderer SIGCONT failed"
+                        },
                     ));
                     if ok {
                         // Restore Mach scheduling to Normal (P-cores) so renderer resumes fast.
@@ -847,13 +936,12 @@ pub fn run_chromium_tick(
                         let qos_result = apollo_engine::engine::mediator::mediate(
                             &mach_eff,
                             &apollo_engine::engine::mediator::PreCondition {
-                                pid_identity: Some((*pid, identity.start_sec)),
+                                pid_identity: Some((*pid, identity.start_sec, identity.start_usec)),
                                 ..apollo_engine::engine::mediator::PreCondition::default()
                             },
                             &mach_effector,
                         )
-                        .map(|receipt| receipt.no_op)
-                        .map_err(|reason| format!("{reason:?}"));
+                        .map(|receipt| receipt.no_op);
                         output.decision_events.push(chromium_qos_restore_event(
                             action,
                             cycle_count,
@@ -913,6 +1001,54 @@ pub fn run_chromium_tick(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mach_denial_preserves_errno_target_and_capability_block() {
+        use apollo_engine::engine::{
+            actuation_metrics::ActuationMetrics, decision_ledger::CycleDecisionEvents,
+            mediator::BlockReason,
+        };
+        let error = BlockReason::OsError {
+            errno: libc::EPERM,
+            context: "task_for_pid failed: kern_return=5".into(),
+        };
+        assert!(super::is_task_port_denial(&error));
+        assert!(!super::is_task_port_denial(&BlockReason::OsError {
+            errno: libc::EPERM,
+            context: "task_policy_set failed: kern_return=5".into(),
+        }));
+        assert!(!super::is_task_port_denial(&BlockReason::OsError {
+            errno: libc::ESRCH,
+            context: "task_for_pid failed: kern_return=4".into(),
+        }));
+        let mut events = CycleDecisionEvents::default();
+        events.push(super::chromium_event(
+            &ChromiumAction::DemoteToEcores {
+                pid: 42,
+                name: "renderer".into(),
+            },
+            1,
+            ActuatorDecisionOutcome::Failed,
+            super::mach_policy_error_detail(&error),
+        ));
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+        assert_eq!(metrics.failed_by_reason.permission, 1);
+        assert_eq!(metrics.last_execution_failure.errno, Some(libc::EPERM));
+        assert_eq!(metrics.last_execution_failure.target, "renderer:pid:42");
+        assert!(metrics
+            .last_execution_failure
+            .error
+            .contains("kern_return=5"));
+        let blocked = BlockReason::GateRejected {
+            gate: "unsupported-actuator:mach-task-access".into(),
+        };
+        assert!(!super::is_task_port_denial(&blocked));
+        assert_eq!(
+            super::mach_policy_error_detail(&blocked),
+            "unsupported-actuator:mach-task-access"
+        );
+    }
+
     use super::{
         chromium_event, chromium_qos_restore_event, contextual_chromium_action_allowed,
         ecore_demote_suppressed_for_call,
@@ -1003,12 +1139,35 @@ mod tests {
 
         let reverted = chromium_qos_restore_event(&action, 12, Ok(false));
         let noop = chromium_qos_restore_event(&action, 12, Ok(true));
-        let failed = chromium_qos_restore_event(&action, 12, Err("mach denied".to_string()));
+        let failed = chromium_qos_restore_event(
+            &action,
+            12,
+            Err(apollo_engine::engine::mediator::BlockReason::OsError {
+                errno: libc::EPERM,
+                context: "task_for_pid failed: kern_return=5".into(),
+            }),
+        );
+        let blocked = chromium_qos_restore_event(
+            &action,
+            12,
+            Err(apollo_engine::engine::mediator::BlockReason::GateRejected {
+                gate: "unsupported-actuator:mach-task-access".into(),
+            }),
+        );
 
         assert_eq!(reverted.proposal.action_key, "thread_qos:chromium_recovery");
         assert_eq!(reverted.outcome, ActuatorDecisionOutcome::Reverted);
         assert_eq!(noop.outcome, ActuatorDecisionOutcome::NoOp);
         assert_eq!(failed.outcome, ActuatorDecisionOutcome::Failed);
+        assert!(failed.detail.contains("failed"));
+        assert_eq!(blocked.outcome, ActuatorDecisionOutcome::Blocked);
+        assert_eq!(blocked.detail, "unsupported-actuator:mach-task-access");
+        let mut events = apollo_engine::engine::decision_ledger::CycleDecisionEvents::default();
+        events.push(blocked);
+        let mut metrics = apollo_engine::engine::actuation_metrics::ActuationMetrics::default();
+        metrics.record_cycle(12, &events);
+        assert_eq!(metrics.failed_execution, 0);
+        assert_eq!(metrics.blocked_by_reason.unsupported_actuator, 1);
         assert!(failed.proposal.target.contains("pid:42"));
     }
 }

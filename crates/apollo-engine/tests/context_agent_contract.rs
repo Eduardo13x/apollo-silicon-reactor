@@ -14,8 +14,11 @@ fn summary(sequence: u64) -> ContextSummary {
         monotonic_ns: 10_000 + sequence,
         audio_output: TriState::Yes,
         audio_input: TriState::Unknown,
+        audio_output_overload_at_ns: None,
         visual_change_q: 0.25,
+        visual_change_available: true,
         interaction_q: 0.75,
+        interaction_available: true,
         permissions: ContextPermissions {
             screen_capture: PermissionState::Granted,
             microphone: PermissionState::Unknown,
@@ -23,6 +26,20 @@ fn summary(sequence: u64) -> ContextSummary {
             input_monitoring: PermissionState::Unknown,
         },
     }
+}
+
+#[test]
+fn default_output_overload_is_a_fresh_positive_event_not_an_audio_health_default() {
+    let mut value = summary(1);
+    assert!(!value.recent_output_overload(Some(10_000)));
+    value.audio_output_overload_at_ns = Some(10_000);
+    assert!(value.recent_output_overload(Some(10_000)));
+    assert!(!value.recent_output_overload(Some(9_999)));
+    assert!(!value.recent_output_overload(Some(5_000_010_001)));
+    assert!(!value.recent_output_overload(None));
+    assert!(value.bounded_request_bytes().is_ok());
+    value.audio_output_overload_at_ns = Some(0);
+    assert!(value.validate().is_err());
 }
 
 #[test]
@@ -46,6 +63,25 @@ fn valid_summary_roundtrips_and_stays_below_wire_limit() {
     assert!(bytes.len() <= MAX_CONTEXT_PAYLOAD_BYTES);
     let restored: ContextSummary = serde_json::from_slice(&bytes).expect("summary parses");
     assert_eq!(restored, value);
+}
+
+#[test]
+fn absent_context_producer_capabilities_are_unknown_not_measured_zero() {
+    let mut legacy = serde_json::to_value(summary(1)).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("visual_change_available");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("interaction_available");
+    let restored: ContextSummary = serde_json::from_value(legacy).unwrap();
+    assert_eq!(restored.measured_visual_change(), None);
+    assert_eq!(restored.sampled_interaction(), None);
+    let newer = summary(1);
+    assert_eq!(newer.measured_visual_change(), Some(0.25));
+    assert_eq!(newer.sampled_interaction(), Some(0.75));
 }
 
 #[test]

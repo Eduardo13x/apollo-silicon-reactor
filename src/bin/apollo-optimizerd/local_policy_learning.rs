@@ -19,12 +19,18 @@ use apollo_engine::engine::types::RootAction;
 use super::SharedState;
 
 pub fn windowserver_cpu(snapshot: &apollo_engine::collector::SystemSnapshot) -> f32 {
+    windowserver_cpu_observation(snapshot).unwrap_or(0.0)
+}
+
+pub fn windowserver_cpu_observation(
+    snapshot: &apollo_engine::collector::SystemSnapshot,
+) -> Option<f32> {
     snapshot
         .top_processes
         .iter()
-        .find(|p| p.name.contains("WindowServer"))
+        .find(|p| matches!(p.name.as_str(), "WindowServer" | "com.apple.WindowServer"))
         .map(|p| p.cpu_usage)
-        .unwrap_or(0.0)
+        .filter(|value| value.is_finite() && *value >= 0.0)
 }
 
 // ── Usage Learning Tick ────────────────────────────────────────────────────
@@ -606,6 +612,11 @@ mod tests {
     #[test]
     fn windowserver_cpu_empty_snapshot_returns_zero() {
         assert_eq!(windowserver_cpu(&snapshot_with(vec![])), 0.0);
+        assert_eq!(windowserver_cpu_observation(&snapshot_with(vec![])), None);
+        assert_eq!(
+            windowserver_cpu_observation(&snapshot_with(vec![proc(1, "WindowServer", 0.0)])),
+            Some(0.0)
+        );
     }
 
     #[test]

@@ -1,0 +1,102 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Apollo local load fixture</title>
+<style>
+body { margin: 0; }
+#tiles { display: grid; grid-template-columns: repeat(20, 1fr); }
+.tile { height: 24px; background: #234c73; }
+</style>
+<main id="tiles"></main>
+<script>
+"use strict";
+const send = (name, count) => fetch("/" + name, {
+    method: "POST", body: String(count),
+}).catch(() => {});
+
+async function web() {
+    const tiles = document.querySelector("#tiles");
+    for (let i = 0; i < 200; i++) {
+        tiles.append(Object.assign(document.createElement("div"), {className: "tile"}));
+    }
+    let frames = 0;
+    let transfers = 0;
+    function frame(t) {
+        for (let i = 0; i < tiles.children.length; i++) {
+            tiles.children[i].style.transform = "translateY(" + Math.sin(t / 160 + i) * 8 + "px)";
+        }
+        if (++frames % 15 === 0) send("frames", frames);
+        requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+    while (true) {
+        const result = await fetch("/payload", {cache: "no-store"});
+        const bytes = (await result.arrayBuffer()).byteLength;
+        if (bytes !== 256 * 1024) throw new Error("fixture payload incomplete");
+        send("transfers", ++transfers);
+        await new Promise(resolve => setTimeout(resolve, 200));
+    }
+}
+
+async function gather(peer) {
+    if (peer.iceGatheringState === "complete") return;
+    await new Promise(resolve => {
+        const changed = () => {
+            if (peer.iceGatheringState !== "complete") return;
+            peer.removeEventListener("icegatheringstatechange", changed);
+            resolve();
+        };
+        peer.addEventListener("icegatheringstatechange", changed);
+        changed();
+    });
+}
+
+async function call() {
+    const canvas = Object.assign(document.createElement("canvas"), {width: 320, height: 180});
+    const video = Object.assign(document.createElement("video"), {muted: true, autoplay: true});
+    document.body.append(video);
+    const output = canvas.captureStream(15);
+    const audio = new AudioContext();
+    await audio.resume();
+    const tone = audio.createOscillator();
+    const gain = audio.createGain();
+    const destination = audio.createMediaStreamDestination();
+    gain.gain.value = 0.01;
+    tone.connect(gain).connect(destination);
+    tone.start();
+    output.addTrack(destination.stream.getAudioTracks()[0]);
+    const painter = canvas.getContext("2d");
+    let t = 0;
+    setInterval(() => {
+        painter.fillStyle = "hsl(" + t++ % 360 + " 65% 35%)";
+        painter.fillRect(0, 0, 320, 180);
+        painter.fillStyle = "white";
+        painter.fillRect(t % 300, 60, 20, 20);
+    }, 66);
+    const sender = new RTCPeerConnection({iceServers: []});
+    const receiver = new RTCPeerConnection({iceServers: []});
+    output.getTracks().forEach(track => sender.addTrack(track, output));
+    receiver.ontrack = event => { video.srcObject = event.streams[0]; };
+    await sender.setLocalDescription(await sender.createOffer());
+    await gather(sender);
+    await receiver.setRemoteDescription(sender.localDescription);
+    await receiver.setLocalDescription(await receiver.createAnswer());
+    await gather(receiver);
+    await sender.setRemoteDescription(receiver.localDescription);
+    let frames = 0;
+    function presented() {
+        if (++frames % 8 === 0) send("frames", frames);
+        video.requestVideoFrameCallback(presented);
+    }
+    video.requestVideoFrameCallback(presented);
+    setInterval(async () => {
+        const stats = await receiver.getStats();
+        for (const entry of stats.values()) {
+            if (entry.type === "inbound-rtp" && entry.kind === "audio" && entry.packetsReceived > 0)
+                send("audio-packets", entry.packetsReceived);
+        }
+    }, 500);
+}
+
+const variant = new URLSearchParams(location.search).get("scenario");
+(variant === "call" ? call() : web()).catch(() => send("error", 1));
+</script>

@@ -48,7 +48,7 @@ impl GpuImaginationBackend {
 pub struct GpuImaginationGate {
     pub speculation_allowed: bool,
     pub memory_pressure: f64,
-    /// GPU utilization in [0, 1] when available.
+    /// Physical GPU utilization in [0, 1]; NaN indicates unavailable.
     pub gpu_load: f64,
     /// `None` means the public sensors did not report power. Unknown is not
     /// rewritten to zero; the remaining public load/thermal gates still apply.
@@ -64,7 +64,9 @@ impl GpuImaginationGate {
             Some("overhead-budget")
         } else if !self.memory_pressure.is_finite() || self.memory_pressure >= 0.55 {
             Some("memory-pressure")
-        } else if !self.gpu_load.is_finite() || self.gpu_load >= 0.20 {
+        } else if !(0.0..=1.0).contains(&self.gpu_load) {
+            Some("gpu-telemetry-unavailable")
+        } else if self.gpu_load >= 0.20 {
             Some("gpu-busy")
         } else if self
             .gpu_watts
@@ -1090,6 +1092,22 @@ mod tests {
             .blocker(),
             Some("gpu-power")
         );
+    }
+
+    #[test]
+    fn physical_zero_load_is_not_unavailable_or_an_invalid_fraction() {
+        let open = GpuImaginationGate {
+            speculation_allowed: true,
+            thermal_nominal: true,
+            ..Default::default()
+        };
+        assert_eq!(open.blocker(), None);
+        for gpu_load in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert_eq!(
+                GpuImaginationGate { gpu_load, ..open }.blocker(),
+                Some("gpu-telemetry-unavailable")
+            );
+        }
     }
 
     #[test]

@@ -59,14 +59,68 @@ pub struct ProcessIdentity {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BirthReadError {
+    Gone,
+    Unavailable,
+}
+
 impl ProcessIdentity {
+    /// A contemporaneous kernel parent PID, usable only if the complete PID
+    /// birth identity still matches this process. A cached sysinfo PPID alone
+    /// is insufficient for a direct parentage claim after reparenting.
+    #[cfg(target_os = "macos")]
+    pub fn current_parent_pid(&self) -> Option<u32> {
+        let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<ProcBsdInfo>() as i32;
+        let returned = unsafe {
+            proc_pidinfo(
+                self.pid as i32,
+                PROC_PIDTBSDINFO,
+                0,
+                &mut info as *mut _ as *mut c_void,
+                size,
+            )
+        };
+        (returned == size
+            && info.pbi_pid == self.pid
+            && info.pbi_start_tvsec == self.start_sec
+            && info.pbi_start_tvusec == self.start_usec
+            && info.pbi_ppid > 0)
+            .then_some(info.pbi_ppid)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn current_parent_pid(&self) -> Option<u32> {
+        None
+    }
     /// Query the kernel for the identity of `pid`.  Returns `None` if the
     /// process has already exited.
     #[cfg(target_os = "macos")]
     pub fn from_pid(pid: u32) -> Option<Self> {
+        let (start_sec, start_usec) = Self::birth_for_pid(pid)?;
+        let name = proc_name_for_pid(pid).unwrap_or_default();
+        Some(Self {
+            pid,
+            start_sec,
+            start_usec,
+            name,
+        })
+    }
+
+    pub fn birth_for_pid(pid: u32) -> Option<(u64, u64)> {
+        Self::probe_birth(pid).ok()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn probe_birth(pid: u32) -> Result<(u64, u64), BirthReadError> {
+        if pid == 0 || pid > i32::MAX as u32 {
+            return Err(BirthReadError::Unavailable);
+        }
         let mut info: ProcBsdInfo = unsafe { std::mem::zeroed() };
         let size = std::mem::size_of::<ProcBsdInfo>() as i32;
         let ret = unsafe {
+            *libc::__error() = 0;
             proc_pidinfo(
                 pid as i32,
                 PROC_PIDTBSDINFO,
@@ -75,16 +129,22 @@ impl ProcessIdentity {
                 size,
             )
         };
-        if ret <= 0 {
-            return None;
+        if ret <= 0 && unsafe { *libc::__error() } == libc::ESRCH {
+            return Err(BirthReadError::Gone);
         }
-        let name = proc_name_for_pid(pid).unwrap_or_default();
-        Some(Self {
-            pid,
-            start_sec: info.pbi_start_tvsec,
-            start_usec: info.pbi_start_tvusec,
-            name,
-        })
+        if ret != size
+            || info.pbi_pid != pid
+            || info.pbi_start_tvsec == 0
+            || info.pbi_start_tvusec >= 1_000_000
+        {
+            return Err(BirthReadError::Unavailable);
+        }
+        Ok((info.pbi_start_tvsec, info.pbi_start_tvusec))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(super) fn probe_birth(_pid: u32) -> Result<(u64, u64), BirthReadError> {
+        Err(BirthReadError::Unavailable)
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -99,11 +159,7 @@ impl ProcessIdentity {
 
     /// Returns `true` if the PID still corresponds to the same process.
     pub fn is_still_valid(&self) -> bool {
-        ProcessIdentity::from_pid(self.pid)
-            .map(|current| {
-                current.start_sec == self.start_sec && current.start_usec == self.start_usec
-            })
-            .unwrap_or(false)
+        Self::verify(self.pid, None, self.start_sec, self.start_usec)
     }
 
     /// Pure predicate: check whether this just-fetched identity matches the
@@ -139,15 +195,26 @@ impl ProcessIdentity {
         }
     }
 
-    /// One-shot identity check: fetch live `ProcessIdentity` for `pid` and
-    /// compare against expected fields. Returns `false` if the process is
-    /// already dead or any field check fails.
-    ///
-    /// Replaces the duplicated `verify_pid_identity` helper that lived in
-    /// both `execute_actions.rs` and `daemon main.rs::pid_identity_still_valid`.
+    /// Authorization requires an exact birth stamp, not an observational name match.
+    pub fn matches_exact(
+        &self,
+        expected_name: Option<&str>,
+        start_sec: u64,
+        start_usec: u64,
+    ) -> bool {
+        start_sec != 0
+            && self.start_sec == start_sec
+            && self.start_usec == start_usec
+            && self.matches(expected_name, start_sec, start_usec)
+    }
+
+    /// Recheck exact identity against the live process table.
     pub fn verify(pid: u32, expected_name: Option<&str>, start_sec: u64, start_usec: u64) -> bool {
+        if expected_name.is_none() {
+            return Self::birth_for_pid(pid) == Some((start_sec, start_usec));
+        }
         match Self::from_pid(pid) {
-            Some(id) => id.matches(expected_name, start_sec, start_usec),
+            Some(id) => id.matches_exact(expected_name, start_sec, start_usec),
             None => false,
         }
     }
@@ -610,6 +677,16 @@ mod tests {
         // check and rely on name match alone.
         let id = fixture("Brave Browser", 999_999, 999_999);
         assert!(id.matches(Some("Brave Browser"), 0, 0));
+    }
+
+    #[test]
+    fn actuation_requires_exact_birth_even_at_zero_microseconds() {
+        let later = fixture("Brave Browser", 1_000_000, 7);
+        assert!(!later.matches_exact(Some("Brave Browser"), 0, 0));
+        assert!(!later.matches_exact(Some("Brave Browser"), 1_000_000, 0));
+        assert!(!later.matches_exact(None, 1_000_000, 6));
+        assert!(later.matches_exact(None, 1_000_000, 7));
+        assert!(fixture("Brave Browser", 1_000_000, 0).matches_exact(None, 1_000_000, 0));
     }
 
     #[test]

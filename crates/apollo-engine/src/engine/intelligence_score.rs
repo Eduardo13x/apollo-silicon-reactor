@@ -81,11 +81,41 @@ pub fn project_pair_evidence(metrics: &serde_json::Value) -> PairEvidenceProject
 /// which is the strongest available evidence that an optimization helped the
 /// actual machine rather than merely executing successfully.
 fn project_verified_outcome_evidence(metrics: &serde_json::Value) -> PairEvidenceProjection {
-    let pair = project_pair_evidence(metrics);
+    // Legacy display projections saturate. For scoring, never silently erase
+    // harms by allocating an inconsistent total to successes first.
+    let coherent = |total: u64, good: &str, bad: &str, effect: &str| {
+        metrics[good]
+            .as_u64()
+            .zip(metrics[bad].as_u64())
+            .and_then(|(a, b)| a.checked_add(b))
+            .is_some_and(|n| n <= total)
+            && metrics[effect]
+                .as_f64()
+                .is_some_and(|x| (-1.0..=1.0).contains(&x))
+    };
+    let mut pair = project_pair_evidence(metrics);
+    if pair.attributed_observations == 0
+        || !coherent(
+            pair.attributed_observations,
+            "microexperiment_effective_total",
+            "microexperiment_harmful_total",
+            "microexperiment_mean_effect",
+        )
+    {
+        pair = PairEvidenceProjection::default();
+    }
     let gold = metrics["cognitive_rlcd_gold_observations"]
         .as_u64()
         .unwrap_or(0);
-    if gold == 0 || gold < pair.attributed_observations {
+    if gold == 0
+        || gold < pair.attributed_observations
+        || !coherent(
+            gold,
+            "cognitive_rlcd_useful_total",
+            "cognitive_rlcd_harmful_total",
+            "cognitive_rlcd_utility",
+        )
+    {
         return pair;
     }
 
@@ -3127,6 +3157,30 @@ mod tests {
         assert!(
             useful_score - harmful_score < 0.15,
             "utility-gated Dyna plus curation must remain a bounded D3 correction"
+        );
+    }
+
+    #[test]
+    fn contradictions_cannot_erase_harms_or_displace_coherent_gold() {
+        let mut m = serde_json::json!({
+            "microexperiment_pair_gold_total":8, "microexperiment_effective_total":2,
+            "microexperiment_harmful_total":6, "microexperiment_mean_effect":-0.1,
+            "cognitive_rlcd_gold_observations":10,"cognitive_rlcd_useful_total":10,
+            "cognitive_rlcd_harmful_total":1,"cognitive_rlcd_utility":0.7
+        });
+        assert_eq!(
+            project_verified_outcome_evidence(&m).harmful_observations,
+            6
+        );
+        m["microexperiment_effective_total"] = serde_json::json!(8);
+        assert_eq!(
+            project_verified_outcome_evidence(&m),
+            PairEvidenceProjection::default()
+        );
+        m["cognitive_rlcd_harmful_total"] = serde_json::json!(u64::MAX);
+        assert_eq!(
+            project_verified_outcome_evidence(&m),
+            PairEvidenceProjection::default()
         );
     }
 

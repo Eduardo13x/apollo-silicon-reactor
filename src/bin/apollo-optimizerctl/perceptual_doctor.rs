@@ -63,6 +63,47 @@ pub struct Report {
 /// daemon and cannot disagree with what the dashboard shows.
 pub fn diagnose(m: &RuntimeMetrics) -> Report {
     let mut checks = Vec::new();
+    if m.webflow_effect_owned == Some(false) {
+        checks.push(Check::new(
+            "webflow-action",
+            true,
+            format!(
+                "observation only; {} admissions, no owned lease",
+                m.webflow_admitted_total
+            ),
+        ));
+    }
+    if let Some(n) = m.browser_lcp_navigation_samples {
+        checks.push(Check::new(
+            "lcp-window",
+            n > 0,
+            format!(
+                "distinct navigations={} p95={}",
+                n,
+                m.browser_lcp_p95_ms
+                    .map_or_else(|| "n/a".to_string(), |v| format!("{v:.0}ms"))
+            ),
+        ));
+    }
+    if let Some(timing) = m.browser_navigation_timing {
+        let ms = |value: Option<u32>| value.map_or_else(|| "n/a".to_string(), |v| format!("{v}ms"));
+        let response_to_lcp = timing
+            .lcp_ms
+            .zip(timing.ttfb_ms)
+            .and_then(|(paint, byte)| paint.checked_sub(byte));
+        checks.push(Check::new(
+            "navigation-timing",
+            true,
+            format!(
+                "recent navigation: TTFB={} FCP={} LCP={} load={} after-first-byte-to-LCP={}",
+                ms(timing.ttfb_ms),
+                ms(timing.fcp_ms),
+                ms(timing.lcp_ms),
+                ms(timing.load_ms),
+                ms(response_to_lcp)
+            ),
+        ));
+    }
     let status = m.webflow_extension_status.as_str();
     let any_event = m.webflow_accepted_v1_total > 0 || m.webflow_accepted_v2_total > 0;
 

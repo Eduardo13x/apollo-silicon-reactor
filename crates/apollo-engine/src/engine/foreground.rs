@@ -33,9 +33,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use super::sleep_notifier::{PowerSampler, SleepNotifier};
 use crate::engine::lock_ext::LockRecover;
 
 // ── Data types ────────────────────────────────────────────────────────────────
@@ -50,6 +51,7 @@ const IDLE_BUNDLE_IDS: &[&str] = &[
 ];
 
 const IDLE_APP_NAMES: &[&str] = &["loginwindow", "ScreenSaverEngine"];
+const MAX_FOREGROUND_OUTPUT_BYTES: usize = 16 * 1024;
 
 /// Information about the currently focused macOS application.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,14 @@ pub enum ForegroundState {
 }
 
 impl ForegroundState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::App(_) => "app",
+            Self::Idle => "idle",
+            Self::Unavailable => "unavailable",
+        }
+    }
+
     /// Returns the foreground app if one is detected.
     pub fn app(&self) -> Option<&ForegroundApp> {
         match self {
@@ -152,7 +162,8 @@ pub struct ForegroundDetector {
     broken_retry_interval: Duration,
     /// Maximum time to wait for lsappinfo to respond.
     command_timeout: Duration,
-    state: Mutex<CachedState>,
+    state: Arc<Mutex<CachedState>>,
+    sampler: Option<PowerSampler<ForegroundState>>,
 }
 
 impl ForegroundDetector {
@@ -166,7 +177,8 @@ impl ForegroundDetector {
             cache_ttl: Duration::from_millis(200),
             broken_retry_interval: Duration::from_secs(60),
             command_timeout: Duration::from_millis(200),
-            state: Mutex::new(CachedState::default()),
+            state: Arc::new(Mutex::new(CachedState::default())),
+            sampler: None,
         }
     }
 
@@ -176,6 +188,35 @@ impl ForegroundDetector {
         self
     }
 
+    /// Daemon mode: the sentinel and control loop share one command reader.
+    /// Only recent-app *protection* reads the reader's private history; focus
+    /// itself must pass the epoch, generation and acquisition-age checks.
+    pub fn with_background_sampling(mut self, power: SleepNotifier) -> Self {
+        let reader = Self {
+            cache_ttl: self.cache_ttl,
+            broken_retry_interval: self.broken_retry_interval,
+            command_timeout: self.command_timeout,
+            state: self.state.clone(),
+            sampler: None,
+        };
+        let interval = (self.cache_ttl - self.cache_ttl / 5).max(Duration::from_millis(100));
+        self.sampler = Some(PowerSampler::start(
+            "apollo-focus",
+            power,
+            interval,
+            move |_, _, _| reader.detect_fresh(),
+        ));
+        self
+    }
+
+    pub fn invalidate(&self) {
+        if let Some(sampler) = &self.sampler {
+            sampler.invalidate();
+        } else {
+            self.state.lock_recover().last_detect_at = None;
+        }
+    }
+
     /// Detect the current foreground application.
     ///
     /// Returns a cached result if the cache is still valid. Otherwise,
@@ -183,53 +224,44 @@ impl ForegroundDetector {
     ///
     /// Cost: cached calls <1us, uncached calls ~5-10ms.
     pub fn detect(&self) -> ForegroundState {
+        if let Some(sampler) = &self.sampler {
+            return sampler
+                .latest(self.cache_ttl)
+                .map_or(ForegroundState::Unavailable, |(_, state)| state);
+        }
         let now = Instant::now();
 
-        // Fast path: return cached result if still valid.
-        {
+        let retry_later = {
             let guard = self.state.lock_recover();
-            if let Some(last_at) = guard.last_detect_at {
-                if now.duration_since(last_at) < self.cache_ttl {
-                    return guard.last_result.clone();
-                }
+            if guard
+                .last_detect_at
+                .is_some_and(|last| now.saturating_duration_since(last) < self.cache_ttl)
+            {
+                return guard.last_result.clone();
             }
-            // Check if lsappinfo is known broken and we haven't waited long enough to retry.
-            if guard.lsappinfo_broken {
-                if let Some(checked_at) = guard.lsappinfo_broken_checked_at {
-                    if now.duration_since(checked_at) < self.broken_retry_interval {
-                        // Still in broken-cooldown: try fallback only, then cache.
-                        drop(guard);
-                        let result = self.detect_via_osascript();
-                        let mut guard = self.state.lock_recover();
-                        guard.last_result = result.clone();
-                        guard.last_detect_at = Some(now);
-                        return result;
-                    }
-                }
-            }
-        }
-        // Lock released here -- external command runs without the lock.
-
-        // Try primary detection (lsappinfo).
-        let (result, lsappinfo_ok) = self.detect_via_lsappinfo();
-
-        // If lsappinfo failed, try fallback.
-        let result = if lsappinfo_ok {
-            result
+            guard.lsappinfo_broken
+                && guard.lsappinfo_broken_checked_at.is_some_and(|checked| {
+                    now.saturating_duration_since(checked) < self.broken_retry_interval
+                })
+        };
+        let (primary, ok) = if retry_later {
+            (ForegroundState::Unavailable, false)
+        } else {
+            self.detect_via_lsappinfo()
+        };
+        let result = if ok {
+            primary
         } else {
             self.detect_via_osascript()
         };
 
-        // Update cache.
         {
             let mut guard = self.state.lock_recover();
             guard.last_result = result.clone();
             guard.last_detect_at = Some(now);
-            if !lsappinfo_ok {
-                guard.lsappinfo_broken = true;
-                guard.lsappinfo_broken_checked_at = Some(now);
-            } else {
-                guard.lsappinfo_broken = false;
+            if !retry_later {
+                guard.lsappinfo_broken = !ok;
+                guard.lsappinfo_broken_checked_at = (!ok).then_some(now);
             }
             // Track recently active apps so minimized apps stay protected.
             if let ForegroundState::App(ref app) = result {
@@ -301,20 +333,18 @@ impl ForegroundDetector {
     /// Useful for reading the last-known foreground app without any I/O cost.
     /// Returns `ForegroundState::Unavailable` if no detection has occurred yet.
     pub fn cached(&self) -> ForegroundState {
+        if self.sampler.is_some() {
+            return self.detect();
+        }
         let guard = self.state.lock_recover();
         guard.last_result.clone()
     }
 
     /// Force a fresh detection, ignoring the cache.
     ///
-    /// Note: if multiple threads call this concurrently, each will independently
-    /// run detection. This is safe but may cause redundant external command calls.
+    /// In background mode this schedules a refresh and never waits for it.
     pub fn detect_fresh(&self) -> ForegroundState {
-        // Invalidate cache, then detect.
-        {
-            let mut guard = self.state.lock_recover();
-            guard.last_detect_at = None;
-        }
+        self.invalidate();
         self.detect()
     }
 
@@ -351,9 +381,8 @@ impl ForegroundDetector {
                 }
             }
             None => {
-                // lsappinfo worked but we couldn't parse details.
-                // This can happen with special system UIs (Notification Center, etc.).
-                (ForegroundState::Idle, true)
+                // A vanished ASN or unknown output is not proof of user idleness.
+                (ForegroundState::Unavailable, true)
             }
         }
     }
@@ -364,7 +393,8 @@ impl ForegroundDetector {
     /// Returns `Some("")` if the output is empty (no frontmost app).
     /// Returns `Some("ASN:0x0-0x46046")` on success.
     fn run_lsappinfo_front(&self) -> Option<String> {
-        let output = run_command_with_timeout("lsappinfo", &["front"], self.command_timeout)?;
+        let output =
+            run_command_with_timeout("/usr/bin/lsappinfo", &["front"], self.command_timeout)?;
 
         let text = String::from_utf8_lossy(&output.stdout);
         let trimmed = text.trim();
@@ -385,7 +415,7 @@ impl ForegroundDetector {
     /// Parses the key=value output to build a `ForegroundApp`.
     fn run_lsappinfo_info(&self, asn: &str) -> Option<ForegroundApp> {
         let output = run_command_with_timeout(
-            "lsappinfo",
+            "/usr/bin/lsappinfo",
             &[
                 "info", "-only", "pid", "-only", "bundleid", "-only", "name", asn,
             ],
@@ -408,11 +438,14 @@ impl ForegroundDetector {
             "whose frontmost is true"
         );
 
-        let output =
-            match run_command_with_timeout("osascript", &["-e", script], self.command_timeout) {
-                Some(o) => o,
-                None => return ForegroundState::Unavailable,
-            };
+        let output = match run_command_with_timeout(
+            "/usr/bin/osascript",
+            &["-e", script],
+            self.command_timeout,
+        ) {
+            Some(o) => o,
+            None => return ForegroundState::Unavailable,
+        };
 
         let text = String::from_utf8_lossy(&output.stdout);
         parse_osascript_output(&text)
@@ -448,9 +481,11 @@ fn is_idle_app(app: &ForegroundApp) -> bool {
 /// Extract an ASN from lsappinfo output text.
 ///
 /// Looks for the pattern `ASN:0x<hex>-0x<hex>` anywhere in the text.
-/// Returns `Some("")` if no ASN pattern is found but the command succeeded
-/// (indicating no frontmost app).
+/// Only an empty response means no frontmost app. Unrecognized text is unavailable.
 fn extract_asn(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some(String::new());
+    }
     // Walk the text looking for "ASN:" prefix.
     let mut search_from = 0;
     while let Some(start) = text[search_from..].find("ASN:") {
@@ -469,13 +504,21 @@ fn extract_asn(text: &str) -> Option<String> {
         let candidate = rest[..end].trim_end_matches(':');
 
         // Validate: must contain at least "ASN:0x" and a hyphen.
-        if candidate.len() >= 8 && candidate.contains('-') {
+        if candidate
+            .strip_prefix("ASN:0x")
+            .and_then(|value| value.split_once("-0x"))
+            .is_some_and(|(high, low)| {
+                !high.is_empty()
+                    && !low.is_empty()
+                    && high.bytes().all(|c| c.is_ascii_hexdigit())
+                    && low.bytes().all(|c| c.is_ascii_hexdigit())
+            })
+        {
             return Some(candidate.to_string());
         }
         search_from = abs_start + 4;
     }
-    // No ASN found -- the output was valid but empty / no frontmost app.
-    Some(String::new())
+    None
 }
 
 /// Parse the output of `lsappinfo info -only pid -only bundleid -only name <ASN>`.
@@ -489,6 +532,9 @@ fn extract_asn(text: &str) -> Option<String> {
 ///
 /// Values may be `[ NULL ]` if not available for a given app.
 fn parse_lsappinfo_info(text: &str) -> Option<ForegroundApp> {
+    if text.len() > MAX_FOREGROUND_OUTPUT_BYTES {
+        return None;
+    }
     let mut pid: Option<u32> = None;
     let mut name: Option<String> = None;
     let mut bundle_id: Option<String> = None;
@@ -497,6 +543,19 @@ fn parse_lsappinfo_info(text: &str) -> Option<ForegroundApp> {
         let line = line.trim();
         if line.is_empty() {
             continue;
+        }
+
+        // Current macOS emits a quoted summary header, not LSDisplayName.
+        // Reuse the JSON string parser for escaped quotes and Unicode.
+        if line.starts_with('"') {
+            let mut strings = serde_json::Deserializer::from_str(line).into_iter::<String>();
+            if let Some(Ok(header)) = strings.next() {
+                let suffix = line[strings.byte_offset()..].trim_start();
+                if suffix.starts_with("ASN:") && extract_asn(suffix).is_some() {
+                    name = Some(header);
+                    continue;
+                }
+            }
         }
 
         // Split on first '=' only.
@@ -511,15 +570,21 @@ fn parse_lsappinfo_info(text: &str) -> Option<ForegroundApp> {
         let val = val_raw.trim().trim_matches('"');
 
         // Skip NULL values.
-        if val.contains("NULL") {
+        if val == "[ NULL ]" {
             continue;
         }
 
         match key {
             "pid" => {
-                pid = val.trim().parse::<u32>().ok();
+                // Summary PIDs carry flags after the decimal token.
+                let token = val.split_whitespace().next()?;
+                let parsed = token.parse::<u32>().ok()?;
+                if parsed == 0 || parsed > i32::MAX as u32 {
+                    return None;
+                }
+                pid = Some(parsed);
             }
-            "CFBundleIdentifier" => {
+            "CFBundleIdentifier" | "bundleID" => {
                 let clean = val.trim().to_string();
                 if !clean.is_empty() {
                     bundle_id = Some(clean);
@@ -540,6 +605,12 @@ fn parse_lsappinfo_info(text: &str) -> Option<ForegroundApp> {
     let display_name = name
         .or_else(|| bundle_id.clone())
         .unwrap_or_else(|| format!("pid-{pid}"));
+    if display_name.is_empty()
+        || display_name.chars().count() > 256
+        || bundle_id.as_ref().is_some_and(|value| value.len() > 256)
+    {
+        return None;
+    }
 
     Some(ForegroundApp {
         pid,
@@ -561,7 +632,7 @@ fn parse_osascript_output(text: &str) -> ForegroundState {
     // Use rsplitn to split from the right, handling names with commas.
     let parts: Vec<&str> = trimmed.rsplitn(2, ", ").collect();
     if parts.len() != 2 {
-        return ForegroundState::Idle;
+        return ForegroundState::Unavailable;
     }
 
     // rsplitn reverses: parts[0] = PID, parts[1] = name
@@ -569,12 +640,12 @@ fn parse_osascript_output(text: &str) -> ForegroundState {
     let name = parts[1].trim().to_string();
 
     let pid = match pid_str.parse::<u32>() {
-        Ok(p) => p,
-        Err(_) => return ForegroundState::Idle,
+        Ok(p) if p > 0 && p <= i32::MAX as u32 => p,
+        _ => return ForegroundState::Unavailable,
     };
 
     if name.is_empty() {
-        return ForegroundState::Idle;
+        return ForegroundState::Unavailable;
     }
 
     let app = ForegroundApp {
@@ -595,41 +666,107 @@ fn parse_osascript_output(text: &str) -> ForegroundState {
 
 /// Run an external command with a timeout.
 ///
-/// Spawns a thread to execute the command and waits up to `timeout` for it.
-/// Returns `None` if the command fails to start, times out, or exits non-zero.
-///
-/// # Thread lifetime
-///
-/// The spawned thread owns the `Command` child process. If the receiver times
-/// out, the thread continues running until `Command::output()` completes (which
-/// waits for the child process to exit). The child's stdout/stderr are captured
-/// in memory and dropped when the thread finishes. No process leak occurs.
-///
-/// For typical `lsappinfo` / `osascript` calls (~5-50ms), the thread lifetime
-/// is negligible. In pathological cases (hung command), the thread lingers until
-/// the OS-level timeout or the process exits.
-fn run_command_with_timeout(
+/// Drain bounded stdout without a reader thread. Timeout and overflow both
+/// kill and reap the query instead of abandoning a child behind the daemon.
+#[cfg(unix)]
+pub(super) fn run_command_with_timeout(
     program: &str,
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
-    let program = program.to_string();
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    run_bounded_query(program, args, timeout, false)
+}
 
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let result = Command::new(&program).args(&args).output();
-        // If the receiver has been dropped (timeout), this send fails silently.
-        let _ = tx.send(result);
-    });
+/// Some macOS tools (notably codesign) write their result on stderr. Merge
+/// both descriptors into one bounded pipe so neither can block the other.
+#[cfg(unix)]
+pub(super) fn run_bounded_query(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    merge_stderr: bool,
+) -> Option<std::process::Output> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::process::Stdio;
 
-    let output = rx.recv_timeout(timeout).ok()?.ok()?;
-
-    if output.status.success() {
-        Some(output)
+    let started = Instant::now();
+    let (mut stdout, writer) = std::io::pipe().ok()?;
+    let stderr = if merge_stderr {
+        Stdio::from(writer.try_clone().ok()?)
     } else {
-        None
+        Stdio::null()
+    };
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(writer)
+        .stderr(stderr)
+        .spawn()
+        .ok()?;
+    let result = (|| {
+        let fd = stdout.as_raw_fd();
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(512);
+        let mut buffer = [0_u8; 512];
+        let mut eof = false;
+        loop {
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if bytes.len() + n > MAX_FOREGROUND_OUTPUT_BYTES {
+                            return None;
+                        }
+                        bytes.extend_from_slice(&buffer[..n]);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                        if started.elapsed() >= timeout {
+                            return None;
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+            if let Some(status) = child.try_wait().ok()? {
+                if !status.success() {
+                    return None;
+                }
+                if eof {
+                    return Some(std::process::Output {
+                        status,
+                        stdout: bytes,
+                        stderr: Vec::new(),
+                    });
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    })();
+    if result.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
+    result
+}
+
+#[cfg(not(unix))]
+fn run_command_with_timeout(
+    _program: &str,
+    _args: &[&str],
+    _timeout: Duration,
+) -> Option<std::process::Output> {
+    None
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -665,7 +802,7 @@ mod tests {
     #[test]
     fn extract_asn_no_match() {
         let asn = extract_asn("some random output without asn");
-        assert_eq!(asn, Some(String::new()));
+        assert_eq!(asn, None);
     }
 
     #[test]
@@ -696,6 +833,117 @@ mod tests {
         assert_eq!(app.pid, 2766);
         assert_eq!(app.name, "iTerm2");
         assert_eq!(app.bundle_id, Some("com.googlecode.iterm2".to_string()));
+    }
+
+    #[test]
+    fn parse_info_live_summary_with_annotated_pid() {
+        let text = r#""Helium" ASN:0x0-0x23c23c: (in front)
+    bundleID="net.imput.helium"
+    bundle path=[ NULL ]
+    executable path=[ NULL ]
+    pid = 82410 !cgsConnection !signalled type=[ NULL ] flavor=[ NULL ]"#;
+        let app = parse_lsappinfo_info(text).expect("actual lsappinfo output");
+        assert_eq!(app.pid, 82410);
+        assert_eq!(app.name, "Helium");
+        assert_eq!(app.bundle_id.as_deref(), Some("net.imput.helium"));
+    }
+
+    #[test]
+    fn parse_info_summary_preserves_escaped_name_and_rejects_invalid_pid() {
+        let app = parse_lsappinfo_info(
+            "\"App \\\"Quoted\\\" \\u00e9\" ASN:0x0-0x100: (in front)\n pid = 42 !signalled",
+        )
+        .unwrap();
+        assert_eq!(app.name, "App \"Quoted\" \u{e9}");
+        for pid in ["0", "-1", "42invalid", "4294967296"] {
+            let text = format!("\"App\" ASN:0x0-0x100:\n pid = {pid} !signalled");
+            assert!(parse_lsappinfo_info(&text).is_none(), "{pid}");
+        }
+    }
+
+    #[test]
+    fn malformed_foreground_output_is_unavailable_not_idle() {
+        assert_eq!(extract_asn("some random output without asn"), None);
+        assert_eq!(
+            parse_osascript_output("Safari, not_a_number"),
+            ForegroundState::Unavailable
+        );
+        assert_eq!(
+            parse_osascript_output("Safari, 0"),
+            ForegroundState::Unavailable
+        );
+        assert_eq!(
+            parse_osascript_output("not an application result"),
+            ForegroundState::Unavailable
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_command_timeout_kills_and_reaps_child() {
+        let marker = tempfile::NamedTempFile::new().unwrap();
+        let path = marker.path().to_str().unwrap();
+        let script = "printf '%s' $$ > \"$1\"; exec sleep 30";
+        assert!(run_command_with_timeout(
+            "/bin/sh",
+            &["-c", script, "foreground-test", path],
+            Duration::from_millis(150),
+        )
+        .is_none());
+        let pid: libc::pid_t = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        let mut status = 0;
+        // ECHILD proves the owned child was already reaped, not just signalled.
+        assert_eq!(
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+            -1,
+            "timed-out query was not reaped"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_signature_pipe_includes_stderr_and_rejects_overflow() {
+        let timeout = Duration::from_secs(2);
+        let out = run_bounded_query(
+            "/bin/sh",
+            &["-c", "printf abc; printf def >&2"],
+            timeout,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.stdout, b"abcdef");
+        assert!(
+            run_bounded_query("/bin/sh", &["-c", "printf '%17000s' x >&2"], timeout, true)
+                .is_none()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn foreground_command_bounds_output_and_checks_exit_status() {
+        let output = run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "printf 'foreground'"],
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert_eq!(output.stdout, b"foreground");
+        assert!(run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "printf 'foreground'; exit 1"],
+            Duration::from_secs(1),
+        )
+        .is_none());
+        assert!(run_command_with_timeout(
+            "/bin/sh",
+            &["-c", "printf '%17000s' x"],
+            Duration::from_secs(1),
+        )
+        .is_none());
     }
 
     #[test]
@@ -868,7 +1116,7 @@ mod tests {
     #[test]
     fn parse_osascript_invalid_pid() {
         let state = parse_osascript_output("Safari, not_a_number\n");
-        assert_eq!(state, ForegroundState::Idle);
+        assert_eq!(state, ForegroundState::Unavailable);
     }
 
     // ── ForegroundState API tests ─────────────────────────────────────────

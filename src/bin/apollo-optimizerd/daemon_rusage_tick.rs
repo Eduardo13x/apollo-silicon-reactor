@@ -28,7 +28,7 @@ use apollo_engine::engine::proc_taskinfo;
 ///
 /// Returns a map from process name → cpu_wall_ratio ∈ [0.0, 1.0].
 pub fn compute_cpu_wall_ratios(
-    snapshot: &SystemSnapshot,
+    snapshot: &mut SystemSnapshot,
     last_rusage_at: &mut Instant,
     rusage_cpu_prev: &mut HashMap<u32, (u64, u64, u64)>,
 ) -> HashMap<String, f32> {
@@ -38,18 +38,20 @@ pub fn compute_cpu_wall_ratios(
     let mut cpu_wall_ratios: HashMap<String, f32> = HashMap::new();
     let mut new_rusage_prev: HashMap<u32, (u64, u64, u64)> = HashMap::new();
 
-    for p in &snapshot.top_processes {
+    for p in &mut snapshot.top_processes {
+        p.cpu_wall_ratio = None;
         if let Some(ri) = proc_taskinfo::get_rusage_info(p.pid) {
             let total_cpu = ri.user_time_ns + ri.system_time_ns;
             if let Some(&(prev_user, prev_system, prev_start)) = rusage_cpu_prev.get(&p.pid) {
                 // PID recycling guard: proc_start_abstime change = different process.
-                if ri.proc_start_abstime == prev_start {
+                if prev_start != 0 && ri.proc_start_abstime == prev_start {
                     let prev_total = prev_user + prev_system;
                     if total_cpu >= prev_total {
                         let delta_cpu = total_cpu - prev_total;
                         let delta_wall = elapsed_rusage.as_nanos() as u64;
                         if delta_wall > 0 {
                             let ratio = (delta_cpu as f64 / delta_wall as f64).min(1.0) as f32;
+                            p.cpu_wall_ratio = Some(ratio);
                             cpu_wall_ratios.insert(p.name.clone(), ratio);
                         }
                     }

@@ -183,6 +183,9 @@ pub struct AppStats {
     pub dominant_workload: Option<WorkloadType>,
     /// Seconds since last interaction.
     pub secs_since_last_use: u64,
+    /// One decay per dormant stretch, including across daemon restarts.
+    #[serde(default)]
+    pub dormancy_decayed: bool,
 }
 
 // ── Hour-of-day model ─────────────────────────────────────────────────────────
@@ -203,6 +206,7 @@ pub struct UserProfile {
     current_foreground: Option<String>,
     /// When the current foreground session started.
     session_start: Option<Instant>,
+    session_hour: u8,
     /// Recent session history (last 200 sessions).
     session_history: VecDeque<AppSession>,
     /// Classifiers — retained for serde/persisted-shape compatibility even
@@ -247,6 +251,7 @@ impl UserProfile {
             current_workload: WorkloadType::Idle,
             current_foreground: None,
             session_start: None,
+            session_hour: 0,
             session_history: VecDeque::new(),
             workload_sigs,
             workload_sig_acs,
@@ -264,41 +269,36 @@ impl UserProfile {
         running_processes: &[&str],
         hour_of_day: u8,
     ) {
-        // Track staleness: increment secs_since_last_use for all apps NOT in foreground.
-        let elapsed_secs = self
-            .last_observe
-            .map(|t| t.elapsed().as_secs())
-            .unwrap_or(0);
-        self.last_observe = Some(Instant::now());
+        let now = Instant::now();
+        let hour_of_day = hour_of_day % 24;
+        // Carry fractional seconds across fast cycles instead of losing them on every tick.
+        let last = self.last_observe.get_or_insert(now);
+        let elapsed_secs = now.saturating_duration_since(*last).as_secs();
+        *last += std::time::Duration::from_secs(elapsed_secs);
         for (name, stats) in &mut self.app_stats {
             if foreground_app == Some(name.as_str()) {
                 stats.secs_since_last_use = 0;
+                stats.dormancy_decayed = false;
             } else {
                 stats.secs_since_last_use = stats.secs_since_last_use.saturating_add(elapsed_secs);
             }
         }
 
-        let new_workload = self.detect_workload(foreground_app, running_processes);
-        self.current_workload = new_workload;
-
-        match (foreground_app, &self.current_foreground) {
-            (Some(new), Some(old)) if new != old => {
-                // App switched — close previous session
-                self.close_session(old.clone(), hour_of_day);
-                self.open_session(new.to_string());
+        // The transition belongs to the outgoing session. Never teach its stats
+        // the workload of the app the user just switched TO.
+        if self.current_foreground.as_deref() != foreground_app {
+            if let Some(old) = self.current_foreground.take() {
+                self.close_session(old, now);
             }
-            (Some(new), None) => {
-                self.open_session(new.to_string());
+            if let Some(new) = foreground_app {
+                self.current_foreground = Some(new.to_owned());
+                self.session_start = Some(now);
+                self.session_hour = hour_of_day;
             }
-            (None, Some(old)) => {
-                self.close_session(old.clone(), hour_of_day);
-                self.current_foreground = None;
-                self.session_start = None;
-            }
-            _ => {}
         }
 
-        self.current_foreground = foreground_app.map(|s| s.to_string());
+        let new_workload = self.detect_workload(foreground_app, running_processes);
+        self.current_workload = new_workload;
 
         // Update hour model
         let entry = self.hour_model[hour_of_day as usize]
@@ -315,10 +315,14 @@ impl UserProfile {
 
     /// Most likely workload at a given hour based on history.
     pub fn likely_workload_at_hour(&self, hour: u8) -> WorkloadType {
-        let profile = &self.hour_model[hour as usize];
+        let profile = &self.hour_model[usize::from(hour % 24)];
         profile
             .iter()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|(_, count)| count.is_finite() && **count > 0.0)
+            .max_by(|a, b| {
+                a.1.total_cmp(b.1)
+                    .then_with(|| a.0.as_kebab().cmp(b.0.as_kebab()))
+            })
             .map(|(k, _)| *k)
             .unwrap_or(WorkloadType::General)
     }
@@ -360,7 +364,7 @@ impl UserProfile {
     ///
     /// 1. **Decay** — apps idle longer than `decay_after_secs` (default 30 d)
     ///    have their `total_foreground_secs` multiplied by `decay_factor`
-    ///    (default 0.5). Their imprint shrinks each pass without dropping
+    ///    (default 0.5) once per absence, except lifetime-grace apps. This avoids dropping
     ///    them, so an app reopened after a month doesn't have to rebuild
     ///    history from zero — it just weighs less than active apps.
     ///
@@ -380,25 +384,27 @@ impl UserProfile {
         decay_factor: f32,
         grace_secs: u64,
     ) -> usize {
-        let mut to_remove: Vec<String> = Vec::new();
-        for (name, stats) in &mut self.app_stats {
-            if stats.secs_since_last_use > evict_after_secs
-                && stats.total_foreground_secs < grace_secs
-            {
-                to_remove.push(name.clone());
-            } else if stats.secs_since_last_use > decay_after_secs {
-                // Cosmetic for current relevance buckets, but future-proof:
-                // any future weight that reads total_foreground_secs sees a
-                // smaller imprint for dormant apps.
-                stats.total_foreground_secs =
-                    ((stats.total_foreground_secs as f32) * decay_factor) as u64;
+        let before = self.app_stats.len();
+        self.app_stats.retain(|_, stats| {
+            if stats.total_foreground_secs >= grace_secs {
+                return true;
             }
-        }
-        let evicted = to_remove.len();
-        for name in to_remove {
-            self.app_stats.remove(&name);
-        }
-        evicted
+            if stats.secs_since_last_use > evict_after_secs {
+                return false;
+            }
+            if stats.secs_since_last_use > decay_after_secs
+                && !stats.dormancy_decayed
+                && (0.0..1.0).contains(&decay_factor)
+            {
+                stats.total_foreground_secs =
+                    (stats.total_foreground_secs as f64 * f64::from(decay_factor)) as u64;
+                stats.avg_session_secs =
+                    stats.total_foreground_secs / u64::from(stats.launch_count.max(1));
+                stats.dormancy_decayed = true;
+            }
+            true
+        });
+        before - self.app_stats.len()
     }
 
     /// Confidence (0.0–1.0) that a process is needed for the current workload.
@@ -442,11 +448,9 @@ impl UserProfile {
             None
         };
 
-        // Foreground app gets 3× weight
-        if let Some(fg) = foreground {
-            if let Some(wl) = check_target(fg) {
-                *scores.entry(wl).or_insert(0) += 3;
-            }
+        let focus = foreground.and_then(&check_target);
+        if let Some(wl) = focus {
+            *scores.entry(wl).or_insert(0) += 3;
         }
 
         // Background processes get 1× weight
@@ -458,30 +462,25 @@ impl UserProfile {
 
         scores
             .iter()
-            .max_by_key(|(_, v)| *v)
+            .max_by_key(|(wl, votes)| (**votes, Some(**wl) == focus, wl.as_kebab()))
             .map(|(k, _)| *k)
             .unwrap_or(WorkloadType::General)
     }
 
-    fn open_session(&mut self, app: String) {
-        self.current_foreground = Some(app);
-        self.session_start = Some(Instant::now());
-    }
-
-    fn close_session(&mut self, app: String, hour: u8) {
-        let duration_secs = self
-            .session_start
-            .take()
-            .map(|s| s.elapsed().as_secs())
-            .unwrap_or(0);
+    fn close_session(&mut self, app: String, now: Instant) {
+        let Some(started_at) = self.session_start.take() else {
+            return;
+        };
+        let duration_secs = now.saturating_duration_since(started_at).as_secs();
 
         let workload = self.current_workload;
 
         let stats = self.app_stats.entry(app.clone()).or_default();
-        stats.total_foreground_secs += duration_secs;
-        stats.launch_count += 1;
+        stats.total_foreground_secs = stats.total_foreground_secs.saturating_add(duration_secs);
+        stats.launch_count = stats.launch_count.saturating_add(1);
         stats.avg_session_secs = stats.total_foreground_secs / stats.launch_count as u64;
         stats.secs_since_last_use = 0;
+        stats.dormancy_decayed = false;
         // Only set dominant_workload if not yet determined
         if stats.dominant_workload.is_none() {
             stats.dominant_workload = Some(workload);
@@ -492,10 +491,10 @@ impl UserProfile {
         }
         self.session_history.push_back(AppSession {
             app_name: app,
-            started_at: Instant::now(),
+            started_at,
             duration_secs,
             workload,
-            hour_of_day: hour,
+            hour_of_day: self.session_hour,
         });
     }
 }
@@ -560,6 +559,7 @@ impl UserProfile {
             if let Some(hour_data) = p.hour_model.get(i) {
                 hour_data
                     .iter()
+                    .filter(|(_, v)| v.is_finite() && **v > 0.0)
                     .filter_map(|(k, v)| workload_type_from_str(k).map(|wl| (wl, *v)))
                     .collect()
             } else {
@@ -699,6 +699,35 @@ mod tests {
     }
 
     #[test]
+    fn outgoing_session_keeps_its_own_evidence() {
+        let mut up = UserProfile::new();
+        up.observe(Some("Xcode"), &["VLC", "VLC", "VLC"], 23);
+        assert_eq!(up.current_workload(), WorkloadType::Coding);
+        let started = up.session_start.unwrap();
+        up.observe(Some("Xcode"), &[], 0);
+        up.observe(Some("VLC"), &[], 0);
+        up.observe(None, &[], 1);
+        assert_eq!(up.session_history.len(), 2);
+        assert_eq!(up.session_history[0].started_at, started);
+        assert_eq!(up.session_history[0].hour_of_day, 23);
+        assert_eq!(
+            up.app_stats["Xcode"].dominant_workload,
+            Some(WorkloadType::Coding)
+        );
+        assert_eq!(
+            up.app_stats["VLC"].dominant_workload,
+            Some(WorkloadType::MediaPlayback)
+        );
+    }
+
+    #[test]
+    fn legacy_stats_do_not_require_a_decay_marker() {
+        let stats: AppStats = serde_json::from_str(r#"{"total_foreground_secs":42,"launch_count":2,"avg_session_secs":21,"dominant_workload":"coding","secs_since_last_use":0}"#).unwrap();
+        assert!(!stats.dormancy_decayed);
+        assert_eq!(stats.total_foreground_secs, 42);
+    }
+
+    #[test]
     fn prune_stale_evicts_idle_low_usage_apps() {
         let mut up = UserProfile::new();
         up.app_stats.insert(
@@ -709,6 +738,7 @@ mod tests {
                 avg_session_secs: 60,
                 dominant_workload: None,
                 secs_since_last_use: 100 * 86_400, // 100 days idle
+                dormancy_decayed: false,
             },
         );
         let evicted = up.prune_stale(30 * 86_400, 90 * 86_400, 0.5, 50 * 3_600);
@@ -727,11 +757,16 @@ mod tests {
                 avg_session_secs: 4 * 3_600,
                 dominant_workload: Some(WorkloadType::VideoEdit),
                 secs_since_last_use: 100 * 86_400, // 100 days idle
+                dormancy_decayed: false,
             },
         );
         let evicted = up.prune_stale(30 * 86_400, 90 * 86_400, 0.5, 50 * 3_600);
         assert_eq!(evicted, 0);
         assert!(up.app_stats.contains_key("FinalCutPro"));
+        assert_eq!(
+            up.app_stats["FinalCutPro"].total_foreground_secs,
+            200 * 3_600
+        );
     }
 
     #[test]
@@ -745,12 +780,22 @@ mod tests {
                 avg_session_secs: 100,
                 dominant_workload: None,
                 secs_since_last_use: 45 * 86_400, // 45 days — between decay and evict
+                dormancy_decayed: false,
             },
         );
         let evicted = up.prune_stale(30 * 86_400, 90 * 86_400, 0.5, 50 * 3_600);
         assert_eq!(evicted, 0);
         let stats = up.app_stats.get("OldButRecent").expect("not evicted");
         assert_eq!(stats.total_foreground_secs, 500); // halved
+        let json = serde_json::to_string(&up.to_persisted()).unwrap();
+        let mut restored = UserProfile::from_persisted(serde_json::from_str(&json).unwrap());
+        restored.prune_stale(30 * 86_400, 90 * 86_400, 0.5, 50 * 3_600);
+        assert_eq!(
+            restored.app_stats["OldButRecent"].total_foreground_secs,
+            500
+        );
+        restored.observe(Some("OldButRecent"), &[], 5);
+        assert!(!restored.app_stats["OldButRecent"].dormancy_decayed);
     }
 
     #[test]
@@ -764,6 +809,7 @@ mod tests {
                 avg_session_secs: 100,
                 dominant_workload: None,
                 secs_since_last_use: 60, // active 1 min ago
+                dormancy_decayed: false,
             },
         );
         let evicted = up.prune_stale(30 * 86_400, 90 * 86_400, 0.5, 50 * 3_600);

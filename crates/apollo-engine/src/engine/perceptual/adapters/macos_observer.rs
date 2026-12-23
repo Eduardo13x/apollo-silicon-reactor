@@ -35,6 +35,7 @@ pub struct MacOsGenericObservationAdapter {
     producer_id: PerceptualId,
     samples: Vec<ForegroundResponseSample>,
     window_started_at_ms: u64,
+    last_sample_at_ms: Option<u64>,
     sequence: u64,
     health: AdapterHealth,
 }
@@ -47,9 +48,32 @@ impl MacOsGenericObservationAdapter {
         }
     }
 
+    pub fn reset_window(&mut self) {
+        self.samples.clear();
+        self.last_sample_at_ms = None;
+    }
+
     /// Feed one cycle's worth of signal. Cheap by construction: this runs on the
     /// daemon's hot path and must not allocate per sample beyond the window.
     pub fn observe(&mut self, sample: ForegroundResponseSample, now_ms: u64) {
+        if self.last_sample_at_ms.is_some_and(|last| now_ms < last)
+            || self
+                .samples
+                .last()
+                .is_some_and(|last| last.foreground_hash != sample.foreground_hash)
+        {
+            self.reset_window();
+        }
+        self.last_sample_at_ms = Some(now_ms);
+        if sample.foreground_hash == 0
+            || !sample.perceptual_latency_score.is_finite()
+            || !sample.fluidity_score.is_finite()
+            || !(0.0..=1.0).contains(&sample.perceptual_latency_score)
+            || !(0.0..=1.0).contains(&sample.fluidity_score)
+        {
+            self.health.rejected_total = self.health.rejected_total.saturating_add(1);
+            return;
+        }
         if self.samples.is_empty() {
             self.window_started_at_ms = now_ms;
         }
@@ -65,26 +89,33 @@ impl MacOsGenericObservationAdapter {
     /// was waiting for anything — and emitting one would dilute every aggregate
     /// with idle time.
     pub fn close_window(&mut self, now_ms: u64) -> Option<PerceptualEventEnvelope> {
+        if self.last_sample_at_ms.is_some_and(|last| now_ms < last) {
+            self.reset_window();
+            return None;
+        }
         if self.samples.is_empty()
             || now_ms.saturating_sub(self.window_started_at_ms) < u64::from(WINDOW_MS)
         {
             return None;
         }
         let samples = std::mem::take(&mut self.samples);
-        let signal_count = samples.iter().filter(|s| s.human_active).count() as u32;
+        let mut sluggish_sum = 0.0;
+        let mut fluidity_sum = 0.0;
+        let mut signal_count = 0_u32;
+        for sample in &samples {
+            if !sample.human_active {
+                continue;
+            }
+            signal_count = signal_count.saturating_add(1);
+            sluggish_sum += sample.perceptual_latency_score.clamp(0.0, 1.0);
+            fluidity_sum += sample.fluidity_score.clamp(0.0, 1.0);
+        }
         if signal_count == 0 {
             return None;
         }
-        let sluggishness = samples
-            .iter()
-            .map(|s| s.perceptual_latency_score.clamp(0.0, 1.0))
-            .sum::<f64>()
-            / samples.len() as f64;
-        let fluidity = samples
-            .iter()
-            .map(|s| s.fluidity_score.clamp(0.0, 1.0))
-            .sum::<f64>()
-            / samples.len() as f64;
+        let measured = f64::from(signal_count);
+        let sluggishness = sluggish_sum / measured;
+        let fluidity = fluidity_sum / measured;
         let foreground = samples.last().map_or(0, |s| s.foreground_hash);
         self.sequence = self.sequence.saturating_add(1);
 
@@ -129,7 +160,8 @@ impl MacOsGenericObservationAdapter {
                     },
                     legacy_contract: false,
                 },
-                window_ms: WINDOW_MS,
+                window_ms: u32::try_from(now_ms.saturating_sub(self.window_started_at_ms))
+                    .unwrap_or(u32::MAX),
                 signal_count,
                 sluggishness_q: (sluggishness * f64::from(QUALITY_SCALE)) as u16,
                 measurement: PerceptualMeasurement {
@@ -207,6 +239,133 @@ mod tests {
         assert!(adapter.close_window(1_000).is_none());
         adapter.observe(sample(0.2, true), 1_000);
         assert!(adapter.close_window(u64::from(WINDOW_MS) + 1).is_some());
+    }
+
+    #[test]
+    fn a_delayed_close_reports_the_actual_aggregation_span() {
+        let mut adapter = MacOsGenericObservationAdapter::new(PerceptualId([1; 16]));
+        adapter.observe(
+            ForegroundResponseSample {
+                foreground_hash: 1,
+                perceptual_latency_score: 0.2,
+                fluidity_score: 0.9,
+                human_active: true,
+            },
+            1,
+        );
+        let envelope = adapter.close_window(121_001).unwrap();
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("window");
+        };
+        assert_eq!(window.window_ms, 121_000);
+    }
+
+    #[test]
+    fn foreground_change_does_not_relabel_the_previous_apps_window() {
+        let mut adapter = adapter();
+        adapter.observe(sample(0.9, true), 0);
+        let mut next = sample(0.1, true);
+        next.foreground_hash = 0xCAFE;
+        adapter.observe(next, 7_000);
+        assert!(
+            adapter.close_window(8_001).is_none(),
+            "new foreground needs its own window"
+        );
+        let envelope = adapter.close_window(15_001).unwrap();
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("window");
+        };
+        assert_eq!(
+            window.header.scope.context_hash,
+            Some(ContextBucket(0xCAFE))
+        );
+        assert_eq!(window.sluggishness_q, 100);
+        assert_eq!(window.signal_count, 1);
+    }
+
+    #[test]
+    fn explicit_scope_reset_drops_inflight_samples_without_reusing_sequence() {
+        let mut adapter = adapter();
+        adapter.observe(sample(0.9, true), 0);
+        adapter.reset_window();
+        adapter.observe(sample(0.1, true), 7_000);
+        assert!(adapter.close_window(8_001).is_none());
+        let envelope = adapter.close_window(15_001).unwrap();
+        assert_eq!(envelope.sequence, 1);
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("window");
+        };
+        assert_eq!(window.signal_count, 1);
+        assert_eq!(window.sluggishness_q, 100);
+    }
+
+    #[test]
+    fn invalid_numbers_and_clock_regression_do_not_mint_healthy_samples() {
+        let mut adapter = adapter();
+        adapter.observe(sample(f64::NAN, true), 100);
+        adapter.observe(sample(0.6, true), 200);
+        let envelope = adapter.close_window(8_201).unwrap();
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("window");
+        };
+        assert_eq!(window.signal_count, 1);
+        assert_eq!(window.sluggishness_q, 600);
+        adapter.observe(sample(0.9, true), 10_000);
+        adapter.observe(sample(0.2, true), 9_000);
+        let envelope = adapter
+            .close_window(17_001)
+            .expect("new clock span closes independently");
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("window");
+        };
+        assert_eq!(window.signal_count, 1);
+        assert_eq!(window.sluggishness_q, 200);
+    }
+
+    #[test]
+    fn unmeasured_cycles_do_not_dilute_a_measured_window() {
+        let mut adapter = adapter();
+        adapter.observe(sample(0.8, true), 0);
+        for step in 1..10 {
+            adapter.observe(
+                ForegroundResponseSample {
+                    foreground_hash: 0xBEEF,
+                    perceptual_latency_score: 0.0,
+                    fluidity_score: 0.0,
+                    human_active: false,
+                },
+                step * 10,
+            );
+        }
+        let envelope = adapter
+            .close_window(u64::from(WINDOW_MS) + 1)
+            .expect("one measured sample still closes the window");
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("the adapter emits a window");
+        };
+        assert_eq!(window.signal_count, 1);
+        assert_eq!(
+            window.sluggishness_q,
+            (0.8 * f64::from(QUALITY_SCALE)) as u16
+        );
+    }
+
+    #[test]
+    fn a_measured_responsive_zero_stays_in_the_window() {
+        let mut adapter = adapter();
+        adapter.observe(sample(0.0, true), 0);
+        adapter.observe(sample(0.8, true), 10);
+        let envelope = adapter
+            .close_window(u64::from(WINDOW_MS) + 1)
+            .expect("measured samples close the window");
+        let PerceptualObservation::PerceptualWindow(window) = envelope.observation else {
+            panic!("the adapter emits a window");
+        };
+        assert_eq!(window.signal_count, 2);
+        assert_eq!(
+            window.sluggishness_q,
+            (0.4 * f64::from(QUALITY_SCALE)) as u16
+        );
     }
 
     #[test]

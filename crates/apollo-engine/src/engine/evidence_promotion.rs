@@ -281,18 +281,28 @@ impl EvidencePromotionStore {
         while self.promotions.len() > MAX_EVIDENCE_PROMOTIONS {
             self.promotions.pop_front();
         }
-        // Older checkpoints predate per-promotion sequence identity. Queue
-        // order is acceptance order, while accepted_total is monotonic, so the
-        // retained suffix can be reconstructed exactly enough for a durable
-        // downstream cursor without re-authorizing an already-consumed prefix.
-        self.accepted_total = self.accepted_total.max(self.promotions.len() as u64);
-        let first_sequence = self
-            .accepted_total
-            .saturating_sub(self.promotions.len() as u64)
-            .saturating_add(1);
-        for (offset, promotion) in self.promotions.iter_mut().enumerate() {
-            promotion.acceptance_sequence = first_sequence.saturating_add(offset as u64);
+        // Filtering never changes an acceptance identity. Legacy zero/missing
+        // identities remain descriptive: reconstructing a suffix after a
+        // corrupt entry was removed can authorize a consumed record again.
+        let mut counts = std::collections::HashMap::<u64, usize>::new();
+        for promotion in &self.promotions {
+            *counts.entry(promotion.acceptance_sequence).or_default() += 1;
         }
+        for promotion in &mut self.promotions {
+            if promotion.acceptance_sequence > self.accepted_total
+                || counts
+                    .get(&promotion.acceptance_sequence)
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                promotion.acceptance_sequence = 0;
+            }
+        }
+        self.promotions
+            .make_contiguous()
+            .sort_by_key(|promotion| promotion.acceptance_sequence);
+        self.accepted_total = self.accepted_total.max(self.promotions.len() as u64);
         self.handled.retain(|handled| handled.evidence_id.0 != 0);
         while self.handled.len() > MAX_HANDLED_VERDICTS {
             self.handled.pop_front();
@@ -594,6 +604,45 @@ mod tests {
         let parsed: EvidencePromotionStore =
             serde_json::from_str("{}").expect("C5 checkpoints omit promotions");
         assert!(parsed.is_empty());
+    }
+
+    #[test]
+    fn integrity_restore_does_not_renumber_consumed_evidence_after_filtering() {
+        let mut store = EvidencePromotionStore::default();
+        for id in [1, 2] {
+            let candidate = lab_candidate(id);
+            store.consider(
+                &candidate,
+                &verdict(&candidate, SurvivalEvidenceVerdictKind::Promote),
+                NOW,
+            );
+        }
+        assert_eq!(store.accepted_total(), 2);
+        store.promotions[1].confidence = f64::NAN;
+        let restored = store.sanitized_for_restore(true);
+        assert_eq!(restored.promotions[0].acceptance_sequence, 1);
+        assert!(restored.next_current_after(1, NOW).is_none());
+    }
+
+    #[test]
+    fn integrity_unknown_or_duplicated_sequences_cannot_authorize_rsi() {
+        for duplicated in [false, true] {
+            let mut store = EvidencePromotionStore::default();
+            for id in [1, 2] {
+                let candidate = lab_candidate(id);
+                store.consider(
+                    &candidate,
+                    &verdict(&candidate, SurvivalEvidenceVerdictKind::Promote),
+                    NOW,
+                );
+            }
+            for promotion in &mut store.promotions {
+                promotion.acceptance_sequence = u64::from(duplicated);
+            }
+            let restored = store.sanitized_for_restore(true);
+            assert_eq!(restored.len(), 2, "history remains descriptive");
+            assert!(restored.next_current_after(0, NOW).is_none());
+        }
     }
 
     #[test]

@@ -4,11 +4,16 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod dashboard;
+mod evaluate;
 mod gold_distill_cmd;
+mod impact;
 mod perceptual_doctor;
 mod whisper;
 
 use anyhow::Context;
+use apollo_engine::engine::machine_understanding::{
+    DescriptorId, EntityId, FactId, UnderstandingQuery, UnderstandingScenario,
+};
 use apollo_engine::engine::protocol::{DaemonRequest, DaemonResponse, PROTOCOL_VERSION};
 use apollo_engine::engine::types::{LatencyTarget, OptimizationProfile};
 use clap::{Parser, Subcommand};
@@ -33,8 +38,51 @@ struct Cli {
 enum Commands {
     /// Visual dashboard with system status, gauges, and verdict
     Dashboard,
+    /// Evidence-backed impact report; never infers causal UX/energy gains.
+    Impact {
+        /// Find one DecisionId in bounded telemetry excerpts (not the full Ledger).
+        #[arg(long)]
+        decision: Option<u64>,
+    },
+    /// Compare prospective forecasts against their baselines (read-only).
+    Evaluate {
+        /// Minutes per window (1-240).
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u64).range(1..=240))]
+        minutes: u64,
+        /// Consecutive windows (1-12).
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=12))]
+        windows: u8,
+    },
     Status,
     Metrics,
+    /// Query grounded technical machine activity, sources, predictions and self-cost.
+    Understanding {
+        #[arg(value_parser = ["inventory", "workflow", "entity", "claim", "changes", "predict", "scenario", "expansion", "self", "gaps"])]
+        query: String,
+        #[arg(long)]
+        after: Option<u64>,
+        #[arg(long)]
+        limit: Option<u8>,
+        #[arg(long)]
+        fact: Option<u64>,
+        #[arg(long)]
+        entity: Option<u64>,
+        #[arg(long)]
+        descriptor: Option<u16>,
+        /// Identify the observational predictor for lineage and withdrawal.
+        #[arg(long)]
+        candidate: Option<u64>,
+        /// Fixed what-if context: compile, rest, app, display, network.
+        /// Returns association/uncertainty only, never causal effect.
+        #[arg(long, value_parser = ["compile", "rest", "app", "display", "network"])]
+        scenario: Option<String>,
+        #[arg(long)]
+        since: Option<u64>,
+        #[arg(long)]
+        to: Option<u64>,
+    },
+    /// Retained receipt/outcome coverage for all actuator families (read-only).
+    VerifyEffects,
     TopBlockers,
     ProfileTimeline,
     Doctor,
@@ -79,6 +127,11 @@ enum Commands {
     /// Disabling stops the sampling, clears any armed burst, and lets open
     /// experiments drain, so an arm already withheld still reaches its pair.
     Canary {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
+    /// Opt into 1% discretionary boost/omission trials. Also requires canary on.
+    BoostCanary {
         #[arg(value_parser = ["on", "off"])]
         state: String,
     },
@@ -162,6 +215,12 @@ fn to_latency_target(s: &str) -> LatencyTarget {
 /// Low-level send: connects, sends request, reads one response line.
 /// Does NOT trigger version checking — used by `check_version_once()` to avoid recursion.
 fn send_raw(req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
+    exchange(req)
+}
+
+// Let long-running reports decode just the counters they need without
+// applying RuntimeMetrics' legacy zero defaults to absent measurements.
+fn exchange<T: serde::de::DeserializeOwned>(req: DaemonRequest) -> anyhow::Result<T> {
     let mut stream = None;
     for path in socket_candidates() {
         if let Ok(s) = UnixStream::connect(path) {
@@ -183,7 +242,7 @@ fn send_raw(req: DaemonRequest) -> anyhow::Result<DaemonResponse> {
         .by_ref()
         .take(MAX_RESPONSE_BYTES)
         .read_line(&mut line)?;
-    let response = serde_json::from_str::<DaemonResponse>(&line)?;
+    let response = serde_json::from_str::<T>(&line)?;
     Ok(response)
 }
 
@@ -259,13 +318,101 @@ fn main() -> anyhow::Result<()> {
         return gold_distill_cmd::run();
     }
 
+    if matches!(cli.command, Commands::VerifyEffects) {
+        let DaemonResponse::Metrics(metrics) = send_request(DaemonRequest::GetMetrics)? else {
+            anyhow::bail!("daemon did not return metrics");
+        };
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&metrics.effect_verification)?
+        );
+        return Ok(());
+    }
+
+    if let Commands::Impact { decision } = &cli.command {
+        let DaemonResponse::Metrics(metrics) = send_request(DaemonRequest::GetMetrics)? else {
+            anyhow::bail!("daemon did not return metrics");
+        };
+        print!(
+            "{}",
+            if let Some(id) = decision {
+                impact::render_decision(&metrics, *id)
+            } else {
+                impact::render_report(&metrics)
+            }
+        );
+        return Ok(());
+    }
+
     let response = match cli.command {
         Commands::Dashboard => unreachable!(),
+        Commands::Impact { .. } => unreachable!(),
         Commands::Whisper { .. } => unreachable!(),
         Commands::PerceptualDoctor => unreachable!(),
         Commands::DistillGold => unreachable!(),
+        Commands::Evaluate {minutes,windows} => return evaluate::run(minutes,windows),
         Commands::Status => send_request(DaemonRequest::GetStatus),
         Commands::Metrics => send_request(DaemonRequest::GetMetrics),
+        Commands::Understanding {
+            query,
+            entity,
+            descriptor,
+            candidate,
+            scenario,
+            since,
+            to,
+            after,
+            limit,
+            fact,
+        } => {
+            let request = match query.as_str() {
+                "inventory" => UnderstandingQuery::InventoryPage {
+                    after: after.map(EntityId),
+                    limit: limit.unwrap_or(32).clamp(1, 32),
+                },
+                "workflow" => UnderstandingQuery::CurrentWorkflow,
+                "claim" => UnderstandingQuery::ExplainClaim {
+                    fact: FactId(fact.context("--fact required for claim query")?),
+                },
+                "entity" => UnderstandingQuery::ExplainEntity {
+                    entity: EntityId(entity.context("--entity required for entity query")?),
+                    max_hops: 2,
+                },
+                "changes" => UnderstandingQuery::ExplainChange {
+                    from_revision: since.context("--since required for changes query")?,
+                    to_revision: to.context("--to required for changes query")?,
+                },
+                "predict" => UnderstandingQuery::Predict {
+                    descriptor: DescriptorId(
+                        descriptor.context("--descriptor required for predict")?,
+                    ),
+                },
+                "scenario" => UnderstandingQuery::Scenario {
+                    descriptor: DescriptorId(
+                        descriptor.context("--descriptor required for scenario")?,
+                    ),
+                    scenario: match scenario
+                        .as_deref()
+                        .context("--scenario required for scenario query")?
+                    {
+                        "compile" => UnderstandingScenario::StartCompilation,
+                        "rest" => UnderstandingScenario::Rest,
+                        "app" => UnderstandingScenario::OpenApplication,
+                        "display" => UnderstandingScenario::AttachDisplay,
+                        "network" => UnderstandingScenario::ChangeNetwork,
+                        _ => unreachable!("clap restricts scenario variants"),
+                    },
+                },
+                "expansion" => UnderstandingQuery::ExplainExpansion {
+                    candidate_id: candidate.context("--candidate required for expansion")?,
+                },
+                "self" => UnderstandingQuery::ExplainSelf,
+                "gaps" => UnderstandingQuery::KnowledgeGaps,
+                _ => unreachable!("clap restricts query variants"),
+            };
+            send_request(DaemonRequest::GetUnderstanding { query: request })
+        }
+        Commands::VerifyEffects => unreachable!(),
         Commands::TopBlockers => send_request(DaemonRequest::GetTopBlockers),
         Commands::ProfileTimeline => send_request(DaemonRequest::GetProfileTimeline),
         Commands::Doctor => send_request(DaemonRequest::Doctor),
@@ -348,6 +495,9 @@ fn main() -> anyhow::Result<()> {
             enabled: state == "on",
         }),
         Commands::CanaryBurst { draws } => send_request(DaemonRequest::ArmCanaryBurst { draws }),
+        Commands::BoostCanary { state } => send_request(DaemonRequest::SetBoostTrialEnabled {
+            enabled: state == "on",
+        }),
         Commands::Rsi { action } => match action.as_str() {
             "rollback" => send_request(DaemonRequest::RsiRollback),
             other => send_request(DaemonRequest::SetRsiEnabled {
@@ -374,6 +524,7 @@ fn main() -> anyhow::Result<()> {
         DaemonResponse::Status(s) => println!("{}", serde_json::to_string_pretty(&s)?),
         DaemonResponse::StatusPush(s) => println!("{}", serde_json::to_string_pretty(&s)?),
         DaemonResponse::Metrics(m) => println!("{}", serde_json::to_string_pretty(&m)?),
+        DaemonResponse::Understanding(m) => println!("{}", serde_json::to_string_pretty(&m)?),
         DaemonResponse::TopBlockers(b) => println!("{}", serde_json::to_string_pretty(&b)?),
         DaemonResponse::ProfileTimeline(t) => println!("{}", serde_json::to_string_pretty(&t)?),
         DaemonResponse::Capabilities(c) => println!("{}", serde_json::to_string_pretty(&c)?),
@@ -412,4 +563,48 @@ fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod understanding_cli_tests {
+    use super::{Cli, Commands};
+    use clap::Parser;
+
+    #[test]
+    fn read_only_scenario_and_lineage_arguments_parse_without_daemon_access() {
+        let scenario = Cli::try_parse_from([
+            "apollo-optimizerctl",
+            "understanding",
+            "scenario",
+            "--scenario",
+            "compile",
+            "--descriptor",
+            "6",
+        ])
+        .unwrap();
+        assert!(matches!(scenario.command, Commands::Understanding {
+            query, descriptor: Some(6), scenario: Some(choice), ..
+        } if query == "scenario" && choice == "compile"));
+        let lineage = Cli::try_parse_from([
+            "apollo-optimizerctl",
+            "understanding",
+            "expansion",
+            "--candidate",
+            "91",
+        ])
+        .unwrap();
+        assert!(matches!(lineage.command, Commands::Understanding {
+            query, candidate: Some(91), ..
+        } if query == "expansion"));
+        assert!(Cli::try_parse_from([
+            "apollo-optimizerctl",
+            "understanding",
+            "scenario",
+            "--scenario",
+            "shell",
+            "--descriptor",
+            "6",
+        ])
+        .is_err());
+    }
 }

@@ -436,6 +436,9 @@ mod tests {
                 },
                 ..CalibrationProvenance::default()
             },
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
             learning_details: None,
             utility: crate::engine::telemetry_medallion::UtilityDecomposition {
                 apollo_utility: utility,

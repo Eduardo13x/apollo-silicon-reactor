@@ -36,7 +36,8 @@ const WARMUP_CYCLES: u32 = 200;
 const SEEDED_WARMUP_CYCLES: u32 = 50;
 const PERSIST_INTERVAL: u32 = 100;
 const TIGHTEN_OFFSET: f64 = -0.03; // 3pp tighter thresholds
-const AGENT_STATE_VERSION: u32 = 2;
+const AGENT_STATE_VERSION: u32 = 3;
+const HARDWARE_AXES: std::ops::Range<usize> = 3..6;
 const OUTCOME_DELAY_CYCLES: u64 = 5;
 const MAX_CARRIED_PULLS_PER_ARM: u64 = 200;
 
@@ -108,8 +109,14 @@ pub struct VotingResult {
 /// Highest total confidence wins. Ties go to the safer option (lower index).
 pub fn tally_votes(votes: &[SpecialistVote]) -> VotingResult {
     let mut scores = [0.0_f64; K];
+    let mut first_proposal = None;
+    let mut had_disagreement = false;
     for v in votes {
         scores[v.intervention.index()] += v.confidence;
+        if v.intervention != Intervention::Observe {
+            let first = first_proposal.get_or_insert(v.intervention);
+            had_disagreement |= *first != v.intervention;
+        }
     }
 
     // Find winner (highest score; ties favor lower index = safer).
@@ -121,16 +128,6 @@ pub fn tally_votes(votes: &[SpecialistVote]) -> VotingResult {
             best_idx = i;
         }
     }
-
-    // Detect disagreement: ≥2 different non-Observe proposals.
-    let non_observe_proposals: Vec<usize> = votes
-        .iter()
-        .filter(|v| v.intervention != Intervention::Observe)
-        .map(|v| v.intervention.index())
-        .collect();
-    let unique_proposals: std::collections::HashSet<usize> =
-        non_observe_proposals.iter().copied().collect();
-    let had_disagreement = unique_proposals.len() >= 2;
 
     VotingResult {
         intervention: Intervention::from_index(best_idx),
@@ -524,7 +521,7 @@ impl SpecialistAccuracyTracker {
 
 // ── Context vector ───────────────────────────────────────────────────────────
 
-/// 12-dimensional context built from already-collected signals.
+/// Context built from already-collected signals.
 #[derive(Debug, Clone)]
 pub struct AgentContext {
     pub features: [f64; D],
@@ -566,6 +563,55 @@ impl AgentContext {
         // [Wolf et al. 1985] trajectory divergence — chaotic pressure harbinger.
         lyapunov_norm: f64,
     ) -> Self {
+        let hw = super::hw_bayes::HwFeatures {
+            throughput_mips,
+            jitter_us,
+            cache_latency_us,
+        };
+        Self::build_with_hardware(
+            memory_pressure,
+            swap_trend,
+            time_to_critical_secs,
+            Some(&hw),
+            workload,
+            hour,
+            reactor_weight,
+            overflow_threshold_offset,
+            outcome_effectiveness,
+            low_value_ratio,
+            ode_t_sat_urgency,
+            ode_net_rate_norm,
+            cumulative_stress,
+            lyapunov_norm,
+        )
+    }
+
+    /// A missing probe projects out the three axes: neither xx' nor reward*x
+    /// updates their statistics. A measured zero delay is still a valid sample.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_hardware(
+        memory_pressure: f64,
+        swap_trend: SwapTrend,
+        time_to_critical_secs: Option<i32>,
+        hw: Option<&super::hw_bayes::HwFeatures>,
+        workload: WorkloadType,
+        hour: u8,
+        reactor_weight: f64,
+        overflow_threshold_offset: f64,
+        outcome_effectiveness: f64,
+        low_value_ratio: f64,
+        ode_t_sat_urgency: f64,
+        ode_net_rate_norm: f64,
+        cumulative_stress: f64,
+        lyapunov_norm: f64,
+    ) -> Self {
+        let hardware = hw
+            .filter(|h| h.is_valid())
+            .map(|h| {
+                [h.throughput_mips, h.jitter_us, h.cache_latency_us]
+                    .map(|value| (value + 1.0).ln_1p() / (u64::MAX as f64).ln_1p())
+            })
+            .unwrap_or([0.0; 3]);
         let swap_ord = match swap_trend {
             SwapTrend::Decreasing => 0.0,
             SwapTrend::Stable => 0.25,
@@ -589,22 +635,22 @@ impl AgentContext {
 
         Self {
             features: [
-                memory_pressure.clamp(0.0, 1.0),              // 0
-                swap_ord,                                     // 1
-                swap_urgency.clamp(0.0, 1.0),                 // 2
-                (throughput_mips / 1200.0).clamp(0.0, 2.0),   // 3
-                (jitter_us / 5000.0).clamp(0.0, 2.0),         // 4
-                (cache_latency_us / 30000.0).clamp(0.0, 2.0), // 5
-                wl_ord,                                       // 6
-                hour_sin,                                     // 7
-                hour_cos,                                     // 8
-                reactor_weight.clamp(0.0, 1.0),               // 9
-                overflow_threshold_offset.clamp(-0.20, 0.0),  // 10
-                feedback_signal,                              // 11
-                ode_t_sat_urgency.clamp(0.0, 1.0),            // 12 ODE swap urgency
-                ode_net_rate_norm.clamp(0.0, 1.0),            // 13 ODE net rate
-                cumulative_stress.clamp(0.0, 1.0),            // 14 chronic overload
-                lyapunov_norm.clamp(0.0, 1.0),                // 15 chaos exponent
+                memory_pressure.clamp(0.0, 1.0), // 0
+                swap_ord,                        // 1
+                swap_urgency.clamp(0.0, 1.0),    // 2
+                hardware[0],
+                hardware[1],
+                hardware[2],
+                wl_ord,                                      // 6
+                hour_sin,                                    // 7
+                hour_cos,                                    // 8
+                reactor_weight.clamp(0.0, 1.0),              // 9
+                overflow_threshold_offset.clamp(-0.20, 0.0), // 10
+                feedback_signal,                             // 11
+                ode_t_sat_urgency.clamp(0.0, 1.0),           // 12 ODE swap urgency
+                ode_net_rate_norm.clamp(0.0, 1.0),           // 13 ODE net rate
+                cumulative_stress.clamp(0.0, 1.0),           // 14 chronic overload
+                lyapunov_norm.clamp(0.0, 1.0),               // 15 chaos exponent
             ],
         }
     }
@@ -775,6 +821,17 @@ impl LinUCBArm {
         self.reward_sum += reward;
     }
 
+    fn retire_legacy_hardware(&mut self) {
+        for i in HARDWARE_AXES {
+            for j in 0..D {
+                self.a.data[i * D + j] = 0.0;
+                self.a.data[j * D + i] = 0.0;
+            }
+            self.a.data[i * D + i] = 1.0;
+            self.b[i] = 0.0;
+        }
+    }
+
     /// Compress stale evidence while preserving the learned mean and geometry.
     /// A = I + Σxx', so scale only the evidence part around identity.
     fn cap_effective_history(&mut self, max_pulls: u64) {
@@ -805,6 +862,12 @@ struct PendingOutcome {
     features: [f64; D],
     pressure_at_action: f64,
     due_cycle: u64,
+    /// Fluidity and stall captured when the action was chosen. Absent on
+    /// records written before the host measurement was stored.
+    #[serde(default)]
+    fluidity_at_action: Option<f64>,
+    #[serde(default)]
+    stall_at_action: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -830,6 +893,8 @@ pub struct PredictiveAgent {
     warmup_remaining: u32,
     /// Last chosen intervention and context (for delayed reward).
     last_action: Option<(Intervention, [f64; D], f64)>, // (arm, context, pressure_at_action)
+    // Process-local only. A restart cannot complete an old physical window.
+    last_native_frame: Option<(u64, u64, u64, std::time::Instant)>,
     /// Cycles since last persist.
     cycles_since_persist: u32,
     path: PathBuf,
@@ -846,6 +911,7 @@ impl PredictiveAgent {
             total_cycles: 0,
             warmup_remaining: WARMUP_CYCLES,
             last_action: None,
+            last_native_frame: None,
             cycles_since_persist: 0,
             path: path.to_path_buf(),
             pending_outcomes: VecDeque::with_capacity(OUTCOME_DELAY_CYCLES as usize + 1),
@@ -857,14 +923,23 @@ impl PredictiveAgent {
             .and_then(|s| serde_json::from_str::<PredictiveAgentState>(&s).ok());
 
         match loaded {
-            Some(state)
+            Some(mut state)
                 if (1..=AGENT_STATE_VERSION).contains(&state.version) && state.arms.len() == K =>
             {
-                let migrating_same_cycle_rewards = state.version < AGENT_STATE_VERSION;
+                let migrating_same_cycle_rewards = state.version < 2;
+                let legacy_hardware = state.version < 3;
+                if legacy_hardware {
+                    for pending in &mut state.pending_outcomes {
+                        pending.features[HARDWARE_AXES].fill(0.0);
+                    }
+                }
                 let mut arms: [LinUCBArm; K] = std::array::from_fn(|_| LinUCBArm::new());
                 for (i, arm) in state.arms.into_iter().enumerate() {
                     if arm.b.len() == D && arm.a.data.len() == D * D {
                         arms[i] = arm;
+                        if legacy_hardware {
+                            arms[i].retire_legacy_hardware();
+                        }
                         if migrating_same_cycle_rewards {
                             arms[i].cap_effective_history(MAX_CARRIED_PULLS_PER_ARM);
                         }
@@ -875,7 +950,7 @@ impl PredictiveAgent {
                     state.total_cycles,
                     state.warmup_remaining,
                     state.resolved_outcomes,
-                    migrating_same_cycle_rewards
+                    legacy_hardware
                 );
                 Self {
                     arms,
@@ -883,6 +958,7 @@ impl PredictiveAgent {
                     total_cycles: state.total_cycles,
                     warmup_remaining: state.warmup_remaining,
                     last_action: None,
+                    last_native_frame: None,
                     cycles_since_persist: 0,
                     path: path.to_path_buf(),
                     pending_outcomes: state.pending_outcomes,
@@ -950,10 +1026,75 @@ impl PredictiveAgent {
         (intervention, confidence)
     }
 
+    /// Specialist voting is advisory: there is no actuator receipt owned by this
+    /// bandit. Only an uninterrupted observational window can teach its baseline.
+    /// Never assign a pressure drop to an unexecuted recommendation.
+    pub fn observe_advisory_cycle(
+        &mut self,
+        cycle: u64,
+        epoch: u64,
+        physical: Option<(std::time::Instant, u64, f64)>,
+        events: &super::decision_ledger::CycleDecisionEvents,
+    ) {
+        use super::decision_ledger::ActuatorDecisionOutcome as Outcome;
+        let clean = events.dropped_total() == 0
+            && events.as_slice().iter().all(|e| {
+                matches!(
+                    e.outcome,
+                    Outcome::Blocked
+                        | Outcome::NoOp
+                        | Outcome::Rejected
+                        | Outcome::Vetoed
+                        | Outcome::Expired
+                )
+            });
+        let Some((at, generation, pressure)) =
+            physical.filter(|(_, g, p)| clean && *g > 0 && (0.0..=1.0).contains(p))
+        else {
+            self.last_action = None;
+            self.pending_outcomes.clear();
+            self.last_native_frame = None;
+            self.total_cycles = self.total_cycles.saturating_add(1);
+            return;
+        };
+        if let Some((last_cycle, last_epoch, last_generation, last_at)) = self.last_native_frame {
+            if last_cycle.checked_add(1) != Some(cycle) || last_epoch != epoch {
+                self.pending_outcomes.clear();
+            } else if generation <= last_generation || at <= last_at {
+                // Re-publication is not another physical acquisition. Do not
+                // advance a due result to a later, more favorable horizon.
+                self.last_action = None;
+                self.total_cycles = self.total_cycles.saturating_add(1);
+                let now = self.total_cycles;
+                self.pending_outcomes.retain(|p| p.due_cycle > now);
+                self.last_native_frame = Some((cycle, epoch, last_generation, last_at));
+                return;
+            }
+        } else {
+            self.pending_outcomes.clear();
+        }
+        self.last_native_frame = Some((cycle, epoch, generation, at));
+        self.last_action = self.last_action.take().and_then(|(_, features, _)| {
+            features.iter().all(|value| value.is_finite()).then_some((
+                Intervention::Observe,
+                features,
+                pressure,
+            ))
+        });
+        self.observe_outcome_measured(pressure, None);
+    }
+
     /// Observe current pressure and resolve interventions whose effect horizon elapsed.
     /// A five-cycle delay prevents training against the same snapshot used to choose
     /// the action, which always produced a zero delta in the old implementation.
     pub fn observe_outcome(&mut self, current_pressure: f64) {
+        self.observe_outcome_measured(current_pressure, None);
+    }
+
+    /// Resolve delayed outcomes. `host` is the current fluidity and stall.
+    /// A pressure drop whose fluidity fell more than 0.02, or whose stall rose
+    /// more than 0.02, is not a positive reward for the action that was pending.
+    pub fn observe_outcome_measured(&mut self, current_pressure: f64, host: Option<(f64, f64)>) {
         self.total_cycles += 1;
 
         while self
@@ -962,21 +1103,39 @@ impl PredictiveAgent {
             .is_some_and(|pending| pending.due_cycle <= self.total_cycles)
         {
             let pending = self.pending_outcomes.pop_front().expect("front checked");
+            let host_regressed = match (pending.fluidity_at_action, pending.stall_at_action, host) {
+                (Some(before_fluidity), Some(before_stall), Some((now_fluidity, now_stall)))
+                    if before_fluidity.is_finite()
+                        && before_stall.is_finite()
+                        && now_fluidity.is_finite()
+                        && now_stall.is_finite() =>
+                {
+                    now_fluidity - before_fluidity < -0.02 || now_stall - before_stall > 0.02
+                }
+                _ => false,
+            };
             let reward = Self::reward_for(
                 pending.intervention,
                 pending.pressure_at_action,
                 current_pressure,
+                host_regressed,
             );
             self.arms[pending.intervention.index()].update(&pending.features, reward);
             self.resolved_outcomes = self.resolved_outcomes.saturating_add(1);
         }
 
         if let Some((intervention, features, pressure_at_action)) = self.last_action.take() {
+            let (fluidity_at_action, stall_at_action) = match host {
+                Some((fluidity, stall)) => (Some(fluidity), Some(stall)),
+                None => (None, None),
+            };
             self.pending_outcomes.push_back(PendingOutcome {
                 intervention,
                 features,
                 pressure_at_action,
                 due_cycle: self.total_cycles.saturating_add(OUTCOME_DELAY_CYCLES),
+                fluidity_at_action,
+                stall_at_action,
             });
         }
     }
@@ -985,8 +1144,13 @@ impl PredictiveAgent {
         intervention: Intervention,
         pressure_at_action: f64,
         current_pressure: f64,
+        host_regressed: bool,
     ) -> f64 {
         let delta = pressure_at_action - current_pressure;
+        if intervention != Intervention::Observe && host_regressed && delta > 0.05 {
+            // The pressure fell and the host got worse. That is harm, not a win.
+            return -0.3;
+        }
         if intervention == Intervention::Observe {
             // Observe: penalize only if pressure spiked while we did nothing.
             if delta < -0.05 {
@@ -1110,8 +1274,7 @@ impl PredictiveAgent {
         thresholds
     }
 
-    /// ZeroTune: seed LinUCB arms with system-aware priors to reduce cold-start.
-    ///
+    /// Explicit simulation helper only. The daemon never seeds pulls or rewards.
     /// Instead of 200 blind Observe cycles, inject synthetic observations based
     /// on hardware meta-features. This encodes domain knowledge:
     /// - Low RAM (≤8 GB): TightenThresholds and ProactivePurge are more valuable
@@ -1164,6 +1327,16 @@ impl PredictiveAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pressure_drop_that_regresses_the_host_is_not_a_predictive_reward() {
+        let won = PredictiveAgent::reward_for(Intervention::PreThrottleNoise, 0.80, 0.70, false);
+        assert!((won - 0.5).abs() < 1e-9);
+        let harmed = PredictiveAgent::reward_for(Intervention::PreThrottleNoise, 0.80, 0.70, true);
+        assert!((harmed + 0.3).abs() < 1e-9);
+        let abstained = PredictiveAgent::reward_for(Intervention::Observe, 0.80, 0.70, true);
+        assert_eq!(abstained, 0.0);
+    }
 
     // ── C2 confidence calibration (MoCaE) ────────────────────────────────────
     fn sv(name: &'static str, iv: Intervention, conf: f64) -> SpecialistVote {
@@ -1303,6 +1476,131 @@ mod tests {
             0.0, // cumulative_stress
             0.0, // lyapunov_norm
         )
+    }
+
+    #[test]
+    fn production_uses_distinct_physical_baselines_not_proposals_or_effective_pressure() {
+        use super::super::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
+        };
+        let mut agent = PredictiveAgent::load_or_default(&test_path("physical_arms"));
+        let start = std::time::Instant::now();
+        let sample = |generation: u64, pressure| {
+            Some((
+                start + std::time::Duration::from_millis(generation),
+                generation,
+                pressure,
+            ))
+        };
+        let quiet = CycleDecisionEvents::default();
+        let features = dummy_context(0.9).features;
+        for n in 1..=6 {
+            agent.last_action = Some((Intervention::ProactivePurge, features, 0.9));
+            agent.observe_advisory_cycle(n, 1, sample(n, if n == 6 { 0.5 } else { 0.2 }), &quiet);
+        }
+        assert_eq!(agent.arm_pulls(), [1, 0, 0, 0, 0]);
+        assert!(agent.arms[Intervention::Observe.index()].reward_sum < 0.0);
+        agent.observe_advisory_cycle(7, 1, sample(6, 0.5), &quiet);
+        assert_eq!(agent.resolved_outcomes, 1);
+        agent.observe_advisory_cycle(8, 2, sample(8, 0.5), &quiet);
+        assert_eq!(agent.pending_outcome_count(), 0);
+        agent.last_action = Some((Intervention::Observe, features, 0.6));
+        agent.observe_advisory_cycle(9, 2, sample(9, 0.6), &quiet);
+        assert_eq!(agent.pending_outcome_count(), 1);
+        let mut changed = CycleDecisionEvents::default();
+        assert!(changed.push(ActuatorDecisionEvent::local(
+            "boost",
+            "test",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "other",
+            "applied"
+        )));
+        agent.observe_advisory_cycle(10, 2, sample(10, 0.1), &changed);
+        assert_eq!(agent.pending_outcome_count(), 0);
+        assert_eq!(agent.arm_pulls(), [1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn masked_probe_cannot_train_hardware_but_measured_zero_jitter_can() {
+        let missing = AgentContext::build_with_hardware(
+            0.5,
+            SwapTrend::Stable,
+            None,
+            None,
+            WorkloadType::General,
+            14,
+            0.0,
+            0.0,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let mut arm = LinUCBArm::new();
+        arm.update(&missing.features, 1.0);
+        assert!(arm.b[0] > 0.0);
+        for i in HARDWARE_AXES {
+            assert_eq!(arm.b[i], 0.0);
+            assert_eq!(arm.a.data[i * D + i], 1.0);
+        }
+        let measured = AgentContext::build(
+            0.5,
+            SwapTrend::Stable,
+            None,
+            1234.0,
+            0.0,
+            1234.0,
+            WorkloadType::General,
+            14,
+            0.0,
+            0.0,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(measured.features[4] > 0.0);
+    }
+
+    #[test]
+    fn v2_migration_quarantines_hardware_only_including_delayed_rewards() {
+        let path = test_path("v2_mask");
+        let features = dummy_context(0.6).features;
+        let mut arm = LinUCBArm::new();
+        arm.update(&features, 0.25);
+        let legacy = PredictiveAgentState {
+            version: 2,
+            arms: vec![arm.clone(); K],
+            alpha: 0.1,
+            total_cycles: 300,
+            warmup_remaining: 0,
+            resolved_outcomes: 20,
+            pending_outcomes: VecDeque::from([PendingOutcome {
+                intervention: Intervention::Observe,
+                features,
+                pressure_at_action: 0.6,
+                due_cycle: 301,
+                fluidity_at_action: None,
+                stall_at_action: None,
+            }]),
+        };
+        std::fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let agent = PredictiveAgent::load_or_default(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(agent.arms[0].b[0], arm.b[0]);
+        assert_eq!(agent.resolved_outcomes, 20);
+        for i in HARDWARE_AXES {
+            assert_eq!(agent.arms[0].b[i], 0.0);
+            assert_eq!(agent.arms[0].a.data[i * D + i], 1.0);
+            assert_eq!(agent.arms[0].a.data[i * D], 0.0);
+            assert_eq!(agent.arms[0].a.data[i], 0.0);
+            assert_eq!(agent.pending_outcomes[0].features[i], 0.0);
+        }
     }
 
     #[test]

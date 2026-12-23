@@ -775,7 +775,7 @@ impl PolicyFeature for PressureBenefitFeature {
                 if ctx.thrashing_score > 5_000.0 {
                     benefit += 0.5;
                 }
-                if ctx.p_oom_30s.unwrap_or(0.0) > 0.30 {
+                if ctx.p_oom_30s.is_some_and(|risk| risk > 0.30) {
                     benefit += 1.0;
                 }
                 Contribution {

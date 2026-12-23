@@ -8,7 +8,6 @@ use std::thread::{self, JoinHandle};
 use apollo_engine::engine::gold_distill::{self, DistillEpisodeState};
 use apollo_engine::engine::gold_distill_client::{self, DistillClientError};
 use apollo_engine::engine::telemetry_medallion::{ResolvedActuatorEvidence, TelemetryMedallion};
-use apollo_engine::engine::types::RuntimeMetrics;
 
 struct DistillJob {
     evidence: ResolvedActuatorEvidence,
@@ -63,7 +62,7 @@ impl GoldDistillRuntime {
         medallion.arm_gold_distill();
     }
 
-    pub(super) fn tick(&mut self, medallion: &mut TelemetryMedallion, _metrics: &RuntimeMetrics) {
+    pub(super) fn tick(&mut self, medallion: &mut TelemetryMedallion) {
         match self.done_rx.try_recv() {
             Ok(done) => {
                 self.in_flight = false;
@@ -150,7 +149,10 @@ fn episode_state(evidence: &ResolvedActuatorEvidence) -> DistillEpisodeState {
         matcher_kind: String::new(),
         matcher_lane: String::new(),
         expected_utility: Some(evidence.attribution.predicted_gain),
-        measured_utility: Some(evidence.net_utility_delta),
+        // RLCD learns `apollo_utility`. The objective delta is a different
+        // question; using it here labeled a harmful lesson as a tie, or opened
+        // training for a zero utility that RLCD counts as ineffective mass.
+        measured_utility: Some(evidence.utility.apollo_utility),
         memory_pressure: evidence.context_before.memory_pressure,
         ram_occupancy: evidence.context_before.used_ram_fraction,
         compressor_occupancy: evidence.context_before.compressor_pressure,
@@ -159,5 +161,77 @@ fn episode_state(evidence: &ResolvedActuatorEvidence) -> DistillEpisodeState {
             || evidence.context_before.user_call_in_progress,
         target_present_after: evidence.target_present_after,
         confounder_count: evidence.confounder_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::episode_state;
+    use apollo_engine::engine::gold_distill::local_features;
+    use apollo_engine::engine::installation_identity::InstallationId;
+    use apollo_engine::engine::model_calibration::CalibrationProvenance;
+    use apollo_engine::engine::telemetry_medallion::{
+        ActuatorEpisodeContext, ActuatorFamily, ActuatorObjective, DecisionAttribution,
+        EvidenceProvenance, EvidenceTier, HardwareRegime, ResolvedActuatorEvidence,
+        UtilityDecomposition, WorldStateDelta,
+    };
+
+    fn evidence(net_utility_delta: f64, apollo_utility: f64) -> ResolvedActuatorEvidence {
+        ResolvedActuatorEvidence {
+            id: 1,
+            decision_id: None,
+            family: ActuatorFamily::Boost,
+            objective: ActuatorObjective::Responsiveness,
+            action_key: "boost:Editor".to_string(),
+            target: "Editor".to_string(),
+            workload: "idle".to_string(),
+            issued_cycle: 1,
+            resolved_cycle: 4,
+            resolved_timestamp_unix: 1,
+            hardware_regime: HardwareRegime::default(),
+            installation_id: InstallationId::default(),
+            horizon_cycles: 3,
+            tier: EvidenceTier::Gold,
+            provenance: EvidenceProvenance::ObservedLocal,
+            quality: 0.93,
+            raw_utility_delta: net_utility_delta,
+            counterfactual_delta: 0.0,
+            net_utility_delta,
+            attribution: DecisionAttribution::default(),
+            calibration_provenance: CalibrationProvenance::default(),
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
+            learning_details: None,
+            utility: UtilityDecomposition {
+                apollo_utility,
+                ..UtilityDecomposition::default()
+            },
+            perceptual_latency_improvement: 0.0,
+            net_state_delta: WorldStateDelta::default(),
+            context_before: ActuatorEpisodeContext {
+                valid: true,
+                memory_pressure: 0.19,
+                used_ram_fraction: 0.36,
+                swap_used_bytes: Some(0),
+                ..ActuatorEpisodeContext::default()
+            },
+            effective: apollo_utility > 0.0,
+            confounder_count: 0,
+            target_present_after: None,
+            gold_distill: None,
+        }
+    }
+
+    #[test]
+    fn distill_follows_the_utility_rlcd_learns() {
+        let harmful = local_features(&episode_state(&evidence(0.0, -0.25)));
+        assert!(harmful.measurement_loud);
+        assert!(!harmful.is_unused());
+        assert!(harmful.decision().admit_gold);
+
+        let objective_only = local_features(&episode_state(&evidence(-0.25, 0.0)));
+        assert!(!objective_only.measurement_loud);
+        assert!(objective_only.is_unused());
     }
 }

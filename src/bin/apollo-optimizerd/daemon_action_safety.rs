@@ -29,6 +29,7 @@ use apollo_engine::engine::process_classifier::ProcessSnapshot;
 use apollo_engine::engine::swap_reclaim::SaturationForecast;
 use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::unfreeze_decay::UnfreezeDecayModel;
+use apollo_engine::engine::user_presence::CRITICAL_PRESSURE_BYPASS;
 use apollo_engine::engine::zombie_hunter::HuntSnapshot;
 use apollo_engine::engine::{
     amx_detector,
@@ -51,6 +52,8 @@ pub struct HeuristicPassOutput {
     pub heuristic_critical_pids: HashSet<u32>,
     pub heuristic_stats: HeuristicStats,
     pub additional_actions: Vec<RootAction>,
+    /// Throttles removed by the experience gate, with the block receipt.
+    pub withheld: Vec<(RootAction, &'static str)>,
 }
 
 struct BehavioralCandidate {
@@ -87,7 +90,7 @@ pub fn is_protected_action_candidate(
 /// - `foreground_app` / `foreground_pid` — current foreground context
 /// - `all_proc_names` — flat name list for AdaptiveGovernor
 /// - `hour_of_day` — for nocturnal scheduling rules in AdaptiveGovernor
-/// - `hw_features` — hardware Bayesian features (sampled every 5 cycles)
+/// - `hw_features` — optional fresh hardware observation from the current focus
 /// - `state` — SharedState (policy, metrics locks)
 /// - `pressure_smooth` — EMA pressure from signal_digest (BPS threshold)
 /// - `unfreeze_decay` — ODE model for high-τ PID identification
@@ -309,29 +312,19 @@ pub fn run_heuristic_pass(
         recently_applied,
         &state.throttle_refusal.lock_recover(),
     );
-    let additional_actions: Vec<RootAction> = heuristic_actions
-        .into_iter()
-        .filter(|a| {
-            if let RootAction::ThrottleProcess { ref name, .. } = a {
-                if let Some((avg_drop, confidence)) = experience.query_similar_contextual(
-                    name,
-                    current_pressure,
-                    experience_pressure_band,
-                    current_workload,
-                ) {
-                    if confidence >= 0.5 && avg_drop <= 0.0 {
-                        return false;
-                    }
-                }
-            }
-            true
-        })
-        .collect();
+    let (additional_actions, withheld) = partition_experience_flat_throttles(
+        heuristic_actions,
+        experience,
+        current_pressure,
+        experience_pressure_band,
+        current_workload,
+    );
 
     HeuristicPassOutput {
         heuristic_critical_pids,
         heuristic_stats,
         additional_actions,
+        withheld,
     }
 }
 
@@ -703,6 +696,75 @@ where
     }
 }
 
+/// Receipt for a throttle withheld because its recent sample regressed the host.
+pub const HOST_UX_REGRESSION: &str = "policy:host-ux-regression";
+
+/// Receipt for a throttle whose similar episodes did not reduce pressure.
+pub const EXPERIENCE_NO_RELIEF: &str = "policy:experience-no-relief";
+
+/// Cable 2: a throttle with at least ten similar episodes and no pressure
+/// drop is withheld. The confidence floor stays 0.5. Host-regression is a
+/// separate partition so survival pressure can keep that case.
+pub fn partition_experience_flat_throttles(
+    actions: Vec<RootAction>,
+    experience: &ExperienceMemory,
+    pressure: f64,
+    band: f64,
+    workload: u8,
+) -> (Vec<RootAction>, Vec<(RootAction, &'static str)>) {
+    let mut kept = Vec::with_capacity(actions.len());
+    let mut withheld = Vec::new();
+    for action in actions {
+        if let RootAction::ThrottleProcess { ref name, .. } = action {
+            if let Some((avg_drop, confidence)) =
+                experience.query_similar_contextual(name, pressure, band, workload)
+            {
+                if confidence >= 0.5 && avg_drop <= 0.0 {
+                    withheld.push((action, EXPERIENCE_NO_RELIEF));
+                    continue;
+                }
+            }
+        }
+        kept.push(action);
+    }
+    (kept, withheld)
+}
+
+/// Separate throttles, boosts, and freezes whose own recent sample regressed
+/// the host. The dropped pair is the durable block reason. One action kind
+/// does not answer for another. At or above the survival bypass nothing is dropped.
+pub fn partition_host_regressed_throttles(
+    actions: Vec<RootAction>,
+    experience: &ExperienceMemory,
+    pressure: f64,
+) -> (Vec<RootAction>, Vec<(RootAction, &'static str)>) {
+    if !pressure.is_finite() || pressure >= CRITICAL_PRESSURE_BYPASS {
+        return (actions, Vec::new());
+    }
+    let mut kept = Vec::with_capacity(actions.len());
+    let mut dropped = Vec::new();
+    for action in actions {
+        let regressing = match &action {
+            RootAction::ThrottleProcess { name, .. } => {
+                experience.throttle_sample_regresses_host(name, pressure)
+            }
+            RootAction::BoostProcess { name, .. } => {
+                experience.boost_sample_regresses_host(name, pressure)
+            }
+            RootAction::FreezeProcess { name, .. } => {
+                experience.freeze_sample_regresses_host(name, pressure)
+            }
+            _ => false,
+        };
+        if regressing {
+            dropped.push((action, HOST_UX_REGRESSION));
+        } else {
+            kept.push(action);
+        }
+    }
+    (kept, dropped)
+}
+
 #[cfg(test)]
 mod dispatch_prefilter_tests {
     use super::*;
@@ -798,5 +860,198 @@ mod dispatch_prefilter_tests {
         assert_eq!(stats.identity_drops, 1);
         assert_eq!(stats.survivors, 1);
         assert_eq!(filtered.len(), 1);
+    }
+
+    #[test]
+    fn a_host_regressing_throttle_is_removed_unless_pressure_is_critical() {
+        use apollo_engine::engine::learning_pipeline::ActionKind;
+        use apollo_engine::engine::outcome_tracker::ExperienceRecord;
+
+        let harmful = ExperienceRecord {
+            process_name: "Helper".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(ActionKind::Throttle),
+            fluidity_delta: -0.40,
+            ..Default::default()
+        };
+        let mut experience = ExperienceMemory::new(8);
+        for _ in 0..3 {
+            experience.push(harmful.clone());
+        }
+        let (kept, dropped) = partition_host_regressed_throttles(
+            vec![throttle(4, "Helper"), throttle(5, "Mail")],
+            &experience,
+            0.50,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            &kept[0],
+            RootAction::ThrottleProcess { name, .. } if name == "Mail"
+        ));
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].1, HOST_UX_REGRESSION);
+        assert!(matches!(
+            &dropped[0].0,
+            RootAction::ThrottleProcess { name, .. } if name == "Helper"
+        ));
+        let (kept_survival, dropped_survival) = partition_host_regressed_throttles(
+            vec![throttle(4, "Helper")],
+            &experience,
+            CRITICAL_PRESSURE_BYPASS,
+        );
+        assert_eq!(kept_survival.len(), 1);
+        assert!(dropped_survival.is_empty());
+    }
+
+    #[test]
+    fn a_host_regressing_boost_is_removed_without_using_the_throttle_sample() {
+        use apollo_engine::engine::learning_pipeline::ActionKind;
+        use apollo_engine::engine::outcome_tracker::ExperienceRecord;
+
+        let harmful_boost = ExperienceRecord {
+            process_name: "Mail".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(ActionKind::Boost),
+            fluidity_delta: -0.40,
+            ..Default::default()
+        };
+        let harmful_throttle = ExperienceRecord {
+            process_name: "Mail".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(ActionKind::Throttle),
+            fluidity_delta: -0.40,
+            ..Default::default()
+        };
+        let mut boost_experience = ExperienceMemory::new(8);
+        let mut throttle_experience = ExperienceMemory::new(8);
+        for _ in 0..3 {
+            boost_experience.push(harmful_boost.clone());
+            throttle_experience.push(harmful_throttle.clone());
+        }
+        let boost = RootAction::BoostProcess {
+            pid: 8,
+            name: "Mail".into(),
+            reason: "learned-policy interactive".into(),
+            decision_reason: DecisionReason::PressureContext,
+            start_sec: 1,
+            start_usec: 0,
+        };
+        let (kept, dropped) =
+            partition_host_regressed_throttles(vec![boost.clone()], &boost_experience, 0.50);
+        assert!(kept.is_empty());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].1, HOST_UX_REGRESSION);
+        let (kept_from_throttle, dropped_from_throttle) =
+            partition_host_regressed_throttles(vec![boost], &throttle_experience, 0.50);
+        assert_eq!(kept_from_throttle.len(), 1);
+        assert!(dropped_from_throttle.is_empty());
+    }
+
+    #[test]
+    fn a_host_regressing_freeze_is_removed_without_using_another_action_sample() {
+        use apollo_engine::engine::learning_pipeline::ActionKind;
+        use apollo_engine::engine::outcome_tracker::ExperienceRecord;
+        use apollo_engine::engine::user_presence::CRITICAL_PRESSURE_BYPASS;
+
+        let harmful = |action_type| ExperienceRecord {
+            process_name: "Notes".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(action_type),
+            fluidity_delta: -0.40,
+            ..Default::default()
+        };
+        let mut freeze_experience = ExperienceMemory::new(8);
+        let mut throttle_experience = ExperienceMemory::new(8);
+        for _ in 0..3 {
+            freeze_experience.push(harmful(ActionKind::Freeze));
+            throttle_experience.push(harmful(ActionKind::Throttle));
+        }
+        let freeze = RootAction::freeze_full(
+            9,
+            "Notes",
+            "stale-app",
+            1,
+            0,
+            DecisionReason::PressureContext,
+        );
+        let (kept, dropped) =
+            partition_host_regressed_throttles(vec![freeze.clone()], &freeze_experience, 0.50);
+        assert!(kept.is_empty());
+        assert_eq!(dropped.len(), 1);
+        assert_eq!(dropped[0].1, HOST_UX_REGRESSION);
+        let (kept_from_throttle, dropped_from_throttle) =
+            partition_host_regressed_throttles(vec![freeze.clone()], &throttle_experience, 0.50);
+        assert_eq!(kept_from_throttle.len(), 1);
+        assert!(dropped_from_throttle.is_empty());
+        let (kept_survival, dropped_survival) = partition_host_regressed_throttles(
+            vec![freeze],
+            &freeze_experience,
+            CRITICAL_PRESSURE_BYPASS,
+        );
+        assert_eq!(kept_survival.len(), 1);
+        assert!(dropped_survival.is_empty());
+    }
+
+    #[test]
+    fn a_flat_pressure_history_withholds_the_throttle_with_a_receipt() {
+        use apollo_engine::engine::learning_pipeline::ActionKind;
+        use apollo_engine::engine::outcome_tracker::ExperienceRecord;
+
+        let flat = ExperienceRecord {
+            process_name: "Helper".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.0,
+            effective: false,
+            action_type: Some(ActionKind::Throttle),
+            ..Default::default()
+        };
+        let mut experience = ExperienceMemory::new(16);
+        for _ in 0..10 {
+            experience.push(flat.clone());
+        }
+        let (kept, withheld) = partition_experience_flat_throttles(
+            vec![throttle(4, "Helper"), throttle(5, "Mail")],
+            &experience,
+            0.50,
+            0.10,
+            0,
+        );
+        assert_eq!(kept.len(), 1);
+        assert!(matches!(
+            &kept[0],
+            RootAction::ThrottleProcess { name, .. } if name == "Mail"
+        ));
+        assert_eq!(withheld.len(), 1);
+        assert_eq!(withheld[0].1, EXPERIENCE_NO_RELIEF);
+
+        let relieving = ExperienceRecord {
+            process_name: "Helper".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(ActionKind::Throttle),
+            ..Default::default()
+        };
+        let mut relieved = ExperienceMemory::new(16);
+        for _ in 0..10 {
+            relieved.push(relieving.clone());
+        }
+        let (kept_relief, withheld_relief) = partition_experience_flat_throttles(
+            vec![throttle(4, "Helper")],
+            &relieved,
+            0.50,
+            0.10,
+            0,
+        );
+        assert_eq!(kept_relief.len(), 1);
+        assert!(withheld_relief.is_empty());
     }
 }

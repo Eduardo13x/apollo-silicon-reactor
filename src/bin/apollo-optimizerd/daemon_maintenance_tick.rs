@@ -264,6 +264,10 @@ fn run_maintenance_tick_with_audio_decisions(
     state.tick_pressure_band(purge_gate_pressure(snap));
     state.push_thrashing(snap.pressure.thrashing_score);
 
+    state.disabled_policy_cycles = state.disabled_policy_cycles.saturating_add(1);
+    if state.disabled_policy_cycles > 1 {
+        return MaintenanceTickOutput::default();
+    }
     maintenance_output(
         false,
         cycle,
@@ -722,6 +726,28 @@ mod tests {
             ..MemoryRegimeEvidence::default()
         };
         state
+    }
+
+    #[test]
+    fn disabled_maintenance_does_not_emit_a_decision_every_cycle() {
+        let mut state = MaintenanceState::default();
+        let metrics = LockFreeMetrics::new();
+        let async_commands = AsyncCommandQueue::new();
+        for cycle in 1..=10 {
+            let output = run_maintenance_tick_with_decisions(
+                &synth_snap(0.20, 0, 4_000_000_000),
+                &idle_ctx(),
+                &mut state,
+                &metrics,
+                false,
+                false,
+                cycle,
+                &async_commands,
+            );
+            assert!(!output.fired);
+            assert_eq!(output.decision_events.len(), usize::from(cycle == 1));
+            assert_eq!(state.disabled_policy_cycles, cycle);
+        }
     }
 
     #[test]

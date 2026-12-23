@@ -13,9 +13,9 @@
 //! 4. **Restore quality monitoring** — track post-restore effectiveness
 //! 5. **LearningPipeline fan-out** — push resolved observations to all three learners
 //! 6. **Lifelong zone learning** — feed effectiveness signal to SignalIntelligence zones
-//! 7. **Cable A/D** — inject RL reward signals (penalty from outcome tracker, power-reduction reward)
-//! 8. **Dr. Zero feedback** — read external autoresearch score → RL reward (every 60 cycles)
-//! 9. **Predictive agent** — observe pressure outcome, MPC feedback
+//! 7. **Evidence separation** — historical outcomes and power observations are not RL credit
+//! 8. **Offline evaluation** — unmeasured benchmark scores cannot train live policy
+//! 9. **Prediction** — prospective evaluation belongs to the daemon receipt boundary
 //! 10. **Periodic persist (% 100)** — flush pipeline, persist signal/state/skills, causal edge learning
 
 use apollo_engine::collector::SystemCollector;
@@ -40,13 +40,14 @@ use apollo_engine::engine::meta_cognition::MetaCognition;
 use apollo_engine::engine::microexperiment_lab::MicroexperimentLabPersisted;
 use apollo_engine::engine::nars_belief::{ArousalState, Salience};
 use apollo_engine::engine::nested_learner::NestedLearner;
+use apollo_engine::engine::optimization_skills::{InducedTrialObservation, InducedTrialResolution};
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
-use apollo_engine::engine::predictive_agent::{Intervention, SpecialistVote};
+use apollo_engine::engine::policy_store::{delete_file_best_effort, pending_trial_path};
 use apollo_engine::engine::signal_intelligence::SignalDigest;
 use apollo_engine::engine::staleness_ceiling::StalenessCeiling;
 use apollo_engine::engine::system_log_ingester::{SystemEvent, SystemLogIngester};
 use apollo_engine::engine::telemetry_medallion::TelemetryMedallion;
-use apollo_engine::engine::types::{FrozenPidEntry, FrozenStatePersisted, RootAction};
+use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::workload_classifier::WorkloadMode;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,8 +158,7 @@ pub(crate) fn outcome_action_names_from_applied_traces(
 /// - `restore_monitor` — tracks post-restore quality
 /// - `last_restore_quality` — updated when restore monitor produces a verdict
 /// - `prev_package_watts` — previous cycle's package watts (Cable D, updated by this call)
-/// - `pending_trial_skill` — current trial skill (passed to persist, not modified here)
-/// - `last_specialist_votes` — if specialists disagreed last cycle: (votes, chosen intervention)
+/// - `pending_trial_skill` — trial waiting for a Gold throttle of its own targets
 /// - `prev_workload_mode` — previous cycle's workload mode (updated by this call for next cycle)
 /// - `arousal_state` — global EMA arousal tracker; updated here, used to adjust recalibration threshold
 /// - `ls_path` — filesystem path for unified learned state
@@ -186,8 +186,9 @@ pub fn run_learning_tick<'a>(
     prev_package_watts: &mut Option<f64>,
     prev_workload_mode: &mut WorkloadMode,
     arousal_state: &mut ArousalState,
-    pending_trial_skill: Option<(String, f64)>,
-    last_specialist_votes: Option<(&[SpecialistVote], Intervention)>,
+    pending_trial_skill: &mut Option<(String, f64)>,
+    pending_trial_since: &mut Option<std::time::Instant>,
+    is_root: bool,
     log_ingester: &mut SystemLogIngester,
     learnable_params: &mut LearnableParams,
     ls_path: &str,
@@ -196,8 +197,10 @@ pub fn run_learning_tick<'a>(
     nested_learner: &mut NestedLearner,
     in_sleep: bool,
     persistence_allowed: bool,
+    native_wake_epoch: Option<u64>,
+    checkpoint_schedule: &mut WakeCheckpointSchedule,
     // ODE swap saturation urgency [0,1] for T_sat penalty (Cable E).
-    ode_t_sat_urgency: f64,
+    _ode_t_sat_urgency: f64,
     maintenance_state: &MaintenanceState,
     meta_cognition: &MetaCognition,
     local_consolidator: &LocalConsolidator,
@@ -540,10 +543,8 @@ pub fn run_learning_tick<'a>(
                 },
             )
         };
-        if batch.savings_watts > 0.0 {
-            lctx.energy_tracker
-                .record_savings(batch.savings_watts, 30.0);
-        }
+        // Pre-action watts are descriptive potential, not measured savings.
+        // This batch has neither matched package power nor an energy horizon.
         // Cable 1: causal_effect() → correct PatternWeight using real causal signal.
         // For each effective throttle, check if the drop was truly caused by the
         // action (causal_effect > 0) or just natural drift. Demote weights that
@@ -694,6 +695,36 @@ pub fn run_learning_tick<'a>(
             }
         }
 
+        // One induced trial, one observation. A Gold throttle counts only when
+        // the process is one of that trial's targets. Foreign Gold outcomes
+        // do not teach it, and the outcome window expiring without a match
+        // is a single unmeasured record, not a success.
+        let trial_resolution = match pending_trial_skill.as_ref() {
+            Some((trial_name, _)) => {
+                let observations: Vec<InducedTrialObservation> = batch
+                    .curated_outcomes
+                    .iter()
+                    .map(|resolved| InducedTrialObservation {
+                        process: resolved.process_name.as_str(),
+                        is_throttle: resolved.action_type == ActionKind::Throttle,
+                        pre_pressure: resolved.pre_pressure,
+                        post_pressure: resolved.post_pressure,
+                        host_effective: resolved.host_effective,
+                    })
+                    .collect();
+                let age_secs = pending_trial_since
+                    .map(|since| since.elapsed().as_secs())
+                    .unwrap_or(0);
+                lctx.skill_registry.resolve_induced_trial(
+                    trial_name,
+                    &observations,
+                    age_secs,
+                    learnable_params.outcome_wait_secs,
+                )
+            }
+            None => InducedTrialResolution::Waiting,
+        };
+
         // Gold-only fan-out. Curation already ran inside OutcomeTracker before
         // it updated any outcome-derived state, so this path reuses the issued
         // label instead of counting the record twice.
@@ -702,7 +733,7 @@ pub fn run_learning_tick<'a>(
             let pre_pressure = resolved.pre_pressure;
             let post_pressure = resolved.post_pressure;
             let action_type = resolved.action_type;
-            let effective = post_pressure < pre_pressure - 0.01;
+            let host_effective = resolved.host_effective;
             let prefix = match action_type {
                 ActionKind::Throttle => "throttle",
                 ActionKind::Freeze => "freeze",
@@ -719,6 +750,7 @@ pub fn run_learning_tick<'a>(
                 workload: workload_mode.as_str().to_string(),
                 cycle: cycle_count,
                 action_type,
+                host_effective,
             };
 
             let label = learning_pipeline.push_curated(
@@ -730,22 +762,39 @@ pub fn run_learning_tick<'a>(
                 effectiveness_tracker,
             );
             if label.is_gold() {
-                // Induced trial skills share the same Gold trust boundary.
-                if let Some((ref trial_name, _)) = pending_trial_skill {
-                    lctx.skill_registry.record_result_with_pressure(
-                        trial_name,
-                        effective,
-                        pre_pressure as f32,
-                    );
-                }
-
                 // NestedLearner L1 consumes only curated outcomes. A 2pp drop
                 // maps to 1.0 and a 1pp drop to 0.5 for real macOS behavior.
-                let effectiveness = ((pre_pressure - post_pressure) / 0.02).clamp(0.0, 1.0);
+                // A pressure drop that regresses UX does not train L1 as a success.
+                let effectiveness = if host_effective {
+                    ((pre_pressure - post_pressure) / 0.02).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 if nested_learner.tick_l1(effectiveness) {
                     nested_learner.flush_l2();
                 }
             }
+        }
+        match trial_resolution {
+            InducedTrialResolution::Measured(credit) => {
+                if let Some((trial_name, _)) = pending_trial_skill.take() {
+                    lctx.skill_registry.record_result_with_pressure(
+                        &trial_name,
+                        credit.effective,
+                        credit.pressure,
+                    );
+                }
+                *pending_trial_since = None;
+                delete_file_best_effort(&pending_trial_path(is_root));
+            }
+            InducedTrialResolution::Unmeasured => {
+                if let Some((trial_name, _)) = pending_trial_skill.take() {
+                    lctx.skill_registry.record_result(&trial_name, false);
+                }
+                *pending_trial_since = None;
+                delete_file_best_effort(&pending_trial_path(is_root));
+            }
+            InducedTrialResolution::Waiting => {}
         }
     }
 
@@ -865,16 +914,6 @@ pub fn run_learning_tick<'a>(
         }
     }
 
-    // ── Loop 3 fix: specialist disagreement outcome feedback ──────────────
-    // When specialists disagreed last cycle, observe whether the chosen
-    // intervention was effective and feed back to boost/penalize specialists.
-    if let Some((votes, chosen)) = last_specialist_votes {
-        // Simple heuristic: pressure dropped since last cycle → intervention was effective.
-        let was_effective = snapshot.pressure.memory_pressure < signal_digest.pressure_smooth;
-        lctx.specialist_accuracy
-            .record_disagreement_outcome(votes, chosen, was_effective);
-    }
-
     // ── Meta-learning (Phase 6): learning rates that learn ─────────────────
     // Every 500 cycles, adjust learning rates based on whether the system is
     // stuck (velocity low + effectiveness falling → explore more) or converged
@@ -895,109 +934,50 @@ pub fn run_learning_tick<'a>(
         learnable_params.meta_learn(effectiveness, zone_delta);
     }
 
-    // ── Cable A: OutcomeTracker → RL reward signal ───────────────────────────
-    // When throttling is wasteful (low-value patterns detected),
-    // penalize the RL agent so it learns to adjust thresholds.
-    {
-        let penalty = lctx.outcome_tracker.rl_penalty();
-        if penalty < 0.0 {
-            if let Some(rl) = &mut lctx.overflow_guard.rl_agent {
-                rl.inject_external_reward(penalty);
-            }
-        }
-    }
-
-    // ── Cable D: Power-reduction reward → RL ────────────────────────────────
-    // When package_watts drops cycle-over-cycle, the RL policy did something
-    // good — reinforce it. M1 Air idle ~1-3W, active ~5-15W.
-    // A 1W+ reduction is meaningful; cap at 5W (→ +0.3).
+    // OutcomeTracker's aggregate penalty is descriptive history, not a
+    // receipt for the threshold agent's last state/action. Replaying it each
+    // cycle would multiply credit and cross workload boundaries.
+    // Retain the physical observation, but do not reward coincidence between a
+    // host-effective pressure outcome and a package-power drop. Neither one
+    // supplies the other's causal control or aligned measurement interval.
     {
         let curr_w = cycle_hw_snap
             .as_ref()
             .and_then(|h| h.power.package_watts)
             .map(|w| w as f64);
-        if let (Some(prev), Some(curr)) = (*prev_package_watts, curr_w) {
-            let delta = (prev - curr).max(0.0);
-            if delta > 1.0 {
-                let power_reward = (delta / 5.0 * 0.3).clamp(0.0, 0.3);
-                if let Some(rl) = &mut lctx.overflow_guard.rl_agent {
-                    rl.inject_external_reward(power_reward);
-                }
-            }
-        }
         *prev_package_watts = curr_w;
     }
     *prev_workload_mode = workload_mode;
 
-    // ── Cable E: ODE T_sat penalty → RL ─────────────────────────────────────
-    // When swap saturation is imminent (urgency > 0.5), penalize the RL agent
-    // for whatever action/threshold it set that contributed to this state.
-    // Penalty scales with urgency: urgency=1.0 (T_sat ≤ 60s) → -5.0.
-    // [Sutton & Barto 2018 §17.4] reward shaping: keep penalty dominant vs
-    // Cable A (-3.0 max) but proportional to physical severity.
-    // [Deacon 2013] predictive NA already raised dyna_steps; this closes the
-    // RL Q-value loop so policy learns to act before T_sat fires.
-    if ode_t_sat_urgency > 0.5 {
-        if let Some(rl) = &mut lctx.overflow_guard.rl_agent {
-            let t_sat_penalty = -(ode_t_sat_urgency * 5.0).clamp(0.0, 5.0);
-            rl.inject_external_reward(t_sat_penalty);
-        }
-    }
+    // Swap urgency remains an independent safety input in the daemon.
+    // It is not evidence that the previous RL threshold caused saturation.
+    // Offline Dr. Zero scores likewise have no live decision lineage.
+    // Neither may mutate the live Q table through this secondary path.
 
-    // ── Dr. Zero feedback loop (every 60 cycles) ─────────────────────────────
-    // File written by watch-deploy.sh after each autoresearch run.
-    if cycle_count % 60 == 30 {
-        if let Ok(data) = std::fs::read_to_string("/tmp/apollo-dr-zero-feedback.json") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&data) {
-                if let Some(score) = v.get("score").and_then(|s| s.as_f64()) {
-                    // Normalize: score 90+ is good (reward), <70 is bad (penalty).
-                    // Range maps to [-0.3, +0.3] RL reward.
-                    let reward = ((score - 80.0) / 33.3).clamp(-0.3, 0.3);
-                    if let Some(rl) = &mut lctx.overflow_guard.rl_agent {
-                        rl.inject_external_reward(reward);
-                    }
-                }
-            }
-        }
-    }
-
-    // ── G15 — RL Complacency Fix ─────────────────────────────────────────────
-    // If previous cycle's agent chose Observe AND pressure is now ≥ 0.80
-    // (overflow-level), inject a complacency penalty. The agent did nothing
-    // while the system drifted into danger — penalize so Q-values for Observe
-    // at high pressure decrease over time.
-    // [Sutton & Barto 2018 §6.5 — TD error closes the passive-observation gap]
-    if snapshot.pressure.memory_pressure >= 0.80 {
-        if let Some((_, prev_intervention)) = last_specialist_votes {
-            if prev_intervention == Intervention::Observe {
-                let pressure_excess = (snapshot.pressure.memory_pressure - 0.80) / 0.20;
-                let penalty = -(pressure_excess * 3.0).clamp(0.0, 3.0);
-                if let Some(rl) = &mut lctx.overflow_guard.rl_agent {
-                    rl.inject_external_reward(penalty);
-                }
-            }
-        }
-    }
-
-    // ── Predictive agent: observe outcome + MPC feedback ────────────────────
-    lctx.predictive_agent
-        .observe_outcome(snapshot.pressure.memory_pressure);
-    if persistence_allowed {
-        lctx.predictive_agent.maybe_persist();
-    }
-    // MPC feedback: tell MPC what happened after its recommendation.
-    lctx.signal_intel.mpc_feedback(
-        signal_digest.mpc_recommendation,
-        signal_digest.pressure_smooth,
-        snapshot.pressure.memory_pressure,
-    );
-
+    // A vote is not a receipt. In particular, neither an Observe penalty
+    // nor an MPC reward can be inferred from this same snapshot. The daemon
+    // grades predictions after the final action batch, before Ledger ingest.
     // ── Periodic persist: every 300 cycles (~90s at 300ms/cycle) ─────────────
     // Was every 100 cycles (~30s), causing learned_state.json (1MB) to be
     // written at 33KB/s — pushing total daemon writes past macOS's 24.86KB/s
     // daily budget. 300 cycles reduces this component to ~11KB/s.
     // Also skipped while in_sleep: no point persisting while system is asleep.
-    if periodic_persistence_due(cycle_count, in_sleep, persistence_allowed) {
+    let checkpoint_due = periodic_persistence_due(
+        cycle_count,
+        in_sleep,
+        persistence_allowed,
+        &LEARNED_STATE_CEILING,
+    );
+    let previously_deferred = checkpoint_schedule.deferred;
+    let checkpoint_admitted =
+        checkpoint_schedule.admit(std::time::Instant::now(), checkpoint_due, in_sleep);
+    if !previously_deferred && checkpoint_schedule.deferred {
+        tracing::info!(target: "apollo.wake", cycle_count, "periodic learned checkpoint deferred during wake");
+    }
+    if checkpoint_admitted {
+        LEARNED_STATE_CEILING.record();
+        let arm = native_wake_epoch.and_then(|_| wake_checkpoint_trial_arm());
+        let start = native_wake_epoch.map(|_| std::time::Instant::now());
         learning_pipeline.flush_remaining(
             lctx.outcome_tracker,
             lctx.causal_graph,
@@ -1008,32 +988,19 @@ pub fn run_learning_tick<'a>(
             .persist(std::path::Path::new(signal_intelligence_path()));
         lctx.outcome_tracker
             .persist_hop_groups(std::path::Path::new(hop_groups_path()));
-        // Snapshot frozen state for unified persistence.
-        let frozen_snap: FrozenStatePersisted = {
-            let fg = state.frozen_state.lock_recover();
-            FrozenStatePersisted {
-                frozen: fg
-                    .iter()
-                    .map(|(pid, e)| FrozenPidEntry {
-                        pid: *pid,
-                        since: e.frozen_at,
-                        name: e.process_name.clone(),
-                    })
-                    .collect(),
-            }
-        };
-        LearnedState::persist_improved(
+        let flush_end = start.map(|_| std::time::Instant::now());
+        let committed = LearnedState::persist_improved(
             lctx.signal_intel,
             lctx.outcome_tracker,
             lctx.specialist_accuracy,
             lctx.skill_registry,
             effectiveness_tracker,
             Some(lctx.overflow_guard.export_history()),
-            Some(frozen_snap),
+            None,
             std::path::Path::new(ls_path),
             persist_generations,
             *last_restore_quality,
-            pending_trial_skill,
+            pending_trial_skill.clone(),
             Some(arousal_state.clone()),
             Some(lctx.causal_graph),
             None, // process_baselines: persisted at shutdown via main.rs
@@ -1041,6 +1008,7 @@ pub fn run_learning_tick<'a>(
             Some(nested_learner.clone()),
             maintenance_state,
             LearnedStateSupplement {
+                single_checkpoint_encoding: arm.is_some_and(|(_, single)| single),
                 local_consolidator: Some(
                     local_consolidator.checkpoint_snapshot(chrono::Utc::now().timestamp()),
                 ),
@@ -1056,6 +1024,25 @@ pub fn run_learning_tick<'a>(
                 ..LearnedStateSupplement::default()
             },
         );
+        let commit_end = start.map(|_| std::time::Instant::now());
+        // Native WAL tombstones protect the interval between a verified XNU
+        // restore and the NEXT durable LearnedState snapshot. Do not prune by
+        // TTL, action_key, write completion or cycle count: independently
+        // re-read the committed checkpoint and its same-boot physical capture
+        // witness before fsyncing any reduction. On persist failure the older
+        // checkpoint fails the monotonic proof and every undo stays durable.
+        match apollo_engine::engine::effect_ledger::compact_native_undo_after_durable_learned_checkpoint(
+            std::path::Path::new(ls_path),
+        ) {
+            Ok(pruned) if pruned > 0 => {
+                tracing::debug!(pruned, "native undo WAL compacted after committed checkpoint");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "native WAL tombstones retained: no authenticated checkpoint");
+            }
+            Ok(_) => {}
+        }
+        let wal_end = start.map(|_| std::time::Instant::now());
         // Causal graph observability: log solid/weak links discovered.
         let solid = lctx.causal_graph.solid_count();
         let total = lctx.causal_graph.edge_count();
@@ -1086,27 +1073,74 @@ pub fn run_learning_tick<'a>(
         // Learn skills from causal graph solid edges, ordered by impact.
         // solid_edges_by_impact() sorts by confidence×avg_delta so high-impact
         // actions (large pressure reduction) are learned with higher priority.
-        for edge in lctx.causal_graph.solid_edges_by_impact() {
-            if edge.cause.starts_with("throttle:") {
-                let target = edge.cause.trim_start_matches("throttle:");
-                // Scale trigger pressure by impact: high-impact actions activate
-                // at lower pressure (proactive), low-impact ones wait for more pressure.
-                let trigger_pressure = if edge.avg_delta > 0.08 {
-                    0.55 // proactive: high-impact action, use early
-                } else {
-                    0.65 // conservative: low-impact action, wait
-                };
-                lctx.skill_registry.learn(
+        let causal_edges: Vec<apollo_engine::engine::optimization_skills::CausalSkillEdge> = lctx
+            .causal_graph
+            .solid_edges_by_impact()
+            .iter()
+            .filter_map(|edge| {
+                apollo_engine::engine::optimization_skills::CausalSkillEdge::from_solid_throttle(
                     &edge.cause,
-                    trigger_pressure,
-                    "any",
-                    vec![target.to_string()],
-                );
-                lctx.skill_registry
-                    .record_result(&edge.cause, edge.confidence > 0.5);
-            }
+                    edge.avg_delta,
+                    edge.curated_host_treatment_failed(),
+                )
+            })
+            .collect();
+        lctx.skill_registry
+            .register_solid_throttle_edges(&causal_edges);
+        if let (Some(daemon_epoch), Some(start), Some(flush_end), Some(commit_end), Some(wal_end)) =
+            (native_wake_epoch, start, flush_end, commit_end, wal_end)
+        {
+            tracing::info!(
+                target: "apollo.wake",
+                daemon_epoch,
+                cycle_count,
+                pair = ?arm.map(|(pair, _)| pair),
+                single_encoding = arm.is_some_and(|(_, single)| single),
+                committed,
+                flush_us = flush_end.duration_since(start).as_micros() as u64,
+                collect_commit_us = commit_end.duration_since(flush_end).as_micros() as u64,
+                wal_us = wal_end.duration_since(commit_end).as_micros() as u64,
+                tail_us = wal_end.elapsed().as_micros() as u64,
+                "wake durable checkpoint profile"
+            );
         }
     }
+}
+
+const WAKE_CHECKPOINT_TRIAL_ARMS: u64 = 16;
+
+fn wake_checkpoint_trial_seed() -> Option<u64> {
+    use std::sync::OnceLock;
+    static SEED: OnceLock<Option<u64>> = OnceLock::new();
+    *SEED.get_or_init(|| {
+        std::env::var("APOLLO_WAKE_CHECKPOINT_AB_SEED")
+            .ok()?
+            .parse()
+            .ok()
+    })
+}
+
+fn wake_checkpoint_trial_arm() -> Option<(u64, bool)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let seed = wake_checkpoint_trial_seed()?;
+    let sequence = NEXT
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
+            (next < WAKE_CHECKPOINT_TRIAL_ARMS).then_some(next + 1)
+        })
+        .ok()?;
+    wake_checkpoint_assignment(seed, sequence)
+}
+
+fn wake_checkpoint_assignment(seed: u64, sequence: u64) -> Option<(u64, bool)> {
+    if sequence >= WAKE_CHECKPOINT_TRIAL_ARMS {
+        return None;
+    }
+    let pair = sequence / 2;
+    let mut hash = seed.wrapping_add(pair.wrapping_mul(0x9e3779b97f4a7c15));
+    hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb);
+    Some((pair, ((hash ^ (hash >> 31)) & 1 == 0) ^ (sequence % 2 == 1)))
 }
 
 /// How stale `learned_state.json` may get.
@@ -1129,19 +1163,61 @@ pub fn run_learning_tick<'a>(
 /// allows, so the ceiling does not trade one problem for another.
 static LEARNED_STATE_CEILING: StalenessCeiling = StalenessCeiling::new(90_000, 900_000);
 
+/// A short hold for bulk learning persistence only. Native pre-write undo
+/// and effect restoration do not call this schedule.
+#[derive(Default)]
+pub(super) struct WakeCheckpointSchedule {
+    resume_at: Option<std::time::Instant>,
+    deferred: bool,
+    power_epoch: u64,
+}
+
+impl WakeCheckpointSchedule {
+    pub fn observe_resume(&mut self, now: std::time::Instant, native: bool, power_epoch: u64) {
+        if power_epoch != self.power_epoch {
+            self.power_epoch = power_epoch;
+            self.resume_at = None;
+        }
+        // The original encoding comparison measures the same awake cycle.
+        if !native || wake_checkpoint_trial_seed().is_none() {
+            self.observe_wake(now);
+        }
+    }
+
+    fn observe_wake(&mut self, now: std::time::Instant) {
+        // A pending write can outlive the previous wake (another sleep).
+        // Coalesce duplicate notifications only within the current hold.
+        if self.resume_at.is_none_or(|at| now >= at) {
+            self.resume_at = now.checked_add(std::time::Duration::from_millis(1_500));
+        }
+    }
+
+    fn admit(&mut self, now: std::time::Instant, due: bool, in_sleep: bool) -> bool {
+        if in_sleep {
+            return false;
+        }
+        if self.resume_at.is_some_and(|at| now < at) {
+            self.deferred |= due;
+            return false;
+        }
+        self.resume_at = None;
+        std::mem::take(&mut self.deferred) || due
+    }
+}
+
 /// The budget sets the cadence; the ceiling bounds how much a crash can cost.
-fn periodic_persistence_due(cycle_count: u64, in_sleep: bool, allowed: bool) -> bool {
+fn periodic_persistence_due(
+    cycle_count: u64,
+    in_sleep: bool,
+    allowed: bool,
+    ceiling: &StalenessCeiling,
+) -> bool {
     if in_sleep {
         return false;
     }
     // The cycle multiple stays as the nominal trigger so a healthy daemon
     // persists on exactly the rhythm it always did.
-    let on_cadence = allowed && cycle_count.is_multiple_of(300);
-    if !on_cadence && !LEARNED_STATE_CEILING.due(allowed) {
-        return false;
-    }
-    LEARNED_STATE_CEILING.record();
-    true
+    (allowed && cycle_count.is_multiple_of(300)) || ceiling.due(allowed)
 }
 
 #[cfg(test)]
@@ -1150,13 +1226,95 @@ mod tests {
     use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
 
     #[test]
+    fn wake_checkpoint_assignment_balances_pairs_and_expires() {
+        for seed in [0, 17, u64::MAX] {
+            for pair in 0..8 {
+                let first = wake_checkpoint_assignment(seed, pair * 2).unwrap();
+                let second = wake_checkpoint_assignment(seed, pair * 2 + 1).unwrap();
+                assert_eq!(first.0, pair);
+                assert_eq!(second, (pair, !first.1));
+            }
+            assert!(wake_checkpoint_assignment(seed, 16).is_none());
+        }
+    }
+
+    #[test]
+    fn due_wake_checkpoint_is_coalesced_without_extending_its_deadline() {
+        use std::time::{Duration, Instant};
+        let mut gate = WakeCheckpointSchedule::default();
+        let wake = Instant::now();
+        gate.observe_wake(wake);
+        assert!(!gate.admit(wake, true, false));
+        gate.observe_wake(wake + Duration::from_secs(1));
+        assert!(!gate.admit(wake + Duration::from_millis(1_499), false, false));
+        assert!(!gate.admit(wake + Duration::from_secs(2), false, true));
+        assert!(gate.admit(wake + Duration::from_secs(2), false, false));
+        assert!(!gate.admit(wake + Duration::from_secs(2), false, false));
+        assert!(gate.admit(wake + Duration::from_secs(3), true, false));
+    }
+
+    #[test]
+    fn wall_gap_resume_holds_a_due_save_even_without_a_native_callback() {
+        use std::time::{Duration, Instant};
+        let mut gate = WakeCheckpointSchedule::default();
+        let now = Instant::now();
+        gate.observe_resume(now, false, 2);
+        gate.observe_resume(now + Duration::from_millis(500), false, 2);
+        assert!(!gate.admit(now + Duration::from_secs(1), true, false));
+        assert!(gate.admit(now + Duration::from_millis(1500), false, false));
+    }
+
+    #[test]
+    fn short_sleep_starts_a_fresh_hold_without_losing_the_deferred_save() {
+        use std::time::{Duration, Instant};
+        let mut gate = WakeCheckpointSchedule::default();
+        let now = Instant::now();
+        gate.observe_resume(now, false, 2);
+        assert!(!gate.admit(now, true, false));
+        gate.observe_resume(now + Duration::from_secs(1), false, 4);
+        assert!(!gate.admit(now + Duration::from_millis(1500), false, false));
+        assert!(gate.admit(now + Duration::from_millis(2500), false, false));
+    }
+
+    #[test]
+    fn pending_wake_checkpoint_survives_a_second_sleep_without_running_at_resume() {
+        use std::time::{Duration, Instant};
+        let mut gate = WakeCheckpointSchedule::default();
+        let first = Instant::now();
+        gate.observe_wake(first);
+        assert!(!gate.admit(first, true, false));
+        let second = first + Duration::from_secs(60);
+        assert!(!gate.admit(second, false, true));
+        gate.observe_wake(second);
+        assert!(!gate.admit(second, false, false));
+        gate.observe_wake(second + Duration::from_millis(900));
+        assert!(!gate.admit(second + Duration::from_millis(1499), false, false));
+        assert!(gate.admit(second + Duration::from_millis(1500), false, false));
+        assert!(!gate.admit(second + Duration::from_secs(2), false, false));
+    }
+
+    #[test]
+    fn a_wake_without_a_due_checkpoint_does_not_create_one() {
+        use std::time::{Duration, Instant};
+        let mut gate = WakeCheckpointSchedule::default();
+        let wake = Instant::now();
+        gate.observe_wake(wake);
+        assert!(!gate.admit(wake, false, false));
+        assert!(!gate.admit(wake + Duration::from_secs(2), false, false));
+    }
+
+    #[test]
     fn periodic_persistence_waits_for_a_healthy_continuity_window() {
-        assert!(periodic_persistence_due(300, false, true));
+        let ceiling = StalenessCeiling::new(90_000, 900_000);
+        assert!(periodic_persistence_due(299, false, false, &ceiling));
+        assert!(periodic_persistence_due(300, false, true, &ceiling));
+        ceiling.record();
         // A withheld budget no longer means "never": the first call after the
         // ceiling has never fired is due, which is what stops a crash from
         // costing the whole run. Subsequent off-cadence calls wait.
-        assert!(!periodic_persistence_due(300, true, true));
-        assert!(!periodic_persistence_due(299, false, true));
+        assert!(!periodic_persistence_due(300, true, true, &ceiling));
+        assert!(!periodic_persistence_due(299, false, true, &ceiling));
+        assert!(!periodic_persistence_due(300, false, false, &ceiling));
     }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;

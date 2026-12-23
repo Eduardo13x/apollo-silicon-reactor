@@ -22,6 +22,7 @@
 //! Every queue is fixed size, every entry has a deadline, and every rejection
 //! has its own counter so a stalled circuit is diagnosable without a debugger.
 
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,7 +30,7 @@ use crate::engine::decision_ledger::{
     DecisionLifecycle, ExecutionDisposition, ReceiptAttribution, ResolvedDecisionEpisode,
 };
 use crate::engine::exploration_scheduler::{
-    ActionClass, ExplorationContext, ExplorationMode, ExplorationOrigin,
+    ActionClass, ExplorationArm, ExplorationContext, ExplorationMode, ExplorationOrigin,
 };
 use crate::engine::microexperiment_actions::{parse_action_key, ActionVariant, CanonicalAction};
 use crate::engine::microexperiment_lab::{
@@ -111,6 +112,9 @@ pub struct EndpointAdapterCounters {
     pub rejected_epoch: u64,
     pub rejected_authority: u64,
     pub rejected_incomplete_metadata: u64,
+    /// A sample claimed a cycle in the future or before its ledger decision
+    /// settled. Never clamp it into a complete experimental horizon.
+    pub rejected_utility_clock: u64,
     pub dropped_capacity: u64,
     pub expired_arms: u64,
     pub rollback_observed: u64,
@@ -124,13 +128,117 @@ pub struct NewArmBinding {
     pub decision_id: u64,
     pub family: ActuatorFamily,
     pub horizon_cycles: u32,
+    pair_id: PairId,
+    arm: ArmKind,
+    origin: ExplorationOrigin,
+    stratum_hash: u64,
+    issued_cycle: u64,
+    expires_after_cycle: u64,
+    bound_cycle: u64,
+    daemon_epoch: u64,
+    natural_observation: bool,
+    execution: ExecutionClosure,
+    rollback: RollbackClosure,
+    /// The current adapter only matches action/role/time; it cannot prove
+    /// the issued pair's specific exploration correlation. Keep false until
+    /// the authoritative issuer exposes an exact receipt-to-pair join.
+    exact_pair_receipt_verified: bool,
+}
+
+/// Future exact pair-arm handoff. Not constructible from action/time matching
+/// alone: the current adapter deliberately withholds this token because it
+/// cannot authenticate an issued pair-specific exploration correlation.
+/// Even after that join exists, a stage needs a separate episode/window proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExperiencePairArmBinding {
+    pair_id: PairId,
+    arm: ArmKind,
+    decision_id: u64,
+    origin: ExplorationOrigin,
+    stratum_hash: u64,
+    issued_cycle: u64,
+    expires_after_cycle: u64,
+    daemon_epoch: u64,
+}
+
+impl ExperiencePairArmBinding {
+    pub fn pair_id(self) -> PairId {
+        self.pair_id
+    }
+    pub fn arm(self) -> ArmKind {
+        self.arm
+    }
+    pub fn decision_id(self) -> u64 {
+        self.decision_id
+    }
+    pub fn origin(self) -> ExplorationOrigin {
+        self.origin
+    }
+    pub fn stratum_hash(self) -> u64 {
+        self.stratum_hash
+    }
+    pub fn daemon_epoch(self) -> u64 {
+        self.daemon_epoch
+    }
+    pub fn in_window(self, epoch: u64, cycle: u64) -> bool {
+        epoch == self.daemon_epoch
+            && cycle >= self.issued_cycle
+            && cycle <= self.expires_after_cycle
+    }
+}
+
+impl NewArmBinding {
+    /// Until the issuing authority binds its exact pair-specific correlation
+    /// to the actual local DecisionId, even apparently correct arms abstain.
+    /// Action+role+cycle is insufficient: two same-key experiments can overlap.
+    /// No clocks, measured stages, Gold or action authority are inferred.
+    pub fn experience_pair_arm(
+        &self,
+        daemon_epoch: u64,
+        cycle: u64,
+    ) -> Option<ExperiencePairArmBinding> {
+        let correct_role = matches!(
+            (self.arm, self.execution),
+            (ArmKind::Control, ExecutionClosure::NoOp)
+                | (ArmKind::Treatment, ExecutionClosure::Applied)
+        );
+        if !self.exact_pair_receipt_verified
+            || self.natural_observation
+            || !correct_role
+            || !matches!(
+                self.rollback,
+                RollbackClosure::Succeeded | RollbackClosure::NotRequiredNonKernel
+            )
+            || !self.origin.is_known()
+            || self.decision_id == 0
+            || self.pair_id.0 == 0
+            || self.daemon_epoch == 0
+            || daemon_epoch != self.daemon_epoch
+            || self.horizon_cycles == 0
+            || cycle < self.bound_cycle
+            || cycle > self.expires_after_cycle
+            || self.bound_cycle < self.issued_cycle
+        {
+            return None;
+        }
+        Some(ExperiencePairArmBinding {
+            pair_id: self.pair_id,
+            arm: self.arm,
+            decision_id: self.decision_id,
+            origin: self.origin,
+            stratum_hash: self.stratum_hash,
+            issued_cycle: self.issued_cycle,
+            expires_after_cycle: self.expires_after_cycle,
+            daemon_epoch: self.daemon_epoch,
+        })
+    }
 }
 
 /// Measured outcome for one decision identity. The daemon derives these from
 /// `TelemetryMedallion::drain_lab_utility`, which measures each arm's window
 /// without admitting it as evidence, and is fresh-only so a restart cannot
 /// replay a stale measurement as new experimental evidence.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EndpointUtilitySample {
     pub decision_id: u64,
     pub utility_micros: i64,
@@ -142,6 +250,8 @@ pub struct EndpointUtilitySample {
 struct OutstandingArm {
     pair_id: PairId,
     arm: ArmKind,
+    treatment_arm: ExplorationArm,
+    issuer_correlation: Option<crate::engine::exploration_scheduler::ProbeCorrelation>,
     /// Shadow arms are registered purely so an episode can bind to them. They
     /// must never surface through `outstanding_control_actions`, because a
     /// withheld control window changes what the machine does — and Shadow's
@@ -285,6 +395,8 @@ impl MicroexperimentEndpointAdapter {
             self.outstanding.push_back(OutstandingArm {
                 pair_id: directive.pair_id,
                 arm: directive.arm,
+                treatment_arm: directive.treatment_arm,
+                issuer_correlation: directive.issuer_correlation,
                 observe_only: directive.observe_only,
                 canonical,
                 action_key: directive.action_key.clone(),
@@ -432,8 +544,32 @@ impl MicroexperimentEndpointAdapter {
                     && arm.arm == closures.arm
                     && episode.settled_cycle >= arm.issued_cycle
                     && episode.settled_cycle <= arm.expires_after_cycle
+                    && episode.envelope.lab_issuer.as_ref().is_none_or(|witness| {
+                        witness.valid()
+                            && witness.pair_id == arm.pair_id
+                            && witness.arm == arm.arm
+                            && Some(witness.correlation) == arm.issuer_correlation
+                            && witness.daemon_epoch == self.epoch
+                            && witness.origin == self.origin
+                            && witness.issued_cycle == arm.issued_cycle
+                            && witness.action_key == arm.action_key
+                            && witness.action_class == arm.action_class
+                            && witness.context == arm.context
+                            && witness.treatment_arm == arm.treatment_arm
+                            && witness.stratum_hash == arm.stratum_hash
+                            && witness.horizon_cycles == u64::from(arm.horizon_cycles)
+                            && witness.expires_cycle == arm.expires_after_cycle
+                            && episode.envelope.ledger_correlation
+                                == Some(witness.correlation.ledger_correlation_id())
+                    })
             })
         });
+        // A tagged Lab experiment that failed its exact issuer join cannot be
+        // relabelled as a natural Shadow baseline. The local Applied receipt
+        // alone is not an observationally neutral assignment.
+        if episode.envelope.lab_issuer.is_some() && causal_match.is_none() {
+            return Err(EndpointReject::InvalidExperimental);
+        }
         let (index, execution, rollback, natural_observation) = if let Some(index) = causal_match {
             let closures = causal_closures?;
             (index, closures.execution, closures.rollback, false)
@@ -462,6 +598,18 @@ impl MicroexperimentEndpointAdapter {
                 EndpointReject::InvalidExperimental
             });
         };
+        let exact_receipt = !natural_observation
+            && self.outstanding[index]
+                .issuer_correlation
+                .is_some_and(|expected| {
+                    episode.envelope.lab_issuer.as_ref().is_some_and(|witness| {
+                        witness.correlation == expected
+                            && witness.valid()
+                            && witness.daemon_epoch == self.epoch
+                            && (witness.arm != ArmKind::Control
+                                || episode.envelope.lab_holdout_honoured)
+                    })
+                });
         self.bind_outstanding(
             index,
             episode.id.0,
@@ -470,6 +618,7 @@ impl MicroexperimentEndpointAdapter {
             rollback,
             cycle,
             natural_observation,
+            exact_receipt,
         )
     }
 
@@ -521,6 +670,7 @@ impl MicroexperimentEndpointAdapter {
             recent.rollback,
             cycle,
             true,
+            false,
         )
     }
 
@@ -534,6 +684,7 @@ impl MicroexperimentEndpointAdapter {
         rollback: RollbackClosure,
         cycle: u64,
         natural_observation: bool,
+        exact_receipt: bool,
     ) -> Result<(), EndpointReject> {
         if self.consumed.contains(&decision_id)
             || self
@@ -566,6 +717,18 @@ impl MicroexperimentEndpointAdapter {
                 decision_id,
                 family: arm.family,
                 horizon_cycles: arm.horizon_cycles,
+                pair_id: arm.pair_id,
+                arm: arm.arm,
+                origin: self.origin,
+                stratum_hash: arm.stratum_hash,
+                issued_cycle: arm.issued_cycle,
+                expires_after_cycle: arm.expires_after_cycle,
+                bound_cycle: cycle,
+                daemon_epoch: self.epoch,
+                natural_observation,
+                execution,
+                rollback,
+                exact_pair_receipt_verified: exact_receipt,
             },
             MAX_BOUND_DECISIONS,
         );
@@ -594,13 +757,18 @@ impl MicroexperimentEndpointAdapter {
             else {
                 continue;
             };
+            // A future-dated sample is not a completed observation. Leave
+            // the real bound decision pending for an independently measured
+            // replacement (or its normal TTL); never manufacture closure by
+            // clamping a claimed timestamp to the current cycle.
+            let bound = &self.bound[index];
+            if sample.resolved_cycle > cycle || sample.resolved_cycle < bound.settled_cycle {
+                self.counters.rejected_utility_clock =
+                    self.counters.rejected_utility_clock.saturating_add(1);
+                continue;
+            }
             let bound = self.bound.remove(index).expect("index from position");
-            // The endpoint closes no earlier than its own settle and no later
-            // than now: forward-dated evidence cannot buy horizon credit.
-            let completed_cycle = sample
-                .resolved_cycle
-                .max(bound.settled_cycle)
-                .min(cycle.max(bound.settled_cycle));
+            let completed_cycle = sample.resolved_cycle;
             let horizon = if completed_cycle > bound.arm.expires_after_cycle {
                 HorizonClosure::Expired
             } else if sample.confounded {
@@ -867,6 +1035,45 @@ fn endpoint_closures(
         .ok_or(EndpointReject::IncompleteMetadata)?;
     if !ReceiptAttribution::grants_local_authority(attribution) {
         return Err(EndpointReject::Authority);
+    }
+    if let Some(issued) = episode.envelope.lab_issuer.as_ref() {
+        let receipt = episode
+            .envelope
+            .receipt
+            .as_ref()
+            .ok_or(EndpointReject::Authority)?;
+        if !issued.valid()
+            || issued.family != canonical.family
+            || issued.action_key != episode.envelope.action_key
+            || episode.envelope.ledger_correlation
+                != Some(issued.correlation.ledger_correlation_id())
+        {
+            return Err(EndpointReject::Authority);
+        }
+        return match issued.arm {
+            ArmKind::Control
+                if episode.envelope.lab_holdout_honoured
+                    && receipt.disposition == ExecutionDisposition::Blocked =>
+            {
+                Ok(EndpointClosures {
+                    arm: ArmKind::Control,
+                    execution: ExecutionClosure::NoOp,
+                    rollback: RollbackClosure::NotRequiredNonKernel,
+                })
+            }
+            ArmKind::Treatment
+                if issued.family == ActuatorFamily::MarkovPrewarm
+                    && !episode.envelope.lab_holdout_honoured
+                    && receipt.disposition == ExecutionDisposition::Applied =>
+            {
+                Ok(EndpointClosures {
+                    arm: ArmKind::Treatment,
+                    execution: ExecutionClosure::Applied,
+                    rollback: RollbackClosure::NotRequiredNonKernel,
+                })
+            }
+            _ => Err(EndpointReject::Authority),
+        };
     }
     let lifecycle = episode.envelope.lifecycle;
     let exploration = episode.envelope.exploration.as_ref();

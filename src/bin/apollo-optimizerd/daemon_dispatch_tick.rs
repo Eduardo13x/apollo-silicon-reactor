@@ -12,6 +12,7 @@
 use chrono::Utc;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use apollo_engine::collector::{SystemCollector, SystemSnapshot};
 use apollo_engine::engine::action_planner::{
@@ -25,7 +26,7 @@ use apollo_engine::engine::continuity::{AuthorityPurpose, ContinuityGuardian};
 use apollo_engine::engine::daemon_helpers::{write_frozen_state, AsyncCommandQueue};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
-    ActuatorDecisionOutcome, CycleDecisionEvents, PredictionRecord,
+    ActuatorDecisionOutcome, CycleDecisionEvents, NativeHostPrediction, PredictionRecord,
 };
 use apollo_engine::engine::degradation::DegradationInputs;
 use apollo_engine::engine::execute_actions::{
@@ -40,6 +41,7 @@ use apollo_engine::engine::gpu_imagination::{
 };
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::lse_counters::LockFreeMetrics;
+use apollo_engine::engine::model_calibration::paired_forecast::ForecastSelection;
 use apollo_engine::engine::recently_applied::{CachedActionKind, RecentlyApplied};
 use apollo_engine::engine::reflex::{
     ReflexActionKind, ReflexAdvice, ReflexDecision, ReflexIntent, ReflexRolloutPhase,
@@ -48,9 +50,11 @@ use apollo_engine::engine::reflex::{
 use apollo_engine::engine::swap_reclaim::SwapRisk;
 use apollo_engine::engine::telemetry_medallion::DecisionAttribution;
 use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, TelemetryMedallion};
+use apollo_engine::engine::types::KernelOutlook;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry, RootAction};
 use apollo_engine::engine::unfreeze_decay::UnfreezeDecayModel;
 use apollo_engine::engine::user_presence::CRITICAL_PRESSURE_BYPASS;
+use apollo_engine::engine::world_state::WorldIdentity;
 
 use crate::daemon_cycle_tail::ReflexBroker;
 
@@ -92,18 +96,18 @@ impl DedupStats {
 /// Extract `(pid, kind)` for actions targeting a specific process. Returns
 /// `None` for actions without a PID target (sysctl, spotlight, quarantine).
 ///
-/// SetThreadQoS uses a `(pid, thread_index)`-aware key. Conflicting tiers are
+/// SetThreadQoS uses a `(pid, thread_id)`-aware key. Conflicting tiers are
 /// resolved separately so an interactive promotion wins over a stale demotion.
-fn dedup_key(action: &RootAction) -> Option<(u32, DedupKind, u32)> {
+fn dedup_key(action: &RootAction) -> Option<(u32, DedupKind, u64)> {
     match action {
         RootAction::SetMemorystatus { pid, .. } => Some((*pid, DedupKind::SetMemorystatus, 0)),
         RootAction::ThrottleProcess { pid, .. } => Some((*pid, DedupKind::Throttle, 0)),
         RootAction::FreezeProcess { pid, .. } => Some((*pid, DedupKind::Freeze, 0)),
         RootAction::UnfreezeProcess { pid, .. } => Some((*pid, DedupKind::Unfreeze, 0)),
         RootAction::BoostProcess { pid, .. } => Some((*pid, DedupKind::Boost, 0)),
-        RootAction::SetThreadQoS {
-            pid, thread_index, ..
-        } => Some((*pid, DedupKind::SetThreadQoS, *thread_index)),
+        RootAction::SetThreadQoS { pid, thread_id, .. } => {
+            Some((*pid, DedupKind::SetThreadQoS, *thread_id))
+        }
         RootAction::SetSysctl(_)
         | RootAction::ToggleSpotlight { .. }
         | RootAction::QuarantineDaemon { .. } => None,
@@ -140,7 +144,7 @@ pub fn consolidate_actions_per_pid(actions: Vec<RootAction>) -> (Vec<RootAction>
 fn consolidate_actions_per_pid_with_dropped(
     actions: Vec<RootAction>,
 ) -> (Vec<RootAction>, DedupStats, Vec<RootAction>) {
-    let mut seen: HashMap<(u32, DedupKind, u32), usize> = HashMap::with_capacity(actions.len());
+    let mut seen: HashMap<(u32, DedupKind, u64), usize> = HashMap::with_capacity(actions.len());
     let mut stats = DedupStats::default();
     let mut out: Vec<RootAction> = Vec::with_capacity(actions.len());
     let mut dropped = Vec::new();
@@ -299,6 +303,30 @@ impl WorldModelInfluence {
             margin,
         }
     }
+
+    fn from_temporal(
+        kind: &str,
+        action_key: String,
+        workload: &str,
+        score: apollo_engine::engine::world_model_sequence::SequenceActionScore,
+    ) -> Self {
+        Self {
+            kind: kind.to_string(),
+            action_key,
+            workload: workload.to_string(),
+            scope: "temporal-exact".to_string(),
+            utility: score.expected_gain,
+            lower_bound: (score.expected_gain - score.uncertainty).clamp(-1.0, 1.0),
+            upper_bound: (score.expected_gain + score.uncertainty).clamp(-1.0, 1.0),
+            evidence: score.empirical_support.max(score.decision_value_support),
+            quality: (1.0
+                - score
+                    .calibration_risk
+                    .max(score.decision_value_calibration_risk))
+            .clamp(0.0, 1.0),
+            margin: score.expected_gain,
+        }
+    }
 }
 
 fn decision_proposer(action: &RootAction) -> String {
@@ -337,7 +365,10 @@ fn decision_attribution(
     world_model: &apollo_engine::engine::world_model::WorldModel,
     workload: &str,
     evidence: IntentEvidence,
-    temporal_gain: Option<f64>,
+    temporal: Option<(
+        &apollo_engine::engine::world_model_sequence::SequenceActionScore,
+        bool,
+    )>,
     gpu_support: Option<f64>,
 ) -> DecisionAttribution {
     use apollo_engine::engine::world_model::{Imagined, UtilityImagined};
@@ -363,12 +394,14 @@ fn decision_attribution(
     } else if world_model.assess_family_prior(&key).is_some() {
         supporters.push("family-prior".to_string());
     }
-    match world_model.imagine(&key) {
-        Imagined::ActWins { .. } => supporters.push("causal-model".to_string()),
-        Imagined::DoNothingDominates { .. } => vetoes.push("causal-model".to_string()),
-        Imagined::Unknown => {}
+    if temporal.is_none() {
+        match world_model.imagine(&key) {
+            Imagined::ActWins { .. } => supporters.push("legacy-pressure-model".to_string()),
+            Imagined::DoNothingDominates { .. } => vetoes.push("legacy-pressure-model".to_string()),
+            Imagined::Unknown => {}
+        }
     }
-    if let Some(gain) = temporal_gain {
+    if let Some(gain) = temporal.map(|(score, _)| score.expected_gain) {
         if gain > f64::EPSILON {
             supporters.push("world-sequence".to_string());
         } else if gain < -f64::EPSILON {
@@ -382,6 +415,9 @@ fn decision_attribution(
             vetoes.push("gpu-model".to_string());
         }
     }
+    let measurement_forecast =
+        apollo_engine::engine::telemetry_medallion::actuator_horizon_cycles(action)
+            .and_then(|horizon| world_model.forecast_action_measurement(&key, workload, horizon));
     DecisionAttribution {
         action_key: key,
         proposer: decision_proposer(action),
@@ -389,6 +425,7 @@ fn decision_attribution(
         vetoes,
         predicted_gain: evidence.expected_benefit.clamp(-1.0, 1.0),
         uncertainty: evidence.uncertainty.clamp(0.0, 1.0),
+        world_model_forecast: measurement_forecast.map(|forecast| forecast.state),
     }
 }
 
@@ -425,16 +462,29 @@ fn evaluate_utility_gate(
     let Some(key) = apollo_engine::engine::telemetry_medallion::actuator_action_key(action) else {
         return UtilityGateDecision::Admit;
     };
+    if let Some((score, authoritative)) = world_model.plan_action_against_no_action(&key, workload)
+    {
+        if authoritative && score.expected_gain <= 0.0 {
+            return UtilityGateDecision::Veto(WorldModelInfluence::from_temporal(
+                "temporal-veto",
+                key,
+                workload,
+                score,
+            ));
+        }
+        // A temporal comparison exists but has not earned authority to veto.
+        // Do not fall back to an older scalar veto and silently bypass the new
+        // support/calibration contract. Positive/immature evidence may still
+        // participate in bounded ordering below.
+        return UtilityGateDecision::Admit;
+    }
     match world_model.assess_utility_diagnostic(&key, workload) {
-        apollo_engine::engine::world_model::UtilityAssessmentResult::Assessed(assessment)
-            if matches!(
-                assessment.verdict,
-                apollo_engine::engine::world_model::UtilityImagined::DoNothingDominates { .. }
-            ) =>
-        {
-            UtilityGateDecision::Veto(WorldModelInfluence::from_assessment(
-                "veto", key, workload, assessment,
-            ))
+        // The legacy scalar utility model remains useful as bounded ranking
+        // context, but it is not the explicit systemic no-action comparator.
+        // Without a temporal score above, negative scalar history cannot mint a
+        // veto: unsupported/legacy evidence is distinct from "do nothing won".
+        apollo_engine::engine::world_model::UtilityAssessmentResult::Assessed(_) => {
+            UtilityGateDecision::Admit
         }
         apollo_engine::engine::world_model::UtilityAssessmentResult::Abstained(abstention) => {
             UtilityGateDecision::Abstained {
@@ -442,7 +492,6 @@ fn evaluate_utility_gate(
                 action_key: key,
             }
         }
-        _ => UtilityGateDecision::Admit,
     }
 }
 
@@ -471,6 +520,7 @@ pub fn plan_action_intents(
 pub struct GpuPlannerRuntime<'a> {
     pub cycle: u64,
     pub context_revision: u64,
+    pub admission: apollo_engine::engine::optional_admission::LaneDecision,
     pub worker: &'a mut GpuImaginationWorker,
     pub gate: GpuImaginationGate,
     pub external_candidates: Vec<GpuImaginationCandidate>,
@@ -668,19 +718,16 @@ fn plan_action_intents_inner(
     }
     let action_keys: Vec<String> = actions
         .iter()
-        // The central planner only reorders accelerator slots. Keeping the
-        // rollout set identical prevents it from imagining an order that the
-        // safety-priority dispatcher will intentionally refuse to execute.
-        .filter(|action| {
-            matches!(action, RootAction::BoostProcess { .. })
-                || matches!(action, RootAction::SetThreadQoS { tier, .. } if tier == "interactive")
-        })
+        // Evaluate every already-materialized root candidate against the same
+        // explicit no-action future. The world model still cannot manufacture
+        // an action, and the safety-priority dispatcher remains authoritative.
         .filter_map(apollo_engine::engine::telemetry_medallion::actuator_action_key)
         .collect();
     let temporal_plan = world_model.plan_temporal_sequence(&action_keys, workload);
     let mut gpu_backend = String::new();
     let mut gpu_device = String::new();
     let mut gpu_submit_outcome = String::new();
+    let mut gpu_submit_elapsed_us = 0;
     let mut gpu_completed = None;
     let mut gpu_initialization_error = None;
     let mut gpu_support_uses = 0_u64;
@@ -721,77 +768,86 @@ fn plan_action_intents_inner(
                 support,
             });
         }
-        let mut gpu_candidates: Vec<_> = temporal_plan
-            .action_scores
-            .iter()
-            .map(|(key, score)| GpuImaginationCandidate {
-                action_key: key.clone(),
-                expected_gain: score.expected_gain,
-                uncertainty: score.uncertainty,
-            })
-            .collect();
-        let temporal_keys: HashSet<_> = gpu_candidates
-            .iter()
-            .map(|candidate| candidate.action_key.clone())
-            .collect();
-        // Cold root actions do not yet have a temporal score. They still need
-        // a chance to be imagined, otherwise the only GPU work is the
-        // cross-engine portfolio and a root ranking can never get evidence.
-        for key in &action_keys {
-            if !temporal_keys.contains(key) {
-                gpu_candidates.push(gpu_portfolio_candidate(
-                    world_model,
-                    workload,
-                    key,
-                    0.0,
-                    1.0,
-                ));
+        if runtime.admission.eligible() {
+            let submit_started = std::time::Instant::now();
+            let mut gpu_candidates: Vec<_> = temporal_plan
+                .action_scores
+                .iter()
+                .map(|(key, score)| GpuImaginationCandidate {
+                    action_key: key.clone(),
+                    expected_gain: score.expected_gain,
+                    uncertainty: score.uncertainty,
+                })
+                .collect();
+            let temporal_keys: HashSet<_> = gpu_candidates
+                .iter()
+                .map(|candidate| candidate.action_key.clone())
+                .collect();
+            // Cold root actions do not yet have a temporal score. They still need
+            // a chance to be imagined, otherwise the only GPU work is the
+            // cross-engine portfolio and a root ranking can never get evidence.
+            for key in &action_keys {
+                if !temporal_keys.contains(key) {
+                    gpu_candidates.push(gpu_portfolio_candidate(
+                        world_model,
+                        workload,
+                        key,
+                        0.0,
+                        1.0,
+                    ));
+                }
             }
+            gpu_candidates.sort_by(|left, right| {
+                right
+                    .expected_gain
+                    .total_cmp(&left.expected_gain)
+                    .then_with(|| left.uncertainty.total_cmp(&right.uncertainty))
+                    .then_with(|| left.action_key.cmp(&right.action_key))
+            });
+            // Reserve half the bounded Metal batch for cross-engine specialists,
+            // so a large process cohort cannot starve Markov/Chromium/QoS advice.
+            gpu_candidates.truncate(12);
+            gpu_candidates.extend(runtime.external_candidates.iter().cloned());
+            gpu_submit_outcome =
+                GpuImaginationRequest::new(runtime.cycle, workload, gpu_candidates)
+                    .map(|request| request.with_context_revision(runtime.context_revision))
+                    .map(|request| runtime.worker.try_submit(request, runtime.gate).as_str())
+                    .unwrap_or("no-candidates")
+                    .to_string();
+            gpu_submit_elapsed_us = submit_started
+                .elapsed()
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+        } else {
+            gpu_submit_outcome = runtime.admission.code().to_string();
         }
-        gpu_candidates.sort_by(|left, right| {
-            right
-                .expected_gain
-                .total_cmp(&left.expected_gain)
-                .then_with(|| left.uncertainty.total_cmp(&right.uncertainty))
-                .then_with(|| left.action_key.cmp(&right.action_key))
-        });
-        // Reserve half the bounded Metal batch for cross-engine specialists,
-        // so a large process cohort cannot starve Markov/Chromium/QoS advice.
-        gpu_candidates.truncate(12);
-        gpu_candidates.extend(runtime.external_candidates.iter().cloned());
-        gpu_submit_outcome = GpuImaginationRequest::new(runtime.cycle, workload, gpu_candidates)
-            .map(|request| request.with_context_revision(runtime.context_revision))
-            .map(|request| runtime.worker.try_submit(request, runtime.gate).as_str())
-            .unwrap_or("no-candidates")
-            .to_string();
         gpu_backend = runtime.worker.backend().as_str().to_string();
         gpu_device = runtime.worker.device_name().to_string();
         gpu_initialization_error = runtime.worker.initialization_error().map(str::to_string);
     }
     let mut temporal_promotions = 0_u64;
     for (key, score) in &temporal_plan.action_scores {
-        let exploratory_gain = score.expected_gain.max(0.0) * 0.20;
-        let authoritative = temporal_plan
-            .authoritative
-            .then(|| temporal_plan.authoritative_action_scores.get(key))
-            .flatten();
-        let authoritative_gain = authoritative
-            .map(|score| score.expected_gain.max(0.0) * 0.50)
+        let exploratory = score.expected_gain * 0.20;
+        let authoritative = temporal_plan.authoritative_action_scores.get(key);
+        let authoritative_contribution = authoritative
+            .map(|score| score.expected_gain * 0.50)
             .unwrap_or(0.0);
-        let (gain, uncertainty) = if authoritative_gain > exploratory_gain {
+        let (contribution, uncertainty) = if authoritative_contribution.abs() > exploratory.abs() {
             (
-                authoritative_gain,
+                authoritative_contribution,
                 authoritative.map_or(score.uncertainty, |score| score.uncertainty),
             )
         } else {
-            (exploratory_gain, score.uncertainty)
+            (exploratory, score.uncertainty)
         };
-        if gain <= 0.0 {
+        if contribution.abs() <= f64::EPSILON {
             continue;
         }
-        temporal_promotions = temporal_promotions.saturating_add(1);
+        if contribution > 0.0 {
+            temporal_promotions = temporal_promotions.saturating_add(1);
+        }
         let evidence = context.utility_evidence.entry(key.clone()).or_default();
-        evidence.expected_benefit += gain;
+        evidence.expected_benefit += contribution;
         evidence.uncertainty = evidence.uncertainty.max(uncertainty);
     }
     let (planned, mut report) = plan_actions(actions, &context);
@@ -804,10 +860,12 @@ fn plan_action_intents_inner(
                 .get(&key)
                 .copied()
                 .unwrap_or_default();
-            let temporal_gain = temporal_plan
-                .action_scores
-                .get(&key)
-                .map(|score| score.expected_gain);
+            let temporal = temporal_plan.action_scores.get(&key).map(|score| {
+                (
+                    score,
+                    temporal_plan.authoritative_action_scores.contains_key(&key),
+                )
+            });
             let gpu_support = gpu_supported_actions
                 .iter()
                 .find(|influence| influence.action_key == key)
@@ -818,7 +876,7 @@ fn plan_action_intents_inner(
                 world_model,
                 workload,
                 evidence,
-                temporal_gain,
+                temporal,
                 gpu_support,
             ))
         })
@@ -851,6 +909,7 @@ fn plan_action_intents_inner(
     report.gpu_imagination_backend = gpu_backend;
     report.gpu_imagination_device = gpu_device;
     report.gpu_imagination_submit_outcome = gpu_submit_outcome;
+    report.gpu_imagination_submit_elapsed_us = gpu_submit_elapsed_us;
     report.gpu_imagination_support_uses = gpu_support_uses;
     report.gpu_imagination_supported_actions = gpu_supported_actions;
     if let Some(result) = gpu_completed {
@@ -873,6 +932,52 @@ fn plan_action_intents_inner(
     report.temporal_authoritative_best_first = temporal_plan.authoritative_best_first;
     report.temporal_authoritative_best_second = temporal_plan.authoritative_best_second;
     report.temporal_abstention_reason = temporal_plan.abstention_reason.map(str::to_string);
+    report.temporal_baseline_forecast = temporal_plan.selected_baseline_forecast;
+    report.temporal_selected_action_forecast = temporal_plan.selected_action_forecast;
+    report.temporal_action_minus_baseline = temporal_plan.action_minus_baseline;
+    report.temporal_no_action_won = temporal_plan.no_action_won;
+    report.temporal_no_action_reason = temporal_plan.no_action_reason.map(str::to_string);
+    report.temporal_selected_supported_axes = temporal_plan.selected_supported_axes;
+    report.temporal_selected_empirical_support = temporal_plan.selected_empirical_support;
+    report.temporal_selected_transition_calibration_risk = temporal_plan.selected_calibration_risk;
+    report.temporal_selected_decision_value_support = temporal_plan.selected_decision_value_support;
+    report.temporal_selected_decision_value_calibration_risk =
+        temporal_plan.selected_decision_value_calibration_risk;
+    report.temporal_selected_decision_value_calibrated =
+        temporal_plan.selected_decision_value_calibrated;
+    report.temporal_selected_model_influence = temporal_plan.selected_model_influence;
+    report.temporal_selected_out_of_support = temporal_plan.selected_out_of_support;
+    report.world_bottleneck_dominant = temporal_plan.bottleneck.dominant.clone();
+    report.world_bottleneck_coupled = temporal_plan.bottleneck.coupled.clone();
+    report.world_bottleneck_available_axes = temporal_plan.bottleneck.available_axes;
+    report.world_bottleneck_baseline_axes = temporal_plan.bottleneck.baseline_forecast_axes;
+    report.temporal_action_forecasts = temporal_plan
+        .action_scores
+        .iter()
+        .map(|(key, score)| {
+            let authoritative = temporal_plan.authoritative_action_scores.contains_key(key);
+            apollo_engine::engine::action_planner::TemporalActionForecast {
+                action_key: key.clone(),
+                expected_gain: score.expected_gain,
+                uncertainty: score.uncertainty,
+                baseline_forecast: score.baseline_forecast,
+                action_forecast: score.action_forecast,
+                action_minus_baseline: score.predicted_delta,
+                supported_axes: score.supported_axes,
+                empirical_support: score.empirical_support,
+                calibration_risk: score.calibration_risk,
+                decision_value_support: score.decision_value_support,
+                decision_value_calibration_risk: score.decision_value_calibration_risk,
+                decision_value_calibrated: score.decision_value_calibrated,
+                model_influence: score.model_influence,
+                out_of_support: score.out_of_support,
+                authoritative,
+            }
+        })
+        .collect();
+    report
+        .temporal_action_forecasts
+        .sort_by(|left, right| left.action_key.cmp(&right.action_key));
     report.causal_influences = temporal_plan
         .action_scores
         .iter()
@@ -918,6 +1023,133 @@ fn boost_omission_capable(
         && !interactive_lease_active
         && !coalition_conflict
         && !recovery_required
+}
+
+/// Current local source witness, valid only for this dispatch invocation.
+/// The CPU sample and the derived outlook have separate acquisition clocks.
+/// A restored JSON forecast can never construct this witness.
+#[derive(Debug, Clone, Copy)]
+pub struct NativeDispatchOutlook<'a> {
+    pub outlook: &'a KernelOutlook,
+    pub cpu_sample_at: Instant,
+    pub outlook_issued_at: Instant,
+    pub daemon_epoch: u64,
+    pub pressure_fresh: bool,
+}
+
+fn current_native_host_prediction(
+    scope: Option<NativeDispatchOutlook<'_>>,
+    world: Option<WorldIdentity>,
+    cycle: u64,
+    workload: &str,
+    now: Instant,
+) -> Option<NativeHostPrediction> {
+    let scope = scope?;
+    let world = world?;
+    let o = scope.outlook;
+    let cpu_age = now.checked_duration_since(scope.cpu_sample_at)?;
+    let projection_age = now.checked_duration_since(scope.outlook_issued_at)?;
+    if cycle == 0
+        || scope.daemon_epoch == 0
+        || scope.daemon_epoch != world.daemon_epoch
+        || o.source_cycle != cycle
+        || o.cpu_capability_revision == 0
+        || o.cpu_capability_revision != world.capability_revision
+        || o.cpu_forecast_workload.map(|mode| mode.as_str()) != Some(workload)
+        || world.kill_switch
+        || world.sleeping
+        || !scope.pressure_fresh
+        || cpu_age > Duration::from_secs(3)
+        || projection_age > Duration::from_secs(3)
+        || scope.cpu_sample_at > scope.outlook_issued_at
+    {
+        return None;
+    }
+    let observed = o.cpu_observed_busy?;
+    NativeHostPrediction {
+        daemon_epoch: scope.daemon_epoch,
+        source_cycle: cycle,
+        capability_revision: o.cpu_capability_revision,
+        workload_id: world.workload_id,
+        cpu_sample_age_ms: cpu_age.as_millis().min(u128::from(u64::MAX)) as u64,
+        observed_cpu_fraction: observed,
+        max_core_cpu_fraction: o.cpu_max_core_busy,
+        pegged_core_fraction: o.cpu_pegged_core_fraction,
+        selected_cpu_forecast_5s: (o.cpu_forecast_selection == ForecastSelection::Candidate
+            && !o.cpu_passive_observation)
+            .then_some(o.cpu_busy_5s)
+            .flatten(),
+        descriptive_pressure_5s: o.pressure_5s,
+    }
+    .bounded()
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NativeBoostContext {
+    pub(crate) foreground: bool,
+    pub(crate) launching: bool,
+    pub(crate) interactive_lease: bool,
+    pub(crate) coalition_conflict: bool,
+    pub(crate) recovery: bool,
+    pub(crate) protected: bool,
+    /// Current Continuity/exploration gates; no new policy is permitted
+    /// during a cognitive pause, thermal emergency or lifecycle transition.
+    pub(crate) runtime_safe: bool,
+    pub(crate) pressure: f64,
+}
+
+/// Policy is an omission only. It cannot create a boost, reclassify a
+/// protected app, alter QoS, or interfere with recovery/restore work.
+pub(crate) fn native_boost_should_defer(
+    action: &RootAction,
+    host: NativeHostPrediction,
+    context: NativeBoostContext,
+) -> bool {
+    if !matches!(
+        action,
+        RootAction::BoostProcess {
+            decision_reason: DecisionReason::CausalInference,
+            ..
+        }
+    ) || context.protected
+        || !context.runtime_safe
+        || !(0.0..=1.0).contains(&context.pressure)
+        || context.pressure >= CRITICAL_PRESSURE_BYPASS
+        || !boost_omission_capable(
+            action,
+            context.foreground,
+            context.launching,
+            context.interactive_lease,
+            context.coalition_conflict,
+            context.recovery,
+        )
+    {
+        return false;
+    }
+    host.observed_cpu_fraction >= 0.90
+        || (host.observed_cpu_fraction >= 0.65
+            && host
+                .selected_cpu_forecast_5s
+                .is_some_and(|risk| risk >= 0.90))
+}
+
+fn native_runtime_safe(gates: ExplorationGates) -> bool {
+    !gates.daemon_shutdown
+        && !gates.kill_switch
+        && !gates.cognitive_paused
+        && gates.thermal_available
+        && gates.thermal_nominal
+        && gates.circuit_closed
+        && gates.speculation_allowed
+        && (0.0..CRITICAL_PRESSURE_BYPASS).contains(&gates.memory_pressure)
+}
+
+fn reflex_intent_gap(phase: ReflexRolloutPhase, intent_ready: bool) -> Option<&'static str> {
+    if intent_ready || phase == ReflexRolloutPhase::Shadow {
+        None
+    } else {
+        Some("reflex-intent-unavailable")
+    }
 }
 
 fn temporal_boost_intent(
@@ -1048,11 +1280,21 @@ pub struct DispatchTickInput<'a> {
     /// rises above 0.80 with memory pressure <0.75, freeze/throttle are
     /// gated as `BlockReason::CpuSaturated`.
     pub cpu_pegged_fraction: f64,
+    /// Host-local original source stamp; never restored or inferred from JSON.
+    pub native_outlook: Option<NativeDispatchOutlook<'a>>,
     /// Mature Gold-only utility predictions for discretionary actuators.
     pub world_model: &'a apollo_engine::engine::world_model::WorldModel,
+    /// Ranking provenance from the planning pass. Empirical measurement uses
+    /// a separate one-action forecast captured before execution.
+    pub temporal_action_forecasts:
+        &'a [apollo_engine::engine::action_planner::TemporalActionForecast],
+    pub cognitive_contexts:
+        &'a [apollo_engine::engine::cognitive_contract::CognitiveDecisionContext],
     pub workload: &'a str,
     pub cycle_count: u64,
     pub foreground_pid: Option<u32>,
+    pub trial_world: Option<apollo_engine::engine::world_state::WorldIdentity>,
+    pub boost_pair_gates: apollo_engine::engine::microexperiment_lab::PairGates,
     pub exploration_scheduler: &'a mut ExplorationScheduler,
     pub telemetry_medallion: &'a mut TelemetryMedallion,
     pub reflex_broker: Option<&'a mut ReflexBroker>,
@@ -1061,6 +1303,10 @@ pub struct DispatchTickInput<'a> {
     /// This is an annotation only; dispatch never synthesizes a boost.
     pub survival_temporal_boost_support: bool,
     pub exploration_environment: &'a mut dyn FnMut() -> (ExplorationGates, TimePoint),
+    /// Host-effect memory. A causal-QoS rewrite can turn a kept freeze into a
+    /// throttle after the nomination filter, so dispatch checks that throttle
+    /// against its own sample. `None` keeps legacy callers unchanged.
+    pub experience: Option<&'a apollo_engine::engine::outcome_tracker::ExperienceMemory>,
 }
 
 /// Output results from the dispatch tick.
@@ -1073,6 +1319,9 @@ pub struct DispatchTickOutput {
     #[allow(dead_code)]
     pub dedup_stats: DedupStats,
     pub counterfactual_holdouts: Vec<CounterfactualHoldout>,
+    pub boost_trial_window: Option<u64>,
+    pub measurement_forecasts:
+        BTreeMap<String, apollo_engine::engine::telemetry_medallion::WorldModelDecisionForecast>,
 }
 
 pub(crate) fn decision_time_forecasts(
@@ -1081,73 +1330,121 @@ pub(crate) fn decision_time_forecasts(
     workload: &str,
     horizon_cycles: u64,
 ) -> Vec<PredictionRecord> {
+    decision_time_forecasts_with_temporal(world_model, action_key, workload, horizon_cycles, None)
+}
+
+fn decision_time_forecasts_with_temporal(
+    world_model: &apollo_engine::engine::world_model::WorldModel,
+    action_key: &str,
+    workload: &str,
+    horizon_cycles: u64,
+    _temporal: Option<&apollo_engine::engine::action_planner::TemporalActionForecast>,
+) -> Vec<PredictionRecord> {
     let mut forecasts = Vec::with_capacity(2);
-    if let Some(assessment) = world_model.assess_utility(action_key, workload) {
-        // Coverage scores whether a single future observation lands inside
-        // this interval, so it must be a prediction interval. The assessment
-        // carries the confidence interval of the mean, which the decision gate
-        // spends and which this must not alter.
-        let uncertainty = apollo_engine::engine::world_model::predictive_half_width(
-            (assessment.upper_bound - assessment.lower_bound) * 0.5,
-            assessment.effective_evidence,
-        );
-        if assessment.utility_ema.is_finite()
-            && (-1.0..=1.0).contains(&assessment.utility_ema)
-            && uncertainty.is_finite()
-            && uncertainty > 0.0
+    // Ranking can include unexecuted followups and a different horizon. Only
+    // the one-action measurement model may supply empirical calibration.
+    if let Some(measurement) =
+        world_model.forecast_action_measurement(action_key, workload, horizon_cycles)
+    {
+        if measurement.expected_utility.is_finite()
+            && (-1.0..=1.0).contains(&measurement.expected_utility)
+            && measurement.uncertainty.is_finite()
+            && measurement.uncertainty > 0.0
         {
             forecasts.push(PredictionRecord {
-                source: "world-model".to_string(),
-                expected_utility: assessment.utility_ema,
-                uncertainty,
+                source: "world-model-temporal".to_string(),
+                expected_utility: measurement.expected_utility,
+                uncertainty: measurement.uncertainty.clamp(f64::EPSILON, 1.0),
                 horizon_cycles,
+                // The temporal value is a continuous action-vs-no-action
+                // advantage. There is no independently calibrated Bernoulli
+                // head for it, so do not fabricate a Brier target from sign.
                 positive_probability: None,
                 binary_target: None,
             });
         }
     }
-    if let Some(advice) = world_model.gpu_forecast_for(action_key, workload) {
-        if advice.mean_gain.is_finite()
-            && (-1.0..=1.0).contains(&advice.mean_gain)
-            && advice.uncertainty.is_finite()
-            && advice.uncertainty > 0.0
-        {
-            forecasts.push(PredictionRecord {
-                source: "gpu-model".to_string(),
-                expected_utility: advice.mean_gain,
-                uncertainty: advice.uncertainty,
-                horizon_cycles,
-                positive_probability: None,
-                binary_target: None,
-            });
-        }
-    }
+    // Scalar/GPU advice without a matching measurement horizon remains
+    // available to planning, not relabelled as empirical calibration here.
     forecasts
 }
 
 fn capture_decision_time_forecasts(
     world_model: &apollo_engine::engine::world_model::WorldModel,
     actions: &[RootAction],
+    temporal_action_forecasts: &[apollo_engine::engine::action_planner::TemporalActionForecast],
+    cognitive_contexts: &[apollo_engine::engine::cognitive_contract::CognitiveDecisionContext],
     workload: &str,
 ) -> BTreeMap<String, Vec<PredictionRecord>> {
+    // `action_key` is a model class, not PID+birth. Select horizons across the
+    // entire planned population BEFORE asking the model for any forecast:
+    // otherwise the first process of a class silently determines the horizon
+    // that DecisionLedger later attaches to every physical event in it.
+    let horizons = unambiguous_measurement_horizons(actions.iter().filter_map(|action| {
+        let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(action)?;
+        Some((
+            key,
+            measurement_horizon_for_action(action, cognitive_contexts).unwrap_or(1),
+        ))
+    }));
     let mut captured = BTreeMap::new();
-    for action in actions {
-        let Some(action_key) =
-            apollo_engine::engine::telemetry_medallion::actuator_action_key(action)
-        else {
-            continue;
-        };
-        if captured.contains_key(&action_key) {
-            continue;
-        }
-        let horizon = apollo_engine::engine::telemetry_medallion::actuator_horizon_cycles(action)
-            .unwrap_or(1);
-        let forecasts = decision_time_forecasts(world_model, &action_key, workload, horizon);
+    for (action_key, horizon) in horizons {
+        let temporal = temporal_action_forecasts
+            .iter()
+            .find(|forecast| forecast.action_key == action_key);
+        let forecasts = decision_time_forecasts_with_temporal(
+            world_model,
+            &action_key,
+            workload,
+            horizon,
+            temporal,
+        );
         if !forecasts.is_empty() {
             captured.insert(action_key, forecasts);
         }
     }
     captured
+}
+
+fn measurement_horizon_for_action(
+    action: &RootAction,
+    contexts: &[apollo_engine::engine::cognitive_contract::CognitiveDecisionContext],
+) -> Option<u64> {
+    if let Ok(intent) =
+        apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(action)
+    {
+        if let Some(context) = contexts
+            .iter()
+            .find(|context| context.intent.semantic_key() == intent.semantic_key())
+        {
+            return Some(u64::from(context.expected.horizon_cycles));
+        }
+    }
+    apollo_engine::engine::telemetry_medallion::actuator_horizon_cycles(action)
+}
+
+/// A model key can intentionally describe a stable app/priority *class*, not
+/// an individual PID. When two physical intents of that class have different
+/// measurement horizons, a single map entry cannot truthfully describe both.
+/// Never resolve such a collision by arbitrary iteration order.
+fn unambiguous_measurement_horizons(
+    entries: impl IntoIterator<Item = (String, u64)>,
+) -> BTreeMap<String, u64> {
+    let mut candidates = BTreeMap::<String, (u64, bool)>::new();
+    for (key, horizon) in entries {
+        candidates
+            .entry(key)
+            .and_modify(|(first_horizon, valid)| {
+                if *first_horizon != horizon {
+                    *valid = false;
+                }
+            })
+            .or_insert((horizon, true));
+    }
+    candidates
+        .into_iter()
+        .filter_map(|(key, (horizon, valid))| valid.then_some((key, horizon)))
+        .collect()
 }
 
 /// Runs the dispatch and execution orchestration logic.
@@ -1170,17 +1467,89 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         lf_metrics,
         coalition_guard,
         cpu_pegged_fraction,
+        native_outlook,
         world_model,
+        temporal_action_forecasts,
+        cognitive_contexts,
         workload,
         cycle_count,
         foreground_pid,
+        trial_world,
+        boost_pair_gates,
         exploration_scheduler,
         telemetry_medallion,
         mut reflex_broker,
         continuity_guardian,
         survival_temporal_boost_support,
         exploration_environment,
+        experience,
     } = input;
+
+    // Read-only maintenance even on cycles with no boost proposal. No lock is
+    // held across the one identity check or a kernel actuation.
+    let trial_target = state
+        .micro_canary
+        .lock_recover()
+        .boost_trial
+        .target()
+        .cloned();
+    let identity_valid = trial_target.as_ref().is_none_or(|scope| {
+        apollo_engine::engine::process_identity::ProcessIdentity::verify(
+            scope.pid,
+            None,
+            scope.start_sec,
+            scope.start_usec,
+        )
+    });
+    let trial_requested = {
+        let canary = state.micro_canary.lock_recover();
+        canary.is_enabled() && canary.boost_trial.is_enabled()
+    };
+    let mut trial_gates = if trial_requested {
+        exploration_environment().0
+    } else {
+        ExplorationGates::default()
+    };
+    // Identity is checked for the concrete target below. Maintenance gates
+    // concern the world; an absent candidate must not invent a stale PID.
+    trial_gates.identity_present = true;
+    trial_gates.identity_start_nonzero = true;
+    trial_gates.identity_recheck_ok = identity_valid;
+    trial_gates.target_foreground = trial_target
+        .as_ref()
+        .is_some_and(|target| foreground_pid == Some(target.pid));
+    let trial_blocker = apollo_engine::engine::boost_trial::admission_blocker(
+        boost_pair_gates,
+        trial_gates,
+        trial_world,
+        dry_run,
+    );
+    let trial_context = apollo_engine::engine::boost_trial::TrialContext {
+        world: trial_world.unwrap_or_default(),
+        activity_hash: apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
+            workload,
+            &foreground_pid.unwrap_or(0).to_string(),
+        ]),
+        stratum_hash: apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
+            workload,
+            &foreground_pid.unwrap_or(0).to_string(),
+            &((snapshot.pressure.memory_pressure * 10.0) as u64).to_string(),
+            &((snapshot.cpu.global_usage / 20.0) as u64).to_string(),
+        ]),
+        healthy: trial_requested && trial_blocker.is_none(),
+    };
+    {
+        let effects = trial_target.as_ref().map_or(0, |scope| {
+            apollo_engine::engine::effect_ledger::effects_for_pid_global(scope.pid).len()
+        });
+        let mut canary = state.micro_canary.lock_recover();
+        canary
+            .boost_trial
+            .maintain(cycle_count, trial_context, identity_valid, effects);
+        if trial_requested {
+            canary.boost_trial.note_gate(trial_blocker.unwrap_or(""));
+        }
+    }
 
     // ── Filter pipeline ──────────────────────────────────────────────────────
     let filter_outcome = daemon_action_pipeline::run_filter_pipeline(
@@ -1205,10 +1574,27 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             reason.to_string(),
         ));
     }
+    if let Some(experience) = experience {
+        let (kept, drops) = crate::daemon_action_safety::partition_host_regressed_throttles(
+            filtered_actions,
+            experience,
+            snapshot.pressure.memory_pressure,
+        );
+        filtered_actions = kept;
+        for (action, reason) in drops {
+            dispatch_decision_events.push(decision_event_for_root_action_from(
+                &action,
+                ActuatorDecisionOutcome::Blocked,
+                "causal-qos-host-regression",
+                reason.to_string(),
+            ));
+        }
+    }
 
-    // Universal world-model gate for discretionary sysctl/Spotlight/quarantine.
-    // Boost/ThreadQoS are Core muscles: they pass after Safety/Survival admit.
-    // An immature model always abstains, so this cannot starve exploration.
+    // Universal world-model gate for discretionary candidates. Only an
+    // authoritative temporal action-vs-no-action comparison may veto; legacy
+    // scalar evidence remains advisory and an immature/unknown model abstains.
+    // Critical-pressure Boost/ThreadQoS bypass above preserves Survival.
     let mut utility_vetoes = 0_u64;
     let mut last_utility_veto = None;
     let mut utility_abstentions = Vec::new();
@@ -1250,6 +1636,111 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         }
         for (reason, action_key) in utility_abstentions {
             record_world_model_abstention(&mut metrics.metrics, reason, &action_key, workload);
+        }
+    }
+    // Current-cycle native forecast informs the existing process-action
+    // catalogue before any boost trial, broker authority or syscall. It
+    // cannot synthesize a RootAction, and critical survival always wins.
+    let native_host_prediction = current_native_host_prediction(
+        native_outlook,
+        trial_world,
+        cycle_count,
+        workload,
+        Instant::now(),
+    );
+    if let Some(host) = native_host_prediction {
+        let broker_live = ActuationBroker::from_runtime(caps, dry_run).mode()
+            == apollo_engine::engine::actuation_broker::BrokerMode::InProcessRoot;
+        let headroom_risk = host.observed_cpu_fraction >= 0.90
+            || (host.observed_cpu_fraction >= 0.65
+                && host
+                    .selected_cpu_forecast_5s
+                    .is_some_and(|forecast| forecast >= 0.90));
+        if broker_live && headroom_risk && (0.0..=1.0).contains(&snapshot.pressure.memory_pressure)
+        {
+            let mut kept = Vec::with_capacity(filtered_actions.len());
+            // Bound additional live PID identity probes per tick. Beyond the
+            // bound, preserve the existing planner and hard execution safety.
+            let mut checked = 0usize;
+            let (live_gates, _) = exploration_environment();
+            let runtime_safe = native_runtime_safe(live_gates);
+            for action in filtered_actions {
+                let eligible = matches!(
+                    action,
+                    RootAction::BoostProcess {
+                        decision_reason: DecisionReason::CausalInference,
+                        ..
+                    }
+                ) && checked < 4;
+                if !eligible {
+                    kept.push(action);
+                    continue;
+                }
+                checked += 1;
+                let RootAction::BoostProcess {
+                    pid,
+                    name,
+                    reason,
+                    start_sec,
+                    start_usec,
+                    ..
+                } = &action
+                else {
+                    unreachable!()
+                };
+                let identity_ok = *start_sec > 0
+                    && apollo_engine::engine::process_identity::ProcessIdentity::verify(
+                        *pid,
+                        Some(name),
+                        *start_sec,
+                        *start_usec,
+                    );
+                let (protected, _) = apollo_engine::engine::safety::boost_identity_blocks(
+                    name,
+                    apollo_engine::engine::apple_owned::is_apple_owned(*pid),
+                );
+                let should_defer = identity_ok
+                    && native_boost_should_defer(
+                        &action,
+                        host,
+                        NativeBoostContext {
+                            foreground: foreground_pid == Some(*pid),
+                            launching: live_gates.app_launching,
+                            interactive_lease: state
+                                .metrics
+                                .lock_recover()
+                                .metrics
+                                .interaction_qos_active,
+                            coalition_conflict: coalition_guard
+                                .is_some_and(|guard| guard.is_protected(*pid)),
+                            recovery: reason.contains("recovery")
+                                || reason.contains("safety")
+                                || live_gates.recovery_required,
+                            protected: protected
+                                || apollo_engine::engine::apple_owned::is_apple_owned(*pid)
+                                || apollo_engine::engine::safety::is_protected_pid(*pid)
+                                || apollo_engine::engine::safety::is_protected_name(name)
+                                || live_gates.target_protected
+                                || live_gates.target_apple_owned,
+                            runtime_safe,
+                            pressure: snapshot.pressure.memory_pressure,
+                        },
+                    );
+                if should_defer {
+                    dispatch_decision_events.push(
+                        decision_event_for_root_action_from(
+                            &action,
+                            ActuatorDecisionOutcome::Blocked,
+                            "native-predictive-gate",
+                            "calibrated-cpu-headroom:discretionary-boost-withheld".to_string(),
+                        )
+                        .with_native_host_prediction(host),
+                    );
+                } else {
+                    kept.push(action);
+                }
+            }
+            filtered_actions = kept;
         }
     }
     // ── Per-PID dedup chokepoint ─────────────────────────────────────────────
@@ -1352,10 +1843,19 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             if snapshot.pressure.memory_pressure >= CRITICAL_PRESSURE_BYPASS {
                 return true;
             }
-            let Some(intent) =
-                temporal_boost_intent(action, cycle_count, survival_temporal_boost_support)
-            else {
-                return broker.phase() == ReflexRolloutPhase::Shadow;
+            let intent =
+                temporal_boost_intent(action, cycle_count, survival_temporal_boost_support);
+            if let Some(detail) = reflex_intent_gap(broker.phase(), intent.is_some()) {
+                dispatch_decision_events.push(decision_event_for_root_action_from(
+                    action,
+                    ActuatorDecisionOutcome::Blocked,
+                    "reflex-broker",
+                    detail.to_string(),
+                ));
+                return false;
+            }
+            let Some(intent) = intent else {
+                return true;
             };
             let gates = (exploration_environment)().0;
             let decision = broker.decide_external(&intent, reflex_boost_safety(action, gates));
@@ -1539,7 +2039,37 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     }
 
     // ── Circuit breaker + execute_actions ────────────────────
-    let mut frozen_set: HashSet<u32> = state.frozen_state.lock_recover().keys().copied().collect();
+    let mut frozen_set: HashSet<u32> = {
+        let frozen = state.frozen_state.lock_recover();
+        if !dry_run {
+            filtered_actions.retain(|action| {
+                let RootAction::UnfreezeProcess {
+                    pid,
+                    start_sec,
+                    start_usec,
+                    ..
+                } = action
+                else {
+                    return true;
+                };
+                if frozen.get(pid).is_some_and(|entry| {
+                    entry.start_sec > 0
+                        && entry.start_sec == *start_sec
+                        && entry.start_usec == Some(*start_usec)
+                }) {
+                    return true;
+                }
+                dispatch_decision_events.push(decision_event_for_root_action_from(
+                    action,
+                    ActuatorDecisionOutcome::Blocked,
+                    "freeze-ownership",
+                    "missing or different freeze birth".to_string(),
+                ));
+                false
+            });
+        }
+        frozen.keys().copied().collect()
+    };
     let frozen_before: HashSet<u32> = frozen_set.clone();
 
     let (learned_protected, learned_interactive) = {
@@ -1551,8 +2081,30 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     };
     // Forecasts are captured from model state before the broker can produce a
     // receipt or measured outcome. They remain descriptive through dispatch.
-    let decision_time_forecasts =
-        capture_decision_time_forecasts(world_model, &filtered_actions, workload);
+    let decision_time_forecasts = capture_decision_time_forecasts(
+        world_model,
+        &filtered_actions,
+        temporal_action_forecasts,
+        cognitive_contexts,
+        workload,
+    );
+    // Forecasts are keyed by reusable model class, not by physical PID.
+    // Different cognitive horizons for distinct actions in the same class
+    // cannot be represented by one map value; omit the disputed key rather
+    // than allowing iteration order to pick whose forecast is "measured".
+    let measurement_forecasts =
+        unambiguous_measurement_horizons(filtered_actions.iter().filter_map(|action| {
+            let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(action)?;
+            let horizon = measurement_horizon_for_action(action, cognitive_contexts)?;
+            Some((key, horizon))
+        }))
+        .into_iter()
+        .filter_map(|(key, horizon)| {
+            world_model
+                .forecast_action_measurement(&key, workload, horizon)
+                .map(|forecast| (key, forecast.state))
+        })
+        .collect();
     // S4 cutover (2026-06-06): pass the Arc clone directly; effectors lock
     // inside each call site. Drop the outer prelocked guard — the old
     // pattern was OK while execute_actions took &mut MachQoSManager but
@@ -1599,24 +2151,98 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         })
     } else {
         // Circuit Closed or HalfOpen: run normally, then report outcome.
-        let out = broker.execute(ActuationRequest {
-            actions: filtered_actions,
-            caps,
-            journal_path,
-            frozen: &mut frozen_set,
-            learned_protected: &learned_protected,
-            learned_interactive: &learned_interactive,
-            qos_mgr: Some(&qos_arc),
-            memory_pressure: snapshot.pressure.memory_pressure,
-            thrashing_score: snapshot.pressure.thrashing_score,
-            coalition_guard,
-            cpu_pegged_fraction,
-            async_commands,
-            continuity: BrokerContinuity::Guarded {
-                guardian: continuity_guardian,
-                purpose: AuthorityPurpose::Normal,
+        let out = broker.execute_with_boost_trial(
+            ActuationRequest {
+                actions: filtered_actions,
+                caps,
+                journal_path,
+                frozen: &mut frozen_set,
+                learned_protected: &learned_protected,
+                learned_interactive: &learned_interactive,
+                qos_mgr: Some(&qos_arc),
+                memory_pressure: snapshot.pressure.memory_pressure,
+                thrashing_score: snapshot.pressure.thrashing_score,
+                coalition_guard,
+                cpu_pegged_fraction,
+                async_commands,
+                continuity: BrokerContinuity::Guarded {
+                    guardian: continuity_guardian,
+                    purpose: AuthorityPurpose::Normal,
+                },
             },
-        });
+            |action| {
+                let RootAction::BoostProcess {
+                    pid,
+                    name,
+                    reason,
+                    start_sec,
+                    start_usec,
+                    decision_reason,
+                    ..
+                } = action
+                else {
+                    return None;
+                };
+                // Closed discretionary catalogue. In particular, swap-driven
+                // DisplayPipeline and all pressure/recovery boosts stay out.
+                if !matches!(
+                    decision_reason,
+                    DecisionReason::CompositorPriority
+                        | DecisionReason::InteractiveFocus
+                        | DecisionReason::CausalInference
+                ) {
+                    return None;
+                }
+                if !trial_context.healthy {
+                    return None;
+                }
+                // Mach boosts reset to scheduler defaults, not captured
+                // priors. Only the existing nice-only path has exact undo.
+                if caps.can_taskpolicy && !apollo_engine::engine::mach_qos::MachQoSManager::boost_task_policy_will_be_skipped(*pid) {
+                    return None;
+                }
+                let effects = apollo_engine::engine::effect_ledger::effects_for_pid_global(*pid);
+                if !effects.is_empty() {
+                    return None;
+                }
+                let mut gates = exploration_environment().0;
+                gates.identity_present = *start_sec > 0;
+                gates.identity_start_nonzero = *start_sec > 0;
+                gates.identity_recheck_ok =
+                    apollo_engine::engine::process_identity::ProcessIdentity::verify(
+                        *pid,
+                        Some(name),
+                        *start_sec,
+                        *start_usec,
+                    );
+                gates.target_foreground = foreground_pid == Some(*pid);
+                gates.target_launching = gates.app_launching;
+                gates.interactive_lease_active =
+                    state.metrics.lock_recover().metrics.interaction_qos_active;
+                gates.coalition_conflict =
+                    coalition_guard.is_some_and(|guard| guard.is_protected(*pid));
+                gates.recovery_required = reason.contains("recovery") || reason.contains("safety");
+                (gates.target_protected, gates.target_apple_owned) =
+                    apollo_engine::engine::safety::boost_identity_blocks(
+                        name,
+                        apollo_engine::engine::apple_owned::is_apple_owned(*pid),
+                    );
+                if !apollo_engine::engine::boost_trial::gates_allow(&gates) {
+                    return None;
+                }
+                let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(action)?;
+                state.micro_canary.lock_recover().offer_boost(
+                    apollo_engine::engine::boost_trial::BoostScope {
+                        pid: *pid,
+                        start_sec: *start_sec,
+                        start_usec: *start_usec,
+                        action_key: key,
+                    },
+                    trial_context,
+                    cycle_count,
+                )
+            },
+        );
         // Report outcome to circuit breaker.
         {
             let mut pg = state.policy.lock_recover();
@@ -1643,12 +2269,44 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             .saturating_add(broker_execution.rejected);
     }
     let mut outcomes = broker_execution.outcomes;
+    let boost_trial_window = {
+        let assignment = state
+            .micro_canary
+            .lock_recover()
+            .boost_trial
+            .active_assignment();
+        assignment.and_then(|assignment| {
+            let event = outcomes
+                .decision_events
+                .as_slice()
+                .iter()
+                .find(|event| event.correlation_id == Some(assignment.correlation))?;
+            let target = state
+                .micro_canary
+                .lock_recover()
+                .boost_trial
+                .target()
+                .cloned()?;
+            let effects = apollo_engine::engine::effect_ledger::effects_for_pid_global(target.pid);
+            let mut canary = state.micro_canary.lock_recover();
+            canary
+                .boost_trial
+                .dispatched(assignment.correlation, event.outcome, effects);
+            canary
+                .boost_trial
+                .is_open()
+                .then_some(assignment.correlation)
+        })
+    };
     outcomes
         .decision_events
         .extend_buffer(&dispatch_decision_events);
     outcomes
         .decision_events
         .attach_predictions(&decision_time_forecasts);
+    if let Some(host) = native_host_prediction {
+        outcomes.decision_events.attach_native_host_prediction(host);
+    }
     if let Some(broker) = reflex_broker {
         broker.record_outcomes_for_prefix(&outcomes.decision_events, "boost:");
     }
@@ -1665,43 +2323,31 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         pg.degradation.update(&inp);
     }
 
-    // Sync frozen state back and persist if changed.
-    {
+    // Simulated stops must never become ownership for CLI or restart recovery.
+    if !dry_run {
         let now = Utc::now();
-        // Build identity map from this cycle's freeze results so FrozenEntry carries
-        // the correct start_sec and original_jetsam_priority captured at SIGSTOP time.
-        // [A5/D1 fix] Without this, the normal loop path always stored None for
-        // original_jetsam_priority, preventing proper priority restoration on thaw.
-        let identity_map: HashMap<u32, (u64, Option<i32>)> = outcomes
-            .newly_frozen_identity
-            .iter()
-            .map(|(pid, start_sec, pri)| (*pid, (*start_sec, *pri)))
-            .collect();
         let mut frozen_state = state.frozen_state.lock_recover();
-        for pid in &frozen_set {
-            frozen_state.entry(*pid).or_insert_with(|| {
-                let name = apollo_engine::engine::process_identity::proc_name_for_pid(*pid);
-                let (start_sec, original_jetsam_priority) =
-                    identity_map.get(pid).copied().unwrap_or_else(|| {
-                        let s = apollo_engine::engine::process_identity::ProcessIdentity::from_pid(
-                            *pid,
-                        )
-                        .map(|pi| pi.start_sec)
-                        .unwrap_or(0);
-                        (s, None)
-                    });
-                FrozenEntry {
-                    frozen_at: now,
-                    source: FreezeSource::MainLoop,
-                    pressure_at_freeze: snapshot.pressure.memory_pressure,
-                    process_name: name,
-                    start_sec,
-                    original_jetsam_priority,
-                }
-            });
+        for &(pid, start_sec, start_usec, original_jetsam_priority) in
+            &outcomes.newly_frozen_identity
+        {
+            if frozen_set.contains(&pid) {
+                let name = apollo_engine::engine::process_identity::proc_name_for_pid(pid);
+                frozen_state.insert(
+                    pid,
+                    FrozenEntry {
+                        frozen_at: now,
+                        source: FreezeSource::MainLoop,
+                        pressure_at_freeze: snapshot.pressure.memory_pressure,
+                        process_name: name,
+                        start_sec,
+                        start_usec: Some(start_usec),
+                        original_jetsam_priority,
+                    },
+                );
+            }
         }
         frozen_state.retain(|pid, _| frozen_set.contains(pid));
-        if frozen_set != frozen_before {
+        if frozen_set != frozen_before || !outcomes.newly_frozen_identity.is_empty() {
             write_frozen_state(frozen_state_path, &frozen_state);
         }
     }
@@ -1711,6 +2357,8 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
         causal_qos_upgrades,
         dedup_stats,
         counterfactual_holdouts,
+        boost_trial_window,
+        measurement_forecasts,
     }
 }
 
@@ -1733,10 +2381,370 @@ mod tests {
         CapabilityReport, LatencyTarget, OptimizationProfile, RuntimeMetrics,
     };
     use apollo_engine::engine::usage_model::UsageModel;
+    use apollo_engine::engine::workload_classifier::WorkloadMode;
     use std::collections::{BTreeMap, HashMap, VecDeque};
     use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
+
+    fn native_test_world() -> WorldIdentity {
+        WorldIdentity {
+            daemon_epoch: 88,
+            capability_revision: 7,
+            ..WorldIdentity::default()
+        }
+    }
+
+    fn native_test_outlook() -> KernelOutlook {
+        KernelOutlook {
+            source_cycle: 41,
+            cpu_capability_revision: 7,
+            cpu_forecast_workload: Some(WorkloadMode::Build),
+            cpu_observed_busy: Some(0.96),
+            cpu_busy_5s: Some(0.97),
+            cpu_forecast_selection: ForecastSelection::Candidate,
+            cpu_max_core_busy: Some(1.0),
+            cpu_pegged_core_fraction: Some(0.5),
+            pressure_5s: Some(0.40),
+            ..KernelOutlook::default()
+        }
+    }
+
+    #[test]
+    fn native_process_guard_only_trusts_local_source_and_exact_scope() {
+        let now = Instant::now();
+        let outlook = native_test_outlook();
+        let world = native_test_world();
+        let scope = NativeDispatchOutlook {
+            outlook: &outlook,
+            cpu_sample_at: now - Duration::from_secs(3),
+            outlook_issued_at: now - Duration::from_millis(200),
+            daemon_epoch: world.daemon_epoch,
+            pressure_fresh: true,
+        };
+        let measured = current_native_host_prediction(Some(scope), Some(world), 41, "build", now)
+            .expect("same owner and exact 3 second age");
+        assert_eq!(measured.cpu_sample_age_ms, 3_000);
+        assert_eq!(measured.observed_cpu_fraction, 0.96);
+        assert_eq!(measured.selected_cpu_forecast_5s, Some(0.97));
+        assert_eq!(measured.descriptive_pressure_5s, Some(0.4));
+        for (scope, world, cycle, workload) in [
+            (None, Some(world), 41, "build"),
+            (Some(scope), None, 41, "build"),
+            (Some(scope), Some(world), 42, "build"),
+            (Some(scope), Some(world), 41, "browsing"),
+            (
+                Some(scope),
+                Some(WorldIdentity {
+                    daemon_epoch: 89,
+                    ..world
+                }),
+                41,
+                "build",
+            ),
+            (
+                Some(scope),
+                Some(WorldIdentity {
+                    capability_revision: 8,
+                    ..world
+                }),
+                41,
+                "build",
+            ),
+            (
+                Some(scope),
+                Some(WorldIdentity {
+                    sleeping: true,
+                    ..world
+                }),
+                41,
+                "build",
+            ),
+            (
+                Some(scope),
+                Some(WorldIdentity {
+                    kill_switch: true,
+                    ..world
+                }),
+                41,
+                "build",
+            ),
+            (
+                Some(NativeDispatchOutlook {
+                    pressure_fresh: false,
+                    ..scope
+                }),
+                Some(world),
+                41,
+                "build",
+            ),
+            (
+                Some(NativeDispatchOutlook {
+                    cpu_sample_at: now - Duration::from_millis(3_001),
+                    ..scope
+                }),
+                Some(world),
+                41,
+                "build",
+            ),
+            (
+                Some(NativeDispatchOutlook {
+                    outlook_issued_at: now - Duration::from_millis(3_001),
+                    ..scope
+                }),
+                Some(world),
+                41,
+                "build",
+            ),
+            (
+                Some(NativeDispatchOutlook {
+                    cpu_sample_at: now + Duration::from_millis(1),
+                    ..scope
+                }),
+                Some(world),
+                41,
+                "build",
+            ),
+            (
+                Some(NativeDispatchOutlook {
+                    cpu_sample_at: now - Duration::from_millis(100),
+                    outlook_issued_at: now - Duration::from_millis(200),
+                    ..scope
+                }),
+                Some(world),
+                41,
+                "build",
+            ),
+        ] {
+            assert!(current_native_host_prediction(scope, world, cycle, workload, now).is_none());
+        }
+        let mut invalid = native_test_outlook();
+        invalid.cpu_observed_busy = Some(f64::NAN);
+        assert!(current_native_host_prediction(
+            Some(NativeDispatchOutlook {
+                outlook: &invalid,
+                ..scope
+            }),
+            Some(world),
+            41,
+            "build",
+            now,
+        )
+        .is_none());
+        let mut parked = native_test_outlook();
+        parked.cpu_forecast_selection = ForecastSelection::BaselineParked;
+        let no_candidate = current_native_host_prediction(
+            Some(NativeDispatchOutlook {
+                outlook: &parked,
+                ..scope
+            }),
+            Some(world),
+            41,
+            "build",
+            now,
+        )
+        .unwrap();
+        assert_eq!(no_candidate.selected_cpu_forecast_5s, None);
+    }
+
+    #[test]
+    fn native_process_guard_preserves_every_other_actuator_and_recovery() {
+        let boost = RootAction::BoostProcess {
+            pid: 100,
+            name: "ExampleApp".into(),
+            reason: "temporal".into(),
+            decision_reason: DecisionReason::CausalInference,
+            start_sec: 55,
+            start_usec: 0,
+        };
+        let host = NativeHostPrediction {
+            daemon_epoch: 88,
+            source_cycle: 41,
+            capability_revision: 7,
+            cpu_sample_age_ms: 100,
+            observed_cpu_fraction: 0.91,
+            selected_cpu_forecast_5s: None,
+            ..NativeHostPrediction::default()
+        };
+        let normal = NativeBoostContext {
+            pressure: 0.25,
+            runtime_safe: true,
+            ..NativeBoostContext::default()
+        };
+        assert!(native_boost_should_defer(&boost, host, normal));
+        for context in [
+            NativeBoostContext {
+                foreground: true,
+                ..normal
+            },
+            NativeBoostContext {
+                launching: true,
+                ..normal
+            },
+            NativeBoostContext {
+                interactive_lease: true,
+                ..normal
+            },
+            NativeBoostContext {
+                coalition_conflict: true,
+                ..normal
+            },
+            NativeBoostContext {
+                recovery: true,
+                ..normal
+            },
+            NativeBoostContext {
+                protected: true,
+                ..normal
+            },
+            NativeBoostContext {
+                pressure: CRITICAL_PRESSURE_BYPASS,
+                ..normal
+            },
+            NativeBoostContext {
+                pressure: f64::NAN,
+                ..normal
+            },
+            NativeBoostContext {
+                pressure: -0.1,
+                ..normal
+            },
+            NativeBoostContext {
+                pressure: 1.1,
+                ..normal
+            },
+            NativeBoostContext {
+                runtime_safe: false,
+                ..normal
+            },
+        ] {
+            assert!(!native_boost_should_defer(&boost, host, context));
+        }
+        for decision_reason in [
+            DecisionReason::CompositorPriority,
+            DecisionReason::DisplayPipeline,
+            DecisionReason::InteractiveFocus,
+            DecisionReason::PressureContext,
+        ] {
+            let other_boost = RootAction::BoostProcess {
+                pid: 100,
+                name: "ExampleApp".into(),
+                reason: "temporal".into(),
+                decision_reason,
+                start_sec: 55,
+                start_usec: 0,
+            };
+            assert!(!native_boost_should_defer(&other_boost, host, normal));
+        }
+        assert!(!native_boost_should_defer(
+            &RootAction::throttle(
+                100,
+                "ExampleApp",
+                true,
+                "test",
+                DecisionReason::PressureContext
+            ),
+            host,
+            normal
+        ));
+        assert!(!native_boost_should_defer(
+            &RootAction::unfreeze(
+                100,
+                "ExampleApp",
+                "recovery",
+                DecisionReason::PressureContext
+            ),
+            host,
+            normal
+        ));
+        let candidate = NativeHostPrediction {
+            observed_cpu_fraction: 0.70,
+            selected_cpu_forecast_5s: Some(0.94),
+            ..host
+        };
+        assert!(native_boost_should_defer(&boost, candidate, normal));
+        assert!(!native_boost_should_defer(
+            &boost,
+            NativeHostPrediction {
+                selected_cpu_forecast_5s: None,
+                ..candidate
+            },
+            normal
+        ));
+    }
+
+    #[test]
+    fn native_runtime_gates_never_interfere_during_pause_thermal_or_recovery() {
+        let healthy = ExplorationGates::healthy();
+        assert!(native_runtime_safe(healthy));
+        for blocked in [
+            ExplorationGates {
+                daemon_shutdown: true,
+                ..healthy
+            },
+            ExplorationGates {
+                kill_switch: true,
+                ..healthy
+            },
+            ExplorationGates {
+                cognitive_paused: true,
+                ..healthy
+            },
+            ExplorationGates {
+                thermal_available: false,
+                ..healthy
+            },
+            ExplorationGates {
+                thermal_nominal: false,
+                ..healthy
+            },
+            ExplorationGates {
+                circuit_closed: false,
+                ..healthy
+            },
+            ExplorationGates {
+                speculation_allowed: false,
+                ..healthy
+            },
+            ExplorationGates {
+                memory_pressure: CRITICAL_PRESSURE_BYPASS,
+                ..healthy
+            },
+            ExplorationGates {
+                memory_pressure: f64::NAN,
+                ..healthy
+            },
+        ] {
+            assert!(!native_runtime_safe(blocked));
+        }
+    }
+
+    #[test]
+    fn active_gpu_submission_requires_a_scheduler_permit_but_shadow_keeps_legacy_path() {
+        use apollo_engine::engine::{
+            optional_admission::OptionalAdmissions, world_state::WorldIdentity,
+        };
+        let world = WorldIdentity {
+            daemon_epoch: 1,
+            revision: 2,
+            ..Default::default()
+        };
+        for (active, permit, expected) in [
+            (false, false, true),
+            (false, true, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            assert_eq!(
+                OptionalAdmissions::ELIGIBLE
+                    .bind(1, 3, Some(world), active, permit, permit)
+                    .lanes
+                    .imagination
+                    .eligible(),
+                expected
+            );
+        }
+    }
 
     fn create_test_state() -> SharedState {
         SharedState {
@@ -1815,6 +2823,7 @@ mod tests {
                     vm_consecutive_low: 0,
                     fs_consecutive_high: 0,
                     fs_consecutive_low: 0,
+                    last_proposed_values: Default::default(),
                 },
             })),
             revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
@@ -1938,16 +2947,22 @@ mod tests {
             lf_metrics: None,
             coalition_guard: None,
             cpu_pegged_fraction: 0.0,
+            native_outlook: None,
             world_model: &world_model,
+            temporal_action_forecasts: &[],
+            cognitive_contexts: &[],
             workload: "idle",
             cycle_count: 1,
             foreground_pid: None,
+            trial_world: None,
+            boost_pair_gates: Default::default(),
             exploration_scheduler: &mut exploration_scheduler,
             telemetry_medallion: &mut telemetry_medallion,
             reflex_broker: None,
             continuity_guardian: &mut continuity_guardian,
             survival_temporal_boost_support: false,
             exploration_environment: &mut exploration_environment,
+            experience: None,
         };
 
         let output = run_dispatch_tick(input);
@@ -1958,7 +2973,7 @@ mod tests {
     }
 
     #[test]
-    fn production_decision_forecast_survives_ledger_and_reaches_gold_calibration() {
+    fn production_decision_forecast_survives_without_uncontrolled_gold_calibration() {
         use apollo_engine::engine::decision_ledger::{
             ActuatorDecisionOutcome, CycleDecisionEvents, DecisionLedger,
         };
@@ -1970,8 +2985,9 @@ mod tests {
         use apollo_engine::engine::predictive_agent::Intervention;
         use apollo_engine::engine::signal_intelligence::SignalDigest;
         use apollo_engine::engine::telemetry_medallion::{
-            ActionModelStats, HardwareRegime, TelemetryContextSummary, TelemetryMedallion,
-            TelemetryMedallionMetrics, TelemetryObservation, TrustedTelemetryView,
+            ActionModelStats, EvidenceTier, HardwareRegime, TelemetryContextSummary,
+            TelemetryMedallion, TelemetryMedallionMetrics, TelemetryObservation,
+            TrustedTelemetryView,
         };
         use apollo_engine::engine::world_model::WorldModel;
         use std::collections::{BTreeMap, VecDeque};
@@ -1989,7 +3005,7 @@ mod tests {
             total_ram_bytes: 16 * 1024 * 1024 * 1024,
             ..TelemetryContextSummary::default()
         };
-        let action_models = [(
+        let mut action_models = [(
             format!("idle|{action_key}"),
             ActionModelStats {
                 observations: 12,
@@ -2029,6 +3045,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &gpu_calibration_models,
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: 1,
                 gold_total: 1,
@@ -2063,7 +3080,55 @@ mod tests {
             1
         );
 
-        let captured = capture_decision_time_forecasts(&world_model, &[action.clone()], "idle");
+        let captured =
+            capture_decision_time_forecasts(&world_model, &[action.clone()], &[], &[], "idle");
+        assert!(
+            captured
+                .values()
+                .flatten()
+                .all(|prediction| prediction.source != "world-model"),
+            "a scalar history without an observed horizon is planning-only"
+        );
+        assert!(
+            captured.is_empty(),
+            "unqualified GPU/scalar advice is not a measured-horizon forecast"
+        );
+        let transition = action_models.values_mut().next().unwrap();
+        transition.state_horizon_cycles = 3;
+        transition.state_evidence_mass = 12.0;
+        transition.state_delta_ema = apollo_engine::engine::telemetry_medallion::WorldStateDelta {
+            fluidity: 0.05,
+            ..Default::default()
+        }
+        .with_observed_axes(1 << apollo_engine::engine::telemetry_medallion::WORLD_AXIS_FLUIDITY);
+        for cycle in 1..=6 {
+            let current = TelemetryContextSummary {
+                cycle,
+                ..context.clone()
+            };
+            world_model.attach_context(TrustedTelemetryView {
+                current: Some(&current),
+                installation_id: LOCAL_ID,
+                action_models: &action_models,
+                action_models_revision: 2,
+                controlled_models: &controlled_models,
+                controlled_models_revision: 0,
+                episodic_evidence: &episodic_evidence,
+                causal_dynamics: &causal_dynamics,
+                causal_dynamics_revision: 0,
+                gpu_calibration_models: &gpu_calibration_models,
+                gpu_calibration_revision: 0,
+                model_calibration: None,
+                metrics: TelemetryMedallionMetrics {
+                    bronze_total: 1,
+                    gold_total: 1,
+                    local_gold_total: 1,
+                    ..Default::default()
+                },
+            });
+        }
+        let captured =
+            capture_decision_time_forecasts(&world_model, &[action.clone()], &[], &[], "idle");
         let mut events = CycleDecisionEvents::default();
         let mut event = decision_event_for_root_action_from(
             &action,
@@ -2077,12 +3142,12 @@ mod tests {
         events.push(event);
         events.attach_predictions(&captured);
         let event = events.as_slice().first().expect("production event");
-        assert_eq!(event.proposal.predictions.len(), 2);
-        assert_eq!(event.proposal.predictions[0].source, "world-model");
-        assert!((event.proposal.predictions[0].expected_utility - 0.08).abs() < 1e-12);
-        assert_eq!(event.proposal.predictions[1].source, "gpu-model");
-        assert!((event.proposal.predictions[1].expected_utility - 0.04).abs() < 1e-12);
-        assert!((event.proposal.predictions[1].uncertainty - 0.12).abs() < 1e-12);
+        assert_eq!(event.proposal.predictions.len(), 1);
+        assert_eq!(event.proposal.predictions[0].source, "world-model-temporal");
+        assert!(event.proposal.predictions[0].expected_utility > 0.0);
+        assert_eq!(event.proposal.predictions[0].horizon_cycles, 3);
+        assert_eq!(event.proposal.predictions[0].positive_probability, None);
+        assert_eq!(event.proposal.predictions[0].binary_target, None);
 
         let episodes = DecisionLedger::new().ingest_cycle_events(&mut events);
         let mut medallion = TelemetryMedallion::new(LOCAL_ID);
@@ -2218,7 +3283,10 @@ mod tests {
             .recent_actuator_evidence()
             .back()
             .expect("production event resolved into medallion evidence");
-        assert_eq!(evidence.calibration_provenance.predictions.len(), 2);
+        assert_eq!(evidence.calibration_provenance.predictions.len(), 1);
+        assert_eq!(evidence.tier, EvidenceTier::Silver);
+        assert_eq!(evidence.decision_id, Some(episodes[0].id));
+        assert!(!medallion.evidence_trains_learners(evidence));
         assert!(
             evidence.calibration_provenance.local_authority_eligible,
             "provenance={:?}",
@@ -2228,23 +3296,28 @@ mod tests {
             medallion
                 .model_calibration_metrics()
                 .accepted_forecasts_total,
-            2,
+            0,
             "metrics={:?}",
             medallion.model_calibration_metrics()
         );
-        assert_eq!(medallion.model_calibration_metrics().record_count, 2);
-
-        let rich_gold = medallion.drain_new_gold_evidence();
-        assert_eq!(rich_gold.len(), 1);
-        assert!(medallion.drain_new_gold_evidence().is_empty());
-        let rich = &rich_gold[0];
-        let decision_id = rich.decision_id.expect("ledger identity");
+        assert_eq!(medallion.model_calibration_metrics().record_count, 0);
+        let observed = evidence.clone();
+        let decision_id = observed.decision_id.expect("ledger identity");
+        assert!(observed.learning_details.is_none());
+        let observations = medallion.drain_observed_outcomes();
+        assert_eq!(observations.len(), 1);
+        assert_eq!(observations[0].decision_id(), decision_id);
+        let window = observations[0].measurement_window();
         assert_eq!(
-            rich.learning_details
-                .as_ref()
-                .map(|details| details.decision_id),
-            Some(decision_id)
+            window.closed_cycle - window.opened_cycle,
+            window.horizon_cycles
         );
+        assert!(episodes[0]
+            .envelope
+            .predictions
+            .iter()
+            .all(|prediction| prediction.horizon_cycles == window.horizon_cycles));
+        assert!(medallion.drain_new_gold_evidence().is_empty());
         assert_eq!(
             medallion
                 .trusted_view()
@@ -2255,7 +3328,7 @@ mod tests {
         );
 
         let mut causal_graph = apollo_engine::engine::causal_graph::CausalGraph::default();
-        assert!(causal_graph.observe_actuator_outcome(rich, LOCAL_ID));
+        assert!(!causal_graph.observe_actuator_outcome(&observed, LOCAL_ID));
         let mut local = LocalConsolidator::default();
         assert!(local.restore_for_origin(
             LOCAL_ID,
@@ -2267,16 +3340,287 @@ mod tests {
         ));
         let mut nars = DriftDetector::new();
         let mut arousal = ArousalState::default();
-        let first = local.consolidate(rich, &mut nars, &mut arousal, false, 0.0);
-        let duplicate = local.consolidate(rich, &mut nars, &mut arousal, false, 0.0);
-        assert!(matches!(
-            first.verdict,
-            LocalConsolidationVerdict::Improved
-                | LocalConsolidationVerdict::Worsened
-                | LocalConsolidationVerdict::Neutral
+        let first = local.consolidate(&observed, &mut nars, &mut arousal, false, 0.0);
+        let repeat = local.consolidate(&observed, &mut nars, &mut arousal, false, 0.0);
+        assert_eq!(first.verdict, LocalConsolidationVerdict::Rejected);
+        assert_eq!(repeat.verdict, LocalConsolidationVerdict::Rejected);
+        assert_eq!(local.learning_hierarchy().prototype_count(), 0);
+    }
+
+    #[test]
+    fn ranking_forecast_without_measurement_support_is_not_calibration() {
+        let world_model = apollo_engine::engine::world_model::WorldModel::default();
+        let temporal = apollo_engine::engine::action_planner::TemporalActionForecast {
+            action_key: "boost:Editor".to_string(),
+            expected_gain: 0.17,
+            uncertainty: 0.23,
+            empirical_support: 0.80,
+            calibration_risk: 0.10,
+            model_influence: 0.70,
+            ..apollo_engine::engine::action_planner::TemporalActionForecast::default()
+        };
+
+        let forecasts = decision_time_forecasts_with_temporal(
+            &world_model,
+            "boost:Editor",
+            "coding",
+            4,
+            Some(&temporal),
+        );
+        let world: Vec<_> = forecasts
+            .iter()
+            .filter(|prediction| prediction.source == "world-model-temporal")
+            .collect();
+        assert!(
+            world.is_empty(),
+            "a ranking-only fixture has no measured-horizon model"
+        );
+    }
+
+    #[test]
+    fn duplicate_model_key_cannot_replace_forecast_measurement_horizon_of_other_pid() {
+        let key = "boost:chromium".to_string();
+        let valid_other = "boost:Editor".to_string();
+        let forecasts = unambiguous_measurement_horizons([
+            (key.clone(), 3),
+            (key.clone(), 9),
+            (valid_other.clone(), 7),
+        ]);
+        assert!(
+            !forecasts.contains_key(&key),
+            "two different PID/intent measurement horizons sharing a model key cannot be joined by last-writer-wins"
+        );
+        assert_eq!(forecasts.get(&valid_other), Some(&7));
+        let same_horizon = unambiguous_measurement_horizons([(key.clone(), 5), (key.clone(), 5)]);
+        assert_eq!(same_horizon.get(&key), Some(&5));
+    }
+
+    #[test]
+    fn decision_time_forecast_cannot_credit_foreign_pid_with_first_horizon() {
+        use apollo_engine::engine::cognitive_contract::{
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, ExpectedOutcome,
+            OutcomeDirection, UnifiedIntent,
+        };
+        use apollo_engine::engine::decision_ledger::{
+            ActuatorDecisionOutcome, CycleDecisionEvents,
+        };
+        use apollo_engine::engine::installation_identity::InstallationId;
+        use apollo_engine::engine::telemetry_medallion::{
+            ActionModelStats, HardwareRegime, TelemetryContextSummary, TelemetryMedallionMetrics,
+            TrustedTelemetryView, WorldStateDelta, WORLD_AXIS_FLUIDITY,
+        };
+        use apollo_engine::engine::world_model::WorldModel;
+
+        // Two genuine physical targets have different process births but a
+        // shared stable model class. Only the first has a measured horizon.
+        let boost_for = |pid, start_sec| RootAction::BoostProcess {
+            pid,
+            name: "Editor".to_string(),
+            reason: "interactive".to_string(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec,
+            start_usec: 7,
+        };
+        let first = boost_for(4011, 101);
+        let second = boost_for(4022, 202);
+        let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(&first).unwrap();
+        assert_eq!(
+            apollo_engine::engine::telemetry_medallion::actuator_action_key(&second).as_deref(),
+            Some(key.as_str())
+        );
+        let identity = CognitiveIdentity::try_new(
+            apollo_engine::engine::world_state::WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..Default::default()
+            },
+            apollo_engine::engine::rsi::GenerationId(0),
+        )
+        .unwrap();
+        let context_for = |action: &RootAction, horizon_cycles| {
+            CognitiveDecisionContext::try_new(
+                identity,
+                UnifiedIntent::from_root_action(action).unwrap(),
+                BoundedSupportSet::new(),
+                ExpectedOutcome {
+                    objective: apollo_engine::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+                    direction: OutcomeDirection::Improve,
+                    horizon_cycles,
+                },
+            )
+            .unwrap()
+        };
+        let contexts = [context_for(&first, 3), context_for(&second, 9)];
+        assert_eq!(measurement_horizon_for_action(&first, &contexts), Some(3));
+        assert_eq!(measurement_horizon_for_action(&second, &contexts), Some(9));
+
+        let installation = InstallationId(0x55aa);
+        let now_unix = Utc::now().timestamp();
+        let context = TelemetryContextSummary {
+            timestamp_unix: now_unix,
+            cpu_core_count: 10,
+            p_core_count: 4,
+            e_core_count: 6,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        let action_models = [(
+            format!("idle|{key}"),
+            ActionModelStats {
+                observations: 12,
+                effective_observations: 10,
+                utility_ema: 0.08,
+                evidence_mass: 12.0,
+                utility_variance_ema: 0.0001,
+                quality_ema: 0.95,
+                last_cycle: 100,
+                last_observed_unix: now_unix,
+                hardware_regime: HardwareRegime {
+                    p_core_count: 4,
+                    e_core_count: 6,
+                    ram_gib: 16,
+                },
+                installation_id: installation,
+                state_horizon_cycles: 3,
+                state_evidence_mass: 12.0,
+                state_delta_ema: WorldStateDelta {
+                    fluidity: 0.05,
+                    ..Default::default()
+                }
+                .with_observed_axes(1 << WORLD_AXIS_FLUIDITY),
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect::<BTreeMap<_, _>>();
+        let controlled_models = BTreeMap::new();
+        let episodic_evidence = VecDeque::new();
+        let causal_dynamics =
+            apollo_engine::engine::causal_dynamics::CausalDynamicsModel::default();
+        let gpu_calibration_models = BTreeMap::new();
+        let mut model = WorldModel::default();
+        for cycle in 1..=6 {
+            let current = TelemetryContextSummary {
+                cycle,
+                ..context.clone()
+            };
+            model.attach_context(TrustedTelemetryView {
+                current: Some(&current),
+                installation_id: installation,
+                action_models: &action_models,
+                action_models_revision: 2,
+                controlled_models: &controlled_models,
+                controlled_models_revision: 0,
+                episodic_evidence: &episodic_evidence,
+                causal_dynamics: &causal_dynamics,
+                causal_dynamics_revision: 0,
+                gpu_calibration_models: &gpu_calibration_models,
+                gpu_calibration_revision: 0,
+                model_calibration: None,
+                metrics: TelemetryMedallionMetrics {
+                    bronze_total: 1,
+                    gold_total: 1,
+                    local_gold_total: 1,
+                    ..Default::default()
+                },
+            });
+        }
+        let unique =
+            capture_decision_time_forecasts(&model, &[first.clone()], &[], &contexts, "idle");
+        assert_eq!(unique[&key][0].horizon_cycles, 3, "legitimate unique owner");
+        let same = [context_for(&first, 3), context_for(&second, 3)];
+        let identical_horizons = capture_decision_time_forecasts(
+            &model,
+            &[first.clone(), second.clone()],
+            &[],
+            &same,
+            "idle",
+        );
+        assert_eq!(identical_horizons[&key][0].horizon_cycles, 3);
+
+        let conflicted = capture_decision_time_forecasts(
+            &model,
+            &[first.clone(), second.clone()],
+            &[],
+            &contexts,
+            "idle",
+        );
+        assert!(
+            !conflicted.contains_key(&key),
+            "first-wins class horizon cannot attach PID 4011's forecast to PID 4022"
+        );
+        let mut events = CycleDecisionEvents::default();
+        events.push(decision_event_for_root_action_from(
+            &second,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "actual PID 4022".into(),
         ));
-        assert_eq!(duplicate.verdict, LocalConsolidationVerdict::Duplicate);
-        assert_eq!(local.learning_hierarchy().prototype_count(), 1);
+        assert_eq!(events.attach_predictions(&conflicted), 0);
+        assert!(events.as_slice()[0].proposal.predictions.is_empty());
+    }
+
+    #[test]
+    fn unverified_rollout_cannot_be_relabelled_as_a_three_cycle_measurement() {
+        let world_model = apollo_engine::engine::world_model::WorldModel::default();
+        let rollout = apollo_engine::engine::action_planner::TemporalActionForecast {
+            action_key: "boost:Editor".to_string(),
+            expected_gain: 0.85,
+            uncertainty: 0.10,
+            ..Default::default()
+        };
+        let forecasts = decision_time_forecasts_with_temporal(
+            &world_model,
+            "boost:Editor",
+            "coding",
+            3,
+            Some(&rollout),
+        );
+        assert!(forecasts.iter().all(|p| p.source != "world-model-temporal"));
+    }
+
+    #[test]
+    fn measurement_horizon_prefers_the_exact_typed_decision_over_legacy_defaults() {
+        use apollo_engine::engine::cognitive_contract::{
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, ExpectedOutcome,
+            OutcomeDirection, UnifiedIntent,
+        };
+        let action = RootAction::BoostProcess {
+            pid: 42,
+            name: "Editor".into(),
+            start_sec: 100,
+            start_usec: 7,
+            reason: "interaction".into(),
+            decision_reason: DecisionReason::InteractiveFocus,
+        };
+        let identity = CognitiveIdentity::try_new(
+            apollo_engine::engine::world_state::WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..Default::default()
+            },
+            apollo_engine::engine::rsi::GenerationId(0),
+        )
+        .unwrap();
+        let context = CognitiveDecisionContext::try_new(
+            identity,
+            UnifiedIntent::from_root_action(&action).unwrap(),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective:
+                    apollo_engine::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 30,
+            },
+        )
+        .unwrap();
+        assert_eq!(measurement_horizon_for_action(&action, &[]), Some(3));
+        assert_eq!(
+            measurement_horizon_for_action(&action, &[context]),
+            Some(30)
+        );
     }
 
     // ── Per-PID dedup unit tests ─────────────────────────────────────────────
@@ -2357,6 +3701,29 @@ mod tests {
         assert_eq!(intent.trigger, ReflexTrigger::Input);
         assert_eq!(intent.ttl_ms, 12_000);
         assert_eq!(intent.target.expect("target").start_usec, 7);
+    }
+
+    #[test]
+    fn an_unidentified_boost_is_blocked_outside_reflex_shadow() {
+        let action = RootAction::BoostProcess {
+            pid: 42,
+            name: "Editor".to_string(),
+            reason: "interactive focus boost".to_string(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 0,
+            start_usec: 0,
+        };
+        assert!(temporal_boost_intent(&action, 31, false).is_none());
+        assert_eq!(reflex_intent_gap(ReflexRolloutPhase::Shadow, false), None);
+        assert_eq!(
+            reflex_intent_gap(ReflexRolloutPhase::Active, false),
+            Some("reflex-intent-unavailable")
+        );
+        assert_eq!(
+            reflex_intent_gap(ReflexRolloutPhase::Disabled, false),
+            Some("reflex-intent-unavailable")
+        );
+        assert_eq!(reflex_intent_gap(ReflexRolloutPhase::Active, true), None);
     }
 
     #[test]
@@ -2454,11 +3821,11 @@ mod tests {
         }
     }
 
-    fn thread_qos(pid: u32, thread_index: u32) -> RootAction {
+    fn thread_qos(pid: u32, thread_id: u64) -> RootAction {
         RootAction::SetThreadQoS {
             pid,
             name: format!("p{pid}"),
-            thread_index,
+            thread_id,
             tier: "interactive".to_string(),
             reason: "test".to_string(),
             decision_reason: DecisionReason::ThreadQoSRouting,
@@ -2718,6 +4085,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: 1,
                 gold_total: 1,
@@ -2734,10 +4102,13 @@ mod tests {
             evaluate_utility_gate(&throttle(100), &model, "idle", 0.30),
             UtilityGateDecision::Admit
         );
-        assert!(matches!(
-            evaluate_utility_gate(&boost(200), &model, "idle", 0.30),
-            UtilityGateDecision::Admit
-        ));
+        assert!(
+            !matches!(
+                evaluate_utility_gate(&boost(200), &model, "idle", 0.30),
+                UtilityGateDecision::Veto(_)
+            ),
+            "unknown support may abstain but must not be reinterpreted as a no-action win"
+        );
         assert!(matches!(
             evaluate_utility_gate(&boost(100), &model, "idle", 0.73),
             UtilityGateDecision::Admit
@@ -2748,6 +4119,109 @@ mod tests {
         ));
         assert!(matches!(
             evaluate_utility_gate(&thread_qos(100, 0), &model, "idle", 0.73),
+            UtilityGateDecision::Admit
+        ));
+    }
+
+    #[test]
+    fn authoritative_temporal_no_action_vetoes_only_existing_eligible_gate_lane() {
+        use apollo_engine::engine::telemetry_medallion::{
+            ActionModelStats, HardwareRegime, TelemetryContextSummary, TelemetryMedallionMetrics,
+            TrustedTelemetryView, WorldStateDelta, WORLD_AXIS_PRESSURE,
+        };
+        use apollo_engine::engine::world_model::WorldModel;
+
+        let installation_id = apollo_engine::engine::installation_identity::InstallationId(1);
+        let now_unix = chrono::Utc::now().timestamp();
+        let action = RootAction::set_sysctl(
+            "kern.maxvnodes",
+            "1024",
+            "test",
+            DecisionReason::PressureContext,
+        );
+        let action_key = apollo_engine::engine::telemetry_medallion::actuator_action_key(&action)
+            .expect("sysctl action key");
+        let mut context = TelemetryContextSummary {
+            timestamp_unix: now_unix,
+            workload: "idle".to_string(),
+            memory_pressure: 0.40,
+            fluidity_score: 0.80,
+            cpu_core_count: 10,
+            p_core_count: 4,
+            e_core_count: 6,
+            total_ram_bytes: 16 * 1024 * 1024 * 1024,
+            collector_pressure_alive: true,
+            ..Default::default()
+        };
+        let harmful = ActionModelStats {
+            observations: 24,
+            utility_ema: -0.20,
+            evidence_mass: 24.0,
+            utility_variance_ema: 0.0001,
+            state_delta_ema: WorldStateDelta {
+                pressure: 0.08,
+                ..WorldStateDelta::default()
+            }
+            .with_observed_axes(WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE)),
+            state_variance_ema: WorldStateDelta::default()
+                .with_observed_axes(WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE)),
+            state_evidence_mass: 24.0,
+            quality_ema: 0.98,
+            last_cycle: 1,
+            last_observed_unix: now_unix,
+            hardware_regime: HardwareRegime {
+                p_core_count: 4,
+                e_core_count: 6,
+                ram_gib: 16,
+            },
+            installation_id,
+            ..ActionModelStats::default()
+        };
+        let action_models = [
+            (action_key.clone(), harmful.clone()),
+            ("boost:p100".to_string(), harmful),
+        ]
+        .into_iter()
+        .collect();
+        let controlled = BTreeMap::new();
+        let episodic = VecDeque::new();
+        let dynamics = apollo_engine::engine::causal_dynamics::CausalDynamicsModel::default();
+        let gpu = BTreeMap::new();
+        let mut model = WorldModel::default();
+        for cycle in 1..=6 {
+            context.cycle = cycle;
+            context.timestamp_unix = now_unix + cycle as i64;
+            model.attach_context(TrustedTelemetryView {
+                current: Some(&context),
+                installation_id,
+                action_models: &action_models,
+                action_models_revision: 1,
+                controlled_models: &controlled,
+                controlled_models_revision: 0,
+                episodic_evidence: &episodic,
+                causal_dynamics: &dynamics,
+                causal_dynamics_revision: 0,
+                gpu_calibration_models: &gpu,
+                gpu_calibration_revision: 0,
+                model_calibration: None,
+                metrics: TelemetryMedallionMetrics {
+                    local_gold_total: 24,
+                    gold_total: 24,
+                    ..TelemetryMedallionMetrics::default()
+                },
+            });
+        }
+
+        assert!(matches!(
+            evaluate_utility_gate(&action, &model, "idle", 0.40),
+            UtilityGateDecision::Veto(WorldModelInfluence { kind, .. }) if kind == "temporal-veto"
+        ));
+        assert!(matches!(
+            evaluate_utility_gate(&boost(100), &model, "idle", 0.40),
+            UtilityGateDecision::Veto(WorldModelInfluence { kind, .. }) if kind == "temporal-veto"
+        ));
+        assert!(matches!(
+            evaluate_utility_gate(&boost(100), &model, "idle", 0.73),
             UtilityGateDecision::Admit
         ));
     }
@@ -2806,6 +4280,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: 1,
                 gold_total: 1,
@@ -2906,6 +4381,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 1,
                 ..TelemetryMedallionMetrics::default()
@@ -2976,6 +4452,9 @@ mod tests {
                 net_utility_delta: 0.08,
                 attribution: Default::default(),
                 calibration_provenance: Default::default(),
+                world_model_bellman_target: None,
+
+                world_model_state_prediction_error: None,
                 learning_details: None,
                 utility: Default::default(),
                 perceptual_latency_improvement: 0.0,
@@ -3001,6 +4480,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 2,
                 ..TelemetryMedallionMetrics::default()
@@ -3079,6 +4559,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: 1,
                 gold_total: 1,
@@ -3124,7 +4605,11 @@ mod tests {
                 "boost:p100".to_string(),
                 ActionModelStats {
                     observations: 4,
-                    state_delta_ema: WorldStateDelta::default(),
+                    state_delta_ema: WorldStateDelta::default().with_observed_axes(
+                        WorldStateDelta::axis_bit(
+                            apollo_engine::engine::telemetry_medallion::WORLD_AXIS_FLUIDITY,
+                        ),
+                    ),
                     state_evidence_mass: 4.0,
                     quality_ema: 0.95,
                     last_cycle: 6,
@@ -3142,7 +4627,10 @@ mod tests {
                     state_delta_ema: WorldStateDelta {
                         fluidity: 0.10,
                         ..WorldStateDelta::default()
-                    },
+                    }
+                    .with_observed_axes(WorldStateDelta::axis_bit(
+                        apollo_engine::engine::telemetry_medallion::WORLD_AXIS_FLUIDITY,
+                    )),
                     state_evidence_mass: 4.0,
                     quality_ema: 0.95,
                     last_cycle: 6,
@@ -3200,6 +4688,7 @@ mod tests {
                 causal_dynamics_revision: 0,
                 gpu_calibration_models: &BTreeMap::new(),
                 gpu_calibration_revision: 0,
+                model_calibration: None,
                 metrics: TelemetryMedallionMetrics {
                     bronze_total: cycle,
                     gold_total: cycle,
@@ -3264,7 +4753,7 @@ mod tests {
         let raw_qos = RootAction::SetThreadQoS {
             pid: 42,
             name: "BackgroundWorker".to_string(),
-            thread_index: 0,
+            thread_id: 0,
             tier: "interactive".to_string(),
             reason: "test".to_string(),
             decision_reason: DecisionReason::PressureContext,
@@ -3317,15 +4806,18 @@ mod tests {
                 expected_benefit: 0.04,
                 uncertainty: 0.20,
             },
-            Some(0.03),
+            None,
             Some(0.02),
         );
 
         assert_eq!(attribution.proposer, "pressure-specialist");
         assert_eq!(attribution.predicted_gain, 0.04);
-        assert!(attribution
-            .supporters
-            .contains(&"world-sequence".to_string()));
+        assert!(
+            !attribution
+                .supporters
+                .contains(&"world-sequence".to_string()),
+            "attribution must not fabricate temporal support when no decision-time forecast was supplied"
+        );
         assert!(attribution.supporters.contains(&"gpu-model".to_string()));
         assert!(attribution.vetoes.is_empty());
     }

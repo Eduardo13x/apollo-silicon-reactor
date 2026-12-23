@@ -2,7 +2,28 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::decision_ledger::{ActuatorDecisionOutcome, CycleDecisionEvents, ReceiptAttribution};
+use super::decision_ledger::{
+    ActuatorDecisionOutcome, CycleDecisionEvents, ReceiptAttribution, ReversionReason,
+};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RevertedReasons {
+    pub ttl_expired: u64,
+    pub justification_expired: u64,
+    pub unknown: u64,
+}
+
+impl RevertedReasons {
+    fn record(&mut self, reason: ReversionReason) {
+        let count = match reason {
+            ReversionReason::TtlExpired => &mut self.ttl_expired,
+            ReversionReason::JustificationExpired => &mut self.justification_expired,
+            ReversionReason::Unknown => &mut self.unknown,
+        };
+        *count = count.saturating_add(1);
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -109,6 +130,7 @@ impl CognitiveReceiptTotals {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LastExecutionFailure {
+    pub target: String,
     pub action_family: String,
     pub actuator: String,
     pub operation: String,
@@ -120,6 +142,8 @@ pub struct LastExecutionFailure {
     pub rollback_available: bool,
     pub post_observation_available: bool,
     pub retryability: String,
+    /// Daemon cycle that recorded this failure. Zero until a failure is recorded.
+    pub cycle: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +163,7 @@ impl ExecutionFailureReasonClass {
         let errno = extract_errno(detail);
         let detail = detail.to_ascii_lowercase();
         if matches!(errno, Some(libc::EPERM | libc::EACCES))
+            || super::mach_qos::mach_error_errno(&detail) == libc::EPERM
             || [
                 "eperm",
                 "eacces",
@@ -164,18 +189,19 @@ impl ExecutionFailureReasonClass {
         .any(|needle| detail.contains(needle))
         {
             Self::Unavailable
-        } else if [
-            "pid-recycled",
-            "identity",
-            "precondition",
-            "process exited",
-            "no such process",
-            "no process found",
-            "zombie",
-            "esrch",
-        ]
-        .iter()
-        .any(|needle| detail.contains(needle))
+        } else if matches!(errno, Some(libc::ESRCH))
+            || [
+                "pid-recycled",
+                "identity",
+                "precondition",
+                "process exited",
+                "no such process",
+                "no process found",
+                "zombie",
+                "esrch",
+            ]
+            .iter()
+            .any(|needle| detail.contains(needle))
         {
             Self::StalePrecondition
         } else if detail.contains("timeout") || detail.contains("timed out") {
@@ -195,6 +221,8 @@ impl ExecutionFailureReasonClass {
             || detail.contains("worker unavailable")
         {
             Self::Execution
+        } else if errno.is_some() {
+            Self::Syscall
         } else {
             Self::Other
         }
@@ -334,23 +362,36 @@ impl BlockReasonClass {
             Self::Survival
         } else if detail.contains("thermal") {
             Self::Thermal
-        } else if detail.contains("pressure") {
-            Self::Pressure
-        } else if detail.contains("resource-gate") || detail.contains("resource gate") {
-            Self::LegacyResourceGate
         } else if detail.contains("cooldown") {
             Self::Cooldown
         } else if detail.contains("duplicate")
             || detail.contains("equivalent")
             || detail.contains("recently-applied")
+            || detail.contains("superseded while already queued")
         {
             Self::DuplicateEquivalent
-        } else if detail.contains("unsupported") || detail.contains("capabilityunavailable") {
+        } else if detail.contains("unsupported")
+            || detail.contains("capabilityunavailable")
+            || detail.contains("capability-unavailable")
+            || detail.contains("no-relief-mechanism")
+        {
             Self::UnsupportedActuator
-        } else if detail.contains("already-satisfied") || detail.contains("no-mutation") {
+        } else if detail.contains("already-satisfied")
+            || detail.contains("no-mutation")
+            || detail.contains("already-in-tier")
+            || detail.contains("sysctl-noop")
+        {
             Self::AlreadySatisfied
-        } else if detail.contains("budget") || detail.contains("minute-cap") {
+        } else if detail.contains("backpressure")
+            || detail.contains("did not reach the action queue")
+            || detail.contains("budget")
+            || detail.contains("minute-cap")
+        {
+            // Queue capacity is not memory pressure, and a missed queue is not
+            // a materialization failure. "backpressure" contains "pressure".
             Self::Budget
+        } else if detail.contains("pressure") || detail.contains("cpu-saturated") {
+            Self::Pressure
         } else if detail.contains("causal") && detail.contains("uncertain") {
             Self::CausalUncertainty
         } else if detail.contains("expected-gain") || detail.contains("insufficient-gain") {
@@ -358,11 +399,19 @@ impl BlockReasonClass {
         } else if detail.contains("stale")
             || detail.contains("pid-recycled")
             || detail.contains("identity")
+            || detail.contains("zombie")
+            || detail.contains("precondition")
         {
             Self::StaleProposal
-        } else if detail.contains("materializ") || detail.contains("did not reach") {
+        } else if detail.contains("materializ") {
             Self::MaterializationIncompatibility
-        } else if detail.contains("policy") {
+        } else if detail.contains("policy")
+            || detail.contains("planner-conflict")
+            || detail.contains("not-allowlisted")
+            || detail.contains("out-of-range")
+            || detail.contains("nonnumeric")
+            || detail.contains("io-priority-refused")
+        {
             Self::Policy
         } else if detail.contains("safety")
             || detail.contains("protected")
@@ -370,8 +419,14 @@ impl BlockReasonClass {
             || detail.contains("coalition")
             || detail.contains("wait-graph")
             || detail.contains("waitgraph")
+            || detail.contains("forbidden")
+            || detail.contains("critical-bg")
+            || detail.contains("assertion-active")
         {
             Self::Safety
+        } else if detail.contains("resource-gate") || detail.contains("resource gate") {
+            // The legacy umbrella is a fallback, never a more specific cause.
+            Self::LegacyResourceGate
         } else {
             Self::Other
         }
@@ -436,8 +491,12 @@ pub struct ActuationMetrics {
     /// Explicit execution failure count. Kept separate from measured negative
     /// effects, which are populated only by TelemetryMedallion windows.
     pub failed_execution: u64,
+    /// Execution failures recorded for the cycle currently open in `cycle`.
+    /// The accumulated `failed_execution` is not this cycle.
+    pub failed_execution_this_cycle: u64,
     pub reverted: u64,
     pub expired: u64,
+    pub reverted_by_reason: RevertedReasons,
     pub dropped: u64,
     pub families: AppliedFamilies,
     pub blocked_by_reason: BlockedReasons,
@@ -480,6 +539,7 @@ impl ActuationMetrics {
             self.cycle = cycle;
             self.mutations_this_cycle = 0;
             self.applied_this_cycle = 0;
+            self.failed_execution_this_cycle = 0;
             self.last_skip.clear();
         }
         self.dropped = self.dropped.saturating_add(events.dropped_total());
@@ -497,6 +557,7 @@ impl ActuationMetrics {
             self.cycle = cycle;
             self.mutations_this_cycle = 0;
             self.applied_this_cycle = 0;
+            self.failed_execution_this_cycle = 0;
             self.last_skip.clear();
         }
         self.dropped = self.dropped.saturating_add(events.dropped_total());
@@ -506,7 +567,17 @@ impl ActuationMetrics {
     }
 
     fn migrate_legacy_resource_gate(&mut self) {
-        const SCHEMA_VERSION: u16 = 4;
+        const SCHEMA_VERSION: u16 = 5;
+        // Missing/future reason fields must not erase unattributed history.
+        let attributed = self
+            .reverted_by_reason
+            .ttl_expired
+            .saturating_add(self.reverted_by_reason.justification_expired)
+            .saturating_add(self.reverted_by_reason.unknown);
+        self.reverted_by_reason.unknown = self
+            .reverted_by_reason
+            .unknown
+            .saturating_add(self.reverted.saturating_sub(attributed));
         if self.schema_version < SCHEMA_VERSION {
             self.blocked_by_reason.legacy_resource_gate = self
                 .blocked_by_reason
@@ -521,8 +592,17 @@ impl ActuationMetrics {
         let ReceiptAttribution::Local { source } = &event.attribution else {
             return;
         };
+        // The ledger rejects a pending receipt that has no correlation id.
+        // Counting it as open work would leave the funnel one ahead of the book.
+        let reconciled = if event.outcome == ActuatorDecisionOutcome::Pending
+            && event.correlation_id.is_none()
+        {
+            ActuatorDecisionOutcome::Rejected
+        } else {
+            event.outcome
+        };
         if event.proposal.cognitive_context.is_some() {
-            self.cognitive_receipts.record(event.outcome);
+            self.cognitive_receipts.record(reconciled);
         }
         let key = event.proposal.action_key.as_str();
         if source.is_empty()
@@ -535,7 +615,7 @@ impl ActuationMetrics {
             return;
         }
         let family = key.split(':').next().unwrap_or(key);
-        match event.outcome {
+        match reconciled {
             ActuatorDecisionOutcome::Applied => {
                 self.mutations = self.mutations.saturating_add(1);
                 self.mutations_this_cycle = self.mutations_this_cycle.saturating_add(1);
@@ -561,10 +641,17 @@ impl ActuationMetrics {
             ActuatorDecisionOutcome::Failed => {
                 self.failed = self.failed.saturating_add(1);
                 self.failed_execution = self.failed_execution.saturating_add(1);
+                self.failed_execution_this_cycle =
+                    self.failed_execution_this_cycle.saturating_add(1);
                 increment_family_counter(&mut self.failed_by_family, family);
                 let failure_reason = ExecutionFailureReasonClass::classify(&event.detail);
                 failure_reason.record(&mut self.failed_by_reason);
                 let retryability = RetryabilityClass::classify(&event.detail);
+                let retryability = if source == "effect-ledger-reconcile" {
+                    RetryabilityClass::Retryable
+                } else {
+                    retryability
+                };
                 retryability.record(&mut self.failed_retryability);
                 let detail = bounded_detail(&event.detail);
                 let precondition = match failure_reason {
@@ -575,11 +662,15 @@ impl ActuationMetrics {
                     _ => String::new(),
                 };
                 self.last_execution_failure = LastExecutionFailure {
+                    target: bounded_detail(&event.proposal.target),
                     action_family: bounded_detail(family),
                     actuator: bounded_detail(source),
                     operation: bounded_detail(key),
                     reason: failure_reason.as_str().to_string(),
-                    errno: extract_errno(&event.detail),
+                    errno: extract_errno(&event.detail).or_else(|| {
+                        let errno = super::mach_qos::mach_error_errno(&event.detail);
+                        (errno != 0).then_some(errno)
+                    }),
                     error: detail,
                     precondition,
                     gate: "execute".to_string(),
@@ -589,6 +680,7 @@ impl ActuationMetrics {
                     // window; an execution failure cannot manufacture one.
                     post_observation_available: false,
                     retryability: retryability.as_str().to_string(),
+                    cycle: self.cycle,
                 };
                 self.last_skip = summary("Fallo", &event.detail);
             }
@@ -643,6 +735,7 @@ impl ActuationMetrics {
                 self.mutations = self.mutations.saturating_add(1);
                 self.mutations_this_cycle = self.mutations_this_cycle.saturating_add(1);
                 self.reverted = self.reverted.saturating_add(1);
+                self.reverted_by_reason.record(event.reversion_reason);
                 self.increment_family(family);
                 self.last_change = summary(key, &event.proposal.target);
             }
@@ -695,7 +788,7 @@ fn bounded_detail(value: &str) -> String {
 
 fn extract_errno(detail: &str) -> Option<i32> {
     let lower = detail.to_ascii_lowercase();
-    for marker in ["errno:", "errno="] {
+    for marker in ["errno:", "errno=", "os error "] {
         let Some(index) = lower.find(marker) else {
             continue;
         };
@@ -704,10 +797,8 @@ fn extract_errno(detail: &str) -> Option<i32> {
             .chars()
             .take_while(|c| c.is_ascii_digit() || *c == '-')
             .collect();
-        if !token.is_empty() {
-            if let Ok(errno) = token.parse::<i32>() {
-                return Some(errno);
-            }
+        if let Ok(errno) = token.parse::<i32>() {
+            return Some(errno);
         }
     }
     None
@@ -717,6 +808,29 @@ fn extract_errno(detail: &str) -> Option<i32> {
 mod tests {
     use super::*;
     use crate::engine::decision_ledger::{coordinated_action_event, ActuatorDecisionEvent};
+
+    #[test]
+    fn legacy_resource_prefix_preserves_specific_block_causes() {
+        for (detail, expected) in [
+            ("pressure threshold exceeded", BlockReasonClass::Pressure),
+            ("action-queue backpressure", BlockReasonClass::Budget),
+            ("overhead-budget", BlockReasonClass::Budget),
+            ("resource-unknown", BlockReasonClass::ResourceUnknown),
+            ("pressure-or-stale", BlockReasonClass::ResourceUnknown),
+            ("continuity-protected", BlockReasonClass::Continuity),
+            ("thermal limit", BlockReasonClass::Thermal),
+            ("protected process", BlockReasonClass::Safety),
+        ] {
+            for prefix in ["resource-gate: ", "resource gate: "] {
+                let reason = format!("{prefix}{detail}");
+                assert_eq!(BlockReasonClass::classify(&reason), expected, "{reason}");
+            }
+        }
+        assert_eq!(
+            BlockReasonClass::classify("resource-gate"),
+            BlockReasonClass::LegacyResourceGate
+        );
+    }
 
     fn event(key: &str, outcome: ActuatorDecisionOutcome) -> ActuatorDecisionEvent {
         ActuatorDecisionEvent::local(key, "test:pid:42", 1, outcome, "test-actuator", "receipt")
@@ -740,7 +854,14 @@ mod tests {
             events.push(event(key, ActuatorDecisionOutcome::Applied));
         }
         events.push(event("unfreeze:app", ActuatorDecisionOutcome::Reverted));
-        events.push(coordinated_action_event(&events, 1).unwrap());
+        // The full ten-family batch cannot encode its exact physical member
+        // set inside the bounded composite receipt. Exercise one legitimate
+        // two-family member set instead; the metrics invariant is still that
+        // the composite and imported shadow do NOT inflate root mutations.
+        let mut measured_pair = CycleDecisionEvents::default();
+        measured_pair.push(event("boost:app", ActuatorDecisionOutcome::Applied));
+        measured_pair.push(event("thread_qos:app", ActuatorDecisionOutcome::Applied));
+        events.push(coordinated_action_event(&measured_pair, 1).expect("bounded exact cohort"));
         events.push(event(
             "interaction_qos:foreground@standard",
             ActuatorDecisionOutcome::Applied,
@@ -758,7 +879,7 @@ mod tests {
         ));
         let mut metrics = ActuationMetrics::default();
         metrics.record_cycle(1, &events);
-        assert_eq!(metrics.schema_version, 4);
+        assert_eq!(metrics.schema_version, 5);
         assert_eq!((metrics.mutations, metrics.mutations_this_cycle), (11, 11));
         assert_eq!((metrics.applied, metrics.applied_this_cycle), (10, 10));
         assert_eq!(metrics.reverted, 1);
@@ -776,6 +897,30 @@ mod tests {
                 other: 1
             }
         );
+    }
+
+    #[test]
+    fn pending_without_correlation_is_a_rejection_in_the_funnel() {
+        let mut open = CycleDecisionEvents::default();
+        open.push(
+            event(
+                "predictive_purge:maintenance",
+                ActuatorDecisionOutcome::Pending,
+            )
+            .with_correlation(41),
+        );
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &open);
+        assert_eq!((metrics.pending, metrics.rejected), (1, 0));
+
+        let mut unjoined = CycleDecisionEvents::default();
+        unjoined.push(event(
+            "markov_prewarm:predicted_app",
+            ActuatorDecisionOutcome::Pending,
+        ));
+        metrics.record_cycle(2, &unjoined);
+        assert_eq!((metrics.pending, metrics.rejected), (1, 1));
+        assert_eq!(metrics.failed, 0);
     }
 
     #[test]
@@ -807,13 +952,18 @@ mod tests {
                 metrics.reverted,
                 metrics.expired
             ),
-            (0, 1, 1, 1, 1, 1, 1, 0, 1)
+            (0, 0, 1, 1, 1, 2, 1, 0, 1)
         );
         assert_eq!(metrics.failed_execution, 1);
+        assert_eq!(metrics.failed_execution_this_cycle, 1);
         let mut completed = CycleDecisionEvents::default();
         completed.push(event("sysctl:key", ActuatorDecisionOutcome::Applied));
         metrics.record_cycle(2, &completed);
         assert_eq!((metrics.mutations, metrics.mutations_this_cycle), (1, 1));
+        assert_eq!(metrics.failed_execution, 1);
+        assert_eq!(metrics.failed_execution_this_cycle, 0);
+        assert_eq!(metrics.last_execution_failure.cycle, 1);
+        assert_eq!(metrics.cycle, 2);
         assert_eq!((metrics.applied, metrics.applied_this_cycle), (1, 1));
         metrics.record_cycle(3, &CycleDecisionEvents::default());
         assert_eq!((metrics.mutations, metrics.mutations_this_cycle), (1, 0));
@@ -1026,6 +1176,148 @@ mod tests {
     }
 
     #[test]
+    fn rust_os_error_numbers_are_classified_and_opaque_text_stays_unknown() {
+        let esrch = format!("(os error {})", libc::ESRCH);
+        assert_eq!(
+            ExecutionFailureReasonClass::classify(&esrch),
+            ExecutionFailureReasonClass::StalePrecondition
+        );
+        assert_eq!(
+            RetryabilityClass::classify(&esrch),
+            RetryabilityClass::NonRetryable
+        );
+        let again = format!("(os error {})", libc::EAGAIN);
+        assert_eq!(
+            RetryabilityClass::classify(&again),
+            RetryabilityClass::Retryable
+        );
+        let enoent = format!("(os error {})", libc::ENOENT);
+        assert_eq!(
+            ExecutionFailureReasonClass::classify(&enoent),
+            ExecutionFailureReasonClass::Syscall
+        );
+        assert_eq!(
+            RetryabilityClass::classify(&enoent),
+            RetryabilityClass::NonRetryable
+        );
+        assert_eq!(
+            RetryabilityClass::classify("??"),
+            RetryabilityClass::Unknown
+        );
+        assert_eq!(
+            ExecutionFailureReasonClass::classify("??"),
+            ExecutionFailureReasonClass::Other
+        );
+    }
+
+    #[test]
+    fn named_mach_and_signal_failures_are_not_unknown() {
+        assert_eq!(
+            ExecutionFailureReasonClass::classify("task_for_pid failed: kern_return=5"),
+            ExecutionFailureReasonClass::Permission
+        );
+        assert_ne!(
+            ExecutionFailureReasonClass::classify("task_policy_set failed: kern_return=5"),
+            ExecutionFailureReasonClass::Permission
+        );
+        for detail in [
+            "task_for_pid failed: kern_return=5",
+            "Mach tier apply failed",
+            "task QoS apply failed",
+            "renderer SIGSTOP failed",
+            "renderer SIGCONT failed",
+            "bounded exploration lease release failed",
+        ] {
+            assert_ne!(
+                ExecutionFailureReasonClass::classify(detail),
+                ExecutionFailureReasonClass::Other,
+                "{detail}"
+            );
+            assert_ne!(
+                RetryabilityClass::classify(detail),
+                RetryabilityClass::Unknown,
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            BlockReasonClass::classify("protected process"),
+            BlockReasonClass::Safety
+        );
+    }
+
+    #[test]
+    fn reversion_reasons_migrate_once_and_only_count_eligible_reverts() {
+        let mut metrics = ActuationMetrics {
+            schema_version: 4,
+            reverted: 7,
+            ..ActuationMetrics::default()
+        };
+        let mut events = CycleDecisionEvents::default();
+        for (outcome, reason) in [
+            (
+                ActuatorDecisionOutcome::Reverted,
+                ReversionReason::TtlExpired,
+            ),
+            (
+                ActuatorDecisionOutcome::Reverted,
+                ReversionReason::JustificationExpired,
+            ),
+            (ActuatorDecisionOutcome::NoOp, ReversionReason::TtlExpired),
+            (ActuatorDecisionOutcome::Failed, ReversionReason::TtlExpired),
+            (
+                ActuatorDecisionOutcome::Blocked,
+                ReversionReason::TtlExpired,
+            ),
+        ] {
+            let mut receipt = event("boost:effect_reconcile", outcome);
+            receipt.reversion_reason = reason;
+            events.push(receipt);
+        }
+        let mut imported = ActuatorDecisionEvent::imported(
+            "boost:effect_reconcile",
+            "pid:42",
+            1,
+            ActuatorDecisionOutcome::Reverted,
+            "legacy",
+        );
+        imported.reversion_reason = ReversionReason::TtlExpired;
+        events.push(imported);
+        metrics.record_cycle(1, &events);
+        assert_eq!(metrics.reverted, 9);
+        assert_eq!(
+            metrics.reverted_by_reason,
+            RevertedReasons {
+                ttl_expired: 1,
+                justification_expired: 1,
+                unknown: 7
+            }
+        );
+        let state = serde_json::to_value(&metrics).unwrap();
+        let mut restored: ActuationMetrics = serde_json::from_value(state).unwrap();
+        restored.record_external_events(2, &CycleDecisionEvents::default());
+        assert_eq!(restored.reverted_by_reason, metrics.reverted_by_reason);
+        assert_eq!(
+            serde_json::from_str::<ReversionReason>("\"future-reason\"").unwrap(),
+            ReversionReason::Unknown
+        );
+    }
+
+    #[test]
+    fn missing_or_future_reversion_buckets_keep_unattributed_totals() {
+        for version in [5, 6] {
+            let mut metrics: ActuationMetrics = serde_json::from_value(serde_json::json!({
+                "schema_version": version, "reverted": 7,
+                "reverted_by_reason": { "future-bucket": 3 }
+            }))
+            .unwrap();
+            metrics.record_cycle(1, &CycleDecisionEvents::default());
+            assert_eq!(metrics.reverted_by_reason.unknown, 7);
+            metrics.record_cycle(2, &CycleDecisionEvents::default());
+            assert_eq!(metrics.reverted_by_reason.unknown, 7);
+        }
+    }
+
+    #[test]
     fn permanently_blocked_qos_receipt_is_permission_and_keeps_the_raw_text() {
         let detail = crate::engine::mach_qos::MachQoSDiagnostics {
             terminal: crate::engine::mach_qos::MachQoSTerminal::PermanentlyBlocked,
@@ -1146,5 +1438,216 @@ mod tests {
         assert_eq!(metrics.blocked_by_reason.continuity, 1);
         assert_eq!(metrics.blocked_by_reason.resource_gate, 0);
         assert_eq!(metrics.applied, 0);
+    }
+
+    #[test]
+    fn broker_skip_strings_keep_a_named_block_and_do_not_apply() {
+        let cases = [
+            ("boost-forbidden:Editor", "safety"),
+            ("freeze-forbidden:Editor", "safety"),
+            ("critical-bg:Editor", "safety"),
+            ("assertion-active:Editor", "safety"),
+            ("cpu-saturated:Editor", "pressure"),
+            ("zombie:Editor", "stale"),
+            (
+                "sysctl-precondition-changed:vm.compressor expected=1",
+                "stale",
+            ),
+            ("sysctl-capability-unavailable:vm.compressor", "unsupported"),
+            ("no-relief-mechanism:pid=7", "unsupported"),
+            ("throttle-already-in-tier:Editor", "satisfied"),
+            ("sysctl-noop:vm.compressor=500", "satisfied"),
+            ("sysctl-not-allowlisted:vm.compressor", "policy"),
+            ("sysctl-out-of-range:vm.compressor=9", "policy"),
+            ("sysctl-nonnumeric:vm.compressor=fast", "policy"),
+            ("throttle-io-priority-refused:Editor", "policy"),
+            ("planner-conflict", "policy"),
+        ];
+        let mut events = CycleDecisionEvents::default();
+        for (detail, _) in cases {
+            let mut blocked = event("boost:Editor", ActuatorDecisionOutcome::Blocked);
+            blocked.detail = detail.into();
+            events.push(blocked);
+        }
+        let mut opaque = event("boost:Editor", ActuatorDecisionOutcome::Blocked);
+        opaque.detail = "??".into();
+        events.push(opaque);
+        let mut unread = event("sysctl:vm.compressor", ActuatorDecisionOutcome::Blocked);
+        unread.detail = "sysctl-read-failed:vm.compressor".into();
+        events.push(unread);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked, cases.len() as u64 + 2);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.failed, 0);
+        assert_eq!(metrics.blocked_by_reason.safety, 4);
+        assert_eq!(metrics.blocked_by_reason.pressure, 1);
+        assert_eq!(metrics.blocked_by_reason.stale_proposal, 2);
+        assert_eq!(metrics.blocked_by_reason.unsupported_actuator, 2);
+        assert_eq!(metrics.blocked_by_reason.already_satisfied, 2);
+        assert_eq!(metrics.blocked_by_reason.policy, 5);
+        assert_eq!(metrics.blocked_by_reason.other, 2);
+        assert_eq!(metrics.unknown_failure_ratio(), 0.0);
+    }
+
+    #[test]
+    fn planner_conflict_is_policy_not_a_missing_bridge() {
+        let mut events = CycleDecisionEvents::default();
+        for _ in 0..2 {
+            let mut blocked = event("boost:Editor", ActuatorDecisionOutcome::Blocked);
+            blocked.detail = "planner-conflict".into();
+            events.push(blocked);
+        }
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked, 2);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.blocked_by_reason.policy, 2);
+        assert_eq!(metrics.blocked_by_reason.materialization_incompatibility, 0);
+        assert_eq!(metrics.avoidable_block, 0);
+    }
+
+    #[test]
+    fn post_admission_stops_are_not_materialization_or_memory_pressure() {
+        let cases = [
+            (
+                "admitted unified action did not reach the action queue",
+                "budget",
+            ),
+            (
+                "admitted unified action was dropped by action-queue backpressure",
+                "budget",
+            ),
+            ("admitted unified action did not reach dispatch", "other"),
+            (
+                "materialization-incompatibility:deep-scan-downgrade",
+                "materialization",
+            ),
+            ("cpu-saturated:Editor", "pressure"),
+            (
+                "admitted unified action was superseded while already queued",
+                "duplicate",
+            ),
+        ];
+        let mut events = CycleDecisionEvents::default();
+        for (detail, _) in cases {
+            let mut blocked = event("boost:Editor", ActuatorDecisionOutcome::Blocked);
+            blocked.detail = detail.into();
+            events.push(blocked);
+        }
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked_by_reason.budget, 2);
+        assert_eq!(metrics.blocked_by_reason.duplicate_equivalent, 1);
+        assert_eq!(metrics.blocked_by_reason.other, 1);
+        assert_eq!(metrics.blocked_by_reason.materialization_incompatibility, 1);
+        assert_eq!(metrics.blocked_by_reason.pressure, 1);
+        assert_eq!(metrics.applied, 0);
+    }
+
+    #[test]
+    fn admission_unattributed_is_not_a_queue_miss() {
+        use crate::engine::cognitive_model::{
+            classify_post_admission_stop, ADMISSION_UNATTRIBUTED,
+        };
+
+        assert!(classify_post_admission_stop(ADMISSION_UNATTRIBUTED).is_none());
+        let mut events = CycleDecisionEvents::default();
+        let mut blocked = event("boost:Editor", ActuatorDecisionOutcome::Blocked);
+        blocked.detail = ADMISSION_UNATTRIBUTED.into();
+        events.push(blocked);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked, 1);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.blocked_by_reason.other, 1);
+        assert_eq!(metrics.blocked_by_reason.budget, 0);
+        assert_eq!(metrics.blocked_by_reason.materialization_incompatibility, 0);
+        assert_eq!(metrics.avoidable_block, 0);
+    }
+
+    #[test]
+    fn uncertain_sysctl_is_reconciliation_not_an_apply() {
+        let mut events = CycleDecisionEvents::default();
+        let mut failed = event("sysctl:vm.compressor", ActuatorDecisionOutcome::Failed);
+        failed.detail = "sysctl reconciliation: state uncertain after failed compensation: vm.compressor_eval_period_in_msecs=500 observed=201".into();
+        events.push(failed);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.failed, 1);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.failed_by_reason.reconciliation, 1);
+        assert_eq!(metrics.failed_by_reason.other, 0);
+    }
+
+    #[test]
+    fn a_sysctl_write_refusal_keeps_permission_errno() {
+        let mut events = CycleDecisionEvents::default();
+        let mut failed = event("sysctl:vm.compressor", ActuatorDecisionOutcome::Failed);
+        failed.detail =
+            "sysctl write failed: vm.compressor_eval_period_in_msecs=500: errno=1".into();
+        events.push(failed);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.failed, 1);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.failed_by_reason.permission, 1);
+        assert_eq!(metrics.failed_by_reason.other, 0);
+        assert_eq!(metrics.last_execution_failure.errno, Some(libc::EPERM));
+    }
+
+    #[test]
+    fn a_protected_effect_undo_is_a_safety_block() {
+        let mut events = CycleDecisionEvents::default();
+        let mut blocked = event(
+            "interaction_qos:effect_reconcile",
+            ActuatorDecisionOutcome::Blocked,
+        );
+        blocked.detail =
+            "protected process: expired effect reconciliation: MachTier { pid: 7 }".into();
+        events.push(blocked);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked, 1);
+        assert_eq!(metrics.failed, 0);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.blocked_by_reason.safety, 1);
+        assert_eq!(metrics.blocked_by_reason.other, 0);
+        assert_eq!(metrics.failed_by_reason.reconciliation, 0);
+    }
+
+    #[test]
+    fn host_ux_regression_is_a_policy_block() {
+        let mut events = CycleDecisionEvents::default();
+        let mut blocked = event("throttle:Helper", ActuatorDecisionOutcome::Blocked);
+        blocked.detail = "policy:host-ux-regression".into();
+        events.push(blocked);
+        let mut flat = event("throttle:Mail", ActuatorDecisionOutcome::Blocked);
+        flat.detail = "policy:experience-no-relief".into();
+        events.push(flat);
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(1, &events);
+
+        assert_eq!(metrics.blocked, 2);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.blocked_by_reason.policy, 2);
+        assert_eq!(metrics.blocked_by_reason.other, 0);
+        assert_eq!(metrics.blocked_by_reason.pressure, 0);
+        assert_eq!(metrics.blocked_by_reason.budget, 0);
     }
 }

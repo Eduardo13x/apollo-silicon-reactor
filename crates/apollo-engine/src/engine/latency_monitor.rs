@@ -19,10 +19,57 @@
 //! and throttle background noise more aggressively.
 
 use std::collections::VecDeque;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Minimum number of valid observations required for a measured assessment.
 pub const LATENCY_MIN_SAMPLES: u64 = 3;
+
+/// Context switches per second between two samples of the same counter.
+///
+/// The task counter is cumulative. Dividing it by process uptime keeps an old
+/// burst, or a one-second-old process, looking like the rate the user feels
+/// now. A missing interval, a non-positive interval, or a counter reset stays
+/// absent. [`LATENCY_MIN_SAMPLES`] is unchanged.
+pub fn switch_rate(
+    previous_cumulative: u64,
+    current_cumulative: u64,
+    elapsed_secs: f64,
+) -> Option<f64> {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 || current_cumulative < previous_cumulative
+    {
+        return None;
+    }
+    let rate = (current_cumulative - previous_cumulative) as f64 / elapsed_secs;
+    rate.is_finite().then_some(rate)
+}
+
+#[derive(Default)]
+pub struct ForegroundSwitchTracker {
+    previous: Option<((u32, u64, u64), u64, Instant)>,
+}
+
+impl ForegroundSwitchTracker {
+    pub fn observe(
+        &mut self,
+        pid: Option<u32>,
+        sample: Option<(u64, u64, u64)>,
+        now: Instant,
+    ) -> Option<f64> {
+        let previous = self.previous.take();
+        let (sec, usec, counter) = sample?;
+        let identity = (pid?, sec, usec);
+        if identity.0 == 0 || sec == 0 || usec >= 1_000_000 {
+            return None;
+        }
+        self.previous = Some((identity, counter, now));
+        let (old, before, at) = previous?;
+        let dt = now.checked_duration_since(at)?;
+        if old != identity || dt > LATENCY_MAX_SAMPLE_AGE {
+            return None;
+        }
+        switch_rate(before, counter, dt.as_secs_f64())
+    }
+}
 
 /// Record one hardware-probe jitter observation.
 ///
@@ -129,6 +176,14 @@ pub struct LatencyAssessment {
     pub health: LatencyHealth,
 }
 
+impl LatencyAssessment {
+    /// A score of zero is a measured responsive moment. Absence is the only
+    /// unmeasured state.
+    pub fn measured(&self) -> bool {
+        self.score.is_some()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LatencyCategory {
     /// <100ms perceived: no action needed.
@@ -174,12 +229,15 @@ pub fn compute_latency(signals: &LatencySignals) -> LatencyScore {
         ((signals.foreground_csw_per_sec - CSW_NOMINAL) / (CSW_BAD - CSW_NOMINAL)).clamp(0.0, 1.0);
 
     // Low foreground CPU is ambiguous: most GUI applications legitimately
-    // sleep while waiting for input. Treat it as starvation only when the
-    // scheduler or the process itself also shows contention. This prevents a
-    // quiet editor/browser from creating a self-reinforcing boost loop while
-    // retaining the true-positive path for a runnable app that is not getting
-    // scheduled.
-    let runnable_pressure = jitter_norm > 0.10 || csw_norm > 0.10;
+    // sleep while waiting for input. Infer starvation only when the
+    // foreground process itself shows contention. Compositor activity is
+    // scored independently; it does not prove this process has runnable work.
+    //
+    // `jitter_us` is the `yield` delay of Apollo's hardware probe. Normal
+    // preemption on this host is 100–2000µs, which saturates `JITTER_BAD_US`.
+    // That is Apollo's scheduling cost, not a frame the user missed, so it
+    // must not turn an idle foreground into `broken`.
+    let runnable_pressure = csw_norm > 0.10;
     let fg_starved = if signals.foreground_cpu < 5.0 && runnable_pressure {
         (5.0 - signals.foreground_cpu) / 5.0
     } else {
@@ -381,6 +439,23 @@ fn unavailable_assessment(health: LatencyHealth) -> LatencyAssessment {
 mod tests {
     use super::*;
 
+    #[test]
+    fn foreground_intervals_require_the_same_lifetime_and_unbroken_observations() {
+        let mut tracker = ForegroundSwitchTracker::default();
+        let start = Instant::now();
+        let mut read =
+            |t, pid, counter| tracker.observe(Some(pid), counter, start + Duration::from_secs(t));
+        assert_eq!(read(0, 81, Some((2, 4, 10))), None);
+        assert_eq!(read(1, 81, Some((2, 4, 30))), Some(20.0));
+        assert_eq!(read(2, 81, Some((2, 5, 9000))), None);
+        assert_eq!(read(3, 82, Some((2, 5, 9500))), None);
+        assert_eq!(read(4, 82, None), None);
+        assert_eq!(read(5, 82, Some((2, 5, 9600))), None);
+        assert_eq!(read(25, 82, Some((2, 5, 9700))), None);
+        assert_eq!(read(26, 82, Some((2, 5, 9700))), Some(0.0));
+        assert_eq!(read(27, 82, Some((2, 5, 0))), None);
+    }
+
     fn nominal_signals() -> LatencySignals {
         LatencySignals {
             jitter_us: 30.0,
@@ -389,6 +464,31 @@ mod tests {
             foreground_csw_per_sec: 200.0,
             has_foreground: true,
         }
+    }
+
+    #[test]
+    fn a_responsive_zero_is_measured_and_a_missing_sensor_is_not() {
+        let quiet = LatencyObservation {
+            jitter_us: Some(30.0),
+            windowserver_cpu: Some(10.0),
+            foreground_cpu: Some(15.0),
+            foreground_csw_per_sec: Some(200.0),
+            has_foreground: true,
+            sample_count: LATENCY_MIN_SAMPLES,
+            sample_age: Some(Duration::from_millis(100)),
+        };
+        let assessment = assess_latency(&quiet);
+        assert_eq!(assessment.score, Some(0.0));
+        assert!(assessment.measured());
+        assert_eq!(assessment.health, LatencyHealth::Healthy);
+        assert!(!assessment.needs_boost);
+
+        let mut missing = quiet;
+        missing.foreground_cpu = None;
+        let missing = assess_latency(&missing);
+        assert!(missing.score.is_none());
+        assert!(!missing.measured());
+        assert_ne!(missing.health, LatencyHealth::Healthy);
     }
 
     #[test]
@@ -414,12 +514,55 @@ mod tests {
     #[test]
     fn contended_starved_foreground_raises_score() {
         let mut signals = nominal_signals();
-        signals.foreground_cpu = 0.5; // Nearly starved
-        signals.jitter_us = 400.0; // Runnable work is waiting on the scheduler
+        signals.foreground_cpu = 0.5;
+        // The foreground itself is being rescheduled, unlike the yield probe.
+        signals.foreground_csw_per_sec = 2_000.0;
         let score = compute_latency(&signals);
         assert!(
             score.score > 0.1,
             "starved foreground should raise score: {}",
+            score.score
+        );
+    }
+
+    #[test]
+    fn recent_switch_delta_is_not_the_lifetime_counter() {
+        let current = 4_000_000_u64;
+        let rate = switch_rate(current - 20, current, 1.0).expect("one quiet second");
+        assert!((rate - 20.0).abs() < 1e-9);
+        let lifetime = current as f64 / 7_200.0;
+        assert!(rate < lifetime);
+        assert!(switch_rate(current, current - 1, 1.0).is_none());
+        assert!(switch_rate(current - 20, current, 0.0).is_none());
+    }
+
+    #[test]
+    fn quiet_recent_switches_keep_idle_probe_jitter_out_of_broken() {
+        let mut quiet = nominal_signals();
+        quiet.foreground_cpu = 0.5;
+        quiet.jitter_us = 2_000.0;
+        quiet.foreground_csw_per_sec = switch_rate(4_000_000 - 20, 4_000_000, 1.0).unwrap();
+        assert_ne!(compute_latency(&quiet).category, LatencyCategory::Broken);
+
+        let mut lifetime_as_rate = quiet;
+        lifetime_as_rate.foreground_csw_per_sec = 8_000.0;
+        assert_eq!(
+            compute_latency(&lifetime_as_rate).category,
+            LatencyCategory::Broken
+        );
+        assert_eq!(LATENCY_MIN_SAMPLES, 3);
+    }
+
+    #[test]
+    fn idle_foreground_plus_probe_jitter_is_not_a_broken_experience() {
+        let mut signals = nominal_signals();
+        signals.foreground_cpu = 0.5;
+        signals.jitter_us = 2_000.0;
+        let score = compute_latency(&signals);
+        assert_ne!(score.category, LatencyCategory::Broken);
+        assert!(
+            score.score < 0.8,
+            "probe jitter must not read as a broken UI: {}",
             score.score
         );
     }
@@ -441,6 +584,7 @@ mod tests {
             score.category,
             score.score,
         );
+        assert!(score.needs_boost);
         assert!(score.needs_boost);
     }
 
@@ -468,6 +612,38 @@ mod tests {
         assert!(!score.needs_boost);
         assert_ne!(score.category, LatencyCategory::Sluggish);
         assert_ne!(score.category, LatencyCategory::Broken);
+    }
+
+    #[test]
+    fn compositor_load_alone_does_not_make_quiet_foreground_starved() {
+        for windowserver_cpu in [15.0, 44.0, 60.0, 100.0] {
+            let signals = LatencySignals {
+                jitter_us: 0.0,
+                windowserver_cpu,
+                foreground_cpu: 0.7,
+                foreground_csw_per_sec: 120.0,
+                has_foreground: true,
+            };
+            let score = compute_latency(&signals);
+            assert!(!score.needs_boost, "WindowServer CPU: {windowserver_cpu}");
+            assert!(score.score <= 0.25);
+        }
+    }
+
+    #[test]
+    fn fresh_assessment_distinguishes_compositor_load_from_foreground_contention() {
+        let mut observation = fresh_observation();
+        observation.jitter_us = Some(0.0);
+        observation.windowserver_cpu = Some(44.0);
+        observation.foreground_cpu = Some(0.7);
+        observation.foreground_csw_per_sec = Some(120.0);
+        let quiet = assess_latency(&observation);
+        assert_eq!(quiet.health, LatencyHealth::Healthy);
+        assert!(!quiet.needs_boost);
+
+        observation.windowserver_cpu = Some(10.0);
+        observation.foreground_csw_per_sec = Some(2_000.0);
+        assert!(assess_latency(&observation).needs_boost);
     }
 
     fn fresh_observation() -> LatencyObservation {

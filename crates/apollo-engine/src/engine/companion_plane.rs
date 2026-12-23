@@ -262,8 +262,8 @@ impl CompanionState {
         summary.validate().map_err(|_| "invalid-context")?;
         self.personal = PersonalContextSnapshot {
             sequence: summary.sequence,
-            interaction_q: summary.interaction_q,
-            visual_change_q: summary.visual_change_q,
+            interaction_q: summary.sampled_interaction().unwrap_or(0.0),
+            visual_change_q: summary.measured_visual_change().unwrap_or(0.0),
             audio_output: summary.audio_output == TriState::Yes,
             accessibility: summary.permissions.accessibility,
             screen_capture: summary.permissions.screen_capture,

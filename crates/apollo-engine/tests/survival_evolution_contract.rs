@@ -1159,7 +1159,7 @@ fn decision_attribution_is_cycle_bounded_descriptive_and_deduplicated() {
             .filter(|decision| decision.authority_eligible)
             .map(|decision| decision.disposition)
             .collect::<Vec<_>>(),
-        vec![DecisionDisposition::Applied, DecisionDisposition::Reverted]
+        vec![DecisionDisposition::Applied]
     );
     assert!(decisions
         .iter()
@@ -2193,13 +2193,16 @@ fn pair_gold_requires_authoritative_treatment_and_matching_strategy_context() {
         SurvivalGoldJoinOutcome::Rejected
     );
 
-    let mut reverted_with_proof = gold_state(&snapshot, false);
-    reverted_with_proof.episodes[1].decisions[0].disposition = DecisionDisposition::Reverted;
-    reverted_with_proof.episodes[1].decisions[0].authority_eligible = true;
-    let mut engine = gold_engine(reverted_with_proof, &snapshot);
+    // A restored checkpoint with only the terminal disposition and legacy
+    // authority bit is NOT proof of the original Applied parent, every
+    // EffectLedger mutation being undone, and a broker ACK. Do not credit it.
+    let mut reverted_claim = gold_state(&snapshot, false);
+    reverted_claim.episodes[1].decisions[0].disposition = DecisionDisposition::Reverted;
+    reverted_claim.episodes[1].decisions[0].authority_eligible = true;
+    let mut engine = gold_engine(reverted_claim, &snapshot);
     assert_eq!(
         engine.join_pair_gold(InstallationId(77), 1_300, gold_observation(54)),
-        SurvivalGoldJoinOutcome::Validated
+        SurvivalGoldJoinOutcome::Rejected
     );
 
     let mut reverted_without_proof = gold_state(&snapshot, false);
@@ -2377,7 +2380,7 @@ fn persisted_duplicate_ids_invalidate_authority_support_and_component_gold() {
                 strategy_id: 9,
                 action_class: SafeActionClass::InteractionQos,
                 pair_id,
-                replication_fingerprint: 1_000 + pair_id as u128,
+                replication_fingerprint: 1_000 + pair_id,
                 treatment_decision_id: DecisionId(901),
                 source_episode_id: 101,
                 recurrence_episode_id: 202,
@@ -2569,7 +2572,7 @@ fn persisted_component_evidence_is_capped_without_trusting_serialized_whole_gold
 }
 
 #[test]
-fn persisted_reverted_treatment_evidence_roundtrips_but_failed_or_blocked_is_rejected() {
+fn persisted_reverted_treatment_keeps_history_but_cannot_restore_causal_gold() {
     let snapshot = world(1);
     let evidence = SurvivalComponentEvidence {
         strategy_id: 9,
@@ -2594,18 +2597,24 @@ fn persisted_reverted_treatment_evidence_roundtrips_but_failed_or_blocked_is_rej
     reverted.episodes[1].decisions[0].authority_eligible = true;
     reverted.strategies[0].component_evidence.push(evidence);
     reverted.strategies[0].whole_strategy_gold = true;
-    let reverted = sanitize_persisted_state(reverted).expect("clean rollback remains evidence");
+    let reverted =
+        sanitize_persisted_state(reverted).expect("historical rollback remains readable");
     let restored = SurvivalEvolutionEngine::from_persisted_for_context(
         reverted,
         InstallationId(77),
         snapshot.identity.capability_revision,
         1,
     )
-    .expect("clean rollback survives an engine restore");
+    .expect("historical rollback survives an engine restore");
     let roundtrip = sanitize_persisted_state(restored.persisted_state())
-        .expect("clean rollback survives a checkpoint roundtrip");
-    assert_eq!(roundtrip.strategies[0].component_evidence, vec![evidence]);
-    assert!(roundtrip.strategies[0].whole_strategy_gold);
+        .expect("historical rollback survives a checkpoint roundtrip");
+    assert_eq!(
+        roundtrip.episodes[1].decisions[0].disposition,
+        DecisionDisposition::Reverted
+    );
+    assert!(!roundtrip.episodes[1].decisions[0].authority_eligible);
+    assert!(roundtrip.strategies[0].component_evidence.is_empty());
+    assert!(!roundtrip.strategies[0].whole_strategy_gold);
 
     for disposition in [DecisionDisposition::Failed, DecisionDisposition::Blocked] {
         let mut invalid = gold_state(&snapshot, false);

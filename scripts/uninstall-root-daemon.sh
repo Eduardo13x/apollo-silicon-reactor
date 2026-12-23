@@ -17,17 +17,12 @@ if [[ "$CONSOLE_UID" =~ ^[0-9]+$ ]] && [[ "$CONSOLE_UID" -gt 0 ]]; then
 fi
 sleep 1  # give daemon cleanup path a moment to finish
 
-# ── 2. Emergency SIGCONT for any still-frozen processes ──────────────────────
-# Reads frozen_state.json; sends SIGCONT to each listed PID.  Safe if already
-# running — SIGCONT to a running process is a no-op.
+# Do not signal from a saved PID without validated process ownership.
 FROZEN_STATE="/var/lib/apollo/frozen_state.json"
-if sudo test -f "$FROZEN_STATE"; then
-    echo "Sending SIGCONT to any frozen processes..."
-    sudo awk -F'[,:{} "]+' '
-        /\"pid"/ { for(i=1;i<=NF;i++) if($i=="pid") { pid=$(i+1)+0; if(pid>0) print pid } }
-    ' "$FROZEN_STATE" | while read -r pid; do
-        sudo kill -CONT "$pid" 2>/dev/null && echo "  SIGCONT → PID $pid" || true
-    done
+if sudo test -f "$FROZEN_STATE" && sudo grep -q '"pid"' "$FROZEN_STATE"; then
+    echo "WARNING: unresolved freeze records. No PID-only signal was sent." >&2
+    echo "Leaving binaries and state in place for verified recovery." >&2
+    exit 1
 fi
 
 # ── 3. Revert sysctl changes to captured defaults ────────────────────────────

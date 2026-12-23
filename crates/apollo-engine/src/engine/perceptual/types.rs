@@ -145,7 +145,7 @@ pub struct InteractionScope {
 
 /// How a measurement was obtained. Carried on every observation so an inferred
 /// number can never be read as an instrumented one.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum MeasurementMode {
     /// The producer measured inside the application.

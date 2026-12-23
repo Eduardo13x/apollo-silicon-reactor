@@ -13,7 +13,7 @@
 //!    `/Library/Apple/` → Apple. Covers ~95% of Apple-owned processes
 //!    via SIP-protected directories. Zero subprocess.
 //!
-//! 2. **Code signature** (canonical, ~10-20ms): spawn `codesign -dv` and
+//! 2. **Code signature** (background, protected on miss): run `codesign -dv` and
 //!    grep `Authority=` for `Apple Inc.` / `Software Signing` / `Apple Root`
 //!    chain. Result cached per binary path so repeated lookups are free.
 //!    Cache invalidates implicitly when the path changes (new binary →
@@ -44,7 +44,8 @@ extern "C" {
 /// canonical refresh primitive.
 #[derive(Clone, Copy)]
 struct CodesignEntry {
-    is_apple: bool,
+    // None reserves this path during a query or a short error backoff.
+    is_apple: Option<bool>,
     validated_at: Instant,
 }
 
@@ -55,6 +56,7 @@ const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
 /// Hard cap on cache size. Apple Silicon Macs run ~100-300 unique binary
 /// paths in steady state; 1024 leaves comfortable headroom.
 const MAX_CACHE_ENTRIES: usize = 1024;
+const UNKNOWN_TTL: Duration = Duration::from_secs(10);
 
 static CODESIGN_CACHE: Mutex<Option<HashMap<String, CodesignEntry>>> = Mutex::new(None);
 
@@ -113,16 +115,55 @@ pub(crate) fn resolve_pid_path(pid: u32) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn is_apple_signed_cached(path: &str) -> bool {
-    if let Ok(mut guard) = CODESIGN_CACHE.lock() {
+    use std::sync::{mpsc, OnceLock};
+
+    static REQUESTS: OnceLock<mpsc::SyncSender<(String, Instant)>> = OnceLock::new();
+    cached_verdict(&CODESIGN_CACHE, path, |started| {
+        let sender = REQUESTS.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<(String, Instant)>(16);
+            let worker = std::thread::Builder::new()
+                .name("apollo-signature".into())
+                .spawn(move || {
+                    while let Ok((path, started)) = rx.recv() {
+                        if started.elapsed() < UNKNOWN_TTL {
+                            let verdict = codesign_authority_is_apple(&path);
+                            complete_verdict(&CODESIGN_CACHE, &path, started, verdict);
+                        }
+                    }
+                });
+            if let Err(error) = worker {
+                tracing::warn!(%error, "signature worker unavailable; protecting unknown binaries");
+            }
+            tx
+        });
+        // Full or disconnected: retain the short, protective backoff.
+        let _ = sender.try_send((path.to_owned(), started));
+    })
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn cached_verdict(
+    shared: &Mutex<Option<HashMap<String, CodesignEntry>>>,
+    path: &str,
+    schedule: impl FnOnce(Instant),
+) -> bool {
+    let started = {
+        let Ok(mut guard) = shared.lock() else {
+            return true;
+        };
         let cache = guard.get_or_insert_with(HashMap::new);
         let now = Instant::now();
         // Hit only if entry exists AND is within TTL.
         if let Some(entry) = cache.get(path) {
-            if now.duration_since(entry.validated_at) < CACHE_TTL {
-                return entry.is_apple;
+            let ttl = if entry.is_apple.is_none() {
+                UNKNOWN_TTL
+            } else {
+                CACHE_TTL
+            };
+            if now.duration_since(entry.validated_at) < ttl {
+                return entry.is_apple.unwrap_or(true);
             }
         }
-        let v = codesign_authority_is_apple(path);
         // Hard cap: evict oldest entry when at capacity. O(n) on overflow
         // (rare: bounded by unique-binary-count), O(1) on hit.
         if cache.len() >= MAX_CACHE_ENTRIES && !cache.contains_key(path) {
@@ -137,35 +178,60 @@ fn is_apple_signed_cached(path: &str) -> bool {
         cache.insert(
             path.to_string(),
             CodesignEntry {
-                is_apple: v,
+                is_apple: None,
                 validated_at: now,
             },
         );
-        return v;
+        now
+    };
+    schedule(started);
+    true
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn complete_verdict(
+    shared: &Mutex<Option<HashMap<String, CodesignEntry>>>,
+    path: &str,
+    started: Instant,
+    verdict: Option<bool>,
+) {
+    let Ok(mut guard) = shared.lock() else {
+        return;
+    };
+    let Some(entry) = guard.as_mut().and_then(|cache| cache.get_mut(path)) else {
+        return;
+    };
+    if started.elapsed() >= UNKNOWN_TTL || entry.validated_at != started || entry.is_apple.is_some()
+    {
+        return;
     }
-    // Mutex poisoned: skip cache, query live (still correct, just slower).
-    codesign_authority_is_apple(path)
+    entry.is_apple = verdict;
+    entry.validated_at = Instant::now();
 }
 
 #[cfg(target_os = "macos")]
-fn codesign_authority_is_apple(path: &str) -> bool {
-    use std::process::Command;
-    let out = match Command::new("/usr/bin/codesign")
-        .args(["-dv", "--verbose=2", path])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return false,
-    };
-    // codesign writes signature info to stderr.
-    let combined =
-        String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
+fn codesign_authority_is_apple(path: &str) -> Option<bool> {
+    let out = super::foreground::run_bounded_query(
+        "/usr/bin/codesign",
+        &["-dv", "--verbose=2", path],
+        Duration::from_millis(500),
+        true,
+    )?;
+    let combined = std::str::from_utf8(&out.stdout).ok()?;
     // Apple's signing chain: Authority=Apple Code Signing Certification Authority,
     // Authority=Apple Root CA, or Authority=Software Signing for first-party
     // built-ins. TeamIdentifier=not set (Apple uses the special value).
-    combined.contains("Authority=Apple Inc.")
-        || combined.contains("Authority=Apple Root CA")
-        || combined.contains("Authority=Software Signing")
+    if !combined
+        .lines()
+        .any(|line| line.starts_with("Authority=") && line.len() > "Authority=".len())
+    {
+        return None;
+    }
+    Some(
+        combined.contains("Authority=Apple Inc.")
+            || combined.contains("Authority=Apple Root CA")
+            || combined.contains("Authority=Software Signing"),
+    )
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -177,6 +243,45 @@ fn resolve_pid_path(_pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signature_lookup_releases_lock_and_never_grants_on_unknown() {
+        let shared = Mutex::new(None);
+        assert!(cached_verdict(&shared, "app", |started| {
+            assert!(shared.try_lock().is_ok());
+            assert!(cached_verdict(&shared, "app", |_| panic!(
+                "duplicate lookup"
+            )));
+            complete_verdict(&shared, "app", started, Some(false));
+        }));
+        assert!(!cached_verdict(&shared, "app", |_| panic!(
+            "cached verdict"
+        )));
+        assert!(cached_verdict(&shared, "failed", |started| {
+            complete_verdict(&shared, "failed", started, None)
+        }));
+        assert!(cached_verdict(&shared, "failed", |_| panic!("retry storm")));
+    }
+
+    #[test]
+    fn full_queue_and_retired_signature_remain_protected() {
+        let shared = Mutex::new(None);
+        assert!(cached_verdict(&shared, "app", |started| {
+            complete_verdict(
+                &shared,
+                "app",
+                started - Duration::from_millis(1),
+                Some(false),
+            );
+        }));
+        assert!(cached_verdict(&shared, "app", |_| panic!(
+            "retired result granted a lookup"
+        )));
+        assert!(cached_verdict(&shared, "busy", |_| {}));
+        assert!(cached_verdict(&shared, "busy", |_| panic!(
+            "queue retry storm"
+        )));
+    }
 
     #[test]
     fn path_prefix_classifies_system_binaries() {

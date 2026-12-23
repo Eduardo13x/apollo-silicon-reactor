@@ -111,7 +111,7 @@ fn set_thread_qos_blocks_on_mismatched_start_sec_and_bumps_counter() {
     let action = RootAction::SetThreadQoS {
         pid: 1,
         name: "synthetic-test-target".to_string(),
-        thread_index: 0,
+        thread_id: 0,
         tier: "background".to_string(),
         reason: "test:inv11".to_string(),
         decision_reason: DecisionReason::PressureContext,
@@ -154,8 +154,7 @@ fn set_thread_qos_blocks_on_mismatched_start_sec_and_bumps_counter() {
 #[test]
 fn serde_round_trip_defaults_start_sec_to_zero() {
     // Old persisted JournalEntry/learned_state shapes lack start_sec — must
-    // deserialize with the #[serde(default)] zero fallback and remain
-    // accept-by-default at verify (legacy semantics preserved).
+    // deserialize with the #[serde(default)] zero sentinel, for history only.
     let json = r#"{"BoostProcess":{"pid":1,"name":"launchd","reason":"r","decision_reason":"PressureContext"}}"#;
     let parsed: RootAction = serde_json::from_str(json).expect("legacy boost must parse");
     if let RootAction::BoostProcess {

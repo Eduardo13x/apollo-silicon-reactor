@@ -388,6 +388,54 @@ mod tests {
     }
 
     #[test]
+    fn causal_qos_upgrade_then_host_regression_withholds_the_throttle() {
+        use apollo_engine::engine::learning_pipeline::ActionKind;
+        use apollo_engine::engine::outcome_tracker::{ExperienceMemory, ExperienceRecord};
+
+        let harmful = ExperienceRecord {
+            process_name: "Notes".into(),
+            pressure_at_action: 0.50,
+            pressure_drop: 0.05,
+            effective: true,
+            action_type: Some(ActionKind::Throttle),
+            fluidity_delta: -0.40,
+            ..Default::default()
+        };
+        let mut regressing = ExperienceMemory::new(8);
+        let mut clean_memory = ExperienceMemory::new(8);
+        for _ in 0..3 {
+            regressing.push(harmful.clone());
+            clean_memory.push(ExperienceRecord {
+                fluidity_delta: 0.0,
+                stall_fraction_delta: 0.0,
+                ..harmful.clone()
+            });
+        }
+        let names = HashSet::from(["Notes".to_string()]);
+        let (upgraded, count) =
+            upgrade_causal_qos_actions(vec![freeze(9, "Notes")], &names, &HashSet::new());
+        assert_eq!(count, 1);
+        let (kept, dropped) = crate::daemon_action_safety::partition_host_regressed_throttles(
+            upgraded.clone(),
+            &regressing,
+            0.50,
+        );
+        assert!(kept.is_empty());
+        assert_eq!(
+            dropped[0].1,
+            crate::daemon_action_safety::HOST_UX_REGRESSION
+        );
+        let (kept_clean, dropped_clean) =
+            crate::daemon_action_safety::partition_host_regressed_throttles(
+                upgraded,
+                &clean_memory,
+                0.50,
+            );
+        assert_eq!(kept_clean.len(), 1);
+        assert!(dropped_clean.is_empty());
+    }
+
+    #[test]
     fn mode_filter_retains_blocked_actions_for_receipts() {
         let (allowed, blocked) = filter_actions_for_mode(
             vec![

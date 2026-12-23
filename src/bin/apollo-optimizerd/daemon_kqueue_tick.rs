@@ -65,8 +65,13 @@ pub fn run_kqueue_tick(
                 match level {
                     VmPressureLevel::Critical | VmPressureLevel::SuddenTerminate => {
                         *reactor_weight = 1.0;
-                        state.metrics.lock_recover().fast_tick_until =
-                            Some(Instant::now() + Duration::from_secs(30));
+                        {
+                            let mut m = state.metrics.lock_recover();
+                            m.fast_tick_until = super::daemon_reactor::extend_fast_tick(
+                                m.fast_tick_until,
+                                Instant::now() + Duration::from_secs(30),
+                            );
+                        }
                         println!("kqueue: VM pressure {level:?} — fast-tick engaged");
 
                         // Registrar overflow: ajustar thresholds para prevenir próxima vez.
@@ -117,7 +122,14 @@ pub fn run_kqueue_tick(
             kqueue_pressure::PressureEvent::ProcessExited(pid) => {
                 // Frozen process died (jetsam/OOM) — clean up immediately.
                 let mut frozen_state = state.frozen_state.lock_recover();
-                if frozen_state.remove(&pid).is_some() {
+                if frozen_state.get(&pid).is_some_and(|entry| {
+                    apollo_engine::engine::daemon_helpers::frozen_birth_definitively_stale(
+                        pid,
+                        entry.start_sec,
+                        entry.start_usec,
+                    )
+                }) {
+                    frozen_state.remove(&pid);
                     write_frozen_state(frozen_state_path, &frozen_state);
                 }
                 // Also clean up display turbo's set — prevents unbounded

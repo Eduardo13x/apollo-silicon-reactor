@@ -266,6 +266,10 @@ pub struct CuratedResolvedOutcome {
     pub post_pressure: f64,
     pub action_type: super::learning_pipeline::ActionKind,
     pub label: CuratedLabel,
+    /// Pressure relief that also keeps fluidity and stall inside the host budget.
+    /// A pressure drop that regresses UX is still a curated record, but it does
+    /// not reinforce the action.
+    pub host_effective: bool,
 }
 
 // ── Experience Memory ───────────���─────────────────────────────��───────────────
@@ -318,12 +322,25 @@ pub struct ExperienceRecord {
     #[serde(default)]
     pub action_type: Option<super::learning_pipeline::ActionKind>,
     /// Fluidity change across the post-action window. Negative means worse.
-    /// Recorded only; no consumer may use this to change a decision (F4a).
+    /// The raw `effective` flag stays a pressure fact. A material regression
+    /// here must not become a warm causal prior.
     #[serde(default)]
     pub fluidity_delta: f64,
     /// Stall-fraction change across the post-action window. Positive means worse.
     #[serde(default)]
     pub stall_fraction_delta: f64,
+}
+
+impl ExperienceRecord {
+    /// Same 0.02 budget `host_effect_holds` uses. A zero legacy record is not
+    /// a regression. A non-finite term is not evidence of a clean host.
+    pub fn materially_regresses_host(&self) -> bool {
+        const UX_REGRESSION_TOLERANCE: f64 = 0.02;
+        !self.fluidity_delta.is_finite()
+            || !self.stall_fraction_delta.is_finite()
+            || self.fluidity_delta < -UX_REGRESSION_TOLERANCE
+            || self.stall_fraction_delta > UX_REGRESSION_TOLERANCE
+    }
 }
 
 /// Ring buffer of experience records with similarity query.
@@ -404,6 +421,79 @@ impl ExperienceMemory {
         // Confidence: saturates at 1.0 after 20 records.
         let confidence = (count as f64 / 20.0).min(1.0);
         Some((avg_drop, confidence))
+    }
+
+    /// True when at least three throttle episodes at this pressure all
+    /// materially regress the host. The pressure-only query stays available;
+    /// this is the sample a warm prior must not promote.
+    pub fn throttle_sample_regresses_host(&self, process: &str, pressure: f64) -> bool {
+        self.sample_regresses_host(
+            process,
+            pressure,
+            super::learning_pipeline::ActionKind::Throttle,
+        )
+    }
+
+    /// Same rule for boosts. A throttle sample does not answer for a boost.
+    pub fn boost_sample_regresses_host(&self, process: &str, pressure: f64) -> bool {
+        self.sample_regresses_host(
+            process,
+            pressure,
+            super::learning_pipeline::ActionKind::Boost,
+        )
+    }
+
+    /// Same rule for freezes. A throttle or boost sample does not answer for a freeze.
+    pub fn freeze_sample_regresses_host(&self, process: &str, pressure: f64) -> bool {
+        self.sample_regresses_host(
+            process,
+            pressure,
+            super::learning_pipeline::ActionKind::Freeze,
+        )
+    }
+
+    fn sample_regresses_host(
+        &self,
+        process: &str,
+        pressure: f64,
+        action_type: super::learning_pipeline::ActionKind,
+    ) -> bool {
+        let mut matched = 0u32;
+        let mut regressed = 0u32;
+        for record in &self.records {
+            if record.process_name == process
+                && record.action_type == Some(action_type)
+                && (record.pressure_at_action - pressure).abs() <= 0.10
+            {
+                matched = matched.saturating_add(1);
+                if record.materially_regresses_host() {
+                    regressed = regressed.saturating_add(1);
+                }
+            }
+        }
+        matched >= 3 && regressed == matched
+    }
+
+    /// Pressure prior built only from episodes that did not regress the host.
+    /// Fewer than three clean episodes is not a warm start.
+    pub fn query_similar_host_safe(&self, process: &str, pressure: f64) -> Option<(f64, f64)> {
+        let mut sum_drop = 0.0_f64;
+        let mut count = 0u32;
+        for record in &self.records {
+            if record.process_name == process
+                && record.action_type == Some(super::learning_pipeline::ActionKind::Throttle)
+                && (record.pressure_at_action - pressure).abs() <= 0.10
+                && !record.materially_regresses_host()
+            {
+                sum_drop += record.pressure_drop;
+                count = count.saturating_add(1);
+            }
+        }
+        if count < 3 {
+            return None;
+        }
+        let confidence = (count as f64 / 20.0).min(1.0);
+        Some((sum_drop / count as f64, confidence))
     }
 
     /// Workload-aware query: same as `query_similar_with_band` but records
@@ -735,12 +825,31 @@ pub struct OutcomeTracker {
     /// `effective`.
     fluidity_now: f64,
     stall_now: f64,
+    /// Previous cycle's perceptual sample. Specialist credit compares against
+    /// this, not against the pressure EMA.
+    fluidity_prev: f64,
+    stall_prev: f64,
+    perceptual_samples: u32,
 }
 
 impl Default for OutcomeTracker {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Pressure relief reinforces the host only inside the same UX budget the
+/// delayed resolver already uses. Fluidity may fall by at most 0.02 and stall
+/// may rise by at most 0.02.
+fn host_effect_holds(
+    pressure_effective: bool,
+    fluidity_delta: f64,
+    stall_fraction_delta: f64,
+) -> bool {
+    const UX_REGRESSION_TOLERANCE: f64 = 0.02;
+    pressure_effective
+        && fluidity_delta >= -UX_REGRESSION_TOLERANCE
+        && stall_fraction_delta <= UX_REGRESSION_TOLERANCE
 }
 
 impl OutcomeTracker {
@@ -767,14 +876,50 @@ impl OutcomeTracker {
             blocked_patterns: HashMap::new(),
             fluidity_now: 0.0,
             stall_now: 0.0,
+            fluidity_prev: 0.0,
+            stall_prev: 0.0,
+            perceptual_samples: 0,
         }
     }
 
     /// Snapshot live perceptual damage terms. Call once per cycle before
     /// recording or resolving actions. Does not affect Bayesian weights.
     pub fn observe_perceptual(&mut self, fluidity: f64, stall_fraction: f64) {
+        self.fluidity_prev = self.fluidity_now;
+        self.stall_prev = self.stall_now;
         self.fluidity_now = fluidity;
         self.stall_now = stall_fraction;
+        self.perceptual_samples = self.perceptual_samples.saturating_add(1);
+    }
+
+    /// True when this cycle's fluidity and stall stayed inside the 0.02 budget
+    /// versus the previous sample. The first sample, and a non-finite reading,
+    /// do not invent a regression.
+    pub fn cycle_host_held(&self) -> bool {
+        if self.perceptual_samples < 2 {
+            return true;
+        }
+        let fluidity_delta = self.fluidity_now - self.fluidity_prev;
+        let stall_delta = self.stall_now - self.stall_prev;
+        if !fluidity_delta.is_finite() || !stall_delta.is_finite() {
+            return true;
+        }
+        fluidity_delta >= -0.02 && stall_delta <= 0.02
+    }
+
+    /// Compare a fresh fluidity and stall reading with the last stored sample.
+    /// Used before this cycle's `observe_perceptual`. No stored sample, and a
+    /// non-finite reading, do not invent a regression.
+    pub fn host_held_against_last(&self, fluidity: f64, stall: f64) -> bool {
+        if self.perceptual_samples == 0 {
+            return true;
+        }
+        let fluidity_delta = fluidity - self.fluidity_now;
+        let stall_delta = stall - self.stall_now;
+        if !fluidity_delta.is_finite() || !stall_delta.is_finite() {
+            return true;
+        }
+        fluidity_delta >= -0.02 && stall_delta <= 0.02
     }
 
     /// Clear volatile post-cycle state after wake from sleep. Pre-sleep
@@ -788,6 +933,7 @@ impl OutcomeTracker {
         self.prev_pressure = None;
         self.drift_accumulator = 0.0;
         self.ticks_since_action = 0;
+        self.perceptual_samples = 0;
         // Drop pending blocked observations: their Instants and
         // pressure_before are stale across sleep, and resolving them now
         // would inject phantom counterfactual signal. Bayesian counts in
@@ -1110,7 +1256,6 @@ impl OutcomeTracker {
                                           // guard. Pressure relief is still recorded independently, but a host
                                           // episode that materially hurts fluidity/stall must not reinforce the
                                           // general "this action works" learner.
-        const UX_REGRESSION_TOLERANCE: f64 = 0.02;
         let check_after = Duration::from_secs(wait_secs);
         let mut effective_names = Vec::new();
         let mut savings_watts = 0.0_f64;
@@ -1140,23 +1285,22 @@ impl OutcomeTracker {
                 self.rollback_uncurated_attempt(&outcome.process_name);
                 continue;
             }
+            let effective = pressure_drop >= effective_threshold;
+            let fluidity_delta = self.fluidity_now - outcome.fluidity_before;
+            let stall_fraction_delta = self.stall_now - outcome.stall_before;
+            let host_effective = host_effect_holds(effective, fluidity_delta, stall_fraction_delta);
             curated_outcomes.push(CuratedResolvedOutcome {
                 process_name: outcome.process_name.clone(),
                 pre_pressure: outcome.pressure_before,
                 post_pressure: current_pressure,
                 action_type: outcome.action_type,
                 label,
+                host_effective,
             });
             // Lowered from 0.02 to 0.01: on an 8GB M1 with 2-3GB swap, 2% absolute
             // is too strict a bar — many legitimate throttles produce 1-1.5% relief
             // that compounds across multiple actions. 1% catches these while still
             // filtering noise. Now adaptive via LearnableParams.
-            let effective = pressure_drop >= effective_threshold;
-            let fluidity_delta = self.fluidity_now - outcome.fluidity_before;
-            let stall_fraction_delta = self.stall_now - outcome.stall_before;
-            let host_effective = effective
-                && fluidity_delta >= -UX_REGRESSION_TOLERANCE
-                && stall_fraction_delta <= UX_REGRESSION_TOLERANCE;
 
             // Actualiza el baseline de fluctuación natural: ¿bajó la presión ≥1%
             // en esta ventana de 30s, independientemente de qué proceso causó qué?
@@ -1352,16 +1496,20 @@ impl OutcomeTracker {
                 self.rollback_uncurated_attempt(&outcome.process_name);
                 continue;
             }
+            let fluidity_delta = self.fluidity_now - outcome.fluidity_before;
+            let stall_fraction_delta = self.stall_now - outcome.stall_before;
+            let host_effective = host_effect_holds(effective, fluidity_delta, stall_fraction_delta);
             curated_outcomes.push(CuratedResolvedOutcome {
                 process_name: outcome.process_name.clone(),
                 pre_pressure: outcome.pressure_before,
                 post_pressure: current_pressure,
                 action_type: outcome.action_type,
                 label,
+                host_effective,
             });
 
             self.total_resolved += 1;
-            if effective {
+            if host_effective {
                 self.total_effective += 1;
                 effective_names.push(outcome.process_name.clone());
                 savings_watts += outcome.watts_before;
@@ -1383,7 +1531,7 @@ impl OutcomeTracker {
             // construct pending records without using record_action_with_swap.
             match self.weights.entry(outcome.process_name.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    if effective {
+                    if host_effective {
                         entry.get_mut().effective_count =
                             entry.get().effective_count.saturating_add(1);
                     }
@@ -1391,7 +1539,7 @@ impl OutcomeTracker {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(PatternWeight {
                         throttle_count: 1,
-                        effective_count: u32::from(effective),
+                        effective_count: u32::from(host_effective),
                     });
                 }
             }
@@ -1444,8 +1592,8 @@ impl OutcomeTracker {
     /// how many low-value patterns exist.  Returns 0.0 when things are fine,
     /// negative when throttling is wasting effort.
     ///
-    /// Designed to be called after `tick()` and passed to
-    /// `RlThresholdAgent::inject_external_reward()`.
+    /// Descriptive aggregate only: not a unique, contextual RL transition.
+    /// Do not inject this repeatedly into the last threshold action.
     pub fn rl_penalty(&self) -> f64 {
         let threshold = self.calibrated_threshold();
         let low_count = self
@@ -1773,6 +1921,45 @@ pub struct OutcomeTrackerPersisted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_regression_between_samples_is_not_a_held_cycle() {
+        let mut tracker = OutcomeTracker::new();
+        assert!(tracker.cycle_host_held());
+        tracker.observe_perceptual(0.90, 0.05);
+        assert!(tracker.cycle_host_held());
+        tracker.observe_perceptual(0.80, 0.05);
+        assert!(!tracker.cycle_host_held());
+        tracker.observe_perceptual(0.80, 0.05);
+        assert!(tracker.cycle_host_held());
+        tracker.fluidity_prev = 0.0;
+        tracker.fluidity_now = -0.02;
+        tracker.stall_prev = 0.0;
+        tracker.stall_now = 0.02;
+        tracker.perceptual_samples = 2;
+        assert!(tracker.cycle_host_held());
+        tracker.fluidity_now = -0.03;
+        assert!(!tracker.cycle_host_held());
+        tracker.fluidity_now = -0.02;
+        tracker.stall_now = 0.03;
+        assert!(!tracker.cycle_host_held());
+        tracker.observe_perceptual(f64::NAN, 0.08);
+        assert!(tracker.cycle_host_held());
+        tracker.reset_after_wake();
+        tracker.observe_perceptual(0.10, 0.90);
+        assert!(tracker.cycle_host_held());
+    }
+
+    #[test]
+    fn a_fresh_reading_that_regresses_the_last_sample_is_not_held() {
+        let mut tracker = OutcomeTracker::new();
+        assert!(tracker.host_held_against_last(0.10, 0.90));
+        tracker.observe_perceptual(0.0, 0.0);
+        assert!(tracker.host_held_against_last(-0.02, 0.02));
+        assert!(!tracker.host_held_against_last(-0.03, 0.02));
+        assert!(!tracker.host_held_against_last(-0.02, 0.03));
+        assert!(tracker.host_held_against_last(f64::NAN, 0.0));
+    }
 
     // ── Learned-yield admission (freeze-path universalization, 2026-06-11) ──
 
@@ -2235,6 +2422,7 @@ mod tests {
         let batch = tracker.tick(0.75);
         assert_eq!(batch.resolved_outcomes.len(), 1);
         assert!(batch.effective_names.is_empty());
+        assert_eq!(batch.savings_watts, 0.0);
         assert_eq!(tracker.weights["Editor"].effective_count, 0);
         assert_eq!(tracker.total_effective, 0);
 
@@ -2249,6 +2437,7 @@ mod tests {
         );
         assert!(experience.fluidity_delta < -0.02);
         assert!(experience.stall_fraction_delta > 0.02);
+        assert!(!batch.curated_outcomes[0].host_effective);
     }
 
     #[test]
@@ -2377,8 +2566,8 @@ mod tests {
     }
 
     #[test]
-    fn integration_outcome_to_rl_feedback() {
-        // End-to-end: OutcomeTracker detects low-value → RL gets penalized.
+    fn aggregate_outcome_cannot_train_rl_without_lineage() {
+        // Aggregate low-value evidence is descriptive, not an attributed transition.
         use crate::engine::rl_threshold::{RlState, RlThresholdAgent};
 
         let mut tracker = OutcomeTracker::new();
@@ -2398,16 +2587,14 @@ mod tests {
 
         let q_before = rl.last_q_value();
 
-        // Wire the feedback: outcome → RL
+        // Legacy feedback must not bypass causal attribution.
         let penalty = tracker.rl_penalty();
         assert!(penalty < 0.0);
         rl.inject_external_reward(penalty);
 
         let q_after = rl.last_q_value();
-        assert!(
-            q_after < q_before,
-            "RL should be penalized by outcome feedback: {q_after} < {q_before}"
-        );
+        assert_eq!(q_after, q_before, "unattributed feedback must not change Q");
+        assert_eq!(rl.dyna_model_size(), 0);
     }
 
     // ── Experience Memory tests ────────────────────────────────────────────────
@@ -2692,6 +2879,39 @@ mod tests {
         assert_eq!(batch.resolved_outcomes.len(), 2);
         // Both should be effective (0.85-0.70=0.15 > 0.01 and 0.82-0.70=0.12 > 0.01)
         assert_eq!(batch.effective_names.len(), 2);
+    }
+
+    #[test]
+    fn urgency_flush_does_not_treat_a_ux_regression_as_host_success() {
+        let mut tracker = OutcomeTracker::new();
+        tracker.pending.push_back(super::PendingOutcome {
+            process_name: "Editor".into(),
+            throttled_at: std::time::Instant::now(),
+            pressure_before: 0.80,
+            watts_before: 2.0,
+            swap_gb_at_throttle: 0.0,
+            action_type: crate::engine::learning_pipeline::ActionKind::Throttle,
+            workload_at_action: u8::MAX,
+            fluidity_before: 0.90,
+            stall_before: 0.10,
+        });
+        tracker.weights.insert(
+            "Editor".into(),
+            PatternWeight {
+                throttle_count: 1,
+                effective_count: 0,
+            },
+        );
+        tracker.observe_perceptual(0.80, 0.15);
+
+        let batch = tracker.urgency_flush(0.75);
+        assert!(batch.effective_names.is_empty());
+        assert_eq!(tracker.weights["Editor"].effective_count, 0);
+        assert!(!batch.curated_outcomes[0].host_effective);
+        assert!(
+            (batch.curated_outcomes[0].pre_pressure - batch.curated_outcomes[0].post_pressure)
+                >= 0.01
+        );
     }
 
     #[test]

@@ -50,6 +50,33 @@ extern "C" {
     fn CGDisplayPixelsHigh(display: CGDirectDisplayID) -> usize;
 }
 
+/// Authenticated CoreGraphics observation of the active display IDs. `None`
+/// means the call failed or this platform has no adapter; it must never be
+/// interpreted as an empty (healthy) display topology.
+#[cfg(target_os = "macos")]
+pub fn active_display_ids() -> Option<Vec<u32>> {
+    const MAX_DISPLAYS: usize = 8;
+    let mut ids = [0_u32; MAX_DISPLAYS];
+    let mut count = 0_u32;
+    let status =
+        unsafe { CGGetActiveDisplayList(MAX_DISPLAYS as u32, ids.as_mut_ptr(), &mut count) };
+    if status != 0 || count > MAX_DISPLAYS as u32 {
+        return None;
+    }
+    let mut result = ids[..count as usize].to_vec();
+    if result.contains(&0) {
+        return None;
+    }
+    result.sort_unstable();
+    result.dedup();
+    Some(result)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn active_display_ids() -> Option<Vec<u32>> {
+    None
+}
+
 /// Snapshot the current display topology.
 ///
 /// Cost: ~50µs per call. Caller is expected to cache for ~5 s.

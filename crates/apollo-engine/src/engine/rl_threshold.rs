@@ -1,16 +1,14 @@
 //! Q-table RL agent for adaptive overflow thresholds.
 //!
 //! ## Scientific basis
-//! Tabular Q-learning (Watkins, 1989) with e-greedy exploration.
-//! State space is deliberately small (48 states x 3 actions = 144 Q-values)
-//! to ensure convergence within ~200 episodes per state-action pair.
+//! Tabular Q-learning (Watkins, 1989), 48 states x 3 actions.
+//! Live decisions read the prior/table without exploring on the host.
 //!
 //! ## State representation
 //! (pressure_band, compressor_band, overflow_last_hour) -- 4 x 3 x 4 = 48 states.
 //!
 //! ## Reward function
-//! +1.0 per tick without overflow (stability reward).
-//! -10.0 per overflow event (penalizes dangerous thresholds).
+//! Environmental ticks and unscoped rewards cannot identify a transition.
 //!
 //! ## Safety
 //! Hard floor: the RL adjustment can never push absolute thresholds below 0.45.
@@ -30,12 +28,15 @@ const NUM_ACTIONS: usize = 3;
 const ALPHA_MIN: f64 = 0.02;
 /// Initial learning rate — high to learn fast from early observations.
 const ALPHA_INITIAL: f64 = 0.20;
+#[allow(dead_code)]
 const GAMMA: f64 = 0.95;
 const EPSILON_INITIAL: f64 = 0.10;
 const EPSILON_STABLE: f64 = 0.05;
 const EPSILON_DECAY_TICKS: u64 = 200;
 
+#[allow(dead_code)]
 const REWARD_STABLE: f64 = 1.0;
+#[allow(dead_code)]
 const REWARD_OVERFLOW: f64 = -10.0;
 
 /// Hard floor: RL can never push absolute bg_pressure below this.
@@ -116,12 +117,16 @@ impl RlState {
         } else {
             2
         };
-        let overflow_last_hour = (overflows_last_hour as u8).min(3);
+        let overflow_last_hour = overflows_last_hour.min(3) as u8;
         Self {
             pressure_band,
             compressor_band,
             overflow_last_hour,
         }
+    }
+
+    fn valid(&self) -> bool {
+        self.pressure_band < 4 && self.compressor_band < 3 && self.overflow_last_hour < 4
     }
 
     pub fn index(&self) -> usize {
@@ -138,18 +143,12 @@ pub enum RlAction {
     Raise1pp = 2,
 }
 
-impl RlAction {
-    fn from_index(i: usize) -> Self {
-        match i {
-            0 => Self::Lower5pp,
-            1 => Self::Hold,
-            _ => Self::Raise1pp,
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 struct RlPersisted {
+    #[serde(default)]
+    model_version: u32,
+    #[serde(default)]
+    transitions: Vec<(usize, usize, f64, usize)>,
     q_table: Vec<f64>,
     current_adjustment: f64,
     total_ticks: u64,
@@ -179,6 +178,8 @@ pub struct RlThresholdAgent {
     q_table: [[f64; NUM_ACTIONS]; NUM_STATES],
     last_state: Option<RlState>,
     last_action: Option<RlAction>,
+    // Previous offset is a volatile witness, never reconstructed from disk.
+    before_adjustment: f64,
     pub current_adjustment: f64,
     total_ticks: u64,
     total_overflows: u64,
@@ -189,13 +190,16 @@ pub struct RlThresholdAgent {
     /// Exponential moving average of |RPE| (reward prediction error magnitude).
     /// Used to normalize surprise: surprise_factor = |rpe| / rpe_ema.
     /// Initialized to 1.0 so early ticks start with a neutral baseline.
+    #[allow(dead_code)]
     rpe_ema: f64,
     /// Dyna-Q transition model: (state_idx, action_idx) → transition.
     /// Stores observed transitions for model-based planning replay.
     dyna_model: HashMap<(usize, usize), DynaTransition>,
     /// Round-robin cursor for deterministic planning (no RNG needed).
+    #[allow(dead_code)]
     dyna_cursor: usize,
     /// Cached keys for round-robin iteration.
+    #[allow(dead_code)]
     dyna_keys: Vec<(usize, usize)>,
     // ── Neuromodulator-driven parameters (set by daemon each cycle) ──
     /// DA → RL alpha multiplier [0.5, 1.5]. Default=1.0 (no change).
@@ -235,52 +239,87 @@ pub struct RlThresholdAgent {
 
 impl RlThresholdAgent {
     pub fn load_or_default(path: &Path) -> Self {
-        let (q_table, current_adjustment, total_ticks, total_overflows, neuro_alpha_mult) =
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|s| serde_json::from_str::<RlPersisted>(&s).ok())
-                .and_then(|p| {
-                    if p.q_table.len() != NUM_STATES * NUM_ACTIONS {
-                        return None;
-                    }
-                    let mut qt = [[0.0_f64; NUM_ACTIONS]; NUM_STATES];
-                    for (i, &val) in p.q_table.iter().enumerate() {
-                        qt[i / NUM_ACTIONS][i % NUM_ACTIONS] = val;
-                    }
-                    Some((
-                        qt,
-                        p.current_adjustment,
-                        p.total_ticks,
-                        p.total_overflows,
-                        p.neuro_alpha_mult,
-                    ))
-                })
-                .unwrap_or_else(|| {
-                    // ZeroTune: pre-seed critical pressure band (3) to favor Lower5pp.
-                    // Domain knowledge: at pressure > 0.92, acting early is always correct.
-                    let mut qt = [[0.0_f64; NUM_ACTIONS]; NUM_STATES];
-                    for cb in 0..3usize {
-                        for oh in 0..4usize {
-                            let idx = 3 * 12 + cb * 4 + oh; // pressure_band=3
-                            qt[idx][0] = 2.0; // Lower5pp: positive prior
-                            qt[idx][1] = -1.0; // Hold: mild negative
-                            qt[idx][2] = -2.0; // Raise1pp: bad at critical pressure
+        let (
+            q_table,
+            current_adjustment,
+            total_ticks,
+            total_overflows,
+            neuro_alpha_mult,
+            dyna_model,
+        ) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<RlPersisted>(&s).ok())
+            .and_then(|p| {
+                if p.q_table.len() != NUM_STATES * NUM_ACTIONS
+                    || p.q_table.iter().any(|q| !q.is_finite())
+                    || !p.current_adjustment.is_finite()
+                    || !p.neuro_alpha_mult.is_finite()
+                {
+                    return None;
+                }
+                let mut qt = [[0.0_f64; NUM_ACTIONS]; NUM_STATES];
+                for (i, &val) in p.q_table.iter().enumerate() {
+                    qt[i / NUM_ACTIONS][i % NUM_ACTIONS] = val;
+                }
+                let mut model = HashMap::new();
+                if p.model_version == 1 && p.transitions.len() <= NUM_STATES * NUM_ACTIONS {
+                    for (state, action, reward, next_state_idx) in p.transitions {
+                        if state >= NUM_STATES
+                            || action >= NUM_ACTIONS
+                            || next_state_idx >= NUM_STATES
+                            || !reward.is_finite()
+                            || reward.abs() > 10.0
+                            || model
+                                .insert(
+                                    (state, action),
+                                    DynaTransition {
+                                        reward,
+                                        next_state_idx,
+                                    },
+                                )
+                                .is_some()
+                        {
+                            model.clear();
+                            break;
                         }
                     }
-                    (qt, 0.0, 0, 0, 1.0)
-                });
+                }
+                Some((
+                    qt,
+                    p.current_adjustment,
+                    p.total_ticks,
+                    p.total_overflows,
+                    p.neuro_alpha_mult,
+                    model,
+                ))
+            })
+            .unwrap_or_else(|| {
+                // ZeroTune: pre-seed critical pressure band (3) to favor Lower5pp.
+                // Domain knowledge: at pressure > 0.92, acting early is always correct.
+                let mut qt = [[0.0_f64; NUM_ACTIONS]; NUM_STATES];
+                for cb in 0..3usize {
+                    for oh in 0..4usize {
+                        let idx = 3 * 12 + cb * 4 + oh; // pressure_band=3
+                        qt[idx][0] = 2.0; // Lower5pp: positive prior
+                        qt[idx][1] = -1.0; // Hold: mild negative
+                        qt[idx][2] = -2.0; // Raise1pp: bad at critical pressure
+                    }
+                }
+                (qt, 0.0, 0, 0, 1.0, HashMap::new())
+            });
 
         Self {
             q_table,
             last_state: None,
             last_action: None,
-            current_adjustment,
+            before_adjustment: current_adjustment.clamp(ADJUSTMENT_FLOOR, ADJUSTMENT_CEIL),
+            current_adjustment: current_adjustment.clamp(ADJUSTMENT_FLOOR, ADJUSTMENT_CEIL),
             total_ticks,
             total_overflows,
             path: path.to_path_buf(),
             prev_pressure: 0.5,
             rpe_ema: 1.0,
-            dyna_model: HashMap::new(),
+            dyna_model,
             dyna_cursor: 0,
             dyna_keys: Vec::new(),
             neuro_alpha_mult,
@@ -303,6 +342,7 @@ impl RlThresholdAgent {
         self.swap_growth_streak = streak;
     }
 
+    /// Configured exploration schedule, not a live mutation probability.
     pub fn epsilon(&self) -> f64 {
         if self.total_ticks < EPSILON_DECAY_TICKS {
             EPSILON_INITIAL
@@ -325,23 +365,24 @@ impl RlThresholdAgent {
         self.total_overflows
     }
 
+    /// Only a real, complete downward step can define the Hold comparator.
+    pub fn last_lowering(&self) -> Option<u64> {
+        (self.last_action == Some(RlAction::Lower5pp)
+            && (self.before_adjustment - self.current_adjustment - 0.05).abs() < 1e-9
+            && self.total_ticks != u64::MAX)
+            .then_some(self.total_ticks)
+    }
+
     fn select_action(&self, state: RlState) -> RlAction {
-        let eps = self.epsilon() + self.neuro_epsilon_bonus;
-        let explore = (self.total_ticks.wrapping_mul(2_654_435_761)) % 100 < (eps * 100.0) as u64;
-        if explore {
-            let action_idx = ((self.total_ticks.wrapping_mul(7_919)) % 3) as usize;
-            RlAction::from_index(action_idx)
+        // Column zero is Lower5pp, not a neutral argmax tie-breaker. Without
+        // an attributable trial a random move is a mutation, not learning.
+        let [lower, hold, raise] = self.q_table[state.index()];
+        if lower > hold && lower > raise {
+            RlAction::Lower5pp
+        } else if raise > hold && raise > lower {
+            RlAction::Raise1pp
         } else {
-            let row = &self.q_table[state.index()];
-            let mut best_idx = 0;
-            let mut best_val = row[0];
-            for (i, &q) in row.iter().enumerate().skip(1) {
-                if q > best_val {
-                    best_val = q;
-                    best_idx = i;
-                }
-            }
-            RlAction::from_index(best_idx)
+            RlAction::Hold
         }
     }
 
@@ -361,84 +402,37 @@ impl RlThresholdAgent {
     }
 
     pub fn tick(&mut self, state: RlState, overflow_occurred: bool) {
-        // Potential-based reward shaping: Φ(s) = -pressure²
-        // R_shaped = Φ(s') - Φ(s) = prev_pressure² - current_pressure²
+        // Environmental observations are not attributable execution receipts.
+        // Keep safety counters and action selection separate from Q updates.
         let current_pressure = Self::band_to_pressure(state.pressure_band);
-        let shaped = self.prev_pressure * self.prev_pressure - current_pressure * current_pressure;
-
-        let base_reward = if overflow_occurred {
-            self.total_overflows += 1;
-            REWARD_OVERFLOW
-        } else {
-            REWARD_STABLE
-        };
-        let mut reward = base_reward + shaped * 2.0;
-
-        // BUG-D fix: when the compound offset is at the hard floor (-0.15),
-        // the overflow_guard clamps Lower5pp's effect away — the RL agent's
-        // action had no real impact. Suppress reward so the agent doesn't
-        // learn a spurious causal link between Lower5pp and pressure changes.
-        // Only suppress positive rewards — keep overflow penalties so the agent
-        // still learns that this state is dangerous.
-        if self.compound_at_floor
-            && matches!(self.last_action, Some(RlAction::Lower5pp))
-            && reward > 0.0
-        {
-            reward = 0.0;
+        if overflow_occurred {
+            self.total_overflows = self.total_overflows.saturating_add(1);
         }
 
-        if let (Some(prev_state), Some(prev_action)) = (self.last_state, self.last_action) {
-            let s = prev_state.index();
-            let a = prev_action as usize;
-            let s_prime = state.index();
-            let max_q_next = self.q_table[s_prime]
-                .iter()
-                .cloned()
-                .fold(f64::NEG_INFINITY, f64::max);
-            let old_q = self.q_table[s][a];
-            // Dopamine RPE: scale alpha by surprise magnitude (Bhatt et al., Nature Comm. 2024).
-            // Large unexpected outcomes temporarily boost alpha for rapid re-adaptation.
-            let rpe_abs = (reward + GAMMA * max_q_next - old_q).abs();
-            self.rpe_ema = 0.99 * self.rpe_ema + 0.01 * rpe_abs;
-            let surprise_factor = (rpe_abs / self.rpe_ema.max(0.01)).clamp(0.5, 5.0);
-            // Clamp to [0, 1.0]: α > 1 causes Q(s,a) to overshoot the target,
-            // producing oscillation or divergence. Without the clamp the worst case is
-            // 0.20 (base) × 5.0 (surprise) × 1.5 (neuro_mult) = 1.5.
-            // [Sutton & Barto 2018 §2.4] — α ∈ (0,1] required for convergence.
-            let effective_alpha = (self.alpha() * surprise_factor * self.neuro_alpha_mult).min(1.0);
-            self.q_table[s][a] = old_q + effective_alpha * (reward + GAMMA * max_q_next - old_q);
-
-            // Dyna-Q: record real transition and run planning steps.
-            // Inspired by memoria-core dyna_q.rs (Sutton 1991).
-            self.dyna_record(s, a, reward, s_prime);
-            self.dyna_plan();
-
-            // Trajectory recording (Hermes pattern): persist transitions for offline learning.
-            // Append to JSONL every 10 ticks to amortize I/O cost.
-            if self.total_ticks.is_multiple_of(100) {
-                self.record_trajectory(s, a, reward, s_prime);
-            }
+        if !state.valid() {
+            // Invalid columns can alias another valid row even in bounds.
+            self.last_state = None;
+            self.last_action = None;
+            return;
         }
-
         let mut action = self.select_action(state);
-        // Meta-gate: under sustained swap growth (≥3 cycles > 1MB/s), veto
-        // Raise1pp. RL reward is overflow-only, so it doesn't "feel" swap
-        // exhaustion until kernel pressure catches up. Until then, letting
-        // the threshold drift up during a crisis is unsafe.
-        // [Nygard 2018 §4] — shed load on the faster crisis signal.
-        if self.swap_growth_streak >= 3 && matches!(action, RlAction::Raise1pp) {
+        if (overflow_occurred || state.pressure_band == 3 || self.swap_growth_streak >= 3)
+            && matches!(action, RlAction::Raise1pp)
+        {
             action = RlAction::Hold;
         }
         // Infrastructure-locked constraint (Hermes/Tinker-Atropos):
         // Prevent threshold collapse from too many consecutive Lower5pp.
         if matches!(action, RlAction::Lower5pp) {
-            self.consecutive_lower += 1;
+            self.consecutive_lower = self.consecutive_lower.saturating_add(1);
             if self.consecutive_lower > self.constraints.max_consecutive_lower {
                 action = RlAction::Hold; // force hold
             }
         } else {
             self.consecutive_lower = 0;
         }
+        let before = self.current_adjustment;
+        self.before_adjustment = before;
         match action {
             RlAction::Lower5pp => self.current_adjustment -= 0.05,
             RlAction::Hold => {}
@@ -449,9 +443,13 @@ impl RlThresholdAgent {
             .clamp(ADJUSTMENT_FLOOR, ADJUSTMENT_CEIL);
 
         self.last_state = Some(state);
-        self.last_action = Some(action);
+        self.last_action = Some(if self.current_adjustment == before {
+            RlAction::Hold
+        } else {
+            action
+        });
         self.prev_pressure = current_pressure;
-        self.total_ticks += 1;
+        self.total_ticks = self.total_ticks.saturating_add(1);
     }
 
     /// Q-value for the last state-action pair (for observability/testing).
@@ -463,20 +461,42 @@ impl RlThresholdAgent {
         }
     }
 
-    /// Inject an external reward signal into the last state-action pair.
-    /// Used by the feedback loop: OutcomeTracker sends penalties when
-    /// throttling is ineffective, enriching RL beyond binary overflow.
-    pub fn inject_external_reward(&mut self, reward: f64) {
-        if let (Some(prev_state), Some(prev_action)) = (self.last_state, self.last_action) {
-            let s = prev_state.index();
-            let a = prev_action as usize;
-            let alpha = self.alpha();
-            // Direct injection: no Bellman lookahead, just nudge Q toward reward.
-            self.q_table[s][a] += alpha * reward;
+    /// An autoresearch score read from a file is not a measured host outcome.
+    /// It does not move the live agent, whether the score is high or low.
+    pub fn reward_from_unmeasured_benchmark(score: f64) -> Option<f64> {
+        let _ = score;
+        None
+    }
+
+    /// Legacy unscoped reward input. Without execution lineage it cannot train.
+    pub fn inject_external_reward(&mut self, _reward: f64) {}
+
+    /// Internal numerical update. Callers must establish causal attribution
+    /// before invoking this primitive; environmental ticks never invoke it.
+    #[allow(dead_code)]
+    fn learn_transition(&mut self, state: RlState, action: RlAction, reward: f64, next: RlState) {
+        if !reward.is_finite() || !state.valid() || !next.valid() {
+            return;
         }
+        let s = state.index();
+        let a = action as usize;
+        let sp = next.index();
+        let reward = reward.clamp(-10.0, 10.0);
+        let best = self.q_table[sp]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let error = reward + GAMMA * best - self.q_table[s][a];
+        self.rpe_ema = 0.99 * self.rpe_ema + 0.01 * error.abs();
+        let surprise = (error.abs() / self.rpe_ema.max(0.01)).clamp(0.5, 5.0);
+        let alpha = (self.alpha() * surprise * self.neuro_alpha_mult).clamp(0.0, 1.0);
+        self.q_table[s][a] += alpha * error;
+        self.dyna_record(s, a, reward, sp);
+        self.dyna_plan();
     }
 
     /// Record a real (s, a, r, s') transition into the Dyna-Q model.
+    #[allow(dead_code)]
     fn dyna_record(
         &mut self,
         state_idx: usize,
@@ -507,6 +527,7 @@ impl RlThresholdAgent {
 
     /// Run DYNA_PLANNING_STEPS simulated Q-updates from the stored model.
     /// Deterministic round-robin — no RNG dependency.
+    #[allow(dead_code)]
     fn dyna_plan(&mut self) {
         if self.dyna_model.is_empty() {
             return;
@@ -514,6 +535,7 @@ impl RlThresholdAgent {
         // Rebuild key cache if invalidated.
         if self.dyna_keys.is_empty() {
             self.dyna_keys = self.dyna_model.keys().copied().collect();
+            self.dyna_keys.sort_unstable();
         }
         let n_keys = self.dyna_keys.len();
         let alpha = self.alpha() * self.neuro_alpha_mult;
@@ -546,6 +568,7 @@ impl RlThresholdAgent {
 
     /// Record a transition to trajectory JSONL file (Hermes pattern).
     /// Enables offline RL training from historical data.
+    #[allow(dead_code)]
     fn record_trajectory(&self, s: usize, a: usize, reward: f64, s_prime: usize) {
         let traj_path = self.path.with_extension("trajectories.jsonl");
         // Cap file at ~1MB to prevent disk bloat.
@@ -632,15 +655,37 @@ impl RlThresholdAgent {
             .flat_map(|row| row.iter().copied())
             .collect();
         let persisted = RlPersisted {
+            model_version: 1,
+            transitions: self
+                .dyna_model
+                .iter()
+                .map(|(&(s, a), t)| (s, a, t.reward, t.next_state_idx))
+                .collect(),
             q_table: flattened,
             current_adjustment: self.current_adjustment,
             total_ticks: self.total_ticks,
             total_overflows: self.total_overflows,
             neuro_alpha_mult: self.neuro_alpha_mult,
         };
-        if let Ok(json) = serde_json::to_string_pretty(&persisted) {
-            let _ = std::fs::write(&self.path, json);
+        if let Err(error) = self.write_snapshot(&persisted) {
+            tracing::warn!(%error, "RL snapshot persistence failed");
         }
+    }
+
+    fn write_snapshot(&self, snapshot: &RlPersisted) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(temporary.as_file_mut(), snapshot).map_err(std::io::Error::other)?;
+        temporary.as_file_mut().flush()?;
+        temporary.as_file().sync_all()?;
+        temporary.persist(&self.path).map_err(|error| error.error)?;
+        std::fs::File::open(parent)?.sync_all()?;
+        Ok(())
     }
 }
 
@@ -648,11 +693,28 @@ impl RlThresholdAgent {
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_offline_benchmark_score_is_not_a_live_reward() {
+        assert_eq!(
+            RlThresholdAgent::reward_from_unmeasured_benchmark(100.0),
+            None
+        );
+        assert_eq!(
+            RlThresholdAgent::reward_from_unmeasured_benchmark(0.0),
+            None
+        );
+        assert_eq!(
+            RlThresholdAgent::reward_from_unmeasured_benchmark(f64::NAN),
+            None
+        );
+    }
+
     fn make_agent() -> RlThresholdAgent {
         RlThresholdAgent {
             q_table: [[0.0; NUM_ACTIONS]; NUM_STATES],
             last_state: None,
             last_action: None,
+            before_adjustment: 0.0,
             current_adjustment: 0.0,
             total_ticks: 0,
             total_overflows: 0,
@@ -673,6 +735,68 @@ mod tests {
             compound_at_floor: false,
             swap_growth_streak: 0,
         }
+    }
+
+    #[test]
+    fn neutral_or_conflicting_rows_never_walk_the_live_threshold() {
+        let mut agent = make_agent();
+        let state = RlState::from_metrics(0.4, 0.1, 0);
+        for row in [[0.0; 3], [1.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 1.0]] {
+            agent.q_table[state.index()] = row;
+            for _ in 0..300 {
+                agent.tick(state, false);
+                assert_eq!(agent.current_adjustment, 0.0);
+                assert_eq!(agent.last_action, Some(RlAction::Hold));
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_bands_cannot_alias_a_different_state_or_panic() {
+        let mut agent = make_agent();
+        let valid = RlState::from_metrics(0.2, 0.0, 0);
+        for bad in [
+            RlState {
+                overflow_last_hour: 4,
+                ..valid
+            },
+            RlState {
+                compressor_band: 3,
+                ..valid
+            },
+            RlState {
+                pressure_band: 255,
+                ..valid
+            },
+        ] {
+            agent.tick(bad, false);
+            agent.learn_transition(valid, RlAction::Hold, 1.0, bad);
+            agent.learn_transition(bad, RlAction::Hold, 1.0, valid);
+            assert_eq!(agent.last_action, None);
+            assert_eq!(agent.last_q_value(), 0.0);
+            assert_eq!(agent.dyna_model_size(), 0);
+        }
+    }
+
+    #[test]
+    fn critical_prior_and_overflow_veto_survive_counter_saturation() {
+        let mut agent = RlThresholdAgent::load_or_default(Path::new(""));
+        let critical = RlState::from_metrics(0.99, 0.4, 256);
+        assert_eq!(critical.overflow_last_hour, 3);
+        agent.total_ticks = u64::MAX;
+        agent.tick(critical, true);
+        assert_eq!(agent.last_action, Some(RlAction::Lower5pp));
+        assert_eq!(agent.total_ticks, u64::MAX);
+        agent.q_table[critical.index()] = [0.0, 0.0, 5.0];
+        agent.tick(critical, false);
+        assert_eq!(agent.last_action, Some(RlAction::Hold));
+        let calm = RlState::from_metrics(0.3, 0.1, 0);
+        agent.q_table[calm.index()] = [0.0, 0.0, 5.0];
+        agent.tick(calm, true);
+        assert_eq!(agent.last_action, Some(RlAction::Hold));
+        agent.current_adjustment = ADJUSTMENT_CEIL;
+        agent.tick(calm, false);
+        assert_eq!(agent.last_action, Some(RlAction::Hold));
     }
 
     #[test]
@@ -748,35 +872,16 @@ mod tests {
     }
 
     #[test]
-    fn test_overflow_penalizes_action() {
+    fn environmental_ticks_do_not_train_q_or_dyna() {
         let mut agent = make_agent();
-        let state = RlState::from_metrics(0.85, 0.40, 0);
-        agent.tick(state, false);
-        let prev_state = agent.last_state.unwrap();
-        let prev_action = agent.last_action.unwrap();
-        let prev_q = agent.q_table[prev_state.index()][prev_action as usize];
-        let state2 = RlState::from_metrics(0.90, 0.70, 1);
-        agent.tick(state2, true);
-        let new_q = agent.q_table[prev_state.index()][prev_action as usize];
-        assert!(
-            new_q < prev_q,
-            "overflow must decrease Q: prev={prev_q} new={new_q}"
-        );
-    }
-
-    #[test]
-    fn test_stable_rewards_action() {
-        let mut agent = make_agent();
-        let state = RlState::from_metrics(0.30, 0.10, 0);
+        let before = agent.q_table;
         for _ in 0..50 {
-            agent.tick(state, false);
+            agent.tick(RlState::from_metrics(0.30, 0.10, 0), false);
+            agent.tick(RlState::from_metrics(0.90, 0.70, 1), true);
         }
-        let row = &agent.q_table[state.index()];
-        let max_q = row.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            max_q > 0.0,
-            "after many stable ticks, best Q should be positive: {max_q}"
-        );
+        assert_eq!(agent.q_table, before);
+        assert_eq!(agent.dyna_model_size(), 0);
+        assert_eq!(agent.total_overflows(), 50);
     }
 
     #[test]
@@ -841,43 +946,26 @@ mod tests {
     }
 
     #[test]
-    fn test_ema_converges_faster_than_fixed_alpha() {
-        // Darwinian selection: EMA agent vs hypothetical fixed-alpha agent.
-        // Both see 50 stable ticks then 20 overflow ticks.
-        // EMA should have higher Q variance (learned more from early data).
+    fn explicit_transition_updates_only_identified_state_and_action() {
         let mut agent = make_agent();
-        let calm = RlState::from_metrics(0.30, 0.10, 0);
-        for _ in 0..50 {
-            agent.tick(calm, false);
-        }
-        let q_after_calm: f64 = agent.q_table[calm.index()]
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        // After 50 calm ticks, best Q should be meaningfully positive
-        // because early high alpha accumulated reward faster.
-        assert!(
-            q_after_calm > 2.0,
-            "EMA agent should learn fast from early data: best_q={q_after_calm}"
-        );
+        let origin = RlState::from_metrics(0.85, 0.40, 0);
+        let next = RlState::from_metrics(0.30, 0.10, 0);
+        agent.tick(next, false);
+        agent.learn_transition(origin, RlAction::Lower5pp, 1.0, next);
+        assert!(agent.q_table[origin.index()][RlAction::Lower5pp as usize] > 0.0);
+        assert_eq!(agent.dyna_model_size(), 1);
+        assert_eq!(agent.q_table[next.index()], [0.0; NUM_ACTIONS]);
     }
 
     #[test]
-    fn test_inject_external_reward_nudges_q() {
+    fn unscoped_reward_cannot_train() {
         let mut agent = make_agent();
-        let state = RlState::from_metrics(0.60, 0.40, 0);
-        agent.tick(state, false);
-
-        let s = agent.last_state.unwrap().index();
-        let a = agent.last_action.unwrap() as usize;
-        let q_before = agent.q_table[s][a];
-
+        agent.tick(RlState::from_metrics(0.85, 0.40, 0), false);
+        let before = agent.q_table;
         agent.inject_external_reward(-5.0);
-        let q_after = agent.q_table[s][a];
-        assert!(
-            q_after < q_before,
-            "negative external reward should decrease Q: {q_after} < {q_before}"
-        );
+        agent.inject_external_reward(5.0);
+        assert_eq!(agent.q_table, before);
+        assert_eq!(agent.dyna_model_size(), 0);
     }
 
     #[test]
@@ -895,54 +983,11 @@ mod tests {
     }
 
     #[test]
-    fn test_shaped_reward_pressure_drop_beats_no_change() {
-        // Agent starting at high pressure (band 2 → 0.90) dropping to low (band 0 → 0.35)
-        // should accumulate higher Q than agent that stays at same pressure.
-        let mut agent_drop = make_agent();
-        agent_drop.prev_pressure = 0.90; // start high
-        let high_state = RlState::from_metrics(0.85, 0.40, 0); // band 2
-        let low_state = RlState::from_metrics(0.30, 0.10, 0); // band 0
-        agent_drop.tick(high_state, false); // prev=0.90, cur=0.90, shaped≈0
-        agent_drop.tick(low_state, false); // prev=0.90, cur=0.35, shaped= 0.81-0.1225=+0.6875
-
-        let mut agent_flat = make_agent();
-        agent_flat.prev_pressure = 0.90;
-        agent_flat.tick(high_state, false);
-        agent_flat.tick(high_state, false); // stays at 0.90, shaped=0
-
-        // The drop agent's Q for the first state should be higher (better reward received)
-        let q_drop: f64 = agent_drop.q_table[high_state.index()]
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        let q_flat: f64 = agent_flat.q_table[high_state.index()]
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            q_drop > q_flat,
-            "pressure drop should yield higher Q than staying high: drop={q_drop} flat={q_flat}"
-        );
-    }
-
-    #[test]
-    fn test_shaped_overflow_still_dominates() {
-        // Even with positive shaping, repeated overflow ticks must push Q strongly negative.
+    fn explicit_negative_transition_updates_q() {
         let mut agent = make_agent();
-        let high = RlState::from_metrics(0.85, 0.70, 2);
-        // Run enough overflow ticks to accumulate penalty (first tick has no prev_state update)
-        for _ in 0..5 {
-            agent.tick(high, true);
-        }
-        // The best Q value across all actions for this state should be negative
-        let best_q = agent.q_table[high.index()]
-            .iter()
-            .cloned()
-            .fold(f64::NEG_INFINITY, f64::max);
-        assert!(
-            best_q < 0.0,
-            "repeated overflow must push best Q negative: best_q={best_q}"
-        );
+        let state = RlState::from_metrics(0.85, 0.70, 2);
+        agent.learn_transition(state, RlAction::Hold, -1.0, state);
+        assert!(agent.q_table[state.index()][RlAction::Hold as usize] < 0.0);
     }
 
     #[test]
@@ -969,107 +1014,24 @@ mod tests {
     }
 
     #[test]
-    fn test_rpe_steady_surprise_factor_near_one() {
-        // When RPE is consistent, rpe_ema converges to |rpe|, so surprise_factor → 1.0.
+    fn test_environmental_ticks_preserve_prediction_error() {
         let mut agent = make_agent();
+        let before = agent.rpe_ema;
         let state = RlState::from_metrics(0.50, 0.30, 0);
-        // Warm up with many stable ticks so rpe_ema tracks steady RPE.
         for _ in 0..500 {
             agent.tick(state, false);
         }
-        // After convergence the rpe_ema should roughly equal the current |rpe|.
-        // We can verify indirectly: rpe_ema should be a reasonable positive value (not 1.0 or 0.0).
-        assert!(
-            agent.rpe_ema > 0.0,
-            "rpe_ema must remain positive: {}",
-            agent.rpe_ema
-        );
-        assert!(
-            agent.rpe_ema < 50.0,
-            "rpe_ema should not explode: {}",
-            agent.rpe_ema
-        );
-        // In steady state the effective alpha should stay near base alpha (factor ≈ 1).
-        // We can't directly measure surprise_factor here, but we verify rpe_ema is bounded.
-        let ratio = agent.rpe_ema / agent.rpe_ema.max(0.01);
-        assert!(
-            (ratio - 1.0).abs() < 1e-9,
-            "rpe_ema / max(rpe_ema, 0.01) == 1.0 in steady state"
-        );
+        assert_eq!(agent.rpe_ema, before);
     }
 
     #[test]
-    fn test_rpe_spike_amplifies_alpha() {
-        // After a large unexpected overflow following many stable ticks,
-        // the surprise_factor should temporarily exceed 1.0, boosting the Q update.
+    fn explicit_transition_updates_prediction_error() {
         let mut agent = make_agent();
-        let calm = RlState::from_metrics(0.30, 0.10, 0);
-        // Warm up: stable ticks → rpe_ema tracks small stable RPE.
-        for _ in 0..200 {
-            agent.tick(calm, false);
-        }
-        let rpe_ema_before = agent.rpe_ema;
-
-        // Now fire an overflow from a high-pressure state — large RPE spike.
-        let high = RlState::from_metrics(0.90, 0.80, 3);
-        agent.tick(high, true);
-        // The rpe_ema should increase because a large |rpe| was observed.
-        // (It won't jump all the way because of the 0.01 decay weight, but it moves up.)
-        assert!(
-            agent.rpe_ema >= rpe_ema_before * 0.99,
-            "rpe_ema should not drop after a spike: before={} after={}",
-            rpe_ema_before,
-            agent.rpe_ema
-        );
-        // The Q update on tick(high, true) applied to the PREVIOUS state (calm).
-        // Verify that some Q entry for the calm state was updated (non-zero).
-        let calm_q_sum: f64 = agent.q_table[calm.index()]
-            .iter()
-            .copied()
-            .map(f64::abs)
-            .sum();
-        assert!(
-            calm_q_sum > 0.0,
-            "Q for calm state must be updated after overflow spike: sum={calm_q_sum}"
-        );
-    }
-
-    #[test]
-    fn test_rpe_surprise_factor_clamp_prevents_runaway() {
-        // Even with a massive RPE, surprise_factor must never exceed 5.0.
-        // Effective alpha must never exceed alpha() * 5.0.
-        let mut agent = make_agent();
-        // Force rpe_ema to a tiny value so any real RPE creates huge ratio.
-        agent.rpe_ema = 0.001;
-        let base_alpha = agent.alpha();
-
         let state = RlState::from_metrics(0.90, 0.80, 3);
-        // Two ticks needed: first records (state, action), second applies Q update.
-        agent.tick(state, false);
-        agent.tick(state, true); // overflow → huge RPE relative to tiny rpe_ema
-
-        // If clamp works, Q change is bounded by alpha * 5.0 * |td_error|.
-        // We verify indirectly: no NaN or infinite values in Q table.
-        for row in &agent.q_table {
-            for &q in row {
-                assert!(
-                    q.is_finite(),
-                    "Q values must remain finite after large RPE spike: {q}"
-                );
-            }
-        }
-        // And rpe_ema has grown (0.99 * 0.001 + 0.01 * big_rpe > 0.001).
-        assert!(
-            agent.rpe_ema > 0.001,
-            "rpe_ema must grow after spike: {}",
-            agent.rpe_ema
-        );
-        // Max effective_alpha seen can be reconstructed: base_alpha * 5 (max clamp).
-        let max_effective = base_alpha * 5.0;
-        assert!(
-            max_effective < 1.0 + 1e-9,
-            "clamped effective_alpha must stay < 1.0: {max_effective}"
-        );
+        agent.rpe_ema = 0.001;
+        agent.learn_transition(state, RlAction::Hold, -5.0, state);
+        assert!(agent.rpe_ema > 0.001);
+        assert!(agent.q_table.iter().flatten().all(|q| q.is_finite()));
     }
 
     #[test]
@@ -1086,6 +1048,8 @@ mod tests {
             .flat_map(|row| row.iter().copied())
             .collect();
         let persisted = RlPersisted {
+            model_version: 0,
+            transitions: Vec::new(),
             q_table: flattened,
             current_adjustment: agent.current_adjustment,
             total_ticks: agent.total_ticks,
@@ -1102,43 +1066,44 @@ mod tests {
     }
 
     #[test]
-    fn test_dyna_q_amplifies_learning() {
-        // Agent WITH Dyna-Q (default) should learn faster than one without.
-        // Both see the same 30-tick sequence of high→low pressure transitions.
-        let mut agent_dyna = make_agent();
-        let mut agent_nodyna = make_agent();
-
+    fn dyna_snapshot_recovers_without_replaying_updates() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("rl.json");
+        let mut agent = make_agent();
+        agent.path = path.clone();
         let high = RlState::from_metrics(0.85, 0.70, 2);
         let low = RlState::from_metrics(0.30, 0.10, 0);
-        for _ in 0..15 {
-            agent_dyna.tick(high, true);
-            agent_dyna.tick(low, false);
-
-            // Simulate no-dyna by clearing model each tick.
-            agent_nodyna.tick(high, true);
-            agent_nodyna.dyna_model.clear();
-            agent_nodyna.dyna_keys.clear();
-            agent_nodyna.tick(low, false);
-            agent_nodyna.dyna_model.clear();
-            agent_nodyna.dyna_keys.clear();
+        agent.learn_transition(high, RlAction::Lower5pp, 1.0, low);
+        agent.persist();
+        let recovered = RlThresholdAgent::load_or_default(&path);
+        assert_eq!(recovered.dyna_model_size(), 1);
+        for (got_row, expected_row) in recovered.q_table.iter().zip(&agent.q_table) {
+            for (&got, &expected) in got_row.iter().zip(expected_row) {
+                if expected == 0.0 {
+                    assert_eq!(got, 0.0);
+                } else {
+                    assert!(
+                        (got - expected).abs() <= 1e-12,
+                        "Q-value drift on recovery: got={got} expected={expected}"
+                    );
+                }
+            }
         }
+        assert_eq!(
+            RlThresholdAgent::load_or_default(&path).q_table,
+            recovered.q_table
+        );
+    }
 
-        // Dyna agent should have more model entries and different Q-values.
-        assert!(
-            agent_dyna.dyna_model_size() > 0,
-            "dyna model should have entries"
-        );
-        // Compare Q-value spread: dyna should have more differentiated Q-values
-        // (higher variance) because planning amplifies learning from each transition.
-        let variance = |qt: &[[f64; NUM_ACTIONS]; NUM_STATES]| -> f64 {
-            let vals: Vec<f64> = qt.iter().flat_map(|r| r.iter().copied()).collect();
-            let mean = vals.iter().sum::<f64>() / vals.len() as f64;
-            vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / vals.len() as f64
-        };
-        assert!(
-            variance(&agent_dyna.q_table) > variance(&agent_nodyna.q_table),
-            "dyna agent should have more differentiated Q-values"
-        );
+    #[test]
+    fn dyna_replays_explicit_transitions() {
+        let mut agent = make_agent();
+        let high = RlState::from_metrics(0.85, 0.70, 2);
+        let low = RlState::from_metrics(0.30, 0.10, 0);
+        agent.learn_transition(high, RlAction::Lower5pp, 1.0, low);
+        let before = agent.q_table[high.index()][RlAction::Lower5pp as usize];
+        agent.dyna_plan();
+        assert!(agent.q_table[high.index()][RlAction::Lower5pp as usize] > before);
     }
 
     #[test]

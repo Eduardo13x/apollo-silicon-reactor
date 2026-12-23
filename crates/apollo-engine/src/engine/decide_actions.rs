@@ -11,8 +11,9 @@ use crate::engine::audit_types::DecisionReason;
 use crate::engine::cognitive_model::{
     AdaptivePerception, CognitiveCore, ProcessObservation, SharedZ, TeacherEvidence,
 };
-use crate::engine::cognitive_targeting::ThreadObservation;
+use crate::engine::cognitive_targeting::{ThreadObservation, ThreadProbeBudget};
 use crate::engine::janelia_opportunity::{in_janelia_scope, JaneliaOpportunity};
+use crate::engine::mach_qos::{MachQoSManager, ThreadSnapshot};
 use crate::engine::outcome_tracker::{HopGroupWeight, PatternWeight, WorkloadHop};
 use crate::engine::overflow_guard::OverflowThresholds;
 use crate::engine::safety::ProtectionLevel;
@@ -120,6 +121,9 @@ const BLOCKER_APPS: [&str; 7] = [
 
 #[derive(Debug, Clone)]
 pub struct DecisionOutput {
+    pub lineage_us: u64,
+    pub native_path_us: u64,
+    pub native_path_queries: u64,
     pub context: InteractiveContext,
     pub reactor_event_weight: f64,
     pub blockers: Vec<BlockerScore>,
@@ -152,26 +156,77 @@ pub struct DecisionOutput {
     pub cognitive_frame: crate::engine::cognitive_model::ApolloDecisionFrame,
 }
 
+/// Probe the kernel without monopolizing the manager shared with QoS
+/// actuation. Only the blocked-PID checks and CPU-history update need it.
+/// Never retain thread indices across decision cycles.
+fn observe_scoped_candidate(
+    qos: &std::sync::Arc<std::sync::Mutex<MachQoSManager>>,
+    pid: u32,
+    round: u64,
+    probe: impl FnOnce(u32) -> Option<((u64, u64), Vec<ThreadSnapshot>)>,
+) -> Option<ThreadObservation> {
+    {
+        let mgr = qos.lock().unwrap_or_else(|e| e.into_inner());
+        if !mgr.thread_probe_permitted(pid) {
+            return None;
+        }
+    }
+
+    let (birth, threads) = probe(pid)?;
+    if threads.len() < 2 {
+        return None;
+    }
+
+    let mut mgr = qos.lock().unwrap_or_else(|e| e.into_inner());
+    // Another QoS writer may have blocked the task while Mach was queried.
+    if !mgr.thread_probe_permitted(pid) {
+        return None;
+    }
+    let analysis = mgr.analyze_scoped_threads(pid, &threads, Some((round, birth)));
+    Some(ThreadObservation {
+        birth_usec: birth.1,
+        pattern: analysis.pattern,
+        hot: analysis.hot,
+        cold: analysis.cold,
+        thread_count: analysis.thread_count as u32,
+        active_count: analysis.active_count as u32,
+    })
+}
+
 /// Returns true if the process name contains a known interactive app pattern.
 ///
 /// Exported so `process_enrichment::convert_and_merge_heuristic_decisions` can apply
 /// the same guard — [Saltzer & Kaashoek 2009] Complete Mediation: every path to a
 /// privileged action must pass through the same access control point.
 pub fn is_interactive_app_name(name: &str) -> bool {
+    thread_local! {
+        static NAMES: std::cell::RefCell<NameCache> =
+            const { std::cell::RefCell::new(NameCache::new(classify_builtin_name)) };
+    }
+    NAMES.with_borrow_mut(|cache| cache.classify(name))
+}
+
+const NAME_SLOTS: usize = 512;
+type NameCache = crate::engine::match_engine::ExactNameCache<bool, NAME_SLOTS>;
+
+fn classify_builtin_name(name: &str) -> bool {
     // Short names (≤4 chars, e.g., "Arc", "Code", "Zed") need word-boundary
     // matching to prevent substring false positives like "Arc" → "Arcade" or
     // "Code" → "Bytecode". Longer names are unambiguous via plain substring.
     // Routed through match_engine::word_boundary_contains (lifted from
     // safety::matches_dev_runtime, commit 5843bc0).
     let lc = name.to_ascii_lowercase();
-    INTERACTIVE_APPS.iter().any(|n| {
-        let n_lc = n.to_ascii_lowercase();
-        if n_lc.len() <= 4 {
-            crate::engine::match_engine::word_boundary_contains(&lc, &n_lc)
-        } else {
-            lc.contains(&n_lc)
-        }
-    })
+    static PATTERNS: OnceLock<[String; INTERACTIVE_APPS.len()]> = OnceLock::new();
+    PATTERNS
+        .get_or_init(|| INTERACTIVE_APPS.map(str::to_ascii_lowercase))
+        .iter()
+        .any(|n_lc| {
+            if n_lc.len() <= 4 {
+                crate::engine::match_engine::word_boundary_contains(&lc, n_lc)
+            } else {
+                lc.contains(n_lc)
+            }
+        })
 }
 
 fn is_interactive_base(name: &str) -> bool {
@@ -205,6 +260,78 @@ fn distill_tick_scale_for_action(
 /// mediation [Saltzer & Kaashoek 2009].
 pub fn learned_pattern_matches(name_lc: &str, pattern_lc: &str) -> bool {
     name_lc.contains(pattern_lc) || (name_lc.len() >= 8 && pattern_lc.starts_with(name_lc))
+}
+
+/// One immutable view per decision. The existing policy cache checks the
+/// complete pattern list before sharing its ASCII-insensitive automaton.
+struct LearnedNames {
+    lower: Vec<String>,
+    contains: Option<std::sync::Arc<aho_corasick::AhoCorasick>>,
+}
+
+type LearnedSlot = Option<(Vec<String>, std::rc::Rc<LearnedNames>)>;
+
+impl LearnedNames {
+    fn bounded(patterns: &[String]) -> bool {
+        patterns.len() <= 512 && patterns.iter().all(|p| p.len() <= 128)
+    }
+
+    // No PID or permission survives a cycle. An exact list hit also skips
+    // sorting, hashing and the shared matcher lock. Never hold a TLS borrow
+    // while deciding or querying the OS.
+    fn prepared(patterns: &[String], slot: &mut LearnedSlot) -> std::rc::Rc<Self> {
+        if !crate::engine::match_engine::name_indexes_enabled() {
+            return std::rc::Rc::new(Self::new(patterns));
+        }
+        if let Some((previous, index)) = slot.as_ref() {
+            if previous.as_slice() == patterns {
+                return std::rc::Rc::clone(index);
+            }
+        }
+        let index = std::rc::Rc::new(Self::new(patterns));
+        *slot = Self::bounded(patterns).then(|| (patterns.to_vec(), std::rc::Rc::clone(&index)));
+        index
+    }
+
+    fn new(patterns: &[String]) -> Self {
+        let mut lower: Vec<_> = patterns.iter().map(|s| s.to_ascii_lowercase()).collect();
+        // Bound additional compilation and storage; use the original scan
+        // for tiny lists, oversized input, or an unavailable matcher.
+        let indexable = patterns.len() >= 5 && Self::bounded(patterns);
+        let contains = if indexable && crate::engine::match_engine::name_indexes_enabled() {
+            lower.sort_unstable();
+            crate::engine::safety::cached_policy_protected_ac(&lower)
+        } else {
+            None
+        };
+        Self { lower, contains }
+    }
+
+    fn interactive(&self, name_lc: &str) -> bool {
+        let Some(ac) = &self.contains else {
+            return self
+                .lower
+                .iter()
+                .any(|p| learned_pattern_matches(name_lc, p));
+        };
+        if ac.is_match(name_lc) {
+            return true;
+        }
+        // macOS may truncate the *process*, not the learned pattern.
+        // All extensions of a prefix are contiguous in the sorted table.
+        name_lc.len() >= 8
+            && self
+                .lower
+                .get(self.lower.partition_point(|p| p.as_str() < name_lc))
+                .is_some_and(|p| p.starts_with(name_lc))
+    }
+
+    fn noise(&self, name_lc: &str) -> bool {
+        match &self.contains {
+            Some(ac) => ac.is_match(name_lc),
+            None => self.lower.iter().any(|p| name_lc.contains(p.as_str())),
+        }
+    }
 }
 
 // Static-pattern AC bundles: single-pass substring scan per name instead of
@@ -290,34 +417,27 @@ fn top_blockers(
     sys: &System,
     snapshot: &SystemSnapshot,
     reactor_event_weight: f64,
-    learned_interactive: &[String],
+    interactive_lc: &LearnedNames,
 ) -> Vec<BlockerScore> {
     let mut blockers = Vec::new();
 
-    // Pre-lowercase learned patterns once for this function.
-    let interactive_lc: Vec<String> = learned_interactive
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
     let interactive_waiters = snapshot
         .top_processes
         .iter()
         .filter(|p| {
-            let lc = p.name.to_ascii_lowercase();
-            (is_interactive_base(&p.name)
-                || interactive_lc
-                    .iter()
-                    .any(|pat| learned_pattern_matches(&lc, pat)))
-                && p.cpu_usage < 8.0
+            p.cpu_usage < 8.0
                 && p.memory_usage > 100 * 1024 * 1024
+                && (is_interactive_base(&p.name)
+                    || (!interactive_lc.lower.is_empty()
+                        && interactive_lc.interactive(&p.name.to_ascii_lowercase())))
         })
         .count() as f64;
 
     let interactive_wait_ratio = (interactive_waiters / 5.0).clamp(0.0, 1.0);
 
     for (pid, process) in sys.processes() {
-        let name = process.name().to_string();
-        if !is_known_blocker(&name) {
+        let name = process.name();
+        if !is_known_blocker(name) {
             continue;
         }
 
@@ -334,7 +454,7 @@ fn top_blockers(
 
         if score > 0.30 {
             blockers.push(BlockerScore {
-                name,
+                name: name.to_owned(),
                 pid: pid.as_u32(),
                 score,
                 blocker_cpu_spike: cpu,
@@ -391,7 +511,7 @@ const MIN_PROCESS_EFFECTIVENESS_OBSERVATIONS: u32 = 10;
 fn learned_yield_for_candidate(
     name: &str,
     effectiveness: &crate::engine::effectiveness_tracker::EffectivenessTracker,
-    hop_groups: &HashMap<WorkloadHop, HopGroupWeight>,
+    hop_group: Option<&HopGroupWeight>,
 ) -> Option<f64> {
     if let Some(process) = effectiveness
         .get(name)
@@ -400,10 +520,7 @@ fn learned_yield_for_candidate(
         return Some(process.blended_score);
     }
 
-    let hop = WorkloadHop::from_process_name(name);
-    hop_groups
-        .get(&hop)
-        .map(|group| 0.5 * group.effectiveness() + 0.5 * group.predicted_effectiveness)
+    hop_group.map(|group| 0.5 * group.effectiveness() + 0.5 * group.predicted_effectiveness)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,15 +619,14 @@ pub fn decide_actions(
     // this function reads it — it changes no decision.
     world_identity: Option<WorldIdentity>,
 ) -> DecisionOutput {
-    // Pre-lowercase learned patterns once (avoids per-process allocations).
-    let interactive_lc: Vec<String> = learned_interactive
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let noise_lc: Vec<String> = learned_noise
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
+    thread_local! {
+        static INTERACTIVE: std::cell::RefCell<LearnedSlot> = const { std::cell::RefCell::new(None) };
+        static NOISE: std::cell::RefCell<LearnedSlot> = const { std::cell::RefCell::new(None) };
+    }
+    let interactive_lc =
+        INTERACTIVE.with_borrow_mut(|slot| LearnedNames::prepared(learned_interactive, slot));
+    let noise_lc = NOISE.with_borrow_mut(|slot| LearnedNames::prepared(learned_noise, slot));
+    let needs_lowercase = !learned_interactive.is_empty() || !learned_noise.is_empty();
 
     // System-wide CPU stall signal: when more than half of the tracked
     // pids are spending ≥85% of their CPU-wanting time in the run queue,
@@ -548,13 +664,11 @@ pub fn decide_actions(
     let is_interactive = |name: &str, name_lc: &str, pid: u32| -> bool {
         app_bundle_pids.contains(&pid)
             || is_interactive_base(name)
-            || interactive_lc
-                .iter()
-                .any(|p| learned_pattern_matches(name_lc, p))
+            || interactive_lc.interactive(name_lc)
             || behavior_interactive_pids.contains(&pid)
     };
     let is_background_noise = |name: &str, name_lc: &str| -> bool {
-        is_background_noise_base(name) || noise_lc.iter().any(|p| name_lc.contains(p.as_str()))
+        is_background_noise_base(name) || noise_lc.noise(name_lc)
     };
 
     let mut other_actions: Vec<RootAction> = Vec::new();
@@ -566,9 +680,35 @@ pub fn decide_actions(
     // Dev-first: protect critical background workloads and their children.
     // Uses Aho-Corasick OnceLock fast-paths: single-pass substring scan vs
     // O(N_patterns × name.len) per .iter().any(.contains()) loop.
+    let lineage_start = std::time::Instant::now();
+    let mut path_time = std::time::Duration::ZERO;
+    let mut path_queries = 0;
+    let mut families = crate::engine::protection_lineage::FamilyProtection::default();
+    let family_ac = crate::engine::safety::cached_policy_protected_ac(policy_protected);
     let mut critical_pids: HashSet<u32> = HashSet::new();
     for (pid, process) in sys.processes() {
         let name = process.name();
+        let id = pid.as_u32();
+        let path = app_bundle_pids
+            .contains(&id)
+            .then(|| {
+                path_queries += 1;
+                let started = std::time::Instant::now();
+                let path = crate::engine::proc_taskinfo::get_proc_path(id);
+                path_time += started.elapsed();
+                path
+            })
+            .flatten();
+        families.observe(
+            id,
+            crate::engine::safety::freeze_is_permitted(
+                name,
+                policy_protected,
+                family_ac.as_deref(),
+            )
+            .is_err(),
+            path.as_deref(),
+        );
         if crate::engine::safety::is_critical_background_name(name) {
             critical_pids.insert(pid.as_u32());
         }
@@ -611,34 +751,14 @@ pub fn decide_actions(
         }
     }
 
-    // F2: brand allowlists miss Helium/Arc/Edge. Bundle prefix + parent walk
-    // add freeze protection; they never remove it. Path syscalls only for
-    // PIDs already known to live in a .app (enrichment cache).
-    let lineage_samples: Vec<crate::engine::protection_lineage::LineageSample> = sys
-        .processes()
-        .iter()
-        .map(|(pid, process)| {
-            let pid_u32 = pid.as_u32();
-            crate::engine::protection_lineage::LineageSample {
-                pid: pid_u32,
-                ppid: process.parent().map(|p| p.as_u32()).unwrap_or(0),
-                name: process.name().to_string(),
-                path: if app_bundle_pids.contains(&pid_u32) {
-                    crate::engine::proc_taskinfo::get_proc_path(pid_u32)
-                } else {
-                    None
-                },
-            }
-        })
-        .collect();
-    for pid in
-        crate::engine::protection_lineage::freeze_forbidden_pids(&lineage_samples, policy_protected)
-    {
-        critical_pids.insert(pid);
-    }
+    critical_pids.extend(families.finish(|pid| {
+        sys.process(sysinfo::Pid::from_u32(pid))
+            .map(|p| p.parent().map_or(0, |pp| pp.as_u32()))
+    }));
+    let lineage_us = lineage_start.elapsed().as_micros() as u64;
 
     let context = context_from_pressure(snapshot, &thresholds);
-    let blockers = top_blockers(sys, snapshot, reactor_event_weight, learned_interactive);
+    let blockers = top_blockers(sys, snapshot, reactor_event_weight, &interactive_lc);
 
     // User context: when the user is actively present and system is only at BackgroundPressure,
     // skip background throttling entirely — fluidity > marginal pressure relief.
@@ -660,10 +780,11 @@ pub fn decide_actions(
         };
 
     // Perception only: candidates + features. Ranking is CognitiveCore::rank.
+    let p_oom_30s = crate::engine::shadow_signals::get_p_oom_30s();
     let freeze_skip_by_user = user_ctx.freeze_protected(
         snapshot.pressure.memory_pressure,
         snapshot.pressure.thrashing_score,
-        crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0),
+        p_oom_30s,
     );
     let gate_offset = user_ctx.pressure_gate_offset();
     let cooperation = crate::engine::safety::MacOSCooperationMode::from_pressure_signals(
@@ -680,6 +801,7 @@ pub fn decide_actions(
     );
 
     let mut perception = AdaptivePerception::empty();
+    perception.processes.reserve(sys.processes().len());
     perception.blockers = blockers.clone();
     perception.context = context;
     perception.effective_context = effective_context;
@@ -700,34 +822,55 @@ pub fn decide_actions(
     perception.dram_bandwidth_pct = dram_bandwidth_pct;
     perception.system_cpu_stalled = system_cpu_stalled;
     perception.gate_offset = gate_offset;
-    perception.p_oom_30s = crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0);
+    perception.p_oom_30s = p_oom_30s;
     perception.memory_regime_corroborated =
         crate::engine::shadow_signals::get_memory_regime_corroborated();
     perception.survival_mode = survival_mode;
 
-    let mut qos_guard = qos_mgr.map(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()));
+    let world_workload = world_model
+        .latest_context()
+        .map(|context| context.workload.as_str())
+        .unwrap_or("");
+    let survey = qos_mgr.map(|mgr| {
+        let round = mgr
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .begin_thread_scan();
+        (mgr, round)
+    });
+    let mut thread_budget = ThreadProbeBudget::new(profile);
+    let mut name_lc = String::new();
+    let mut throttle_key = String::new();
     for (pid, process) in sys.processes() {
         let pid_u32 = pid.as_u32();
-        let name = process.name().to_string();
-        let name_lc = name.to_ascii_lowercase();
-        let hop = WorkloadHop::from_process_name(&name);
+        let name = process.name();
+        if needs_lowercase {
+            name_lc.clear();
+            name_lc.push_str(name);
+            name_lc.make_ascii_lowercase();
+        }
+        let hop = WorkloadHop::from_process_name(name);
         let hop_group = hop_groups.get(&hop);
+        throttle_key.clear();
+        throttle_key.push_str("throttle:");
+        throttle_key.push_str(name);
+
         let mut obs = ProcessObservation {
             pid: pid_u32,
-            name: name.clone(),
+            name: name.to_owned(),
             cpu: process.cpu_usage(),
             rss: process.memory(),
             start_sec: process.start_time(),
             critical: critical_pids.contains(&pid_u32),
             habituated: habituated_pids.contains(&pid_u32),
-            interactive: is_interactive(&name, &name_lc, pid_u32),
-            background_noise: is_background_noise(&name, &name_lc),
-            acceleration_permitted: crate::engine::safety::acceleration_permitted(&name),
-            can_hard_throttle: crate::engine::safety::can_hard_throttle(&name),
-            can_freeze: crate::engine::safety::can_freeze(&name),
-            hard_protected: crate::engine::safety::hard_protected_contains(&name),
-            softly_protected: crate::engine::safety::softly_protected_contains(&name),
-            display_pipeline: crate::engine::safety::is_display_pipeline_boost_target(&name),
+            interactive: is_interactive(name, &name_lc, pid_u32),
+            background_noise: is_background_noise(name, &name_lc),
+            acceleration_permitted: crate::engine::safety::acceleration_permitted(name),
+            can_hard_throttle: crate::engine::safety::can_hard_throttle(name),
+            can_freeze: crate::engine::safety::can_freeze(name),
+            hard_protected: crate::engine::safety::hard_protected_contains(name),
+            softly_protected: crate::engine::safety::softly_protected_contains(name),
+            display_pipeline: crate::engine::safety::is_display_pipeline_boost_target(name),
             window_server: name == "WindowServer",
             ml_protected: ml_protected.contains(&pid_u32),
             ipc: ipc_hints.get(&pid_u32).copied().unwrap_or(0.0),
@@ -736,7 +879,7 @@ pub fn decide_actions(
             disk_mbps: io_burst_hints.get(&pid_u32).copied().unwrap_or(0.0),
             anomaly_score: anomaly_hints.get(&pid_u32).copied().unwrap_or(0.0),
             pattern_low_value: pattern_weights
-                .get(&name)
+                .get(name)
                 .map(|w| w.is_low_value_vs_baseline(outcome_baseline))
                 .unwrap_or(false),
             hop_known: hop_group.is_some(),
@@ -746,38 +889,29 @@ pub fn decide_actions(
                 .map(|g| g.predicted_effectiveness)
                 .unwrap_or(0.0),
             hop_needs_exploration: hop_group.map(|g| g.needs_exploration()).unwrap_or(false),
-            causal_throttle_conf: causal_confidence.get(&format!("throttle:{name}")).copied(),
-            world_throttle_do_nothing: matches!(
-                world_model.imagine(&format!("throttle:{name}")),
-                crate::engine::world_model::Imagined::DoNothingDominates { .. }
-            ),
-            world_freeze_do_nothing: matches!(
-                world_model.imagine(&format!("freeze:{name}")),
-                crate::engine::world_model::Imagined::DoNothingDominates { .. }
-            ),
+            causal_throttle_conf: causal_confidence.get(throttle_key.as_str()).copied(),
+            world_throttle_do_nothing: false,
+            world_freeze_do_nothing: false,
             freeze_cooldown: freeze_cooldown.is_in_cooldown(pid_u32),
-            learned_yield: learned_yield_for_candidate(&name, effectiveness, hop_groups),
+            learned_yield: learned_yield_for_candidate(name, effectiveness, hop_group),
             thread: None,
         };
-        if let Some(mgr) = qos_guard.as_mut() {
-            if !obs.critical && obs.cpu >= 15.0 && !obs.interactive {
-                if let Some(threads) = mgr.enumerate_threads(pid_u32) {
-                    if threads.len() >= 2 {
-                        let analysis = mgr.analyze_threads(pid_u32, &threads);
-                        obs.thread = Some(ThreadObservation {
-                            pattern: analysis.pattern,
-                            hot: analysis.hot,
-                            cold: analysis.cold,
-                            thread_count: analysis.thread_count as u32,
-                            active_count: analysis.active_count as u32,
-                        });
+        if thread_budget.can_probe(&obs) {
+            obs.thread = survey.and_then(|(manager, round)| {
+                observe_scoped_candidate(manager, pid_u32, round, |pid| {
+                    use crate::engine::process_identity::ProcessIdentity;
+                    let birth = ProcessIdentity::birth_for_pid(pid)?;
+                    if birth.0 != obs.start_sec {
+                        return None;
                     }
-                }
-            }
+                    let threads = MachQoSManager::enumerate_threads_unlocked(pid)?;
+                    (ProcessIdentity::birth_for_pid(pid) == Some(birth)).then_some((birth, threads))
+                })
+            });
+            thread_budget.account(obs.thread.as_ref());
         }
         perception.processes.push(obs);
     }
-    drop(qos_guard);
 
     {
         let z = SharedZ::encode(
@@ -788,11 +922,26 @@ pub fn decide_actions(
             crate::engine::shadow_signals::get_jepa_latent(),
         );
         let teachers = TeacherEvidence::for_cycle(&freeze_gate, janelia_opportunities_seen);
-        let tick = CognitiveCore::decide_tick(
+        let tick = CognitiveCore::decide_tick_with_veto(
             crate::engine::rsi::GenerationId(crate::engine::shadow_signals::get_rsi_generation_id()),
             &z,
             &teachers,
             &perception,
+            |family, obs| {
+                use crate::engine::cognitive_targeting::WorldVeto;
+                let family = match family {
+                    WorldVeto::Throttle => "throttle",
+                    WorldVeto::Freeze => "freeze",
+                };
+                world_model
+                    .plan_action_against_no_action(
+                        &format!("{family}:{}", obs.name),
+                        world_workload,
+                    )
+                    .is_some_and(|(score, authoritative)| {
+                        authoritative && score.expected_gain <= 0.0
+                    })
+            },
         );
         freeze_gate = tick.freeze_gate;
         low_value_skipped.extend(tick.low_value_skipped);
@@ -850,19 +999,21 @@ pub fn decide_actions(
             ctx_switches_per_sec: crate::engine::shadow_signals::get_ctx_switches_per_sec(),
             distill_tick_scale: None,
         };
+        let foreground_family_pids = families.foreground_family_pids(janelia_ctx.foreground_pid);
         for action in &actions {
-            if in_janelia_scope(action) {
-                janelia_opportunities_seen += 1;
+            if !in_janelia_scope(action) {
+                continue;
+            }
+            janelia_opportunities_seen += 1;
+            if world_identity.is_none() {
+                continue;
             }
             let mut cctx = janelia_ctx.clone();
             cctx.distill_tick_scale =
                 distill_tick_scale_for_action(action, distill_freeze_scale, distill_throttle_scale);
             if let Some((pid, name, _, _)) = action.identity_fields() {
-                cctx.is_foreground_family = crate::engine::protection_lineage::is_foreground_family(
-                    pid,
-                    cctx.foreground_pid,
-                    &lineage_samples,
-                );
+                cctx.is_foreground_family =
+                    cctx.foreground_pid == Some(pid) || foreground_family_pids.contains(&pid);
                 if let Some(obs) = perception.processes.iter().find(|p| p.pid == pid) {
                     cctx.learned_yield = obs.learned_yield;
                 }
@@ -871,14 +1022,9 @@ pub fn decide_actions(
                         RootAction::FreezeProcess { .. } => format!("freeze:{name}"),
                         _ => format!("throttle:{name}"),
                     };
-                    cctx.imagined_margin = match world_model.imagine(&key) {
-                        crate::engine::world_model::Imagined::ActWins { margin } => Some(margin),
-                        crate::engine::world_model::Imagined::DoNothingDominates {
-                            predicted_drop,
-                            natural_drift,
-                        } => Some(predicted_drop - natural_drift),
-                        crate::engine::world_model::Imagined::Unknown => None,
-                    };
+                    cctx.imagined_margin = world_model
+                        .plan_action_against_no_action(&key, world_workload)
+                        .map(|(score, _)| score.expected_gain);
                 }
             }
             if let Some(opportunity) = JaneliaOpportunity::observe(action, &cctx, world_identity) {
@@ -900,6 +1046,9 @@ pub fn decide_actions(
         });
 
         DecisionOutput {
+            lineage_us,
+            native_path_us: path_time.as_micros() as u64,
+            native_path_queries: path_queries,
             context: effective_context,
             reactor_event_weight,
             blockers,
@@ -977,6 +1126,360 @@ mod tests {
     use crate::engine::overflow_guard::OverflowThresholds;
     use crate::engine::types::{LatencyTarget, OptimizationProfile};
 
+    fn observe_thread_candidate(
+        qos: &std::sync::Arc<std::sync::Mutex<MachQoSManager>>,
+        pid: u32,
+        probe: impl FnOnce(u32) -> Option<Vec<ThreadSnapshot>>,
+    ) -> Option<ThreadObservation> {
+        let round = qos.lock().unwrap().begin_thread_scan();
+        observe_scoped_candidate(qos, pid, round, |pid| {
+            probe(pid).map(|threads| ((1, 0), threads))
+        })
+    }
+
+    fn synthetic_threads(cpu_us: u64) -> Vec<ThreadSnapshot> {
+        (0..4)
+            .map(|index| ThreadSnapshot {
+                thread_id: index,
+                user_time_us: cpu_us,
+                system_time_us: 0,
+                cpu_usage_raw: 100,
+                run_state: 1,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn thread_probe_releases_qos_mutex_and_preserves_cpu_deltas() {
+        let qos = std::sync::Arc::new(std::sync::Mutex::new(MachQoSManager::new()));
+        let pid = 123_456;
+        let baseline = observe_thread_candidate(&qos, pid, |actual_pid| {
+            assert_eq!(actual_pid, pid);
+            assert!(
+                qos.try_lock().is_ok(),
+                "kernel probe must run without QoS lock"
+            );
+            Some(synthetic_threads(100_000))
+        })
+        .expect("first sample");
+        assert!(baseline.hot.is_empty());
+        let second = observe_thread_candidate(&qos, pid, |_| {
+            assert!(
+                qos.try_lock().is_ok(),
+                "kernel probe must run without QoS lock"
+            );
+            Some(synthetic_threads(170_000))
+        })
+        .expect("second sample");
+        assert_eq!(second.hot, vec![0, 1, 2, 3]);
+        assert_eq!(second.thread_count, 4);
+        assert_eq!(second.active_count, 4);
+        assert_eq!(
+            second.pattern,
+            crate::engine::mach_qos::ThreadPattern::Saturated
+        );
+    }
+
+    #[test]
+    fn thread_probe_failure_and_single_thread_leave_history_unseeded() {
+        let qos = std::sync::Arc::new(std::sync::Mutex::new(MachQoSManager::new()));
+        let pid = 123_457;
+        assert!(observe_thread_candidate(&qos, pid, |_| None).is_none());
+        assert!(observe_thread_candidate(&qos, pid, |_| {
+            Some(vec![synthetic_threads(100_000).remove(0)])
+        })
+        .is_none());
+        let first_valid = observe_thread_candidate(&qos, pid, |_| Some(synthetic_threads(170_000)))
+            .expect("first complete sample");
+        assert!(
+            first_valid.hot.is_empty(),
+            "insufficient snapshots must not seed CPU deltas"
+        );
+    }
+
+    #[test]
+    fn thread_probe_suppresses_blocked_pid_before_and_after_kernel_call() {
+        let qos = std::sync::Arc::new(std::sync::Mutex::new(MachQoSManager::new()));
+        let pid = 123_458;
+        let result = observe_thread_candidate(&qos, pid, |_| {
+            assert!(qos.try_lock().is_ok());
+            qos.lock().unwrap().mark_blocked(pid);
+            Some(synthetic_threads(100_000))
+        });
+        assert!(
+            result.is_none(),
+            "in-flight block must suppress observation"
+        );
+        let mut invoked = false;
+        let result = observe_thread_candidate(&qos, pid, |_| {
+            invoked = true;
+            Some(synthetic_threads(200_000))
+        });
+        assert!(result.is_none());
+        assert!(!invoked, "blocked task must skip Mach entirely");
+    }
+
+    #[test]
+    fn skipped_round_or_changed_birth_cannot_create_a_hot_thread() {
+        let mut mgr = MachQoSManager::new();
+        let threads = |cpu| {
+            let mut samples = synthetic_threads(cpu);
+            for t in &mut samples {
+                t.cpu_usage_raw = 0;
+            }
+            samples
+        };
+        for (round, birth, expected_hot) in [(1, 10, 0), (3, 10, 0), (4, 10, 4), (5, 11, 0)] {
+            let a =
+                mgr.analyze_scoped_threads(9, &threads(round * 100_000), Some((round, (1, birth))));
+            assert_eq!(a.hot.len(), expected_hot);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "local Mach probe crossover; not a system latency benchmark"]
+    fn bench_bounded_thread_scan() {
+        use crate::engine::process_identity::ProcessIdentity;
+        use std::{hint::black_box, sync::mpsc, time::Instant};
+        let pid = std::process::id();
+        let birth = ProcessIdentity::birth_for_pid(pid).unwrap();
+        let obs = ProcessObservation {
+            pid,
+            cpu: 20.0,
+            ..Default::default()
+        };
+        std::thread::scope(|s| {
+            let mut senders = Vec::new();
+            let ready = std::sync::Arc::new(std::sync::Barrier::new(17));
+            for _ in 0..16 {
+                let (tx, rx) = mpsc::channel::<()>();
+                let ready = ready.clone();
+                senders.push(tx);
+                s.spawn(move || {
+                    ready.wait();
+                    let _ = rx.recv();
+                });
+            }
+            ready.wait();
+            for n in [1, 64] {
+                let measure = |bounded| {
+                    let mut budget = ThreadProbeBudget::new(OptimizationProfile::BalancedRoot);
+                    let start = Instant::now();
+                    let mut calls = 0;
+                    for _ in 0..n {
+                        if bounded && !budget.can_probe(black_box(&obs)) {
+                            continue;
+                        }
+                        if bounded {
+                            assert_eq!(ProcessIdentity::birth_for_pid(pid), Some(birth));
+                        }
+                        let threads = MachQoSManager::enumerate_threads_unlocked(pid).unwrap();
+                        if bounded {
+                            assert_eq!(ProcessIdentity::birth_for_pid(pid), Some(birth));
+                        }
+                        assert!(black_box(threads.len()) >= 10);
+                        // Hold classification constant while measuring actual kernel probes.
+                        let projected = ThreadObservation {
+                            birth_usec: birth.1,
+                            pattern: crate::engine::mach_qos::ThreadPattern::IoBound,
+                            hot: vec![],
+                            cold: (0..10).collect(),
+                            thread_count: threads.len() as u32,
+                            active_count: 1,
+                        };
+                        if bounded {
+                            budget.account(Some(black_box(&projected)));
+                        }
+                        calls += 1;
+                    }
+                    (start.elapsed().as_nanos(), calls)
+                };
+                let mut times = [Vec::new(), Vec::new()];
+                for i in 0..41 {
+                    for j in 0..2 {
+                        let k = (i + j) % 2;
+                        let (ns, calls) = measure(k == 1);
+                        assert_eq!(calls, if k == 1 { 1 } else { n });
+                        times[k].push(ns);
+                    }
+                }
+                for v in &mut times {
+                    v.sort_unstable();
+                }
+                eprintln!("native survey contenders={n}, baseline/limited probes={n}/1; p50 ns={}/{} p95 ns={}/{}",times[0][20],times[1][20],times[0][38],times[1][38]);
+            }
+            drop(senders);
+        });
+    }
+
+    fn original_name_predicate(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        INTERACTIVE_APPS.iter().any(|pat| {
+            let pat = pat.to_ascii_lowercase();
+            if pat.len() <= 4 {
+                crate::engine::match_engine::word_boundary_contains(&lower, &pat)
+            } else {
+                lower.contains(&pat)
+            }
+        })
+    }
+
+    #[test]
+    fn prepared_names_reuse_only_exact_bounded_lists() {
+        use std::rc::Rc;
+        let mut slot = None;
+        let mut other = None;
+        let mut rules = vec!["ExampleApp".to_owned(); 6];
+        let first = LearnedNames::prepared(&rules, &mut slot);
+        let same = LearnedNames::prepared(&rules.clone(), &mut slot);
+        assert!(Rc::ptr_eq(&first, &same));
+        let noise = LearnedNames::prepared(&rules, &mut other);
+        rules.fill("AnotherApp".into());
+        let changed = LearnedNames::prepared(&rules, &mut slot);
+        assert!(!Rc::ptr_eq(&first, &changed));
+        assert!(changed.interactive("anotherapp"));
+        assert!(!changed.interactive("exampleapp"));
+        assert!(noise.noise("exampleapp"));
+        assert!(!LearnedNames::prepared(&[], &mut slot).interactive("anotherapp"));
+        let _ = LearnedNames::prepared(&["x".repeat(129)], &mut slot);
+        assert!(slot.is_none());
+        let _ = LearnedNames::prepared(&vec!["x".to_owned(); 513], &mut slot);
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn learned_name_indexes_match_direct_predicates_across_policy_replacement() {
+        let mut patterns: Vec<_> = [
+            "LongProcessWorker",
+            "Terminal",
+            "clang",
+            "áBC",
+            "Shell",
+            "Shell",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let names = [
+            "longproc",
+            "longpro",
+            "LONGPROCESSWORKER",
+            "Terminal helper",
+            "Clangd",
+            "áBc",
+            "ÁBC",
+            "new-thing",
+            "shell",
+            "",
+            "other",
+        ];
+        let check = |patterns: &[String]| {
+            let view = LearnedNames::new(patterns);
+            for name in names {
+                let lc = name.to_ascii_lowercase();
+                assert_eq!(
+                    view.interactive(&lc),
+                    patterns
+                        .iter()
+                        .any(|p| { learned_pattern_matches(&lc, &p.to_ascii_lowercase()) })
+                );
+                assert_eq!(
+                    view.noise(&lc),
+                    patterns
+                        .iter()
+                        .any(|p| lc.contains(&p.to_ascii_lowercase()))
+                );
+            }
+        };
+        check(&[]);
+        check(&patterns[..3]);
+        let first = LearnedNames::new(&patterns);
+        assert!(first.contains.is_some());
+        assert!(first.interactive("longproc"));
+        assert!(!first.interactive("longpro"));
+        assert!(!first.noise("longproc"));
+        check(&patterns);
+        patterns[0] = "new-thing".into();
+        check(&patterns);
+        assert!(!LearnedNames::new(&patterns).interactive("longproc"));
+        assert!(first.interactive("longproc"));
+        patterns.push(String::new());
+        check(&patterns);
+        patterns.push("x".repeat(129));
+        assert!(LearnedNames::new(&patterns).contains.is_none());
+        check(&patterns);
+        check(&vec!["terminal".to_owned(); 513]);
+    }
+
+    #[test]
+    fn name_cache_preserves_answers_under_churn_and_replacement() {
+        let mut names = vec![
+            String::new(),
+            "CODE-helper".into(),
+            "Bytecode".into(),
+            "Arcade".into(),
+            "Arc".into(),
+            "äCODE".into(),
+            "X".repeat(129),
+        ];
+        names.extend(
+            (0..NAME_SLOTS * 3)
+                .map(|i| format!("{}-{i}", if i % 2 == 0 { "Terminal" } else { "other" })),
+        );
+        let mut cache = NameCache::new(classify_builtin_name);
+        for name in names.iter().chain(names.iter().rev()) {
+            assert_eq!(
+                cache.classify(name),
+                original_name_predicate(name),
+                "{name}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "manual local 1000-cycle replay; prints aggregate times only"]
+    fn name_cache_local_replay() {
+        let capture = std::process::Command::new("/bin/ps")
+            .args(["-axo", "ucomm="])
+            .output()
+            .unwrap();
+        assert!(capture.status.success());
+        let data = String::from_utf8_lossy(&capture.stdout);
+        let names: Vec<_> = data
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert!(!names.is_empty());
+        for name in &names {
+            assert_eq!(is_interactive_app_name(name), original_name_predicate(name));
+        }
+        let replay = |classify: fn(&str) -> bool| {
+            let start = std::time::Instant::now();
+            let mut matches = 0usize;
+            for _ in 0..1000 {
+                for &name in &names {
+                    matches += usize::from(classify(std::hint::black_box(name)));
+                }
+            }
+            (start.elapsed(), matches)
+        };
+        let original = replay(original_name_predicate);
+        let normalized = replay(classify_builtin_name);
+        let cached = replay(is_interactive_app_name);
+        assert_eq!(original.1, normalized.1);
+        assert_eq!(original.1, cached.1);
+        eprintln!(
+            "names={} passes=1000 original={:?} normalized={:?} cached={:?}",
+            names.len(),
+            original.0,
+            normalized.0,
+            cached.0
+        );
+    }
+
     type EmptyDecideParams = (
         Vec<String>,
         Vec<String>,
@@ -1000,9 +1503,7 @@ mod tests {
             predicted_effectiveness: 0.10,
             ..HopGroupWeight::default()
         };
-        let hop_groups = HashMap::from([(WorkloadHop::General, group)]);
-
-        let yield_score = learned_yield_for_candidate("worker", &effectiveness, &hop_groups)
+        let yield_score = learned_yield_for_candidate("worker", &effectiveness, Some(&group))
             .expect("mature process blend");
         assert!((yield_score - 0.86).abs() < 1e-9);
     }
@@ -1019,9 +1520,7 @@ mod tests {
             ..HopGroupWeight::default()
         };
         let expected = 0.5 * group.effectiveness() + 0.5 * group.predicted_effectiveness;
-        let hop_groups = HashMap::from([(WorkloadHop::General, group)]);
-
-        let yield_score = learned_yield_for_candidate("worker", &effectiveness, &hop_groups)
+        let yield_score = learned_yield_for_candidate("worker", &effectiveness, Some(&group))
             .expect("group fallback");
         assert!((yield_score - expected).abs() < 1e-9);
     }
@@ -1115,7 +1614,19 @@ mod tests {
         latency: LatencyTarget,
         reactor: f64,
     ) -> DecisionOutput {
-        let (interactive, noise, weights, pids, ipc, hops, hab, causal, impact) = empty_params();
+        call_decide_with_patterns(snap, sys, profile, latency, reactor, &[], &[])
+    }
+
+    fn call_decide_with_patterns(
+        snap: &SystemSnapshot,
+        sys: &System,
+        profile: OptimizationProfile,
+        latency: LatencyTarget,
+        reactor: f64,
+        interactive: &[String],
+        noise: &[String],
+    ) -> DecisionOutput {
+        let (_, _, weights, pids, ipc, hops, hab, causal, impact) = empty_params();
         let cooldown = crate::engine::freeze_cooldown::FreezeCooldown::new();
         // Default world model: empty predictions -> imagine() == Unknown ->
         // admits everything (no behavior change for legacy tests).
@@ -1127,8 +1638,8 @@ mod tests {
             profile,
             latency,
             reactor,
-            &interactive,
-            &noise,
+            interactive,
+            noise,
             &[],
             OverflowThresholds::default(),
             None,
@@ -1153,6 +1664,58 @@ mod tests {
             &effectiveness,
             None,
         )
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "read-only local process replay; aggregate timings, no actuation"]
+    fn decision_census_replay() {
+        let mut sys = System::new();
+        sys.refresh_processes();
+        let n = sys.processes().len();
+        assert!(n > 10);
+        let snapshot = make_snapshot(30.0, 0.35, 0.15);
+        for count in [0, 64] {
+            use crate::engine::match_engine::REPLAY_DIRECT;
+            let interactive: Vec<_> = (0..count).map(|i| format!("example-app-{i}")).collect();
+            let noise: Vec<_> = (0..count).map(|i| format!("example-noise-{i}")).collect();
+            let run = || {
+                call_decide_with_patterns(
+                    &snapshot,
+                    &sys,
+                    OptimizationProfile::BalancedRoot,
+                    LatencyTarget::Normal,
+                    0.0,
+                    &interactive,
+                    &noise,
+                )
+            };
+            for _ in 0..10 {
+                std::hint::black_box(run());
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for i in 0..250 {
+                let mut outputs = Vec::with_capacity(2);
+                for arm in [i % 2, 1 - i % 2] {
+                    REPLAY_DIRECT.set(arm == 0);
+                    let start = std::time::Instant::now();
+                    let mut result = std::hint::black_box(run());
+                    times[arm].push(start.elapsed().as_micros());
+                    result.lineage_us = 0;
+                    result.native_path_us = 0;
+                    outputs.push(format!("{result:?}"));
+                }
+                REPLAY_DIRECT.set(false);
+                assert!(outputs[0] == outputs[1], "decision mismatch at pair {i}");
+            }
+            for (arm, times) in times.iter_mut().enumerate() {
+                times.sort_unstable();
+                eprintln!(
+                    "decision replay n={n} per_list={count} arm={arm} median_us={} p95_us={}",
+                    times[124], times[237]
+                );
+            }
+        }
     }
 
     // ── context_from_pressure tests ──────────────────────────────────────
@@ -1579,7 +2142,7 @@ mod tests {
         assert!(!production.contains("actions.push(RootAction::FreezeProcess"));
         assert!(!production.contains("actions.push(RootAction::SetThreadQoS"));
         assert!(production.contains("AdaptivePerception"));
-        assert!(production.contains("CognitiveCore::decide_tick("));
+        assert!(production.contains("CognitiveCore::decide_tick_with_veto("));
         assert!(production.contains("CognitiveCore::materialize("));
         assert!(!production.contains("CognitiveCore::authorize("));
         assert!(!production.contains("from_legacy"));
@@ -1743,6 +2306,9 @@ mod tests {
     #[test]
     fn decision_output_debug_derives() {
         let output = DecisionOutput {
+            lineage_us: 0,
+            native_path_us: 0,
+            native_path_queries: 0,
             context: InteractiveContext::InteractiveFocus,
             reactor_event_weight: 0.0,
             blockers: vec![],
@@ -1955,6 +2521,9 @@ mod tests {
     #[test]
     fn decision_output_clone() {
         let output = DecisionOutput {
+            lineage_us: 0,
+            native_path_us: 0,
+            native_path_queries: 0,
             context: InteractiveContext::ThermalConstrained,
             reactor_event_weight: 0.75,
             blockers: vec![],

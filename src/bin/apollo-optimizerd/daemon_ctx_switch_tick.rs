@@ -91,6 +91,7 @@ mod tests {
             applied_pids: vec![41],
             stale_pids: vec![42],
             failed_pids: vec![43],
+            ..UnfreezeOutcome::default()
         };
 
         let events = foreground_unfreeze_events(12, &outcome);

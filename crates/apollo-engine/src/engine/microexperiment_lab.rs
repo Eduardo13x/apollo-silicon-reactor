@@ -6,6 +6,8 @@
 //! execution, horizon, and rollback facts close independently.
 
 use crate::engine::exploration_pair::{CompletedExplorationPair, ExperimentId};
+use crate::engine::microexperiment_endpoints::EndpointUtilitySample;
+use crate::engine::pair_receipt_journal::CanaryArmIssue;
 use std::collections::{BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +17,7 @@ use crate::engine::evidence::{EvidenceCandidate, EvidenceReplicationKey};
 use crate::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin,
 };
+use crate::engine::lab_randomization::{LabAllocationReceipt, LabPartition, LabRandomizationPlan};
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
 pub const MAX_OPEN_PAIRS: usize = 32;
@@ -23,6 +26,17 @@ pub const MAX_SHADOW_TERMINAL_MEMORY: usize = 64;
 /// Experiment ids remembered as already counted. Bounded, and large enough
 /// that a replay cannot outlive the memory before the gate is satisfied.
 pub const MAX_CONSUMED_EXPERIMENTS: usize = 512;
+
+/// Exact, bounded historical arm witnesses. The Lab does not interpret them as
+/// a fresh control or grant Gold: the daemon separately verifies them against
+/// the immutable original Journal epoch on each restore and before admitting
+/// an already-consumed gate count.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanaryReceiptWitness {
+    pub experiment_id: ExperimentId,
+    pub treatment: (EndpointUtilitySample, CanaryArmIssue),
+    pub control: (EndpointUtilitySample, CanaryArmIssue),
+}
 /// Shadow arms issued per cycle.
 ///
 /// The emit→expire→emit loop is already rate-limited upstream: a shadow pair
@@ -34,6 +48,9 @@ pub const MAX_SHADOW_ARMS_PER_CYCLE: usize = 4;
 pub const MAX_COMPLETED_PAIRS: usize = 128;
 pub const MAX_GOLD_DEDUP: usize = 128;
 pub const MAX_SERIALIZED_BYTES: usize = 64 * 1024;
+/// A small, descriptive-only natural-observation baseline retained across
+/// restarts. These records are never assigned a causal control arm.
+pub const MAX_SHADOW_BASELINE_RECORDS: usize = 32;
 pub const MAX_ACTION_KEY_BYTES: usize = 96;
 pub const SHADOW_MIN_OPPORTUNITIES: u64 = 500;
 /// Valid Shadow measurements required before Canary. This is *evidence*, not
@@ -556,10 +573,18 @@ pub struct PairDirective {
     pub context: ExplorationContext,
     pub action_key: String,
     pub stratum_hash: u64,
+    /// Prespecified carryover gap; never deduced from the measured outcome.
+    pub washout_cycles: u32,
     pub issued_cycle: u64,
     pub complete_not_before_cycle: u64,
     pub expires_after_cycle: u64,
     pub rollback_required: bool,
+    /// Minted only by the Lab for an actual mutable arm, never for Shadow.
+    /// A witness alone cannot authorize an actuator or certify a comparison.
+    pub issuer_correlation: Option<crate::engine::exploration_scheduler::ProbeCorrelation>,
+    /// Pair-level, pre-outcome allocation. None means legacy/unverified;
+    /// never reconstruct this from a timestamp or a sequence parity.
+    pub prospective_allocation: Option<LabAllocationReceipt>,
     /// Registered only so an episode can bind to it. A Shadow directive is
     /// observe-only: it never reaches `outstanding_control_actions`, so it can
     /// never withhold an action the machine was going to take.
@@ -620,6 +645,20 @@ pub struct NaturalObservationEndpoint {
     pub synthetic: bool,
     pub horizon: HorizonClosure,
     pub utility_micros: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct ShadowBaselineRecord {
+    pair_id: PairId,
+    decision_id: u64,
+    daemon_epoch: u64,
+    family: ActuatorFamily,
+    context: ExplorationContext,
+    stratum_hash: u64,
+    opened_cycle: u64,
+    closed_cycle: u64,
+    horizon_cycles: u32,
+    observed_utility_micros: i64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -706,6 +745,9 @@ pub enum PairRejection {
     ControlNotHonoured,
     /// From a family the gate does not trust for causal evidence.
     UnexpectedFamily,
+    /// A completed producer pair was not backed by both exact current-epoch
+    /// Journal arm measurements. A type-level pair alone is not a receipt.
+    MissingIssuerReceipt,
 }
 
 /// A pair the lab tracks **without acting**.
@@ -734,6 +776,8 @@ struct ShadowPairRecord {
 struct PairRecord {
     candidate: PairCandidate,
     assignment: PairAssignment,
+    #[serde(default)]
+    prospective_allocation: Option<LabAllocationReceipt>,
     first_endpoint: Option<PairEndpoint>,
     second_endpoint: Option<PairEndpoint>,
     washout_elapsed: u32,
@@ -756,6 +800,8 @@ pub struct PairClosure {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct AwaitingComparison {
     pair_id: PairId,
+    #[serde(default)]
+    prospective_partition: Option<LabPartition>,
     control_decision_id: DecisionId,
     treatment_decision_id: DecisionId,
     replication_key: EvidenceReplicationKey,
@@ -774,6 +820,8 @@ pub struct PairGoldRecord {
     pub effect_micros: i64,
     pub effective: bool,
     pub harmful: bool,
+    #[serde(default)]
+    pub prospective_partition: Option<LabPartition>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -804,6 +852,8 @@ pub struct LabMetrics {
     pub shadow_would_open_total: u64,
     /// EVIDENCE. Shadow pairs closed on a valid observed control endpoint.
     pub shadow_measurements_proven_total: u64,
+    /// Bounded natural observations persisted across boot, no randomized control.
+    pub shadow_baseline_records_retained: usize,
     /// Shadow closures refused for an endpoint that was not a clean observed
     /// non-synthetic control no-op.
     pub shadow_measurements_refused_total: u64,
@@ -812,6 +862,7 @@ pub struct LabMetrics {
     pub lab_pairs_accepted: u64,
     pub lab_pairs_duplicate: u64,
     pub lab_pairs_rejected: u64,
+    pub lab_pairs_revoked: u64,
     /// Distinct causal experiments counted — what the gate reads. Markov only.
     pub causal_pairs_consumed: u64,
     /// Complete causal chains observed that grant no authority. Derived from
@@ -885,17 +936,39 @@ pub struct MicroexperimentLabPersisted {
     schema_version: u32,
     origin: ExplorationOrigin,
     next_pair_sequence: u64,
+    #[serde(default)]
+    next_issued_correlation: u64,
+    /// An offline seeded plan is retained for audit, not automatically armed
+    /// after a restart (and never selected by daemon startup).
+    #[serde(default)]
+    prospective_plan: Option<LabRandomizationPlan>,
     open: Vec<PairRecord>,
     /// Shadow-phase bookkeeping. Never read by `issue_ready_arms`, so nothing
     /// here can become a real directive. See `ShadowPairRecord`.
     #[serde(default)]
     shadow_open: Vec<ShadowPairRecord>,
+    #[serde(default)]
+    shadow_baseline: VecDeque<ShadowBaselineRecord>,
+    #[serde(default)]
+    pair_receipt_provenance: crate::engine::pair_receipt_journal::PairReceiptJournalPersisted,
+    #[serde(default)]
+    lab_receipt_provenance: crate::engine::lab_pair_proof::LabPairProofPersisted,
     /// Experiments already counted. **Persisted**: if this lived only in RAM, a
     /// crash between accepting a pair and the next write would let a replay
     /// count the same experiment twice, and the gate would advance on evidence
     /// that existed once.
     #[serde(default)]
     consumed_experiments: VecDeque<ExperimentId>,
+    #[serde(default)]
+    canary_receipt_witnesses: VecDeque<CanaryReceiptWitness>,
+    /// Exact family attribution for post-closure revocation; legacy consumed
+    /// IDs without this proof force a conservative reset rather than guessing.
+    #[serde(default)]
+    consumed_rollout_proofs: VecDeque<(ExperimentId, bool)>,
+    /// Negative evidence is durable: replay of a revoked pair never re-earns
+    /// authority, including after checkpoint/restore.
+    #[serde(default)]
+    revoked_experiments: VecDeque<ExperimentId>,
     completed: VecDeque<CompletedPairSummary>,
     gold_dedup: VecDeque<PairId>,
     #[serde(default)]
@@ -907,6 +980,92 @@ pub struct MicroexperimentLabPersisted {
     metrics: PersistedMetrics,
     rollout: PersistedRollout,
     reserved: String,
+}
+
+impl MicroexperimentLabPersisted {
+    pub fn canary_receipt_witnesses(&self) -> VecDeque<CanaryReceiptWitness> {
+        self.canary_receipt_witnesses.clone()
+    }
+
+    pub fn with_canary_receipt_witnesses(
+        mut self,
+        witnesses: VecDeque<CanaryReceiptWitness>,
+    ) -> Self {
+        self.canary_receipt_witnesses = witnesses;
+        self
+    }
+
+    pub fn credited_experiment_ids(&self) -> Vec<ExperimentId> {
+        self.consumed_rollout_proofs
+            .iter()
+            .filter(|(id, _)| !self.revoked_experiments.contains(id))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub fn active_accepted_credit_total(&self) -> u64 {
+        self.metrics.lab_pairs_accepted
+    }
+
+    /// Withdraw exactly this formerly accepted experiment from a checkpoint;
+    /// keep its persisted consumed tombstone and do not touch physical undo.
+    pub fn revoke_checkpoint_credit(&mut self, id: ExperimentId) -> bool {
+        if self.revoked_experiments.contains(&id) {
+            return false;
+        }
+        let Some((_, markov)) = self
+            .consumed_rollout_proofs
+            .iter()
+            .find(|(claimed, _)| *claimed == id)
+        else {
+            return false;
+        };
+        let markov = *markov;
+        self.revoked_experiments.push_back(id);
+        self.canary_receipt_witnesses
+            .retain(|witness| witness.experiment_id != id);
+        self.metrics.lab_pairs_accepted = self.metrics.lab_pairs_accepted.saturating_sub(1);
+        self.metrics.lab_pairs_revoked = self.metrics.lab_pairs_revoked.saturating_add(1);
+        if markov {
+            self.metrics.causal_pairs_consumed =
+                self.metrics.causal_pairs_consumed.saturating_sub(1);
+            self.rollout.causal_pairs_consumed =
+                self.rollout.causal_pairs_consumed.saturating_sub(1);
+        }
+        if self.rollout.phase != LabPhase::Shadow {
+            let remaining = self.rollout.causal_pairs_consumed;
+            let _ = self.rollout.reset_to_shadow(0);
+            self.rollout.causal_pairs_consumed = remaining;
+        }
+        true
+    }
+
+    /// Legacy Lab control/treatment endpoints used action and overlapping
+    /// cycles, not an issuer-owned ProbeCorrelation -> actual DecisionId join.
+    /// When the daemon's exact-receipt gate is closed, clear these *untrusted
+    /// pending outboxes before restore*, not just at publication, so another
+    /// checkpoint or later software revision cannot replay them as new Gold.
+    /// Completed summaries and the separate certified MicroCanary dedup remain.
+    pub fn quarantine_unverified_causal_outbox(&mut self) {
+        self.pending_gold.clear();
+        self.awaiting_comparison.clear();
+        self.pending_candidates.clear();
+    }
+
+    /// A compacted checkpoint may have dropped the exact issuer history
+    /// needed to re-evaluate previously credited causal pairs. Preserve the
+    /// consumed replay tombstones but persist NO authority built on lost
+    /// receipts; the historical number was not independent proof.
+    pub fn quarantine_unverifiable_rollout_credit(&mut self) {
+        let lost = self.metrics.lab_pairs_accepted;
+        self.metrics.lab_pairs_revoked = self.metrics.lab_pairs_revoked.saturating_add(lost);
+        self.metrics.lab_pairs_accepted = 0;
+        self.metrics.causal_pairs_consumed = 0;
+        self.rollout.causal_pairs_consumed = 0;
+        self.rollout.phase = LabPhase::Shadow;
+        self.consumed_rollout_proofs.clear();
+        self.canary_receipt_witnesses.clear();
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
@@ -943,6 +1102,8 @@ struct PersistedMetrics {
     lab_pairs_duplicate: u64,
     #[serde(default)]
     lab_pairs_rejected: u64,
+    #[serde(default)]
+    lab_pairs_revoked: u64,
     #[serde(default)]
     causal_pairs_consumed: u64,
     /// Arms that passed their deadline. A *detection* event, distinct from the
@@ -1035,9 +1196,17 @@ impl Default for MicroexperimentLabPersisted {
             schema_version: LAB_SCHEMA_VERSION,
             origin: ExplorationOrigin::default(),
             next_pair_sequence: 0,
+            next_issued_correlation: 0,
+            prospective_plan: None,
             open: Vec::new(),
             shadow_open: Vec::new(),
+            shadow_baseline: VecDeque::new(),
+            pair_receipt_provenance: Default::default(),
+            lab_receipt_provenance: Default::default(),
             consumed_experiments: VecDeque::new(),
+            canary_receipt_witnesses: VecDeque::new(),
+            consumed_rollout_proofs: VecDeque::new(),
+            revoked_experiments: VecDeque::new(),
             completed: VecDeque::new(),
             gold_dedup: VecDeque::new(),
             pending_gold: VecDeque::new(),
@@ -1051,6 +1220,32 @@ impl Default for MicroexperimentLabPersisted {
 }
 
 impl MicroexperimentLabPersisted {
+    pub fn lab_receipt_provenance(&self) -> crate::engine::lab_pair_proof::LabPairProofPersisted {
+        self.lab_receipt_provenance.clone()
+    }
+
+    pub fn with_lab_receipt_provenance(
+        mut self,
+        proof: crate::engine::lab_pair_proof::LabPairProofPersisted,
+    ) -> Self {
+        self.lab_receipt_provenance = proof;
+        self
+    }
+    /// Keep this diagnostic-only journal in the same existing bounded, origin
+    /// matched checkpoint. The Lab never consults it to grant PairGold.
+    pub fn pair_receipt_provenance(
+        &self,
+    ) -> crate::engine::pair_receipt_journal::PairReceiptJournalPersisted {
+        self.pair_receipt_provenance.clone()
+    }
+
+    pub fn with_pair_receipt_provenance(
+        mut self,
+        journal: crate::engine::pair_receipt_journal::PairReceiptJournalPersisted,
+    ) -> Self {
+        self.pair_receipt_provenance = journal;
+        self
+    }
     #[doc(hidden)]
     pub fn oversized_for_test(origin: ExplorationOrigin, bytes: usize) -> Self {
         Self {
@@ -1096,12 +1291,20 @@ impl MicroexperimentLabPersisted {
 pub struct MicroexperimentLab {
     origin: ExplorationOrigin,
     next_pair_sequence: u64,
+    next_issued_correlation: u64,
+    prospective_plan: Option<LabRandomizationPlan>,
+    /// Never persisted. Restoring a checkpoint cannot silently re-arm a
+    /// randomized mutable protocol in another daemon generation.
+    prospective_armed_this_boot: bool,
     open: Vec<PairRecord>,
     /// Shadow-phase bookkeeping. Never read by `issue_ready_arms`, so nothing
     /// here can become a real directive. See `ShadowPairRecord`.
     shadow_open: Vec<ShadowPairRecord>,
+    shadow_baseline: VecDeque<ShadowBaselineRecord>,
     /// Experiments already counted, persisted so idempotency survives a crash.
     consumed_experiments: VecDeque<ExperimentId>,
+    consumed_rollout_proofs: VecDeque<(ExperimentId, bool)>,
+    revoked_experiments: VecDeque<ExperimentId>,
     /// Ids of shadow pairs already terminalised. An endpoint arriving after its
     /// pair was reaped is late, not evidence: without this it would find no
     /// record, fall through as an unknown pair, and the reason it was refused
@@ -1145,9 +1348,15 @@ impl MicroexperimentLab {
         Self {
             origin,
             next_pair_sequence: 0,
+            next_issued_correlation: 0,
+            prospective_plan: None,
+            prospective_armed_this_boot: false,
             open: Vec::with_capacity(MAX_OPEN_PAIRS),
             shadow_open: Vec::new(),
+            shadow_baseline: VecDeque::new(),
             consumed_experiments: VecDeque::new(),
+            consumed_rollout_proofs: VecDeque::new(),
+            revoked_experiments: VecDeque::new(),
             shadow_terminal: VecDeque::new(),
             completed: VecDeque::with_capacity(MAX_COMPLETED_PAIRS),
             gold_dedup: VecDeque::with_capacity(MAX_GOLD_DEDUP),
@@ -1163,6 +1372,30 @@ impl MicroexperimentLab {
             progress_resets: 0,
             last_progress_reset_reason: "",
         }
+    }
+
+    /// Explicit setup for a deterministic *offline* randomized protocol.
+    /// No production caller invokes this. A checkpoint restore never arms it.
+    /// Reject retroactive seeding after any candidate or pair was opened.
+    pub fn arm_prospective_for_simulation(&mut self, plan: LabRandomizationPlan) -> bool {
+        if !plan.valid()
+            || plan.origin() != self.origin
+            || self.next_pair_sequence != 0
+            || self.prospective_plan.is_some()
+            || !self.open.is_empty()
+            || !self.shadow_open.is_empty()
+        {
+            return false;
+        }
+        self.prospective_plan = Some(plan);
+        self.prospective_armed_this_boot = true;
+        true
+    }
+
+    /// The persisted seed is for reproducibility/audit ONLY; it is not
+    /// evidence of real-world randomization or permission to issue actions.
+    pub fn prospective_audit_plan(&self) -> Option<LabRandomizationPlan> {
+        self.prospective_plan
     }
 
     pub fn propose(
@@ -1189,7 +1422,13 @@ impl MicroexperimentLab {
         if self.contains_pair(id) {
             return Err(LabError::DuplicatePair);
         }
-        let order = if next % 2 == 1 {
+        let allocation = self
+            .prospective_plan
+            .filter(|plan| self.prospective_armed_this_boot && plan.valid())
+            .and_then(|plan| plan.allocate(id, candidate.stratum_hash));
+        let order = if let Some(allocated) = allocation {
+            allocated.order
+        } else if next % 2 == 1 {
             PairOrder::ControlThenTreatment
         } else {
             PairOrder::TreatmentThenControl
@@ -1204,6 +1443,7 @@ impl MicroexperimentLab {
         self.open.push(PairRecord {
             candidate,
             assignment,
+            prospective_allocation: allocation,
             first_endpoint: None,
             second_endpoint: None,
             washout_elapsed: 0,
@@ -1298,10 +1538,10 @@ impl MicroexperimentLab {
                 arm: ArmKind::Control,
                 issued_cycle: cycle,
                 complete_not_before_cycle: cycle.saturating_add(horizon),
-                expires_after_cycle: cycle
-                    .saturating_add(horizon)
-                    .saturating_mul(2)
-                    .max(cycle + 1),
+                // One horizon for observation plus one for the grace period.
+                // Multiplying the absolute cycle by two let old shadow arms
+                // survive for thousands of unrelated daemon cycles.
+                expires_after_cycle: cycle.saturating_add(horizon.saturating_mul(2)),
             };
             record.issued = Some(issued);
             directives.push(PairDirective {
@@ -1314,10 +1554,13 @@ impl MicroexperimentLab {
                 context: record.candidate.context,
                 action_key: record.candidate.action_key.clone(),
                 stratum_hash: record.candidate.stratum_hash,
+                washout_cycles: record.candidate.washout_cycles,
                 issued_cycle: issued.issued_cycle,
                 complete_not_before_cycle: issued.complete_not_before_cycle,
                 expires_after_cycle: issued.expires_after_cycle,
                 rollback_required: false,
+                issuer_correlation: None,
+                prospective_allocation: None,
             });
         }
         directives
@@ -1338,7 +1581,9 @@ impl MicroexperimentLab {
     ) -> PairConsumption {
         self.metrics.lab_pairs_seen = self.metrics.lab_pairs_seen.saturating_add(1);
 
-        if self.consumed_experiments.contains(&pair.experiment_id) {
+        if self.consumed_experiments.contains(&pair.experiment_id)
+            || self.revoked_experiments.contains(&pair.experiment_id)
+        {
             self.metrics.lab_pairs_duplicate = self.metrics.lab_pairs_duplicate.saturating_add(1);
             return PairConsumption::Duplicate;
         }
@@ -1374,9 +1619,18 @@ impl MicroexperimentLab {
         let governs_rollout = pair.family == ActuatorFamily::MarkovPrewarm;
 
         if self.consumed_experiments.len() >= MAX_CONSUMED_EXPERIMENTS {
-            self.consumed_experiments.pop_front();
+            if let Some(evicted) = self.consumed_experiments.pop_front() {
+                self.consumed_rollout_proofs
+                    .retain(|(id, _)| *id != evicted);
+                self.revoked_experiments.retain(|id| *id != evicted);
+            }
         }
         self.consumed_experiments.push_back(pair.experiment_id);
+        if self.consumed_rollout_proofs.len() >= MAX_CONSUMED_EXPERIMENTS {
+            self.consumed_rollout_proofs.pop_front();
+        }
+        self.consumed_rollout_proofs
+            .push_back((pair.experiment_id, governs_rollout));
         self.metrics.lab_pairs_accepted = self.metrics.lab_pairs_accepted.saturating_add(1);
         if governs_rollout {
             self.metrics.causal_pairs_consumed =
@@ -1389,6 +1643,14 @@ impl MicroexperimentLab {
         }
     }
 
+    /// The daemon journal consumer cannot bypass this gate by offering an
+    /// assembled pair without independently authenticated source receipts.
+    pub fn reject_unverified_exploration_pair(&mut self) -> PairConsumption {
+        self.metrics.lab_pairs_seen = self.metrics.lab_pairs_seen.saturating_add(1);
+        self.metrics.lab_pairs_rejected = self.metrics.lab_pairs_rejected.saturating_add(1);
+        PairConsumption::Rejected(PairRejection::MissingIssuerReceipt)
+    }
+
     /// Complete causal chains observed that grant no authority to anyone.
     ///
     /// **Derived, not stored.** Accepted pairs minus the ones that govern the
@@ -1399,6 +1661,61 @@ impl MicroexperimentLab {
         self.metrics
             .lab_pairs_accepted
             .saturating_sub(self.metrics.causal_pairs_consumed)
+    }
+
+    /// Exact post-closure issuer revocation; a historical consumed id must
+    /// remain a replay tombstone even when its causal credit is withdrawn.
+    pub fn revoke_consumed_experiment(&mut self, experiment_id: ExperimentId) -> bool {
+        if !self.consumed_experiments.contains(&experiment_id)
+            || self.revoked_experiments.contains(&experiment_id)
+        {
+            return false;
+        }
+        if self.revoked_experiments.len() >= MAX_CONSUMED_EXPERIMENTS {
+            self.revoked_experiments.pop_front();
+        }
+        self.revoked_experiments.push_back(experiment_id);
+        self.metrics.lab_pairs_accepted = self.metrics.lab_pairs_accepted.saturating_sub(1);
+        self.metrics.lab_pairs_revoked = self.metrics.lab_pairs_revoked.saturating_add(1);
+        let original_family = self
+            .consumed_rollout_proofs
+            .iter()
+            .find_map(|(id, is_markov)| (*id == experiment_id).then_some(*is_markov));
+        // No fabricated family inference for a legacy schema-2 checkpoint.
+        // If attribution has rotated out, ALL remaining phase authority is
+        // invalidated, while the original consumed tombstones stay intact.
+        match original_family {
+            Some(true) => {
+                self.metrics.causal_pairs_consumed =
+                    self.metrics.causal_pairs_consumed.saturating_sub(1);
+                self.rollout.causal_pairs_consumed =
+                    self.rollout.causal_pairs_consumed.saturating_sub(1);
+            }
+            Some(false) => {}
+            None => {
+                // An old checkpoint did not name which family earned which
+                // pair. After contradictory issuer provenance, retain *no*
+                // protocol or rollout credit rather than reclassify Markov as
+                // observational QoS.
+                self.metrics.lab_pairs_revoked = self
+                    .metrics
+                    .lab_pairs_revoked
+                    .saturating_add(self.metrics.lab_pairs_accepted);
+                self.metrics.lab_pairs_accepted = 0;
+                self.metrics.causal_pairs_consumed = 0;
+                self.rollout.causal_pairs_consumed = 0;
+            }
+        }
+        if self.rollout.phase != LabPhase::Shadow {
+            let remaining = self.rollout.causal_pairs_consumed;
+            let _lost_authority = self.rollout.reset_to_shadow(0);
+            // Valid unrelated experimental measurements remain historical
+            // progress, not permission to keep an already-open active phase.
+            self.rollout.causal_pairs_consumed = remaining;
+            self.phase_clock_armed = false;
+        }
+        self.restored_progress = self.rollout.causal_pairs_consumed;
+        true
     }
 
     /// Terminalise one shadow pair: drop it and remember the id so a late
@@ -1660,6 +1977,9 @@ impl MicroexperimentLab {
         }
         let mut directives = Vec::with_capacity(self.open.len());
         for record in &mut self.open {
+            if self.next_issued_correlation >= u64::from(u32::MAX) {
+                break;
+            }
             if record.issued.is_some()
                 || !matches!(
                     record.progress,
@@ -1696,11 +2016,25 @@ impl MicroexperimentLab {
                 context: record.candidate.context,
                 action_key: record.candidate.action_key.clone(),
                 stratum_hash: record.candidate.stratum_hash,
+                washout_cycles: record.candidate.washout_cycles,
                 issued_cycle: cycle,
                 complete_not_before_cycle,
                 expires_after_cycle,
                 rollback_required: arm == ArmKind::Treatment
                     && record.candidate.family != ActuatorFamily::MarkovPrewarm,
+                issuer_correlation: {
+                    // Persist the next nonce before returning the issued directive.
+                    // Namespace bit 62 distinguishes Lab from legacy canary keys.
+                    self.next_issued_correlation = self.next_issued_correlation.saturating_add(1);
+                    (self.next_issued_correlation <= u64::from(u32::MAX)).then_some(
+                        crate::engine::exploration_scheduler::ProbeCorrelation(
+                            (1_u64 << 62)
+                                | ((self.origin.installation_id & 0x3fff_ffff) << 32)
+                                | self.next_issued_correlation,
+                        ),
+                    )
+                },
+                prospective_allocation: record.prospective_allocation,
             });
         }
         directives
@@ -1819,6 +2153,18 @@ impl MicroexperimentLab {
         &mut self,
         observation: TimedNaturalObservation,
     ) -> Result<TimedEndpointDisposition, LabError> {
+        self.record_natural_observation_in_epoch(observation, 0)
+    }
+
+    /// Same admission checks as Shadow, with an independently known daemon
+    /// generation. The persisted reference describes natural treatment; it is
+    /// never an A/B control or an experiment arm. Epoch zero keeps legacy
+    /// callers compatible but cannot enter the durable reference series.
+    pub fn record_natural_observation_in_epoch(
+        &mut self,
+        observation: TimedNaturalObservation,
+        daemon_epoch: u64,
+    ) -> Result<TimedEndpointDisposition, LabError> {
         let Some(index) = self
             .shadow_open
             .iter()
@@ -1858,6 +2204,27 @@ impl MicroexperimentLab {
                 .metrics
                 .shadow_measurements_proven_total
                 .saturating_add(1);
+            if daemon_epoch != 0
+                && observation.issued_cycle > 0
+                && observation.completed_cycle > observation.issued_cycle
+                && (-1_000_000..=1_000_000).contains(&endpoint.utility_micros)
+            {
+                if self.shadow_baseline.len() == MAX_SHADOW_BASELINE_RECORDS {
+                    self.shadow_baseline.pop_front();
+                }
+                self.shadow_baseline.push_back(ShadowBaselineRecord {
+                    pair_id,
+                    decision_id: endpoint.decision_id,
+                    daemon_epoch,
+                    family: endpoint.family,
+                    context: endpoint.context,
+                    stratum_hash: endpoint.stratum_hash,
+                    opened_cycle: observation.issued_cycle,
+                    closed_cycle: observation.completed_cycle,
+                    horizon_cycles: endpoint.horizon_cycles,
+                    observed_utility_micros: endpoint.utility_micros,
+                });
+            }
         } else {
             self.metrics.shadow_measurements_refused_total = self
                 .metrics
@@ -1943,19 +2310,27 @@ impl MicroexperimentLab {
                 effect_micros,
                 effective,
                 harmful,
+                prospective_partition: record.prospective_allocation.map(|a| a.partition),
             };
             push_bounded(&mut self.gold_dedup, pair_id, MAX_GOLD_DEDUP);
-            push_bounded(&mut self.pending_gold, gold, MAX_GOLD_DEDUP);
-            push_bounded(
-                &mut self.awaiting_comparison,
-                AwaitingComparison {
-                    pair_id,
-                    control_decision_id: DecisionId(control.decision_id),
-                    treatment_decision_id: DecisionId(treatment.decision_id),
-                    replication_key,
-                },
-                MAX_GOLD_DEDUP,
-            );
+            // Prospective holdout is evaluation-only: neither the PairGold
+            // output nor attributed evidence may enter train-time consumers.
+            // Legacy routing is unchanged but the runtime's live Gold gate
+            // remains closed independently.
+            if record.prospective_allocation.map(|a| a.partition) != Some(LabPartition::Holdout) {
+                push_bounded(&mut self.pending_gold, gold, MAX_GOLD_DEDUP);
+                push_bounded(
+                    &mut self.awaiting_comparison,
+                    AwaitingComparison {
+                        pair_id,
+                        prospective_partition: record.prospective_allocation.map(|a| a.partition),
+                        control_decision_id: DecisionId(control.decision_id),
+                        treatment_decision_id: DecisionId(treatment.decision_id),
+                        replication_key,
+                    },
+                    MAX_GOLD_DEDUP,
+                );
+            }
             self.metrics.pair_gold_total = self.metrics.pair_gold_total.saturating_add(1);
             if effective {
                 self.metrics.effective_total = self.metrics.effective_total.saturating_add(1);
@@ -2009,6 +2384,12 @@ impl MicroexperimentLab {
     pub fn consider_attributed_pairs(&mut self, ledger: &DecisionLedger) {
         let waiting = std::mem::take(&mut self.awaiting_comparison);
         for awaiting in waiting {
+            // A held-out pair is used for evaluation only, not train-time
+            // evidence/learning. Legacy pre-allocation comparisons retain their
+            // historical behavior, but runtime Gold remains disabled.
+            if awaiting.prospective_partition == Some(LabPartition::Holdout) {
+                continue;
+            }
             match (
                 ledger.attributed_outcome(awaiting.treatment_decision_id),
                 ledger.attributed_outcome(awaiting.control_decision_id),
@@ -2105,9 +2486,17 @@ impl MicroexperimentLab {
             schema_version: LAB_SCHEMA_VERSION,
             origin: self.origin,
             next_pair_sequence: self.next_pair_sequence,
+            next_issued_correlation: self.next_issued_correlation,
+            prospective_plan: self.prospective_plan,
             open: self.open.clone(),
             shadow_open: self.shadow_open.clone(),
+            shadow_baseline: self.shadow_baseline.clone(),
+            pair_receipt_provenance: Default::default(),
+            lab_receipt_provenance: Default::default(),
             consumed_experiments: self.consumed_experiments.clone(),
+            canary_receipt_witnesses: VecDeque::new(),
+            consumed_rollout_proofs: self.consumed_rollout_proofs.clone(),
+            revoked_experiments: self.revoked_experiments.clone(),
             completed: self.completed.clone(),
             gold_dedup: self.gold_dedup.clone(),
             pending_gold: self.pending_gold.clone(),
@@ -2120,7 +2509,7 @@ impl MicroexperimentLab {
     }
 
     pub fn restore(
-        persisted: MicroexperimentLabPersisted,
+        mut persisted: MicroexperimentLabPersisted,
         expected_origin: ExplorationOrigin,
     ) -> (Self, RestoreDisposition) {
         if persisted.origin != expected_origin || !expected_origin.is_known() {
@@ -2135,16 +2524,30 @@ impl MicroexperimentLab {
                 RestoreDisposition::ResetHostile,
             );
         }
+        // The persisted v2 Lab protocol has no issuer-owned correlation to an
+        // actual DecisionId and rollback receipt. This invariant belongs in
+        // the shared Lab restore, not only in one daemon caller: otherwise an
+        // alternate library consumer could drain pre-upgrade PairGold even
+        // though the daemon correctly starts in Shadow. A future exact-pair
+        // protocol must introduce a separately versioned authenticated format
+        // rather than reinterpreting these legacy pending outboxes.
+        persisted.quarantine_unverified_causal_outbox();
         let mut lab = Self {
             origin: expected_origin,
             next_pair_sequence: persisted.next_pair_sequence,
+            next_issued_correlation: persisted.next_issued_correlation,
+            prospective_plan: persisted.prospective_plan,
+            prospective_armed_this_boot: false,
             open: Vec::with_capacity(MAX_OPEN_PAIRS),
             // Carried so a pair that had not yet issued can re-issue on this
             // boot. The ones that had are dropped below, with their arms.
             shadow_open: persisted.shadow_open,
+            shadow_baseline: persisted.shadow_baseline,
             // Carried across the restart on purpose: this is the memory that
             // makes a replay after a crash a duplicate instead of new evidence.
             consumed_experiments: persisted.consumed_experiments,
+            consumed_rollout_proofs: persisted.consumed_rollout_proofs,
+            revoked_experiments: persisted.revoked_experiments,
             shadow_terminal: VecDeque::new(),
             completed: persisted.completed,
             gold_dedup: persisted.gold_dedup,
@@ -2271,11 +2674,13 @@ impl MicroexperimentLab {
             synthetic_quarantined_total: self.metrics.synthetic_quarantined_total,
             shadow_would_open_total: self.metrics.shadow_would_open_total,
             shadow_measurements_proven_total: self.metrics.shadow_measurements_proven_total,
+            shadow_baseline_records_retained: self.shadow_baseline.len(),
             shadow_measurements_refused_total: self.metrics.shadow_measurements_refused_total,
             lab_pairs_seen: self.metrics.lab_pairs_seen,
             lab_pairs_accepted: self.metrics.lab_pairs_accepted,
             lab_pairs_duplicate: self.metrics.lab_pairs_duplicate,
             lab_pairs_rejected: self.metrics.lab_pairs_rejected,
+            lab_pairs_revoked: self.metrics.lab_pairs_revoked,
             causal_pairs_consumed: self.metrics.causal_pairs_consumed,
             protocol_pairs_validated: self.protocol_pairs_validated(),
             shadow_pairs_expired_total: self.metrics.shadow_pairs_expired_total,
@@ -2587,20 +2992,94 @@ fn push_bounded<T>(queue: &mut VecDeque<T>, value: T, cap: usize) {
 
 fn valid_persisted(persisted: &MicroexperimentLabPersisted) -> bool {
     if persisted.schema_version != LAB_SCHEMA_VERSION
+        || persisted.canary_receipt_witnesses.len() > MAX_CONSUMED_EXPERIMENTS
+        || persisted.consumed_rollout_proofs.len() > MAX_CONSUMED_EXPERIMENTS
+        || persisted.revoked_experiments.len() > MAX_CONSUMED_EXPERIMENTS
+        || persisted
+            .prospective_plan
+            .is_some_and(|plan| !plan.valid() || plan.origin() != persisted.origin)
         || persisted.open.len() > MAX_OPEN_PAIRS
         || persisted.completed.len() > MAX_COMPLETED_PAIRS
         || persisted.gold_dedup.len() > MAX_GOLD_DEDUP
         || persisted.pending_gold.len() > MAX_GOLD_DEDUP
         || persisted.awaiting_comparison.len() > MAX_GOLD_DEDUP
         || persisted.pending_candidates.len() > MAX_GOLD_DEDUP
+        || persisted.shadow_baseline.len() > MAX_SHADOW_BASELINE_RECORDS
+        || !persisted
+            .pair_receipt_provenance
+            .valid_for(persisted.origin)
+        || !persisted.lab_receipt_provenance.valid_for(persisted.origin)
+        || (persisted.lab_receipt_provenance.audit_plan().is_some()
+            && persisted.lab_receipt_provenance.audit_plan() != persisted.prospective_plan)
         || !persisted.reserved.is_empty()
         || serde_json::to_vec(persisted).map_or(true, |bytes| bytes.len() > MAX_SERIALIZED_BYTES)
     {
         return false;
     }
+    let mut credited = BTreeSet::new();
+    let mut revoked = BTreeSet::new();
+    if !persisted
+        .consumed_rollout_proofs
+        .iter()
+        .all(|(id, _)| persisted.consumed_experiments.contains(id) && credited.insert(*id))
+        || !persisted
+            .revoked_experiments
+            .iter()
+            .all(|id| persisted.consumed_experiments.contains(id) && revoked.insert(*id))
+    {
+        return false;
+    }
+    let mut witnessed = BTreeSet::new();
+    if !persisted.canary_receipt_witnesses.iter().all(|proof| {
+        proof.experiment_id.boot_epoch() != 0
+            && witnessed.insert(proof.experiment_id)
+            && persisted
+                .consumed_experiments
+                .contains(&proof.experiment_id)
+            && !persisted.revoked_experiments.contains(&proof.experiment_id)
+            && [(&proof.treatment, true), (&proof.control, false)]
+                .into_iter()
+                .all(|((sample, issue), treatment)| {
+                    issue.experiment_id == proof.experiment_id
+                        && issue.treatment == treatment
+                        && issue.structurally_valid()
+                        && !sample.confounded
+                        && sample.decision_id == issue.correlation.ledger_correlation_id()
+                        && sample.resolved_cycle
+                            == issue.issued_cycle.saturating_add(issue.horizon_cycles)
+                })
+    }) {
+        return false;
+    }
+    let mut baseline_ids = std::collections::BTreeSet::new();
+    if !persisted.shadow_baseline.iter().all(|baseline| {
+        baseline.pair_id.0 != 0
+            && (baseline.pair_id.0 >> 64) as u64 == persisted.origin.installation_id
+            && baseline.decision_id != 0
+            && baseline.daemon_epoch != 0
+            && baseline.opened_cycle > 0
+            && baseline.stratum_hash != 0
+            && baseline.horizon_cycles > 0
+            && baseline.closed_cycle
+                >= baseline
+                    .opened_cycle
+                    .saturating_add(u64::from(baseline.horizon_cycles))
+            && (-1_000_000..=1_000_000).contains(&baseline.observed_utility_micros)
+            && baseline_ids.insert(baseline.pair_id)
+    }) {
+        return false;
+    }
     persisted.open.iter().all(|record| {
         validate_candidate(&record.candidate).is_ok()
             && record.candidate.origin == persisted.origin
+            && record.prospective_allocation.is_none_or(|allocation| {
+                persisted
+                    .prospective_plan
+                    .is_some_and(|plan| plan.verifies(&allocation))
+                    && allocation.pair_id == record.assignment.id
+                    && allocation.stratum_hash == record.candidate.stratum_hash
+                    && allocation.order == record.assignment.order
+            })
             && record.assignment.id.0 != 0
             && record.assignment.first.complement() == record.assignment.second
             && record
@@ -2790,6 +3269,180 @@ mod rollout_tests {
         let mut lab = MicroexperimentLab::cold_start(origin());
         lab.rollout.phase = LabPhase::Active;
         lab
+    }
+
+    #[test]
+    fn prospective_holdout_is_not_exported_to_training_and_restore_cannot_rearm() {
+        let cand = candidate(1);
+        let id = PairId((u128::from(origin().installation_id) << 64) | 1);
+        let plan = (1..=1000_u64)
+            .filter_map(|n| LabRandomizationPlan::for_simulation(origin(), 77, [n, 23]))
+            .find(|plan| {
+                plan.allocate(id, cand.stratum_hash)
+                    .is_some_and(|receipt| receipt.partition == LabPartition::Holdout)
+            })
+            .unwrap();
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        assert!(lab.arm_prospective_for_simulation(plan));
+        lab.rollout.phase = LabPhase::Active;
+        let assignment = lab
+            .propose(cand.clone(), PairGates::healthy_enabled())
+            .unwrap();
+        assert_eq!(
+            assignment.order,
+            plan.allocate(id, cand.stratum_hash).unwrap().order
+        );
+        assert!(
+            !lab.arm_prospective_for_simulation(plan),
+            "no post-assignment reseeding"
+        );
+        let first = lab
+            .issue_ready_arms(10, PairGates::healthy_enabled())
+            .remove(0);
+        assert_eq!(
+            first.prospective_allocation.unwrap().partition,
+            LabPartition::Holdout
+        );
+        let saved = lab.persisted();
+        let (restored, _) = MicroexperimentLab::restore(saved.clone(), origin());
+        assert_eq!(restored.prospective_audit_plan(), Some(plan));
+        assert!(!restored.prospective_armed_this_boot);
+        assert!(
+            !restored
+                .open
+                .iter()
+                .any(|p| p.prospective_allocation.is_none()),
+            "no fabricated legacy replacement while restoring a prospective pair"
+        );
+        let first_utility = if first.arm == ArmKind::Control {
+            1000
+        } else {
+            2000
+        };
+        assert_eq!(
+            lab.record_timed_endpoint(endpoint(&cand, &first, first_utility))
+                .unwrap(),
+            TimedEndpointDisposition::Progress(PairProgress::Washout)
+        );
+        let next_cycle = first.complete_not_before_cycle + u64::from(cand.washout_cycles);
+        lab.advance_cycle(next_cycle, 2000, PairGates::healthy_enabled());
+        let second = lab
+            .issue_ready_arms(next_cycle, PairGates::healthy_enabled())
+            .remove(0);
+        assert_eq!(second.prospective_allocation, first.prospective_allocation);
+        let second_utility = if second.arm == ArmKind::Control {
+            1000
+        } else {
+            2000
+        };
+        assert_eq!(
+            lab.record_timed_endpoint(endpoint(&cand, &second, second_utility))
+                .unwrap(),
+            TimedEndpointDisposition::Progress(PairProgress::ReadyToClose)
+        );
+        assert_eq!(
+            lab.close_pair(assignment.id).unwrap().evidence,
+            EvidenceClosure::PairGold
+        );
+        assert!(
+            lab.drain_pair_gold().is_empty(),
+            "evaluation-only heldout pair not a train Gold outbox"
+        );
+        assert!(lab.awaiting_comparison.is_empty());
+        assert!(lab.drain_evidence_candidates().is_empty());
+    }
+
+    #[test]
+    fn shadow_deadline_is_relative_to_issue_cycle_and_saturates() {
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        let cand = candidate(918);
+        let horizon = u64::from(cand.horizon_cycles);
+        lab.consider_candidate(cand, PairGates::healthy_enabled(), 0)
+            .unwrap();
+        let directives = lab.issue_shadow_arms(18_000, PairGates::healthy_enabled());
+        assert_eq!(directives.len(), 1);
+        let issued = lab.shadow_open[0].issued.expect("one shadow arm");
+        assert!(directives[0].observe_only);
+        assert_eq!(issued.complete_not_before_cycle, 18_000 + horizon);
+        assert_eq!(issued.expires_after_cycle, 18_000 + 2 * horizon);
+        assert_eq!(lab.reap_expired_shadow_pairs(issued.expires_after_cycle), 0);
+        assert_eq!(
+            lab.reap_expired_shadow_pairs(issued.expires_after_cycle + 1),
+            1
+        );
+
+        let mut near_overflow = MicroexperimentLab::cold_start(origin());
+        near_overflow
+            .consider_candidate(candidate(919), PairGates::healthy_enabled(), 0)
+            .unwrap();
+        let issued = near_overflow.issue_shadow_arms(u64::MAX - 1, PairGates::healthy_enabled());
+        assert_eq!(issued.len(), 1);
+        assert_eq!(
+            near_overflow.shadow_open[0]
+                .issued
+                .unwrap()
+                .expires_after_cycle,
+            u64::MAX
+        );
+    }
+
+    #[test]
+    fn descriptive_shadow_baseline_survives_restore_but_cannot_claim_gold() {
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        let natural = candidate(990);
+        lab.consider_candidate(natural.clone(), PairGates::healthy_enabled(), 0)
+            .unwrap();
+        let issued = lab.issue_shadow_arms(42, PairGates::healthy_enabled());
+        assert_eq!(issued.len(), 1);
+        let record = natural_observation(&natural, &issued[0], -100_000);
+        assert_eq!(
+            lab.record_natural_observation_in_epoch(record.clone(), 0)
+                .unwrap(),
+            TimedEndpointDisposition::ShadowMeasured
+        );
+        assert_eq!(
+            lab.metrics().shadow_baseline_records_retained,
+            0,
+            "unknown epoch cannot persist comparable reference"
+        );
+
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        lab.consider_candidate(natural.clone(), PairGates::healthy_enabled(), 0)
+            .unwrap();
+        let issued = lab.issue_shadow_arms(42, PairGates::healthy_enabled());
+        let record = natural_observation(&natural, &issued[0], -100_000);
+        assert_eq!(
+            lab.record_natural_observation_in_epoch(record, 77).unwrap(),
+            TimedEndpointDisposition::ShadowMeasured
+        );
+        assert_eq!(lab.metrics().shadow_baseline_records_retained, 1);
+        assert_eq!(lab.metrics().pair_gold_total, 0);
+        let saved = lab.persisted();
+        let encoded = serde_json::to_vec(&saved).unwrap();
+        let decoded: MicroexperimentLabPersisted = serde_json::from_slice(&encoded).unwrap();
+        let (restored, status) = MicroexperimentLab::restore(decoded, origin());
+        assert!(matches!(
+            status,
+            RestoreDisposition::Restored | RestoreDisposition::RestoredInterrupted
+        ));
+        assert_eq!(restored.metrics().shadow_baseline_records_retained, 1);
+        assert_eq!(restored.shadow_baseline[0].daemon_epoch, 77);
+        assert_eq!(
+            restored.shadow_baseline[0].observed_utility_micros,
+            -100_000
+        );
+        assert_eq!(restored.metrics().pair_gold_total, 0);
+
+        let mut forged = saved.clone();
+        forged.shadow_baseline[0].daemon_epoch = 0;
+        assert_eq!(
+            MicroexperimentLab::restore(forged, origin()).1,
+            RestoreDisposition::ResetHostile
+        );
+        assert_eq!(
+            MicroexperimentLab::restore(saved, ExplorationOrigin::default()).1,
+            RestoreDisposition::ResetOrigin
+        );
     }
 
     #[test]
@@ -3311,7 +3964,7 @@ mod rollout_tests {
     }
 
     #[test]
-    fn closed_pair_learning_handoffs_survive_restart() {
+    fn unverified_closed_pair_learning_handoffs_are_quarantined_on_restart() {
         let mut lab = MicroexperimentLab::cold_start(origin());
         lab.rollout.phase = LabPhase::Canary;
         lab.rollout_config.canary_percent = 100;
@@ -3354,9 +4007,16 @@ mod rollout_tests {
             serde_json::from_slice(&encoded).expect("restore handoffs");
         let (restored, disposition) = MicroexperimentLab::restore(decoded, origin());
         assert_eq!(disposition, RestoreDisposition::Restored);
-        assert_eq!(restored.pending_gold.len(), 1);
-        assert_eq!(restored.awaiting_comparison.len(), 1);
-        assert_eq!(restored.awaiting_comparison[0].pair_id, assignment.id);
+        assert!(restored.pending_gold.is_empty());
+        assert!(restored.awaiting_comparison.is_empty());
+        assert!(restored.pending_candidates.is_empty());
+        assert_eq!(restored.completed.len(), 1);
+        assert_eq!(restored.completed[0].id, assignment.id);
+        assert_eq!(restored.completed[0].evidence, EvidenceClosure::Silver);
+        let reserialized = serde_json::to_value(restored.persisted()).unwrap();
+        assert_eq!(reserialized["pending_gold"], serde_json::json!([]));
+        assert_eq!(reserialized["awaiting_comparison"], serde_json::json!([]));
+        assert_eq!(reserialized["pending_candidates"], serde_json::json!([]));
     }
 
     /// The in-memory restore path is covered above. Production does not use
@@ -3496,6 +4156,71 @@ mod rollout_tests {
         assert_eq!(m.lab_pairs_accepted, 1);
         assert_eq!(m.lab_pairs_duplicate, 100);
         assert_eq!(m.lab_pairs_rejected, 0);
+    }
+
+    #[test]
+    fn late_revocation_withdraws_only_exact_consumed_credit_across_checkpoint_replay() {
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        let first = markov_pair(901);
+        let second = markov_pair(902);
+        let observational = qos_pair(903);
+        for pair in [&first, &second, &observational] {
+            assert!(matches!(
+                lab.consume_exploration_pair(pair, 1, 1),
+                PairConsumption::Accepted { .. }
+            ));
+        }
+        assert_eq!(lab.rollout_progress().0, 2);
+        assert!(lab.revoke_consumed_experiment(first.experiment_id));
+        assert_eq!(lab.rollout_progress().0, 1);
+        assert!(!lab.revoke_consumed_experiment(first.experiment_id));
+        assert!(lab.revoke_consumed_experiment(observational.experiment_id));
+        assert_eq!(
+            lab.rollout_progress().0,
+            1,
+            "QoS cannot revoke Markov credit"
+        );
+        assert_eq!(
+            lab.consume_exploration_pair(&first, 1, 1),
+            PairConsumption::Duplicate,
+            "revocation must retain a persisted anti-replay tombstone"
+        );
+        let encoded = serde_json::to_vec(&lab.persisted()).unwrap();
+        let saved: MicroexperimentLabPersisted = serde_json::from_slice(&encoded).unwrap();
+        let (mut restored, disposition) = MicroexperimentLab::restore(saved, origin());
+        assert_eq!(disposition, RestoreDisposition::Restored);
+        assert_eq!(restored.rollout_progress().0, 1);
+        assert!(!restored.revoke_consumed_experiment(first.experiment_id));
+        assert_eq!(
+            restored.consume_exploration_pair(&first, 1, 1),
+            PairConsumption::Duplicate
+        );
+        assert!(restored.revoke_consumed_experiment(second.experiment_id));
+        assert_eq!(restored.rollout_progress().0, 0);
+        assert_eq!(restored.metrics().lab_pairs_revoked, 3);
+    }
+
+    #[test]
+    fn checkpoint_provenance_trim_quarantines_rollout_not_consumed_tombstones() {
+        let mut lab = MicroexperimentLab::cold_start(origin());
+        let pair = markov_pair(914);
+        assert!(matches!(
+            lab.consume_exploration_pair(&pair, 1, 1),
+            PairConsumption::Accepted { .. }
+        ));
+        let mut checkpoint = lab.persisted();
+        checkpoint.quarantine_unverifiable_rollout_credit();
+        let (mut restored, disposition) = MicroexperimentLab::restore(checkpoint, origin());
+        assert_eq!(disposition, RestoreDisposition::Restored);
+        assert_eq!(restored.rollout_progress().0, 0);
+        assert_eq!(restored.protocol_pairs_validated(), 0);
+        assert_eq!(restored.metrics().lab_pairs_revoked, 1);
+        assert_eq!(
+            restored.consume_exploration_pair(&pair, 1, 1),
+            PairConsumption::Duplicate,
+            "a missing proof removes authority, not the replay tombstone"
+        );
+        assert_eq!(restored.rollout_progress().0, 0);
     }
 
     #[test]

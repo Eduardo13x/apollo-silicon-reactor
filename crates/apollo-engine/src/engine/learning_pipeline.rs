@@ -95,6 +95,8 @@ pub struct LearningObservation {
     pub workload: String,
     pub cycle: u64,
     pub action_type: ActionKind,
+    /// False when the pressure change regressed fluidity or stall past the host budget.
+    pub host_effective: bool,
 }
 
 #[derive(Clone, Debug, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -129,7 +131,7 @@ impl LearningObservation {
     }
 
     pub fn effective(&self) -> bool {
-        self.delta() >= 0.01
+        self.host_effective && self.delta() >= 0.01
     }
 
     pub fn causal_action_key(&self) -> String {
@@ -301,13 +303,17 @@ impl LearningPipeline {
         }
 
         // The world model's treatment predictions have one writer: Gold
-        // outcomes admitted here. Raw fast/slow CausalGraph observations remain
-        // useful elsewhere but cannot cross this trust boundary.
+        // outcomes admitted here. A pressure drop that failed the host UX
+        // budget is still admitted, with a zero treatment drop, so it does
+        // not become an effective curated win. Raw fast/slow CausalGraph
+        // observations remain useful elsewhere but cannot cross this trust
+        // boundary.
         let causal_key = obs.causal_action_key();
+        let curated_drop = if obs.host_effective { obs.delta() } else { 0.0 };
         let curated_recorded = causal_graph.observe_curated_outcome(
             &causal_key,
             &obs.workload,
-            obs.delta(),
+            curated_drop,
             obs.cycle,
             label,
         );
@@ -392,25 +398,25 @@ impl LearningPipeline {
                 }
             }
 
-            // CausalGraph: record + evaluate in the same cycle using pre/post pressure.
-            // We use a synthetic cycle so evaluate() triggers immediately.
-            let synthetic_cycle = obs.cycle;
-            causal_graph.record_action(
-                &obs.causal_action_key(),
-                obs.pre_pressure as f32,
-                synthetic_cycle,
-            );
-            // Evaluate 0 cycles later with post_pressure (we already have the outcome).
-            // This bypasses the normal eval_delay but is correct since we supply the
-            // resolved outcome directly. We call evaluate() with a cycle offset of
-            // eval_delay so the pending entry is eligible.
-            causal_graph.evaluate_with_resources(
-                obs.post_pressure as f32,
-                synthetic_cycle + causal_graph_eval_delay(),
-                &crate::engine::causal_graph::ResourceSnapshot::default(),
-                drift_fast,
-                drift_slow,
-            );
+            // The fast graph still trains on raw pressure. A host regression is
+            // not a pressure win it may later hand to a skill, so this flush
+            // does not record or evaluate it. The curated edge above already
+            // kept the observation with a zero treatment drop.
+            if obs.host_effective {
+                let synthetic_cycle = obs.cycle;
+                causal_graph.record_action(
+                    &obs.causal_action_key(),
+                    obs.pre_pressure as f32,
+                    synthetic_cycle,
+                );
+                causal_graph.evaluate_with_resources(
+                    obs.post_pressure as f32,
+                    synthetic_cycle + causal_graph_eval_delay(),
+                    &crate::engine::causal_graph::ResourceSnapshot::default(),
+                    drift_fast,
+                    drift_slow,
+                );
+            }
 
             // SkillRegistry: record result for the named skill, if any.
             if let Some(skill_name) = &obs.skill_name {
@@ -450,7 +456,7 @@ impl LearningPipeline {
         // Rationale: trial data can be noisy early on; if the causal graph has strong
         // evidence from a *different* measurement path, trust it over sparse trials.
         for edge in causal_graph.solid_edges() {
-            if !edge.cause.starts_with("throttle:") {
+            if !edge.cause.starts_with("throttle:") || edge.curated_host_treatment_failed() {
                 continue;
             }
             let current_rate = skill_registry.success_rate(&edge.cause).unwrap_or_else(|| {
@@ -490,7 +496,9 @@ impl LearningPipeline {
                 );
                 0.0
             });
-            if skill_apply_count >= 20 && skill_rate > 0.8 {
+            // A host regression must not carry a synthetic effective sample.
+            // The skill prior only moves on an observation the host actually held.
+            if obs.host_effective && skill_apply_count >= 20 && skill_rate > 0.8 {
                 let w = outcome_tracker
                     .weights
                     .entry(obs.process_name.clone())
@@ -525,12 +533,17 @@ impl LearningPipeline {
             // 2. Causal signal
             let causal_key = obs.causal_action_key();
             if let Some(edge) = causal_graph.get_edge(&causal_key, "pressure_drop") {
-                effectiveness_tracker.update_from_causal(
-                    &obs.process_name,
-                    edge.confidence as f64,
-                    edge.evidence_count,
-                    cycle,
-                );
+                // The raw edge can be solid while this sample hurt the host, or
+                // while gold recorded no effective treatment. Neither one
+                // refreshes the causal blend.
+                if obs.host_effective && !edge.curated_host_treatment_failed() {
+                    effectiveness_tracker.update_from_causal(
+                        &obs.process_name,
+                        edge.confidence as f64,
+                        edge.evidence_count,
+                        cycle,
+                    );
+                }
             }
 
             // 3. Skill signal
@@ -631,6 +644,7 @@ mod tests {
             workload: "any".to_string(),
             cycle,
             action_type,
+            host_effective: true,
         }
     }
 
@@ -649,6 +663,7 @@ mod tests {
             workload: "any".to_string(),
             cycle,
             action_type: ActionKind::Throttle,
+            host_effective: true,
         }
     }
 
@@ -663,6 +678,121 @@ mod tests {
 
         let obs3 = make_obs("Dropbox", 0.75, 0.745, 1);
         assert!(!obs3.effective()); // delta < 0.01
+
+        let mut regressed = make_obs("Editor", 0.80, 0.75, 1);
+        regressed.host_effective = false;
+        assert!(!regressed.effective());
+    }
+
+    #[test]
+    fn ux_regression_is_not_a_curated_pressure_win() {
+        let mut pipeline = LearningPipeline::new().with_batch_size(1);
+        let mut outcomes = OutcomeTracker::new();
+        let mut causal = CausalGraph::new();
+        let mut skills = SkillRegistry::new();
+        let mut effectiveness = EffectivenessTracker::new();
+
+        let mut harmed = make_obs("Editor", 0.80, 0.70, 4);
+        harmed.host_effective = false;
+        pipeline.push_curated(
+            harmed,
+            CuratedLabel::trusted_legacy(),
+            &mut outcomes,
+            &mut causal,
+            &mut skills,
+            &mut effectiveness,
+        );
+        let helped = make_obs("Mail", 0.80, 0.70, 5);
+        pipeline.push_curated(
+            helped,
+            CuratedLabel::trusted_legacy(),
+            &mut outcomes,
+            &mut causal,
+            &mut skills,
+            &mut effectiveness,
+        );
+
+        let harmed_evidence = causal
+            .curated_prediction_evidence("any")
+            .find(|(key, _)| *key == "throttle:Editor")
+            .expect("the gold outcome is still admitted")
+            .1;
+        assert_eq!(harmed_evidence.aggregate.observations, 1);
+        assert_eq!(harmed_evidence.aggregate.effective_observations, 0);
+        assert!(harmed_evidence.aggregate.avg_pressure_drop < 0.01);
+
+        let helped_evidence = causal
+            .curated_prediction_evidence("any")
+            .find(|(key, _)| *key == "throttle:Mail")
+            .expect("a host-effective drop remains a curated win")
+            .1;
+        assert_eq!(helped_evidence.aggregate.effective_observations, 1);
+        assert!(helped_evidence.aggregate.avg_pressure_drop >= 0.01);
+        // Curated admission keeps the regression, with a zero treatment.
+        // The fast horizon must not also credit that raw pressure drop.
+        let harmed_fast = causal
+            .get_edge("throttle:Editor", "pressure_drop")
+            .expect("curated admission still keeps the edge");
+        assert_eq!(harmed_fast.evidence_count, 0);
+        assert!(causal
+            .get_edge("throttle:Editor", "pressure_no_change")
+            .is_none());
+        let helped_fast = causal
+            .get_edge("throttle:Mail", "pressure_drop")
+            .expect("a host-safe drop still trains the fast graph");
+        assert!(helped_fast.evidence_count >= 1);
+        assert!(helped_fast.avg_delta >= 0.01);
+    }
+
+    #[test]
+    fn a_solid_raw_edge_does_not_boost_a_skill_when_gold_saw_no_host_treatment() {
+        let mut causal = CausalGraph::new();
+        for cycle in [0_u64, 4, 8, 12, 16] {
+            causal.record_action("throttle:Editor", 0.80, cycle);
+            causal.evaluate(0.50, cycle + 3);
+            causal.record_action("throttle:Mail", 0.80, cycle);
+            causal.evaluate(0.50, cycle + 3);
+        }
+        assert!(causal
+            .get_edge("throttle:Editor", "pressure_drop")
+            .unwrap()
+            .is_solid());
+        assert!(causal
+            .get_edge("throttle:Mail", "pressure_drop")
+            .unwrap()
+            .is_solid());
+
+        let mut skills = SkillRegistry::new();
+        for name in ["throttle:Editor", "throttle:Mail"] {
+            skills.learn(name, 0.65, "any", vec![name.to_string()]);
+            for _ in 0..4 {
+                skills.record_result(name, false);
+            }
+            skills.record_result(name, true);
+        }
+        let editor_before = skills.apply_count("throttle:Editor").unwrap();
+        let mail_before = skills.apply_count("throttle:Mail").unwrap();
+
+        let mut pipeline = LearningPipeline::new().with_batch_size(1);
+        let mut outcomes = OutcomeTracker::new();
+        let mut effectiveness = EffectivenessTracker::new();
+        let mut harmed = make_obs("Editor", 0.80, 0.50, 40);
+        harmed.host_effective = false;
+        pipeline.push_curated(
+            harmed,
+            CuratedLabel::trusted_legacy(),
+            &mut outcomes,
+            &mut causal,
+            &mut skills,
+            &mut effectiveness,
+        );
+
+        assert!(causal
+            .get_edge("throttle:Editor", "pressure_drop")
+            .unwrap()
+            .curated_host_treatment_failed());
+        assert_eq!(skills.apply_count("throttle:Editor"), Some(editor_before));
+        assert!(skills.apply_count("throttle:Mail").unwrap() > mail_before);
     }
 
     #[test]
@@ -892,6 +1022,55 @@ mod tests {
         // effective_count should be ≥1 (effective obs) + seed boost.
         assert!(w.throttle_count >= 1);
         assert!(w.effective_count >= 1);
+    }
+
+    #[test]
+    fn a_host_regression_does_not_seed_an_effective_prior() {
+        let mut pipeline = LearningPipeline::new().with_batch_size(1);
+        let mut outcomes = OutcomeTracker::new();
+        let mut causal = CausalGraph::new();
+        let mut skills = SkillRegistry::new();
+        let mut effectiveness = EffectivenessTracker::new();
+
+        skills.learn("throttle:Dropbox", 0.65, "any", vec!["Dropbox".to_string()]);
+        for _ in 0..17 {
+            skills.record_result("throttle:Dropbox", true);
+        }
+        for _ in 0..3 {
+            skills.record_result("throttle:Dropbox", false);
+        }
+        for cycle in [0_u64, 4, 8, 12, 16] {
+            causal.record_action("throttle:Dropbox", 0.80, cycle);
+            causal.evaluate(0.50, cycle + 3);
+        }
+        assert!(causal
+            .get_edge("throttle:Dropbox", "pressure_drop")
+            .unwrap()
+            .is_solid());
+        // The production flush is outcome-preapplied: the owner already recorded
+        // the throttle, and it was not effective. The seed must leave that alone.
+        {
+            let weight = outcomes.weights.entry("Dropbox".to_string()).or_default();
+            weight.throttle_count = 1;
+            weight.effective_count = 0;
+        }
+
+        let mut harmed = make_obs("Dropbox", 0.80, 0.50, 40);
+        harmed.host_effective = false;
+        pipeline.push_curated(
+            harmed,
+            CuratedLabel::trusted_legacy(),
+            &mut outcomes,
+            &mut causal,
+            &mut skills,
+            &mut effectiveness,
+        );
+
+        let weight = outcomes.weights.get("Dropbox").unwrap();
+        assert_eq!(weight.throttle_count, 1);
+        assert_eq!(weight.effective_count, 0);
+        let record = effectiveness.get("Dropbox").unwrap();
+        assert_eq!(record.causal_obs, 0);
     }
 
     #[test]

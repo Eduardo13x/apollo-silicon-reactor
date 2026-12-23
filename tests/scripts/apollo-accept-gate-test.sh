@@ -81,5 +81,71 @@ run_test "acceptance binds all six deployment artifacts" \
 run_test "deployment uses normal sudo at the trust boundary" \
     test_deployment_does_not_require_passwordless_sudo
 
+test_deploy_helper_rejects_before_build() (
+    mode=$1
+    fixture=$(mktemp -d) || exit 1
+    trap 'rm -rf "$fixture"' EXIT
+    mkdir -p "$fixture/scripts/lib" "$fixture/installed" || exit 1
+
+    # Only the isolated copy uses a fixture instead of the root-owned path.
+    sed 's|^DEPLOYER=.*|DEPLOYER="$REPO_ROOT/installed/apollo-deploy"|' \
+        "$DEPLOY_GATE" >"$fixture/scripts/apollo-deploy-gate.sh" || exit 1
+    printf '%s\n' 'APOLLO_RELEASE_DIR="$REPO_ROOT/release"' 'apollo_verify_build_manifest() { :; }' \
+        >"$fixture/scripts/hardware-build-profile.sh" || exit 1
+    touch "$fixture/scripts/lib/apollo-deploy-health.sh" || exit 1
+    printf '%s\n' '#!/bin/sh' 'echo fixture-pipeline-started' 'exit 42' >"$fixture/scripts/pipeline.sh"
+    printf '%s\n' '#!/bin/sh' 'exit 0' >"$fixture/scripts/apollo-deploy"
+    chmod +x "$fixture/scripts/pipeline.sh" || exit 1
+    installed="$fixture/installed/apollo-deploy"
+    set -- --skip-test-check
+    expected=3
+    case "$mode" in
+        match)
+            cp "$fixture/scripts/apollo-deploy" "$installed" && chmod +x "$installed" || exit 1
+            expected=42 ;;
+        mismatch)
+            printf '%s\n' '#!/bin/sh' 'exit 1' >"$installed" && chmod +x "$installed" || exit 1 ;;
+        changed-during-build)
+            cp "$fixture/scripts/apollo-deploy" "$installed" && chmod +x "$installed" || exit 1
+            printf '%s\n' '#!/bin/sh' 'echo fixture-pipeline-started' \
+                'echo "# modified during build" >> scripts/apollo-deploy' \
+                'echo "# modified during build" >> installed/apollo-deploy' >"$fixture/scripts/pipeline.sh" || exit 1 ;;
+        missing-source)
+            cp "$fixture/scripts/apollo-deploy" "$installed" && chmod +x "$installed" || exit 1
+            rm "$fixture/scripts/apollo-deploy" || exit 1 ;;
+        non-executable)
+            cp "$fixture/scripts/apollo-deploy" "$installed" || exit 1 ;;
+        unhashable)
+            mkdir "$installed" || exit 1 ;;
+        missing) ;;
+        dry-run)
+            expected=42
+            set -- "$@" --dry-run ;;
+        *) exit 1 ;;
+    esac
+    status=0
+    /bin/bash "$fixture/scripts/apollo-deploy-gate.sh" "$@" >"$fixture/log" 2>&1 || status=$?
+    if [ "$status" -ne "$expected" ]; then
+        cat "$fixture/log" >&2
+        fail "$mode: exit $status, expected $expected"
+        exit 1
+    fi
+    assert_not_contains 'too many arguments' "$fixture/log" "$mode" || exit 1
+    if [ "$expected" -eq 3 ]; then
+        assert_contains '[gate-0]' "$fixture/log" "$mode" || exit 1
+        if [ "$mode" = changed-during-build ]; then
+            assert_contains 'fixture-pipeline-started' "$fixture/log" "$mode" || exit 1
+        else
+            assert_not_contains 'fixture-pipeline-started' "$fixture/log" "$mode" || exit 1
+        fi
+    else
+        assert_contains 'fixture-pipeline-started' "$fixture/log" "$mode" || exit 1
+    fi
+)
+
+for mode in match mismatch non-executable unhashable missing missing-source changed-during-build dry-run; do
+    run_test "installed helper gate: $mode" test_deploy_helper_rejects_before_build "$mode"
+done
+
 echo "1..$TESTS_RUN"
 [ "$TESTS_FAILED" -eq 0 ] || exit 1

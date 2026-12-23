@@ -6,6 +6,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::machine_understanding::{
+    DescriptorId, EntityId, ExpansionManifest, ExpansionStage, ObservationAdmissionProposal,
+    SourceId, UnderstandingIdentity, WorkloadClass,
+};
 use crate::engine::rsi::GenerationId;
 use crate::engine::unified_cognitive_heads::{
     AbsorptionState, HeadParityEvidence, UNIFIED_HEAD_COUNT,
@@ -77,7 +81,7 @@ impl CognitiveGeneration {
             if self.parent.is_some() {
                 return Err(GenerationError::InvalidBundle);
             }
-        } else if !self.parent.is_some_and(|parent| parent.0 < self.id.0) {
+        } else if self.parent.is_none_or(|parent| parent.0 >= self.id.0) {
             return Err(GenerationError::InvalidBundle);
         }
         if self.head_generations.iter().any(|head| *head != self.id) {
@@ -131,6 +135,34 @@ pub enum GenerationError {
     Io,
 }
 
+/// Single-use, process-local approval for *observational inference only*.
+/// Constructed exclusively after the existing GenerationStore authenticates
+/// its committed owner. Never serialized, never grants mutation, Gold, AIS or
+/// RootAction authority. Caller still must match the live producer/series.
+#[derive(Debug)]
+pub struct UnderstandingAdmissionReceipt {
+    pub(crate) owner_generation: GenerationId,
+    pub(crate) identity: UnderstandingIdentity,
+    pub(crate) entity: EntityId,
+    pub(crate) descriptor: DescriptorId,
+    pub(crate) source: SourceId,
+    pub(crate) source_generation: u64,
+    pub(crate) candidate_id: u64,
+    pub(crate) manifest: ExpansionManifest,
+    pub(crate) observed_contexts: Vec<WorkloadClass>,
+    pub(crate) issued_ns: u64,
+    pub(crate) expires_ns: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnderstandingAdmissionError {
+    OwnerMismatch,
+    UncommittedGeneration,
+    StaleOrUnsafe,
+    InsufficientEvidence,
+    InvalidManifest,
+}
+
 pub struct GenerationStore {
     root: PathBuf,
     active: GenerationId,
@@ -165,6 +197,177 @@ impl GenerationStore {
 
     pub fn active_generation(&self) -> GenerationId {
         self.active
+    }
+
+    /// Read-only discovery for the daemon's bounded background admission
+    /// verifier. Never exposes or changes the committed generation authority.
+    pub fn admission_root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Explicit admission gate owned by the same committed generation store
+    /// that owns RSI/CognitiveRuntime. The RSI causal MutationAuthority must
+    /// not be used for observational accuracy: no new cognitive generation
+    /// is minted and no causality is inferred from a predictor score.
+    pub fn issue_observational_admission(
+        &self,
+        rsi_generation: GenerationId,
+        cognitive_generation: GenerationId,
+        proposal: &ObservationAdmissionProposal,
+        now_ns: u64,
+    ) -> Result<UnderstandingAdmissionReceipt, UnderstandingAdmissionError> {
+        self.verify_observational_owner(rsi_generation, cognitive_generation)?;
+        self.issue_verified_observational_receipt(proposal, now_ns)
+    }
+
+    /// Authenticate the complete committed owner once, then verify each
+    /// independent candidate in memory. Only for a utility worker; the
+    /// hot daemon loop must not deserialize the same 16 MiB bundle 8 times.
+    pub fn issue_observational_batch(
+        &self,
+        rsi_generation: GenerationId,
+        cognitive_generation: GenerationId,
+        proposals: &[ObservationAdmissionProposal],
+        now_ns: u64,
+    ) -> Vec<UnderstandingAdmissionReceipt> {
+        if proposals.is_empty()
+            || self
+                .verify_observational_owner(rsi_generation, cognitive_generation)
+                .is_err()
+        {
+            return Vec::new();
+        }
+        proposals
+            .iter()
+            .filter_map(|proposal| {
+                self.issue_verified_observational_receipt(proposal, now_ns)
+                    .ok()
+            })
+            .collect()
+    }
+
+    fn verify_observational_owner(
+        &self,
+        rsi_generation: GenerationId,
+        cognitive_generation: GenerationId,
+    ) -> Result<(), UnderstandingAdmissionError> {
+        if self.active != rsi_generation || self.active != cognitive_generation {
+            return Err(UnderstandingAdmissionError::OwnerMismatch);
+        }
+        if !self.is_committed(self.active) || self.load_committed_generation(self.active).is_err() {
+            return Err(UnderstandingAdmissionError::UncommittedGeneration);
+        }
+        Ok(())
+    }
+
+    fn issue_verified_observational_receipt(
+        &self,
+        proposal: &ObservationAdmissionProposal,
+        now_ns: u64,
+    ) -> Result<UnderstandingAdmissionReceipt, UnderstandingAdmissionError> {
+        let candidate = &proposal.candidate;
+        if !proposal
+            .witness
+            .as_ref()
+            .is_some_and(|permit| permit.authenticates_proposal(proposal))
+        {
+            return Err(UnderstandingAdmissionError::StaleOrUnsafe);
+        }
+        if now_ns == 0
+            || proposal.identity.world.daemon_epoch == 0
+            || proposal.identity.world.sleeping
+            || proposal.identity.world.kill_switch
+            || proposal.last_observed_ns > now_ns
+            || now_ns.saturating_sub(proposal.last_observed_ns) > 5_000_000_000
+            || candidate.last_updated_ns > now_ns
+            || candidate.parent_generation != proposal.identity.understanding_generation
+            || candidate.source_generation != proposal.source_generation
+            || candidate.manifest.source != proposal.source
+            || proposal.score.entity != proposal.entity
+            || proposal.score.descriptor != candidate.descriptor
+        {
+            return Err(UnderstandingAdmissionError::StaleOrUnsafe);
+        }
+        let score = proposal.score;
+        let best_baseline = score.best_simple_baseline_mae;
+        let holdout_quality = score
+            .holdout_model_mae
+            .zip(score.holdout_best_baseline_mae)
+            .is_some_and(|(model, baseline)| {
+                model.is_finite()
+                    && baseline.is_finite()
+                    && baseline > 0.0
+                    && model <= baseline * 0.90
+            })
+            && score
+                .holdout_interval_coverage
+                .is_some_and(|coverage| coverage >= 0.80);
+        let canary_quality = score
+            .canary_model_mae
+            .zip(score.canary_best_baseline_mae)
+            .is_some_and(|(model, baseline)| {
+                model.is_finite()
+                    && baseline.is_finite()
+                    && baseline > 0.0
+                    && model <= baseline * 0.90
+            })
+            && score
+                .canary_interval_coverage
+                .is_some_and(|coverage| coverage >= 0.80);
+        if candidate.stage != ExpansionStage::Canary
+            || !candidate.ready_for_authority
+            || candidate.admitted_rsi_generation.is_some()
+            || candidate.holdout_outcomes < 500
+            || candidate.canary_outcomes < 500
+            || score.independent_holdout < 500
+            || !holdout_quality
+            || !canary_quality
+            || score
+                .interval_coverage
+                .is_none_or(|coverage| coverage < 0.80)
+            || !candidate
+                .mean_improvement
+                .is_some_and(|gain| gain.is_finite() && gain > 0.0)
+            || !candidate
+                .confidence_lower
+                .is_some_and(|lower| lower.is_finite() && lower > 0.0)
+            || !score
+                .model_mae
+                .zip(best_baseline)
+                .is_some_and(|(model, baseline)| {
+                    model.is_finite()
+                        && baseline.is_finite()
+                        && baseline > 0.0
+                        && model <= baseline * 0.90
+                })
+            || candidate.cost_overrun_streak != 0
+            || candidate.execution_failures != 0
+            || candidate.last_evaluation_us > u64::from(candidate.manifest.budget_us)
+            || proposal.observed_contexts.is_empty()
+            || proposal.observed_contexts.len() > 6
+        {
+            return Err(UnderstandingAdmissionError::InsufficientEvidence);
+        }
+        if candidate.manifest.inputs != vec![candidate.descriptor]
+            || candidate.manifest.validate(|descriptor| {
+                (descriptor == candidate.descriptor).then_some(proposal.unit)
+            }) != Ok(proposal.unit)
+        {
+            return Err(UnderstandingAdmissionError::InvalidManifest);
+        }
+        Ok(UnderstandingAdmissionReceipt {
+            owner_generation: self.active,
+            identity: proposal.identity,
+            entity: proposal.entity,
+            descriptor: candidate.descriptor,
+            source: proposal.source,
+            source_generation: proposal.source_generation,
+            candidate_id: candidate.id,
+            manifest: candidate.manifest.clone(),
+            observed_contexts: proposal.observed_contexts.clone(),
+            issued_ns: now_ns,
+            expires_ns: now_ns.saturating_add(1_000_000_000),
+        })
     }
 
     pub fn load_active(&self) -> Result<Option<CognitiveGeneration>, GenerationError> {
@@ -403,3 +606,7 @@ fn digest(data: &[u8]) -> u64 {
         (hash ^ u64::from(*byte)).wrapping_mul(0x100000001b3)
     })
 }
+
+#[cfg(test)]
+#[path = "cognitive_generation_understanding_tests.rs"]
+mod understanding_admission_tests;

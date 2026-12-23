@@ -300,6 +300,13 @@ pub struct ResourceInterruptProposalBatch {
 }
 
 impl ResourceInterruptProposalBatch {
+    pub fn single(proposal: ResourceInterruptProposal) -> Self {
+        Self {
+            proposals: vec![proposal],
+            dropped: 0,
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.proposals.len()
     }
@@ -1056,17 +1063,24 @@ fn propose_migrations(
     bufs: &SentinelBuffers,
     proposals: &ResourceInterruptProposalSender,
 ) {
-    let main_frozen_pids: HashSet<u32> = main_frozen
+    if !bufs.fg_detector.detect().is_available() {
+        return;
+    }
+    let Ok(main_frozen_pids) = main_frozen
         .try_lock()
-        .ok()
-        .map(|g| g.keys().copied().collect())
-        .unwrap_or_default();
+        .map(|g| g.keys().copied().collect::<HashSet<u32>>())
+    else {
+        return;
+    };
 
     let sys = sysinfo::System::new_with_specifics(
         sysinfo::RefreshKind::new().with_processes(sysinfo::ProcessRefreshKind::new().with_cpu()),
     );
     // Snapshot foreground state once before the loop (cached, <1µs).
     let fg_state = bufs.fg_detector.detect();
+    if !fg_state.is_available() {
+        return;
+    }
     let fg_pid = fg_state.pid();
     let recently_active_window = std::time::Duration::from_secs(300);
 
@@ -1115,11 +1129,20 @@ fn propose_freezes(
     bufs: &SentinelBuffers,
     proposals: &ResourceInterruptProposalSender,
 ) {
-    let main_frozen_pids: HashSet<u32> = main_frozen
+    // Do not enumerate the host or launch IOKit for an inadmissible action.
+    // Migration and recovery run independently of this proposal path.
+    if crate::engine::mediator::NEW_FREEZE_BLOCKER.is_some() {
+        return;
+    }
+    if !bufs.fg_detector.detect().is_available() {
+        return;
+    }
+    let Ok(main_frozen_pids) = main_frozen
         .try_lock()
-        .ok()
-        .map(|g| g.keys().copied().collect())
-        .unwrap_or_default();
+        .map(|g| g.keys().copied().collect::<HashSet<u32>>())
+    else {
+        return;
+    };
 
     let sys = sysinfo::System::new_with_specifics(
         sysinfo::RefreshKind::new()
@@ -1133,6 +1156,9 @@ fn propose_freezes(
 
     // Snapshot foreground state once before the loop (cached, <1µs).
     let fg_state = bufs.fg_detector.detect();
+    if !fg_state.is_available() {
+        return;
+    }
     let fg_pid = fg_state.pid();
     let recently_active_window = std::time::Duration::from_secs(300);
 

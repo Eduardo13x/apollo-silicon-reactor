@@ -4,8 +4,12 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::engine::cognitive_contract::MechanicalExceptionCounts;
+use crate::engine::cognitive_runtime::EarlyCognitiveTerminal;
 use crate::engine::survival_evolution::SurvivalEvolutionStatus;
+use crate::engine::unified_cognitive_heads::{PlanningTerminal, PlanningTerminalRange};
 use crate::engine::usage_model::{UsageEntrySummary, UsageTopReport};
+use crate::engine::value_scheduler::CognitiveBudgetSnapshot;
 
 /// Centralized utility for hardened file system operations to prevent TOCTOU and symlink attacks.
 ///
@@ -345,9 +349,7 @@ pub struct FrozenEntry {
     /// ensuring only the TTL path triggers for pre-existing freezes.
     #[serde(default = "frozen_entry_pressure_default")]
     pub pressure_at_freeze: f64,
-    /// Process name at the time of freeze. Used on startup to detect PID reuse:
-    /// if the current process at this PID has a different name, the PID was
-    /// recycled and we skip SIGCONT (the original process is already gone).
+    /// Display name captured at freeze time; never sufficient for ownership.
     #[serde(default)]
     pub process_name: Option<String>,
     /// Kernel start-time (`pbi_start_tvsec`) captured at freeze time.
@@ -357,10 +359,12 @@ pub struct FrozenEntry {
     /// longer matches, the original process is gone and SIGCONT is skipped
     /// (the new process at that PID is not ours to resume).
     ///
-    /// 0 = not captured (legacy entry or capture failed) → fall back to
-    /// name-only check for backward compatibility.
+    /// Zero means unknown and does not authorize a thaw.
     #[serde(default)]
     pub start_sec: u64,
+    /// None means no precise birth was captured; Some(0) is a valid birth.
+    #[serde(default)]
+    pub start_usec: Option<u64>,
     /// Jetsam priority captured at freeze time (snapshot of the value before
     /// we demoted to BACKGROUND).  A5/D1 fix (round-3): on unfreeze we
     /// restore this exact value instead of unconditionally setting
@@ -396,9 +400,15 @@ pub struct FrozenProcessInfo {
 pub struct FrozenPidEntry {
     pub pid: u32,
     pub since: DateTime<Utc>,
-    /// Process name captured at freeze time. Used on restart to detect PID reuse.
+    /// Display name only.
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub start_sec: u64,
+    #[serde(default)]
+    pub start_usec: Option<u64>,
+    #[serde(default)]
+    pub original_jetsam_priority: Option<i32>,
 }
 
 /// Cross-crate visibility: used by apollo-optimizerd learning_tick.rs to persist the full
@@ -406,6 +416,8 @@ pub struct FrozenPidEntry {
 /// Mes 0 workspace split.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FrozenStatePersisted {
+    #[serde(default)]
+    pub boot_id: Option<u64>,
     pub frozen: Vec<FrozenPidEntry>,
 }
 
@@ -518,6 +530,8 @@ pub struct ApplyFloorGap {
     #[serde(default)]
     pub calibration: u64,
     #[serde(default)]
+    pub systemic: u64,
+    #[serde(default)]
     pub distance_lt_neg_50: u64,
     #[serde(default)]
     pub distance_neg_50_to_neg_20: u64,
@@ -559,13 +573,185 @@ pub struct ApplyFloorGap {
     pub score_80: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeFocusMetrics {
+    pub received: u64,
+    pub stale: u64,
+    pub out_of_order: u64,
+    pub superseded: u64,
+    pub eligible: u64,
+    pub no_owned_effect: u64,
+    pub cancelled: u64,
+    pub attempted: u64,
+    pub restored: u64,
+    pub blocked: u64,
+    pub failed: u64,
+    pub no_change: u64,
+    pub interactive_wakes: u64,
+    pub navigation_wakes: u64,
+    pub policy_samples: u64,
+    pub policy_expired: u64,
+    pub policy_superseded: u64,
+    pub policy_unmatched: u64,
+    pub last_activation_to_policy_us: Option<u64>,
+    pub last_navigation_ingress_to_cycle_us: Option<u64>,
+}
+
+impl NativeFocusMetrics {
+    pub const EMPTY: Self = Self {
+        received: 0,
+        stale: 0,
+        out_of_order: 0,
+        superseded: 0,
+        eligible: 0,
+        no_owned_effect: 0,
+        cancelled: 0,
+        attempted: 0,
+        restored: 0,
+        blocked: 0,
+        failed: 0,
+        no_change: 0,
+        interactive_wakes: 0,
+        navigation_wakes: 0,
+        policy_samples: 0,
+        policy_expired: 0,
+        policy_superseded: 0,
+        policy_unmatched: 0,
+        last_activation_to_policy_us: None,
+        last_navigation_ingress_to_cycle_us: None,
+    };
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KernelAdvice {
+    #[default]
+    InsufficientSignals,
+    NoAdditionalWork,
+    PreserveMemoryHeadroom,
+    PreserveCpuHeadroom,
+    DeferOptionalForThermal,
+}
+
+/// Advisory only. Missing observations do not imply spare resources.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KernelOutlook {
+    pub source_cycle: u64,
+    /// Direct Mach host-wide busy ratio, never inferred from process CPU%.
+    pub cpu_observed_busy: Option<f64>,
+    /// Mach system and user+nice fractions of total CPU time, not foreground attribution.
+    pub cpu_system_busy: Option<f64>,
+    pub cpu_user_busy: Option<f64>,
+    /// Direct Mach maximum sampled core busy ratio; not a P-core identity.
+    pub cpu_max_core_busy: Option<f64>,
+    /// Direct Mach fraction of sampled cores >=80% busy.
+    pub cpu_pegged_core_fraction: Option<f64>,
+    /// Restrict next-cycle use of this advice to its hardware capability scope.
+    pub cpu_capability_revision: u64,
+    pub cpu_busy_5s: Option<f64>,
+    pub cpu_forecast_selection:
+        crate::engine::model_calibration::paired_forecast::ForecastSelection,
+    pub cpu_forecast_workload: Option<crate::engine::workload_classifier::WorkloadMode>,
+    pub cpu_context_pairs: u64,
+    pub cpu_passive_observation: bool,
+    pub cpu_selection_generation: u64,
+    pub cpu_shadow_probes: u64,
+    pub cpu_forecasts_scored: u64,
+    pub cpu_audit_since_cycle: u64,
+    pub cpu_selection_audit: crate::engine::model_calibration::paired_forecast::SelectionAudit,
+    pub cpu_forecast_mae_ema: Option<f64>,
+    pub cpu_persistence_mae_ema: Option<f64>,
+    pub pressure_5s: Option<f64>,
+    pub pressure_30s: Option<f64>,
+    pub oom_risk_30s: Option<f64>,
+    pub thermal: Option<String>,
+    pub advice: KernelAdvice,
+}
+
+/// Advisory-only prospective scoring in the axis's own units.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResourceForecastAxis {
+    pub selection_audit: crate::engine::model_calibration::paired_forecast::SelectionAudit,
+    pub shadow_audit: crate::engine::model_calibration::paired_forecast::SelectionAudit,
+    /// Raw trend retained for older clients; not necessarily the chosen forecast.
+    pub pending_5s: Option<f64>,
+    pub selected_5s: Option<f64>,
+    pub selection: crate::engine::model_calibration::paired_forecast::ForecastSelection,
+    pub context_pairs: u64,
+    pub selected_model_pairs: u64,
+    pub selected_mae: Option<f64>,
+    pub scores: u64,
+    pub censored: u64,
+    pub candidate_mae: Option<f64>,
+    pub persistence_mae: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeResourceForecast {
+    pub busiest_core_fraction: ResourceForecastAxis,
+    pub system_cpu_fraction: ResourceForecastAxis,
+    pub vm_recovery_bytes_per_sec: ResourceForecastAxis,
+}
+
+/// Paired observational errors in pressure fractions, never actuation credit.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PressureForecastSkill {
+    pub selection_audit: crate::engine::model_calibration::paired_forecast::SelectionAudit,
+    pub issued: u64,
+    pub resolved: u64,
+    pub censored: u64,
+    pub pending: bool,
+    pub model_mae: Option<f64>,
+    pub persistence_mae: Option<f64>,
+    /// Error of the prediction actually selected before seeing the outcome.
+    pub selected_mae: Option<f64>,
+    pub selected_model_pairs: u64,
+    pub selection: crate::engine::model_calibration::paired_forecast::ForecastSelection,
+    pub censored_unavailable: u64,
+    pub censored_discontinuity: u64,
+    pub censored_intervention_or_unknown: u64,
+    pub censored_late: u64,
+    pub local_pairs: u64,
+    pub advisory_discount: f64,
+}
+
+/// Counterfactual decision trace, not a measured host benefit or training reward.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThresholdCreditStatus {
+    pub boundary_crossings: u64,
+    pub candidates: u64,
+    pub admitted: u64,
+    pub applied: u64,
+    pub blocked: u64,
+    pub failed: u64,
+    pub no_op: u64,
+    pub unresolved: u64,
+    pub unattributable: u64,
+}
+
 /// Cross-crate visibility: used by apollo-optimizerd socket_handler.rs, metrics_reporter.rs,
 /// and daemon_dispatch_tick.rs tests; also by apollo-menubar (indirectly via DaemonStatus).
 /// Audited 2026-05-09 during Sprint 5 Mes 0 workspace split.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct RuntimeMetrics {
+    /// Receipt-backed MicroCanary issuer correlation diagnostic (not Lab Gold).
+    #[serde(default)]
+    pub pair_receipt_provenance: crate::engine::pair_receipt_journal::PairReceiptJournalStatus,
+    /// Actual Lab PairId issuer proof; separate from MicroCanary and causal Gold.
+    #[serde(default)]
+    pub lab_pair_provenance: crate::engine::lab_pair_proof::LabPairProofStatus,
     pub cycles: u64,
+    /// Bounded technical machine understanding health. Defaults unavailable
+    /// when reading old metrics files or running without the optional model.
+    #[serde(default)]
+    pub machine_understanding: crate::engine::machine_understanding::MachineUnderstandingHealth,
     /// Current daemon/world epoch. Zero means legacy/unknown identity.
     #[serde(default)]
     pub daemon_epoch: u64,
@@ -576,6 +762,11 @@ pub struct RuntimeMetrics {
     pub paging_hints_applied: u64,
     pub sysctl_applied: u64,
     pub failures: u64,
+    /// Aggregate read+write MB/s across processes for which Apollo obtained a
+    /// comparable `proc_pid_rusage` delta this cycle. `None` means unmeasured;
+    /// this is deliberately not labelled host-wide I/O latency/throughput.
+    #[serde(default)]
+    pub sampled_process_io_mbps: Option<f64>,
     #[serde(default)]
     pub privilege_boundary_mode: String,
     #[serde(default)]
@@ -630,8 +821,13 @@ pub struct RuntimeMetrics {
     /// Apollo must never synthesize these values from daemon timing.
     #[serde(default)]
     pub user_interaction_p95_ms: Option<f64>,
+    pub browser_interaction_distribution:
+        Option<crate::engine::webflow_types::BrowserInteractionDistribution>,
     #[serde(default)]
     pub browser_lcp_p95_ms: Option<f64>,
+    #[serde(default)]
+    pub browser_lcp_navigation_samples: Option<u64>,
+    pub browser_navigation_timing: Option<crate::engine::webflow_types::BrowserNavigationTiming>,
     #[serde(default)]
     /// Tail of individual `PerformanceEventTiming.duration` values above the
     /// collector's 40 ms threshold — **not** INP. INP is a high percentile over
@@ -795,6 +991,20 @@ pub struct RuntimeMetrics {
     pub perceptual_assoc_confidence_q: u16,
     #[serde(default)]
     pub perceptual_assoc_actionable: bool,
+    /// Receipt-context associations, never execution-time causal attribution.
+    #[serde(default)]
+    pub perceptual_experience: crate::engine::perceptual_experience::PerceptualExperienceMetrics,
+    #[serde(default)]
+    pub experience_dynamics: crate::engine::experience_dynamics::ExperienceDynamicsStatus,
+    /// Fresh, host-aligned *observational* stage diagnosis from the Unified
+    /// Core. Absent unless a real external Direct stage passes its support,
+    /// clock, context and quality gates. Never an actuator permit or Gold.
+    #[serde(default)]
+    pub experience_advice: Option<crate::engine::experience_dynamics::ExperienceAdvisoryStatus>,
+    /// One-cycle contextual sensor coverage, even when no direct app UX trace
+    /// qualifies. Never feeds policy, training rewards, Gold or actuators.
+    #[serde(default)]
+    pub experience_readiness: crate::engine::experience_dynamics::ExperienceReadinessStatus,
     /// One sanitized record per modality, as JSON. Bounded to two by
     /// construction, carries hashes and closed categories only, and exists so
     /// the shape reaching the store can be inspected without a new RPC.
@@ -914,6 +1124,10 @@ pub struct RuntimeMetrics {
     /// than as authority. The evidence tier and quality remain the gate.
     #[serde(default)]
     pub last_episode_id: u64,
+    /// Decision the published gain was measured for. Zero means the numbers
+    /// are not tied to `last_episode_id` and must not be shown as its effect.
+    #[serde(default)]
+    pub last_episode_gain_decision_id: u64,
     #[serde(default)]
     pub last_episode_resolved_cycle: u64,
     #[serde(default)]
@@ -944,6 +1158,68 @@ pub struct RuntimeMetrics {
     pub last_episode_vetoes: Vec<String>,
     #[serde(default)]
     pub last_episode_predicted_gain: f64,
+    /// Provenance of the resolved episode itself. This is deliberately
+    /// separate from the decision-time forecast provenance below.
+    #[serde(default)]
+    pub last_episode_provenance: String,
+    #[serde(default)]
+    pub last_episode_effective: bool,
+    #[serde(default)]
+    pub last_episode_confounder_count: u32,
+    /// Real counterfactual-adjusted multi-resource result. The mask is the
+    /// authority on which numeric entries were actually measured.
+    #[serde(default)]
+    pub last_episode_observed_state_vector: Vec<f64>,
+    #[serde(default)]
+    pub last_episode_observed_state_axes: u32,
+    /// True only when the executed decision carried a temporal world-model
+    /// forecast captured before the outcome existed.
+    #[serde(default)]
+    pub last_episode_world_forecast_available: bool,
+    #[serde(default)]
+    pub last_episode_world_baseline_vector: Vec<f64>,
+    #[serde(default)]
+    pub last_episode_world_baseline_axes: u32,
+    #[serde(default)]
+    pub last_episode_world_action_vector: Vec<f64>,
+    #[serde(default)]
+    pub last_episode_world_action_axes: u32,
+    #[serde(default)]
+    pub last_episode_world_action_minus_baseline_vector: Vec<f64>,
+    #[serde(default)]
+    pub last_episode_world_action_minus_baseline_axes: u32,
+    /// Error = resolved observed state effect minus the pre-outcome forecast,
+    /// again with an explicit common-axis mask. Missing error is not zero.
+    #[serde(default)]
+    pub last_episode_world_prediction_error_available: bool,
+    #[serde(default)]
+    pub last_episode_world_prediction_error_vector: Vec<f64>,
+    #[serde(default)]
+    pub last_episode_world_prediction_error_axes: u32,
+    #[serde(default)]
+    pub last_episode_world_supported_axes: u32,
+    #[serde(default)]
+    pub last_episode_world_empirical_support: f64,
+    #[serde(default)]
+    pub last_episode_world_transition_calibration_risk: f64,
+    #[serde(default)]
+    pub last_episode_world_decision_value_support: f64,
+    #[serde(default)]
+    pub last_episode_world_decision_value_calibration_risk: f64,
+    #[serde(default)]
+    pub last_episode_world_decision_value_calibrated: bool,
+    #[serde(default)]
+    pub last_episode_world_model_influence: f64,
+    #[serde(default)]
+    pub last_episode_world_out_of_support: bool,
+    #[serde(default)]
+    pub last_episode_world_authoritative: bool,
+    /// Bellman-like target is model-derived diagnostic provenance. Availability
+    /// is explicit so zero cannot be confused with "no calibration sample".
+    #[serde(default)]
+    pub last_episode_world_bellman_target_available: bool,
+    #[serde(default)]
+    pub last_episode_world_bellman_target: f64,
     /// Immutable scalar projection of the cached unified-learning view.
     #[serde(default)]
     pub unified_learning_schema_version: u8,
@@ -975,6 +1251,27 @@ pub struct RuntimeMetrics {
     /// learning remain active; only optional refresh/speculation is shed.
     #[serde(default)]
     pub apollo_overhead_level: String,
+    #[serde(default)]
+    pub fluidity_trial_arm: String,
+    #[serde(default)]
+    pub fluidity_trial_arm_since_cycle: u64,
+    #[serde(default)]
+    pub fluidity_trial_observed_ms: i64,
+    #[serde(default)]
+    pub wake_callback_to_tick_ms: Option<u64>,
+    /// Native callback to completion of the first active control cycle.
+    /// Not a display, input or frame latency measurement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_callback_to_completed_tick_ms: Option<u64>,
+    #[serde(default)]
+    pub fluidity_wakes_total: u64,
+    #[serde(default)]
+    pub optional_lane_veto: String,
+    /// Binding recovery prerequisite for optional submissions; empty outside wake recovery.
+    #[serde(default)]
+    pub optional_resume_blocker: String,
+    #[serde(default)]
+    pub optional_admission: Option<crate::engine::optional_admission::OptionalAdmissionReceipt>,
     #[serde(default)]
     pub apollo_overhead_full_refresh_cadence: u64,
     #[serde(default)]
@@ -1016,6 +1313,8 @@ pub struct RuntimeMetrics {
     pub continuity_reason: String,
     #[serde(default)]
     pub continuity_rollout_phase: String,
+    #[serde(default)]
+    pub continuity_rollout_blocker: String,
     #[serde(default)]
     pub continuity_budget_enforced: bool,
     #[serde(default)]
@@ -1059,6 +1358,10 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub adaptive_stutter_risk: String,
     #[serde(default)]
+    pub adaptive_stutter_host_risk: String,
+    #[serde(default)]
+    pub adaptive_stutter_host_score: f64,
+    #[serde(default)]
     pub adaptive_stutter_score: f64,
     #[serde(default)]
     pub adaptive_stutter_samples: u64,
@@ -1096,6 +1399,9 @@ pub struct RuntimeMetrics {
     pub value_scheduler_budget_us: u64,
     #[serde(default)]
     pub value_scheduler_predicted_us: u64,
+    /// Shadow-only per-tier accounting for optional cognitive work.
+    #[serde(default)]
+    pub value_scheduler_cognitive_budget: CognitiveBudgetSnapshot,
     #[serde(default)]
     pub value_scheduler_selection_latency_us: u64,
     #[serde(default)]
@@ -1266,6 +1572,10 @@ pub struct RuntimeMetrics {
     /// not gate promotion out of Shadow.
     #[serde(default)]
     pub microexperiment_shadow_measurements_proven_total: u64,
+    /// Natural, origin-matched descriptive baseline records persisted by Lab.
+    /// These are never randomized control arms or causal impact samples.
+    #[serde(default)]
+    pub microexperiment_shadow_baseline_records_retained: u64,
     #[serde(default)]
     pub microexperiment_shadow_measurements_refused_total: u64,
     /// Shadow pairs reaped for passing their deadline. Without it, whether the
@@ -1301,6 +1611,10 @@ pub struct RuntimeMetrics {
     pub microexperiment_lab_pairs_duplicate: u64,
     #[serde(default)]
     pub microexperiment_lab_pairs_rejected: u64,
+    /// Exact certified pairs whose later issuer receipts were invalidated,
+    /// rather than counted again as measured A/B evidence.
+    #[serde(default)]
+    pub microexperiment_lab_pairs_revoked: u64,
     /// Distinct causal experiments counted — the quantity the gate reads.
     /// MarkovPrewarm only: `LabPhase` is global, so letting another family's
     /// evidence advance it would hand every family authority it never earned.
@@ -1317,6 +1631,10 @@ pub struct RuntimeMetrics {
     /// below is frozen by design and the daemon behaves exactly as baseline.
     #[serde(default)]
     pub canary_enabled: bool,
+    #[serde(default)]
+    pub boost_trial: crate::engine::boost_trial::BoostTrialStatus,
+    #[serde(default)]
+    pub effect_verification: crate::engine::effect_verification::EffectVerificationStatus,
     /// Opportunities offered, all of them already eligible.
     #[serde(default)]
     pub canary_eligible_seen: u64,
@@ -1361,6 +1679,9 @@ pub struct RuntimeMetrics {
     /// Experiments that produced a certified pair.
     #[serde(default)]
     pub canary_pairs_completed: u64,
+    /// Previously complete pairs whose receipt provenance was later revoked.
+    #[serde(default)]
+    pub canary_pairs_revoked: u64,
     /// Experiments abandoned at their horizon with an arm missing.
     #[serde(default)]
     pub canary_pairs_expired: u64,
@@ -1450,6 +1771,8 @@ pub struct RuntimeMetrics {
     pub microexperiment_synthetic_quarantined_total: u64,
     #[serde(default)]
     pub microexperiment_mean_effect: f64,
+    #[serde(default)]
+    pub benefit_verification: crate::engine::sequential_benefit::SequentialBenefitStatus,
     /// Endpoint-wire observability. Every rejection reason has its own counter
     /// so a stalled circuit names its own cause instead of collapsing into one
     /// generic "blocked" total.
@@ -1490,6 +1813,8 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub microexperiment_endpoint_incomplete_metadata_total: u64,
     #[serde(default)]
+    pub microexperiment_endpoint_invalid_utility_clock_total: u64,
+    #[serde(default)]
     pub microexperiment_endpoint_capacity_drops_total: u64,
     #[serde(default)]
     pub microexperiment_endpoint_arms_expired_total: u64,
@@ -1516,6 +1841,13 @@ pub struct RuntimeMetrics {
     pub refresh_duration_ms: f64,
     pub memory_budget_duration_ms: f64,
     pub reactor_duration_ms: f64,
+    pub native_focus: NativeFocusMetrics,
+    pub native_focus_restored: u64,
+    pub native_focus_last_restore_us: Option<u64>,
+    #[serde(default)]
+    pub acceleration_exact_native_undo_ready: Option<bool>,
+    pub kernel_outlook: KernelOutlook,
+    pub native_resource_forecast: NativeResourceForecast,
     pub throttle_reverted: u64,
     pub reactor_pulses: u64,
     pub effective_profile: OptimizationProfile,
@@ -1598,6 +1930,8 @@ pub struct RuntimeMetrics {
     pub reactor_events_mem: u64,
     pub reactor_events_thermal: u64,
     pub reactor_events_spawn: u64,
+    #[serde(default)]
+    pub reactor_spawn_wake_requests: u64,
     pub reactor_events_power: u64,
     pub reactor_last_event_at: Option<DateTime<Utc>>,
     pub reactor_last_error: Option<String>,
@@ -1721,6 +2055,8 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub webflow_admitted_total: u64,
     #[serde(default)]
+    pub webflow_effect_owned: Option<bool>,
+    #[serde(default)]
     pub webflow_skipped_total: u64,
     #[serde(default)]
     pub network_flow_active: bool,
@@ -1728,6 +2064,8 @@ pub struct RuntimeMetrics {
     pub network_flow_traffic_bps: u64,
     #[serde(default)]
     pub network_flow_confidence_q: u16,
+    #[serde(default)]
+    pub network_flow_observation_only: bool,
     #[serde(default)]
     pub network_flow_proposed_total: u64,
     #[serde(default)]
@@ -1872,6 +2210,9 @@ pub struct RuntimeMetrics {
     pub foreground_app: Option<ForegroundAppInfo>,
     #[serde(default)]
     pub foreground_idle: bool,
+    /// Explicit detector state: app, idle, unavailable; empty for older daemons.
+    #[serde(default)]
+    pub foreground_detection_state: String,
     /// Cambios de app en los últimos 5 minutos (detector TDA).
     #[serde(default)]
     pub context_switches_5min: u32,
@@ -1998,6 +2339,13 @@ pub struct RuntimeMetrics {
     // Signal intelligence metrics
     #[serde(default)]
     pub si_pressure_smooth: f64,
+    pub pressure_forecast_5s: PressureForecastSkill,
+    #[serde(default)]
+    pub expert_forecasts: crate::engine::model_calibration::expert_memory::Report,
+    #[serde(default)]
+    pub resource_experts: crate::engine::model_calibration::expert_memory::resources::Status,
+    pub pressure_forecast_30s: PressureForecastSkill,
+    pub threshold_credit: ThresholdCreditStatus,
     #[serde(default)]
     pub si_pressure_velocity: f64,
     #[serde(default)]
@@ -2151,17 +2499,22 @@ pub struct RuntimeMetrics {
     pub ioreport_p_cluster_pct: f64,
     #[serde(default)]
     pub ioreport_e_cluster_pct: f64,
+    /// Number of distinct cores observed; zero means no residency sample.
+    #[serde(default)]
+    pub ioreport_p_cluster_cores: u8,
+    #[serde(default)]
+    pub ioreport_e_cluster_cores: u8,
+    /// Legacy wire name; IOReport publishes a fraction, not a percentage.
     #[serde(default)]
     pub ioreport_gpu_pct: f64,
+    /// Validated hardware residency with source and freshness.
+    #[serde(default)]
+    pub gpu_active_residency: Option<crate::engine::ioreport::GpuActiveResidency>,
     #[serde(default)]
     pub ioreport_ane_busy: bool,
-    /// Whether IOReport produced a snapshot at all this cycle.
-    ///
-    /// IOReport is deprecated on macOS 26+, where the subscription requires
-    /// Apple-private entitlements a third-party binary cannot hold. Without a
-    /// snapshot the cluster and GPU percentages below are written as zeros —
-    /// this is what separates those placeholders from a genuinely idle
-    /// machine, and no consumer should read them without checking it.
+    /// Whether at least one validated IOReport residency measurement exists.
+    /// Individual signals may still be missing; see core counts and the
+    /// source-qualified GPU residency field.
     #[serde(default)]
     pub ioreport_available: bool,
     /// IOReport's view of the Neural Engine as an explicit status:
@@ -2404,6 +2757,11 @@ pub struct RuntimeMetrics {
     /// WindowServer CPU usage % — display compositor load. Rising = rendering pressure.
     #[serde(default)]
     pub windowserver_cpu_pct: f32,
+    /// True only when the current WindowServer value came from an actual
+    /// process observation. Keeps a missing compositor sample distinct from
+    /// measured idle at 0%.
+    #[serde(default)]
+    pub windowserver_cpu_observed: bool,
     /// Compression occupancy: physical compressor pages / total pages ∈ [0.0, 1.0].
     /// Distinct from fused `memory_pressure` (jetsam + relieved compressor).
     /// The dashboard `c=` strip must use this, not the relieved actuation signal.
@@ -2445,8 +2803,7 @@ pub struct RuntimeMetrics {
     /// Shows how many processes were learned dynamically vs hardcoded list.
     #[serde(default)]
     pub behavior_interactive_pid_count: usize,
-    /// Current RL threshold as absolute value (bg_pressure + rl_adjustment).
-    /// More actionable than rl_adjustment_pp alone.
+    /// Final background pressure threshold for this cycle, including RL once.
     #[serde(default)]
     pub rl_threshold_current: f64,
     /// Which gate triggered the last freeze decision: "delta" | "committed" | "none".
@@ -2505,7 +2862,7 @@ pub struct RuntimeMetrics {
     /// Bounded RLCD memory records retained by the active cognitive generation.
     #[serde(default)]
     pub cognitive_rlcd_records: u64,
-    /// RLCD records with enough local Gold mass to calibrate a nomination.
+    /// Retained records with enough Gold mass; not necessarily applicable now.
     #[serde(default)]
     pub cognitive_rlcd_mature_records: u64,
     /// Authoritative local Gold outcomes incorporated into RLCD memory.
@@ -2526,6 +2883,21 @@ pub struct RuntimeMetrics {
     /// Nominations actually reduced by an RLCD probability/confidence ceiling.
     #[serde(default)]
     pub cognitive_rlcd_recalibrated_total: u64,
+    #[serde(default)]
+    pub cognitive_rlcd_compiled_bounds_reads_total: u64,
+    #[serde(default)]
+    pub cognitive_rlcd_legacy_ignored_total: u64,
+    /// Session-local nomination lookup terminals, separate from historical Gold.
+    #[serde(default)]
+    pub cognitive_rlcd_lookup: crate::engine::unified_cognitive_learning::RlcdLookupStatus,
+    /// Learning handoffs dropped because an admitted effect had no
+    /// materialization, admission, and execution identity. Not a measured effect.
+    #[serde(default)]
+    pub cognitive_learning_lineage_rejected_total: u64,
+    /// Rejected learning handoffs, separate from nomination lookup mismatches.
+    #[serde(default)]
+    pub cognitive_learning_scope_rejected:
+        crate::engine::unified_cognitive_learning::LearningScopeStatus,
     /// Nominations capped by repeated predictable gate denials, kept separate
     /// from empirical RLCD calibration so FloorGap sources remain attributable.
     #[serde(default)]
@@ -2579,13 +2951,14 @@ pub struct RuntimeMetrics {
     /// stays on the decision; this counter must not be folded into admitted.
     #[serde(default)]
     pub cognitive_admission_unknown_block_total: u64,
-    /// Named split of `cognitive_admission_blocked_total`. The fifteen
-    /// counters sum to that total. `unknown` is the same quantity as
-    /// `cognitive_admission_unknown_block_total`.
+    /// Named split of `cognitive_admission_blocked_total`. These counters,
+    /// including unknown, sum to that total.
     #[serde(default)]
     pub cognitive_admission_blocked_cooldown_total: u64,
     #[serde(default)]
     pub cognitive_admission_blocked_survival_total: u64,
+    #[serde(default)]
+    pub cognitive_admission_blocked_continuity_total: u64,
     #[serde(default)]
     pub cognitive_admission_blocked_safety_total: u64,
     #[serde(default)]
@@ -2650,6 +3023,30 @@ pub struct RuntimeMetrics {
     /// Nominations dropped because their cognitive identity was stale.
     #[serde(default)]
     pub cognitive_stale_target_total: u64,
+    /// Nominations terminally withheld by a decisive teacher veto.
+    #[serde(default)]
+    pub cognitive_plan_decisive_vetoed_total: u64,
+    /// Nominations terminally rejected by the planner's own input bound.
+    #[serde(default)]
+    pub cognitive_plan_nomination_capacity_dropped_total: u64,
+    /// Planner calls whose terminal outcomes did not conserve the nomination count.
+    #[serde(default)]
+    pub cognitive_plan_terminal_conservation_mismatch_total: u64,
+    /// Latest bounded, privacy-safe planning terminal records. Candidate
+    /// records contain no process names, PIDs, paths, URLs or user content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cognitive_planning_terminals: Vec<PlanningTerminal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cognitive_planning_terminal_overflow: Option<PlanningTerminalRange>,
+    /// Latest bounded trace for nominations blocked before UnifiedHeads ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cognitive_early_terminals: Vec<EarlyCognitiveTerminal>,
+    #[serde(default)]
+    pub cognitive_early_terminal_overflow: u64,
+    /// Mechanical action families with independent restorative/maintenance
+    /// authority; adaptive process actions are deliberately excluded.
+    #[serde(default)]
+    pub cognitive_mechanical_exceptions: MechanicalExceptionCounts,
     /// Binding cause and relative distance of below-floor recommendations.
     /// Recording this does not change the apply floors.
     #[serde(default)]
@@ -2739,9 +3136,17 @@ pub struct RuntimeMetrics {
     /// Admitted actions that never reached the queue. Not an execution failure.
     #[serde(default)]
     pub cognitive_execution_revoked_queue_total: u64,
-    /// Admitted actions dropped by action-queue backpressure.
+    /// Admitted actions dropped because the queue had no slot.
     #[serde(default)]
     pub cognitive_execution_revoked_backpressure_total: u64,
+    /// Admitted actions that found the same process action already waiting.
+    /// Not a capacity drop.
+    #[serde(default)]
+    pub cognitive_execution_revoked_superseded_total: u64,
+    /// Admitted contexts dropped after the receipt buffer was full.
+    /// The identity was not written; this count is the loss.
+    #[serde(default)]
+    pub cognitive_execution_revoked_drop_overflow_total: u64,
     /// Admitted actions whose process identity changed before dispatch.
     #[serde(default)]
     pub cognitive_execution_revoked_identity_total: u64,
@@ -2777,10 +3182,12 @@ pub struct RuntimeMetrics {
     /// from a series that no longer has the context.
     #[serde(default)]
     pub stutter_class: String,
-    /// Kalman-predicted fluidity in 3 cycles (~6s ahead).
+    /// Kalman-predicted fluidity three seconds ahead, independent of sampling cadence.
     /// [Welch & Bishop 2006] 1D Kalman for noise-rejected prediction.
     #[serde(default)]
     pub fluidity_predicted_3s: f32,
+    #[serde(default)]
+    pub fluidity_gpu: crate::engine::fluidity::FluidityGpu,
     /// Rate of fluidity change per second (positive = improving, negative = degrading).
     #[serde(default)]
     pub fluidity_velocity: f32,
@@ -2811,6 +3218,10 @@ pub struct RuntimeMetrics {
     /// `session-fallback` and rely on pmset/process/capture context instead.
     #[serde(default)]
     pub coreaudio_probe_state: String,
+    /// HAL reported a recent overrun on the session's default output.
+    /// False means no positive telemetry, never a verified absence of cuts.
+    #[serde(default)]
+    pub audio_output_overload_recent: bool,
     #[serde(default)]
     pub coreaudio_probe_samples_total: u64,
     #[serde(default)]
@@ -2935,6 +3346,15 @@ pub struct RuntimeMetrics {
     pub stage_reason_decide_avg_ms: f64,
     #[serde(default)]
     pub stage_reason_decide_max_ms: f64,
+    /// Last decision cycle's family-protection scan (microseconds, includes proc_pidpath).
+    #[serde(default)]
+    pub decide_family_lineage_us: u64,
+    /// Subset spent in native proc_pidpath calls only (microseconds).
+    #[serde(default)]
+    pub decide_native_path_us: u64,
+    /// Number of native proc_pidpath attempts during the decision.
+    #[serde(default)]
+    pub decide_native_path_queries: u64,
     #[serde(default)]
     pub stage_reason_usercontext_avg_ms: f64,
     #[serde(default)]
@@ -3148,6 +3568,8 @@ pub struct RuntimeMetrics {
     #[serde(default)]
     pub world_model_actuator_gold_fail_non_finite: u64,
     #[serde(default)]
+    pub world_model_actuator_gold_fail_no_counterfactual: u64,
+    #[serde(default)]
     pub world_model_actuator_gold_fail_confounded: u64,
     #[serde(default)]
     pub world_model_actuator_gold_fail_insufficient_quality: u64,
@@ -3343,6 +3765,48 @@ pub struct RuntimeMetrics {
     pub world_model_sequence_fluidity_delta: f64,
     #[serde(default)]
     pub world_model_sequence_energy_delta: f64,
+    /// Full bounded 20-axis decision-time counterfactual observability. Masks
+    /// determine which numeric entries are epistemically meaningful.
+    #[serde(default)]
+    pub world_model_sequence_baseline_vector: Vec<f64>,
+    #[serde(default)]
+    pub world_model_sequence_baseline_axes: u32,
+    #[serde(default)]
+    pub world_model_sequence_action_vector: Vec<f64>,
+    #[serde(default)]
+    pub world_model_sequence_action_axes: u32,
+    #[serde(default)]
+    pub world_model_sequence_action_minus_baseline_vector: Vec<f64>,
+    #[serde(default)]
+    pub world_model_sequence_action_minus_baseline_axes: u32,
+    #[serde(default)]
+    pub world_model_sequence_no_action_won: bool,
+    #[serde(default)]
+    pub world_model_sequence_no_action_reason: String,
+    #[serde(default)]
+    pub world_model_sequence_supported_axes: u32,
+    #[serde(default)]
+    pub world_model_sequence_empirical_support: f64,
+    #[serde(default)]
+    pub world_model_sequence_transition_calibration_risk: f64,
+    #[serde(default)]
+    pub world_model_sequence_decision_value_support: f64,
+    #[serde(default)]
+    pub world_model_sequence_decision_value_calibration_risk: f64,
+    #[serde(default)]
+    pub world_model_sequence_decision_value_calibrated: bool,
+    #[serde(default)]
+    pub world_model_sequence_model_influence: f64,
+    #[serde(default)]
+    pub world_model_sequence_out_of_support: bool,
+    #[serde(default)]
+    pub world_model_bottleneck_dominant: String,
+    #[serde(default)]
+    pub world_model_bottleneck_coupled: String,
+    #[serde(default)]
+    pub world_model_bottleneck_available_axes: u32,
+    #[serde(default)]
+    pub world_model_bottleneck_baseline_axes: u32,
     #[serde(default)]
     pub world_model_sequence_authoritative_expected_gain: f64,
     #[serde(default)]
@@ -3605,6 +4069,8 @@ pub struct RuntimeMetrics {
     /// Flushed from lf_metrics each cycle via sync_from_lockfree.
     #[serde(default)]
     pub maintenance_purge_total: u64,
+    #[serde(default)]
+    pub maintenance_purge_disabled_policy_cycles: u64,
     #[serde(default)]
     pub maintenance_purge_skipped_pressure_total: u64,
     #[serde(default)]
@@ -4712,6 +5178,7 @@ mod tests {
             pressure_at_freeze: 0.75,
             process_name: Some("TestProcess".to_string()),
             start_sec: 0,
+            start_usec: None,
             original_jetsam_priority: None,
         };
         let json = serde_json::to_string(&entry).expect("serialize FrozenEntry");
@@ -4910,7 +5377,7 @@ mod tests {
         let a = RootAction::SetThreadQoS {
             pid: 600,
             name: "Brave Helper".into(),
-            thread_index: 3,
+            thread_id: 3,
             tier: "background".into(),
             reason: "demote".into(),
             decision_reason: DecisionReason::ThreadQoSRouting,

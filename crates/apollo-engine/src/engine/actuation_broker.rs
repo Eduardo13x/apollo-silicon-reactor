@@ -102,8 +102,27 @@ impl ActuationBroker {
         self.mode
     }
 
-    pub fn execute(self, mut request: ActuationRequest<'_>) -> BrokerExecution {
+    pub fn execute(self, request: ActuationRequest<'_>) -> BrokerExecution {
+        self.execute_with_boost_trial(request, |_| None)
+    }
+
+    /// Can only omit/tag one existing boost after Continuity. Cannot replace
+    /// an action, acquire authority, or run during dry-run.
+    pub fn execute_with_boost_trial(
+        self,
+        mut request: ActuationRequest<'_>,
+        mut trial: impl FnMut(&RootAction) -> Option<crate::engine::boost_trial::BoostAssignment>,
+    ) -> BrokerExecution {
         let requests = request.actions.len() as u64;
+        let trial_eligible = self.mode == BrokerMode::InProcessRoot
+            && requests == 1
+            && matches!(
+                &request.continuity,
+                BrokerContinuity::Guarded {
+                    purpose: AuthorityPurpose::Normal,
+                    ..
+                }
+            );
         if self.mode == BrokerMode::Denied || request.actions.len() > MAX_ACTIONS_PER_BATCH {
             let reason = if self.mode == BrokerMode::Denied {
                 "actuation broker denied: root authority mismatch"
@@ -178,6 +197,32 @@ impl ActuationBroker {
             BrokerContinuity::Observational => {}
         }
 
+        let mut assigned = None;
+        if trial_eligible
+            && request.actions.len() == 1
+            && matches!(request.actions[0], RootAction::BoostProcess { .. })
+        {
+            let action = &request.actions[0];
+            if let Some(assignment) = trial(action).filter(|assignment| assignment.correlation > 0)
+            {
+                let event = decision_event_for_root_action(
+                    action,
+                    ActuatorDecisionOutcome::Blocked,
+                    "boost trial: optional acceleration withheld".into(),
+                )
+                .with_correlation(assignment.correlation);
+                if assignment.withhold {
+                    continuity_events.push(event);
+                    request.actions.clear();
+                } else {
+                    assigned = Some((
+                        event.proposal.action_key,
+                        event.proposal.target,
+                        assignment.correlation,
+                    ));
+                }
+            }
+        }
         let mut outcomes = execute_actions(
             request.actions,
             request.caps,
@@ -193,6 +238,13 @@ impl ActuationBroker {
             request.coalition_guard,
             request.cpu_pegged_fraction,
         );
+        if let Some((key, target, correlation)) = assigned {
+            for event in outcomes.decision_events.events_mut() {
+                if event.proposal.action_key == key && event.proposal.target == target {
+                    event.correlation_id = Some(correlation);
+                }
+            }
+        }
         outcomes.decision_events.extend(continuity_events);
         BrokerExecution {
             outcomes,
@@ -259,26 +311,121 @@ mod tests {
         let execution = ActuationBroker {
             mode: BrokerMode::Denied,
         }
-        .execute(ActuationRequest {
-            actions,
-            caps: &capabilities,
-            journal_path: &journal,
-            frozen: &mut frozen,
-            learned_protected: &[],
-            learned_interactive: &[],
-            qos_mgr: None,
-            async_commands: None,
-            memory_pressure: 0.5,
-            thrashing_score: 0.0,
-            coalition_guard: None,
-            cpu_pegged_fraction: 0.0,
-            continuity: BrokerContinuity::Observational,
-        });
+        .execute_with_boost_trial(
+            ActuationRequest {
+                actions,
+                caps: &capabilities,
+                journal_path: &journal,
+                frozen: &mut frozen,
+                learned_protected: &[],
+                learned_interactive: &[],
+                qos_mgr: None,
+                async_commands: None,
+                memory_pressure: 0.5,
+                thrashing_score: 0.0,
+                coalition_guard: None,
+                cpu_pegged_fraction: 0.0,
+                continuity: BrokerContinuity::Observational,
+            },
+            |_| panic!("denied authority must never offer an experiment"),
+        );
 
         assert_eq!(execution.outcomes.decision_events.len(), 1);
         assert_eq!(
             execution.outcomes.decision_events.as_slice()[0].outcome,
             ActuatorDecisionOutcome::Rejected
         );
+    }
+
+    #[test]
+    fn dry_run_cannot_randomize_or_withhold_an_action() {
+        let mut frozen = HashSet::new();
+        let capabilities = caps(false);
+        let journal = std::env::temp_dir().join("apollo-broker-trial-dry-run.jsonl");
+        ActuationBroker {
+            mode: BrokerMode::DryRun,
+        }
+        .execute_with_boost_trial(
+            ActuationRequest {
+                actions: vec![RootAction::BoostProcess {
+                    pid: 42,
+                    name: "Example".into(),
+                    reason: "test".into(),
+                    decision_reason: DecisionReason::InteractiveFocus,
+                    start_sec: 1,
+                    start_usec: 0,
+                }],
+                caps: &capabilities,
+                journal_path: &journal,
+                frozen: &mut frozen,
+                learned_protected: &[],
+                learned_interactive: &[],
+                qos_mgr: None,
+                async_commands: None,
+                memory_pressure: 0.2,
+                thrashing_score: 0.0,
+                coalition_guard: None,
+                cpu_pegged_fraction: 0.0,
+                continuity: BrokerContinuity::Observational,
+            },
+            |_| panic!("dry-run cannot offer an experiment"),
+        );
+        let _ = std::fs::remove_file(journal);
+    }
+
+    #[test]
+    fn omission_is_receipted_after_continuity_and_never_runs_the_actuator() {
+        use crate::engine::boost_trial::BoostAssignment;
+        use crate::engine::continuity::ContinuityIdentity;
+        let mut frozen = HashSet::new();
+        let capabilities = caps(true);
+        let journal = std::env::temp_dir().join("apollo-broker-omitted-boost.jsonl");
+        let mut guardian = ContinuityGuardian::new(ContinuityIdentity::default());
+        let action = RootAction::BoostProcess {
+            pid: 42,
+            name: "Example".into(),
+            reason: "test".into(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 1,
+            start_usec: 0,
+        };
+        let broker = ActuationBroker {
+            mode: BrokerMode::InProcessRoot,
+        };
+        for attempt in 0..2 {
+            let request = ActuationRequest {
+                actions: vec![action.clone()],
+                caps: &capabilities,
+                journal_path: &journal,
+                frozen: &mut frozen,
+                learned_protected: &[],
+                learned_interactive: &[],
+                qos_mgr: None,
+                async_commands: None,
+                memory_pressure: 0.2,
+                thrashing_score: 0.0,
+                coalition_guard: None,
+                cpu_pegged_fraction: 0.0,
+                continuity: BrokerContinuity::Guarded {
+                    guardian: &mut guardian,
+                    purpose: AuthorityPurpose::Normal,
+                },
+            };
+            let execution = broker.execute_with_boost_trial(request, |_| {
+                assert_eq!(attempt, 0, "Continuity rejection must precede the offer");
+                Some(BoostAssignment {
+                    correlation: 77,
+                    withhold: true,
+                })
+            });
+            assert_eq!(execution.outcomes.boosts_applied, 0);
+            if attempt == 0 {
+                let event = &execution.outcomes.decision_events.as_slice()[0];
+                assert_eq!(event.outcome, ActuatorDecisionOutcome::Blocked);
+                assert_eq!(event.correlation_id, Some(77));
+            } else {
+                assert_eq!(execution.rejected, 1);
+            }
+        }
     }
 }

@@ -22,6 +22,54 @@ use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::thermal_manager::ThermalManager;
 use std::time::{Duration, Instant};
 
+/// Background sensor readings may stop arriving while their cache remains
+/// populated. Only the original physical acquisition clock is authoritative:
+/// republishing a cached snapshot must not create a fresh thermal/GPU incident
+/// or a new energy observation. A longer protected poll interval leads to
+/// explicit unavailability, not a wider freshness claim.
+const MAX_DIRECT_HARDWARE_AGE: Duration = Duration::from_secs(12);
+
+pub fn hardware_sample_fresh(sampled_at: Instant, now: Instant) -> bool {
+    now.checked_duration_since(sampled_at)
+        .is_some_and(|age| age <= MAX_DIRECT_HARDWARE_AGE)
+}
+
+/// Use the exact same native acquisition freshness for preflight safety,
+/// optional-overhead admission and the cycle's Direct hardware view. A
+/// background SMC thread heartbeat or successful cache publication is NOT a
+/// newer physical temperature sample. Missing or inconsistent clocks are
+/// unconditionally unavailable.
+pub fn protection_thermal_source_fresh(sampled_at: Option<Instant>, now: Instant) -> bool {
+    sampled_at.is_some_and(|at| hardware_sample_fresh(at, now))
+}
+
+#[cfg(test)]
+mod physical_thermal_protection_tests {
+    use super::*;
+    #[test]
+    fn protected_continuity_cannot_accept_20s_cached_smc_when_direct_ttl_is_12s() {
+        let now = Instant::now();
+        assert!(!protection_thermal_source_fresh(None, now));
+        assert!(protection_thermal_source_fresh(
+            Some(now - Duration::from_secs(2)),
+            now
+        ));
+        assert!(protection_thermal_source_fresh(
+            Some(now - Duration::from_secs(12)),
+            now
+        ));
+        assert!(!protection_thermal_source_fresh(
+            Some(now - Duration::from_secs(20)),
+            now
+        ));
+        assert!(!protection_thermal_source_fresh(
+            Some(now + Duration::from_secs(1)),
+            now
+        ));
+        assert!(!hardware_sample_fresh(now - Duration::from_secs(20), now));
+    }
+}
+
 pub struct ThermalTickOutput {
     /// True if GPU power state is Throttled this cycle.
     pub gpu_thermal_throttled: bool,
@@ -111,8 +159,11 @@ pub fn run_thermal_tick(
         };
         if gpu_metrics.power_state == GPUPowerState::Throttled {
             gpu_thermal_throttled = true;
-            state.metrics.lock_recover().fast_tick_until =
-                Some(Instant::now() + Duration::from_secs(15));
+            let mut m = state.metrics.lock_recover();
+            m.fast_tick_until = super::daemon_reactor::extend_fast_tick(
+                m.fast_tick_until,
+                Instant::now() + Duration::from_secs(15),
+            );
         }
         if gpu_metrics.throttle_active || gpu_metrics.power_state == GPUPowerState::Throttled {
             let recs = gpu_mgr.thermal_recommendations(&gpu_metrics);
@@ -126,8 +177,9 @@ pub fn run_thermal_tick(
                 }));
             }
         }
-        state.metrics.lock_recover().metrics.energy_gpu_watts =
-            Some(hw.power.gpu_watts.unwrap_or(0.0) as f64);
+        // An unreadable physical power sensor is NOT a measured zero. Do not
+        // turn missing energy data into apparent saving.
+        state.metrics.lock_recover().metrics.energy_gpu_watts = hw.power.gpu_watts.map(f64::from);
     }
 
     ThermalTickOutput {
@@ -151,5 +203,17 @@ mod tests {
         assert_eq!(gpu_power_reference_watts(8), 16.0);
         assert_eq!(gpu_power_reference_watts(10), 20.0);
         assert!(gpu_power_reference_watts(14) > gpu_power_reference_watts(10));
+    }
+
+    #[test]
+    fn cached_severe_smc_sample_cannot_become_a_new_thermal_incident() {
+        let now = Instant::now();
+        assert!(hardware_sample_fresh(now, now));
+        assert!(hardware_sample_fresh(now - MAX_DIRECT_HARDWARE_AGE, now));
+        assert!(!hardware_sample_fresh(
+            now - MAX_DIRECT_HARDWARE_AGE - Duration::from_millis(1),
+            now
+        ));
+        assert!(!hardware_sample_fresh(now + Duration::from_millis(1), now));
     }
 }

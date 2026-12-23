@@ -685,6 +685,7 @@ fn test_mach_policy_hp_forwards_as_disagreement_no_actual() {
     let obs = PendingObservation {
         effect_id: 1,
         pid,
+        birth: None,
         kind: ObsKind::MachPolicy,
         key: None,
         value_post: 0,
@@ -755,6 +756,7 @@ fn test_mach_policy_hp_forwards_as_disagreement_no_actual() {
     let obs_nonhp = PendingObservation {
         effect_id: 2,
         pid: pid_innocuous,
+        birth: None,
         kind: ObsKind::MachPolicy,
         key: None,
         value_post: 0,
@@ -789,12 +791,9 @@ fn test_mach_policy_hp_forwards_as_disagreement_no_actual() {
 // `effect_decay_phantom_enroll_skipped_total` and do NOT call
 // `effect_decay::record_global`.
 //
-// To drive the Boost arm past the ProcessIdentity::verify gate without
-// running a real Mach syscall, we target PID 1 (launchd) with
-// `start_sec=0` — the legacy fallback path in
-// `ProcessIdentity::matches` skips the start_sec check and accepts on
-// name-only match. caps.can_taskpolicy=false → phantom guard fails →
-// counter increments, watchdog stays empty.
+// The target is a child with a verified birth. This integration executable
+// has no recovered native undo WAL, so the slot gate must stop the write
+// and still account for one omitted observation.
 //
 // We additionally install a fresh global DecayWatchdog so we can assert
 // the OBSERVABLE post-state: the watchdog ring length is unchanged.
@@ -835,10 +834,7 @@ fn test_boost_enrollment_skipped_when_caps_missing() {
         .effect_decay_detected_total
         .load(Ordering::Relaxed);
 
-    // Build a Boost action that will satisfy ProcessIdentity::verify
-    // (real PID + matching name + start_sec). Reaches the phantom guard
-    // with caps.can_taskpolicy=false + qos_mgr=None → guard chain
-    // collapses → counter bumps, no record_global.
+    // A verified target must still be blocked when native undo is unavailable.
     let action = RootAction::BoostProcess {
         pid: child_pid,
         name: identity.name.clone(),
@@ -876,7 +872,11 @@ fn test_boost_enrollment_skipped_when_caps_missing() {
         .effect_decay_detected_total
         .load(Ordering::Relaxed);
 
-    // 1) Counter incremented by exactly 1 — the phantom skip path fired.
+    assert_eq!(
+        outcomes.decision_events.as_slice()[0].outcome,
+        apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked
+    );
+    // The prewrite veto also counts as one omitted watchdog observation.
     assert_eq!(
         post_phantom - pre_phantom,
         1,
@@ -966,6 +966,7 @@ fn test_ring_partition_jetsam_survives_boost_burst() {
         watchdog.record(PendingObservation {
             effect_id: i as u64,
             pid: 10_000 + i,
+            birth: None,
             kind: ObsKind::MachPolicy,
             key: None,
             value_post: 0,
@@ -990,6 +991,7 @@ fn test_ring_partition_jetsam_survives_boost_burst() {
         watchdog.record(PendingObservation {
             effect_id: 1_000 + i as u64,
             pid,
+            birth: None,
             kind: ObsKind::JetsamTier,
             key: None,
             value_post: 9,

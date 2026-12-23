@@ -170,6 +170,10 @@ backup_existing() {
 
 service_bootout() {
     if [ "$TEST_MODE" -eq 1 ]; then
+        if regular "$ROOT/fail-bootout-once"; then
+            /bin/rm -f "$ROOT/fail-bootout-once"
+            return 1
+        fi
         return 0
     fi
     context_uid=$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)
@@ -223,21 +227,60 @@ service_bootstrap() {
     done
 }
 
+context_service_running_once() {
+    if [ "$TEST_MODE" -eq 1 ]; then
+        context_checks=0
+        regular "$ROOT/context-readiness-attempts" && context_checks=$(/bin/cat "$ROOT/context-readiness-attempts")
+        case "$context_checks" in ''|*[!0-9]*) return 1 ;; esac
+        echo $((context_checks + 1)) > "$ROOT/context-readiness-attempts" || return 1
+        if regular "$ROOT/context-readiness-failures-remaining"; then
+            context_remaining=$(/bin/cat "$ROOT/context-readiness-failures-remaining")
+            case "$context_remaining" in ''|*[!0-9]*) return 1 ;; esac
+            if [ "$context_remaining" -gt 0 ]; then
+                echo $((context_remaining - 1)) > "$ROOT/context-readiness-failures-remaining" || return 1
+                return 1
+            fi
+        fi
+        [ ! -e "$ROOT/fail-context-readiness" ] || return 1
+        context_running_pid=1
+        return 0
+    fi
+    context_status=$(/bin/launchctl print "gui/$context_uid/$CONTEXT_LABEL" 2>/dev/null) || return 1
+    context_running_pid=$(printf '%s\n' "$context_status" | /usr/bin/awk '
+        $1 == "state" && $2 == "=" && $3 == "running" { running = 1 }
+        $1 == "pid" && $2 == "=" { pid = $3 }
+        END { if (running && pid ~ /^[0-9]+$/ && pid > 0) print pid }')
+    [ -n "$context_running_pid" ]
+}
+
 context_service_bootstrap() {
     if [ "$TEST_MODE" -eq 1 ]; then
-        [ ! -e "$ROOT/fail-context-bootstrap" ]
-        return
+        [ ! -e "$ROOT/fail-context-bootstrap" ] || return 1
+    else
+        context_uid=$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)
+        case "$context_uid" in
+            ''|0|*[!0-9]*)
+                echo "no active console user; context agent will start at the next login" >&2
+                return 0
+                ;;
+        esac
+        /bin/launchctl bootstrap "gui/$context_uid" "$AGENT_PLIST" 2>/dev/null \
+            || /bin/launchctl kickstart -k "gui/$context_uid/$CONTEXT_LABEL" || return 1
     fi
-    context_uid=$(/usr/bin/stat -f %u /dev/console 2>/dev/null || true)
-    case "$context_uid" in
-        ''|0|*[!0-9]*)
-            echo "no active console user; context agent will start at the next login" >&2
-            return 0
-            ;;
-    esac
-    /bin/launchctl bootstrap "gui/$context_uid" "$AGENT_PLIST" 2>/dev/null \
-        || /bin/launchctl kickstart -k "gui/$context_uid/$CONTEXT_LABEL"
-    /bin/launchctl print "gui/$context_uid/$CONTEXT_LABEL" >/dev/null 2>&1
+    context_previous_pid=
+    context_ready_attempt=0
+    while [ "$context_ready_attempt" -lt 10 ]; do
+        if context_service_running_once; then
+            [ "$context_previous_pid" = "$context_running_pid" ] && return 0
+            context_previous_pid=$context_running_pid
+        else
+            context_previous_pid=
+        fi
+        context_ready_attempt=$((context_ready_attempt + 1))
+        [ "$TEST_MODE" -eq 1 ] || /bin/sleep 1
+    done
+    echo "context agent did not become stably running; check BTM permission in Login Items and Extensions and launchd logs" >&2
+    return 1
 }
 
 verify_runtime_once() {
@@ -312,8 +355,10 @@ write_manifest() {
     backup="$1"
     state_hash="absent"
     previous_hash="absent"
-    regular "$STATE" && state_hash=$(sha256 "$STATE")
-    regular "$STATE_PREVIOUS" && previous_hash=$(sha256 "$STATE_PREVIOUS")
+    # Seal the bytes actually captured, never a later live-state version.
+    # The running daemon can replace its state between backup and manifest.
+    regular "$backup/learned_state.json" && state_hash=$(sha256 "$backup/learned_state.json")
+    regular "$backup/learned_state.json.previous" && previous_hash=$(sha256 "$backup/learned_state.json.previous")
     {
         echo "format=apollo-deploy-v2"
         echo "created_utc=$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -333,9 +378,9 @@ write_manifest() {
         echo "daemon_owner_mode=$(owner_mode "$DAEMON_DEST")"
         echo "ctl_owner_mode=$(owner_mode "$CTL_DEST")"
         echo "learned_state_sha256=$state_hash"
-        echo "learned_state_schema=$(state_schema "$STATE")"
+        echo "learned_state_schema=$(state_schema "$backup/learned_state.json")"
         echo "learned_state_previous_sha256=$previous_hash"
-        echo "learned_state_previous_schema=$(state_schema "$STATE_PREVIOUS")"
+        echo "learned_state_previous_schema=$(state_schema "$backup/learned_state.json.previous")"
     } > "$backup/manifest.apollo-new.$$" || return 1
     /bin/chmod 0600 "$backup/manifest.apollo-new.$$" || return 1
     /bin/mv -f "$backup/manifest.apollo-new.$$" "$backup/manifest" || return 1
@@ -444,6 +489,11 @@ deploy() {
         echo "backup creation failed; no release was installed" >&2
         exit 70
     fi
+    if [ "$TEST_MODE" -eq 1 ] && regular "$ROOT/mutate-live-state-before-manifest"; then
+        # Fixture for regression testing a state writer racing with backup.
+        printf '%s\n' '{"version":2,"marker":"newer-live-state"}' > "$STATE"
+        printf '%s\n' '{"version":2,"marker":"newer-live-previous"}' > "$STATE_PREVIOUS"
+    fi
     if write_manifest "$backup"; then
         :
     else
@@ -451,7 +501,12 @@ deploy() {
         echo "backup manifest creation failed; no release was installed" >&2
         exit 70
     fi
-    service_bootout
+    if ! service_bootout; then
+        # launchctl may fail during a partial bootout. Restore and attempt to
+        # restart the previous release instead of abandoning the transaction.
+        transaction_failure 70
+        exit 70
+    fi
     if install_release && service_bootstrap && context_service_bootstrap && verify_runtime; then
         echo "APOLLO_BACKUP_PATH=$backup"
         echo "Apollo deployed; backup: $backup"
@@ -495,16 +550,16 @@ rollback() {
         || { echo "model backup hash mismatch" >&2; exit 65; }
     verify_optional_backup agent_plist_installed_sha256 com.eduardocortez.apollo-context-agent.plist \
         || { echo "agent plist backup hash mismatch" >&2; exit 65; }
+    # An absent file is only legitimate when its manifest also says absent.
+    # Never silently erase live state because a required backup disappeared.
+    verify_optional_backup learned_state_sha256 learned_state.json \
+        || { echo "state backup hash mismatch or missing" >&2; exit 65; }
+    verify_optional_backup learned_state_previous_sha256 learned_state.json.previous \
+        || { echo "previous state backup hash mismatch or missing" >&2; exit 65; }
     if regular "$backup/learned_state.json"; then
-        [ "$(manifest_value "$backup/manifest" learned_state_sha256)" = "$(sha256 "$backup/learned_state.json")" ] || {
-            echo "state backup hash mismatch" >&2; exit 65;
-        }
         assert_supported_state "$backup/learned_state.json"
     fi
     if regular "$backup/learned_state.json.previous"; then
-        [ "$(manifest_value "$backup/manifest" learned_state_previous_sha256)" = "$(sha256 "$backup/learned_state.json.previous")" ] || {
-            echo "previous state backup hash mismatch" >&2; exit 65;
-        }
         assert_supported_state "$backup/learned_state.json.previous"
     fi
     if ! restore_from_backup; then

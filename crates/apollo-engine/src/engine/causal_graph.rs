@@ -351,6 +351,12 @@ impl CausalEdge {
         self.curated.aggregate.observations > 0
     }
 
+    /// Gold admitted this action and none of those admissions were an effective
+    /// host treatment. A solid raw edge must not invent a skill success from it.
+    pub fn curated_host_treatment_failed(&self) -> bool {
+        self.has_curated_evidence() && self.curated.aggregate.effective_observations == 0
+    }
+
     fn curated_impact_score(&self) -> f32 {
         self.curated.aggregate.impact_score()
     }
@@ -735,7 +741,17 @@ impl CausalGraph {
             return false;
         }
 
-        let pressure_drop = -evidence.net_state_delta.pressure;
+        let pressure_fell = -evidence.net_state_delta.pressure;
+        // A pressure drop that hurt the host is admitted as a zero treatment,
+        // the same rule the curated throttle path already uses. The objective
+        // window stays on the outcome counters.
+        let host_regressed = (evidence.utility.apollo_utility.is_finite()
+            && evidence.utility.apollo_utility < 0.0)
+            || !evidence.net_state_delta.fluidity.is_finite()
+            || evidence.net_state_delta.fluidity < -0.02
+            || !evidence.net_state_delta.stall.is_finite()
+            || evidence.net_state_delta.stall > 0.02;
+        let pressure_drop = if host_regressed { 0.0 } else { pressure_fell };
         if pressure_drop.abs() > MAX_CURATED_PRESSURE_DELTA as f64 {
             return false;
         }
@@ -1025,6 +1041,11 @@ impl CausalGraph {
         self.edges.get(&key)
     }
 
+    fn curated_key_failed(&self, action_key: &str) -> bool {
+        self.get_edge(action_key, EFFECT_PRESSURE_DROP)
+            .is_some_and(|edge| edge.curated_host_treatment_failed())
+    }
+
     /// Get the causal effectiveness of an action (confidence in causing pressure_drop).
     /// Returns None if not enough evidence.
     pub fn effectiveness(&self, action_key: &str) -> Option<f32> {
@@ -1083,14 +1104,21 @@ impl CausalGraph {
     }
 
     pub fn solid_edges(&self) -> Vec<&CausalEdge> {
-        self.edges.values().filter(|e| e.is_solid()).collect()
+        self.edges
+            .values()
+            .filter(|edge| edge.is_solid() && !edge.curated_host_treatment_failed())
+            .collect()
     }
 
     /// Solid edges sorted by impact_score (confidence × avg_delta), highest first.
     /// Use this when prioritizing which actions to try — prefers actions that
     /// both reliably work AND produce large pressure reductions.
     pub fn solid_edges_by_impact(&self) -> Vec<&CausalEdge> {
-        let mut edges: Vec<&CausalEdge> = self.edges.values().filter(|e| e.is_solid()).collect();
+        let mut edges: Vec<&CausalEdge> = self
+            .edges
+            .values()
+            .filter(|edge| edge.is_solid() && !edge.curated_host_treatment_failed())
+            .collect();
         edges.sort_by(|a, b| {
             b.impact_score()
                 .partial_cmp(&a.impact_score())
@@ -1187,6 +1215,11 @@ impl CausalGraph {
         let mut map = HashMap::new();
         for ((action_key, effect), edge) in &self.edges {
             if effect == EFFECT_PRESSURE_DROP && edge.evidence_count >= 5 {
+                if edge.curated_host_treatment_failed() {
+                    // Below the 0.20 causal skip. The raw solidity is not a prior.
+                    map.insert(action_key.clone(), 0.15);
+                    continue;
+                }
                 // Blend: use the better of fast and slow confidence.
                 // A process that only shows effect at 7.5s still gets credit.
                 let blended = edge.confidence.max(edge.slow_confidence);
@@ -1202,6 +1235,10 @@ impl CausalGraph {
         let mut map = HashMap::new();
         for ((action_key, effect), edge) in &self.edges {
             if effect == EFFECT_PRESSURE_DROP && edge.evidence_count >= 5 {
+                if edge.curated_host_treatment_failed() {
+                    map.insert(action_key.clone(), 0.0);
+                    continue;
+                }
                 map.insert(action_key.clone(), edge.impact_score());
             }
         }
@@ -1379,8 +1416,8 @@ impl CausalGraph {
             let a_is_solid = solid_keys.contains(key_a.as_str());
             let b_is_solid = solid_keys.contains(key_b.as_str());
 
-            // If A is solid and B is cold/weak, boost B.
-            if a_is_solid {
+            // If A is solid and B is cold/weak, boost B. A gold refusal is not cold.
+            if a_is_solid && !self.curated_key_failed(&key_b) {
                 let b_conf = map.get(&key_b).copied().unwrap_or(0.5);
                 if b_conf < 0.30 {
                     let a_conf = map[&key_a];
@@ -1389,7 +1426,7 @@ impl CausalGraph {
                 }
             }
             // Symmetric: if B is solid and A is cold/weak, boost A.
-            if b_is_solid {
+            if b_is_solid && !self.curated_key_failed(&key_a) {
                 let a_conf = map.get(&key_a).copied().unwrap_or(0.5);
                 if a_conf < 0.30 {
                     let b_conf = map.get(&key_b).copied().unwrap_or(0.5);
@@ -1403,6 +1440,28 @@ impl CausalGraph {
             let entry = map.entry(key).or_insert(0.5);
             if *entry < boosted_conf {
                 *entry = boosted_conf;
+            }
+        }
+    }
+
+    /// Cluster boost is allowed to rescue a cold 0.15. It is not allowed to
+    /// readmit a throttle whose recent sample regressed the host. Call this
+    /// after `apply_cluster_boost`.
+    pub fn cap_regressed_throttle_priors(
+        map: &mut HashMap<String, f32>,
+        experience: &crate::engine::outcome_tracker::ExperienceMemory,
+        pressure: f64,
+    ) {
+        let mut names: Vec<String> = Vec::new();
+        for record in experience.records() {
+            if names.iter().any(|name| name == &record.process_name) {
+                continue;
+            }
+            names.push(record.process_name.clone());
+        }
+        for name in names {
+            if experience.throttle_sample_regresses_host(&name, pressure) {
+                map.insert(format!("throttle:{name}"), 0.15);
             }
         }
     }
@@ -1456,9 +1515,16 @@ impl CausalGraph {
             }
             seen.insert(key.clone());
 
-            // Query experience for this process at current pressure.
+            // A sample that dropped pressure by hurting fluidity or stalls is
+            // not a warm start. The existing causal-skip fires below 0.20.
+            if experience.throttle_sample_regresses_host(&record.process_name, current_pressure) {
+                map.insert(key, 0.15);
+                continue;
+            }
+            // Query experience for this process at current pressure. Clean
+            // episodes only: a mixed sample must not inherit the harmful drop.
             if let Some((avg_drop, confidence)) =
-                experience.query_similar(&record.process_name, current_pressure)
+                experience.query_similar_host_safe(&record.process_name, current_pressure)
             {
                 // Convert experience effectiveness to causal prior.
                 // avg_drop > 0.02 and confidence > 0.15 → warm prior.
@@ -1483,7 +1549,9 @@ impl CausalGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::data_medallion::{DataMedallion, MedallionObservation, MedallionTier};
+    use crate::engine::data_medallion::{
+        CuratedLabel, DataMedallion, MedallionObservation, MedallionTier,
+    };
     use crate::engine::telemetry_medallion::{ActuatorObjective, HardwareRegime, WorldStateDelta};
 
     #[test]
@@ -1566,6 +1634,9 @@ mod tests {
             net_utility_delta: 0.07,
             attribution: Default::default(),
             calibration_provenance: Default::default(),
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
             learning_details: None,
             utility: Default::default(),
             perceptual_latency_improvement: 0.0,
@@ -1597,6 +1668,71 @@ mod tests {
         legacy.action_key = "throttle:Editor".to_string();
         assert!(!graph.observe_actuator_outcome(&legacy, InstallationId(7)));
         assert_eq!(graph.curated_gold_evidence_total(), 1);
+    }
+
+    #[test]
+    fn actuator_gold_pressure_drop_does_not_train_when_the_host_regresses() {
+        let mut graph = CausalGraph::new();
+        let mut evidence = ResolvedActuatorEvidence {
+            id: 11,
+            decision_id: None,
+            family: ActuatorFamily::Boost,
+            objective: ActuatorObjective::Responsiveness,
+            action_key: "boost:Mail".to_string(),
+            target: "Mail".to_string(),
+            workload: "build".to_string(),
+            issued_cycle: 10,
+            resolved_cycle: 14,
+            resolved_timestamp_unix: 1_800_000_000,
+            hardware_regime: HardwareRegime::default(),
+            installation_id: InstallationId(7),
+            horizon_cycles: 4,
+            tier: EvidenceTier::Gold,
+            provenance: crate::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal,
+            quality: 0.96,
+            raw_utility_delta: 0.08,
+            counterfactual_delta: 0.01,
+            net_utility_delta: 0.07,
+            attribution: Default::default(),
+            calibration_provenance: Default::default(),
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
+            learning_details: None,
+            utility: Default::default(),
+            perceptual_latency_improvement: 0.0,
+            net_state_delta: WorldStateDelta {
+                pressure: -0.05,
+                fluidity: 0.04,
+                ..WorldStateDelta::default()
+            },
+            context_before: Default::default(),
+            effective: true,
+            confounder_count: 0,
+            target_present_after: Some(true),
+            gold_distill: None,
+        };
+        evidence.utility.apollo_utility = -0.25;
+
+        assert!(graph.observe_actuator_outcome(&evidence, InstallationId(7)));
+        let (_, prediction) = graph
+            .curated_prediction_evidence("build")
+            .next()
+            .expect("harmful gold stays visible");
+        assert_eq!(prediction.aggregate.observations, 1);
+        assert_eq!(prediction.aggregate.effective_observations, 0);
+        assert_eq!(prediction.aggregate.avg_pressure_drop, 0.0);
+
+        let mut fluidity = CausalGraph::new();
+        evidence.utility.apollo_utility = 0.0;
+        evidence.net_state_delta.fluidity = -0.40;
+        assert!(fluidity.observe_actuator_outcome(&evidence, InstallationId(7)));
+        let (_, prediction) = fluidity
+            .curated_prediction_evidence("build")
+            .next()
+            .expect("fluidity regression stays visible");
+        assert_eq!(prediction.aggregate.effective_observations, 0);
+        assert_eq!(prediction.aggregate.avg_pressure_drop, 0.0);
     }
 
     #[test]
@@ -1742,6 +1878,39 @@ mod tests {
         }
         let eff = g.effectiveness("throttle:contactsd").unwrap();
         assert!(eff < 0.4, "should be ineffective: {eff}");
+    }
+
+    #[test]
+    fn a_gold_failed_treatment_is_not_a_warm_causal_prior() {
+        let mut graph = CausalGraph::new();
+        for cycle in [0_u64, 4, 8, 12, 16] {
+            graph.record_action("throttle:Editor", 0.80, cycle);
+            graph.evaluate(0.50, cycle + 3);
+            graph.record_action("throttle:Mail", 0.80, cycle);
+            graph.evaluate(0.50, cycle + 3);
+        }
+        assert!(graph.observe_curated_outcome(
+            "throttle:Editor",
+            "any",
+            0.0,
+            40,
+            CuratedLabel::trusted_legacy(),
+        ));
+        let confidence = graph.confidence_map();
+        assert_eq!(confidence["throttle:Editor"], 0.15);
+        assert!(confidence["throttle:Mail"] > 0.70);
+        assert_eq!(graph.impact_map()["throttle:Editor"], 0.0);
+        assert!(!graph
+            .solid_edges()
+            .iter()
+            .any(|edge| edge.cause == "throttle:Editor"));
+
+        let mut boosted = confidence;
+        graph.apply_cluster_boost(
+            &mut boosted,
+            &[("Mail".to_string(), "Editor".to_string(), 5)],
+        );
+        assert_eq!(boosted["throttle:Editor"], 0.15);
     }
 
     #[test]

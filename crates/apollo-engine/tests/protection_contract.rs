@@ -203,8 +203,9 @@ fn whatever_declares_a_build_is_a_process_the_build_rule_protects() {
 /// `success:false, before:null, after:null` — 635 on one pid, 560 on another —
 /// with no way to tell a re-issued loop from a broken syscall.
 ///
-/// The audited call keeps the four cases apart. This pins that the throttle
-/// path uses it, since a silent regression here is invisible by construction.
+/// The audited call keeps the four cases apart. The guarded variant also
+/// revalidates the process identity before the syscall, closing the PID-reuse
+/// window between the throttle arm's initial check and actuation.
 #[test]
 fn the_throttle_path_records_which_outcome_it_hit() {
     let src = include_str!("../src/engine/execute_actions.rs");
@@ -216,12 +217,20 @@ fn the_throttle_path_records_which_outcome_it_hit() {
         .expect("the throttle arm must track its disposition");
     let tail = &src[arm..];
     let audited = tail
-        .find("set_tier_audited(")
-        .expect("the throttle arm must use the audited call, not the laundering wrapper");
+        .find("set_tier_audited_if(")
+        .expect("the throttle arm must use the identity-guarded audited call");
     let end = tail.find("RootAction::FreezeProcess").unwrap_or(tail.len());
     assert!(
         audited < end,
-        "set_tier_audited must sit inside the throttle arm"
+        "set_tier_audited_if must sit inside the throttle arm"
+    );
+    assert!(
+        tail[audited..end].contains("ProcessIdentity::verify(*pid, None, *start_sec, *start_usec)"),
+        "the audited throttle call must revalidate the PID birth before the syscall"
+    );
+    assert!(
+        !tail[..end].contains("mgr.set_tier("),
+        "the throttle arm must not use the legacy wrapper that hides syscall failures"
     );
     for detail in [
         "already-in-tier",

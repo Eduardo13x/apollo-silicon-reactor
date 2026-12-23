@@ -1,3 +1,6 @@
+pub mod expert_memory;
+pub mod paired_forecast;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -53,7 +56,7 @@ impl ProducerId {
         let source = source.trim().to_ascii_lowercase();
         match source.as_str() {
             "actuator" | "root-actuator" | "test-actuator" => Self::Actuator,
-            "world-model" | "world_model" => Self::WorldModel,
+            "world-model" | "world_model" | "world-model-temporal" => Self::WorldModel,
             "gpu-model" | "gpu_model" | "gpu" => Self::GpuModel,
             "markov" | "focus-markov" | "markov-prewarm" => Self::Markov,
             "causal" | "causal-graph" | "causal_graph" => Self::CausalGraph,
@@ -68,6 +71,20 @@ impl ProducerId {
             _ => Self::Other,
         }
     }
+}
+
+/// Compare producer labels without collapsing two unrelated unknown producers.
+///
+/// The temporal world-model source is intentionally distinct in observability,
+/// but it is the same producer as the legacy world-model label for attribution
+/// and exact-once calibration purposes.
+pub fn same_prediction_producer(left: &str, right: &str) -> bool {
+    if left == right {
+        return true;
+    }
+    let left = ProducerId::canonical(left);
+    let right = ProducerId::canonical(right);
+    left != ProducerId::Other && left == right
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -363,6 +380,18 @@ pub struct CalibrationRecord {
     pub interval_misses_high_total: u64,
     pub signed_error_ema: f64,
     pub normalized_mae_ema: f64,
+    #[serde(default)]
+    pub counterfactual_advantage_count: u64,
+    #[serde(default)]
+    pub counterfactual_signed_error_ema: f64,
+    #[serde(default)]
+    pub counterfactual_normalized_mae_ema: f64,
+    #[serde(default)]
+    pub bellman_residual_count: u64,
+    #[serde(default)]
+    pub bellman_residual_ema: f64,
+    #[serde(default)]
+    pub bellman_normalized_mae_ema: f64,
     pub coverage_ema: f64,
     pub brier_ema: Option<f64>,
     pub brier_count: u64,
@@ -433,6 +462,18 @@ pub struct ModelTrustRecord {
     pub authority_gold_count: u64,
     pub signed_error_ema: f64,
     pub normalized_mae: f64,
+    #[serde(default)]
+    pub counterfactual_advantage_count: u64,
+    #[serde(default)]
+    pub counterfactual_signed_error_ema: f64,
+    #[serde(default)]
+    pub counterfactual_normalized_mae_ema: f64,
+    #[serde(default)]
+    pub bellman_residual_count: u64,
+    #[serde(default)]
+    pub bellman_residual_ema: f64,
+    #[serde(default)]
+    pub bellman_normalized_mae_ema: f64,
     pub coverage_ema: f64,
     pub quality_ema: f64,
     pub welford_count: u64,
@@ -1148,6 +1189,21 @@ impl ModelCalibrationStore {
         &mut self,
         observation: &CalibrationObservation<'_>,
     ) -> CalibrationUpdate {
+        self.observe_local_gold_with_bellman(observation, None)
+    }
+
+    /// Score an already-captured forecast against authoritative local Gold and,
+    /// when available, a Bellman-like target whose immediate term is real and
+    /// whose continuation term is explicitly model-derived. Both paths share
+    /// the same DecisionId exact-once ledger; the continuation can only lower
+    /// trust and is never causal evidence.
+    pub fn observe_local_gold_with_bellman(
+        &mut self,
+        observation: &CalibrationObservation<'_>,
+        bellman_target: Option<f64>,
+    ) -> CalibrationUpdate {
+        let bellman_target =
+            bellman_target.filter(|target| target.is_finite() && (-1.0..=1.0).contains(target));
         let Some(decision_id) = observation.decision_id else {
             return self.ignore(IgnoreReason::MissingDecisionId);
         };
@@ -1280,7 +1336,7 @@ impl ModelCalibrationStore {
                     family_fallback,
                     ..CalibrationRecord::default()
                 });
-            update_record(record, observation, prediction, sequence);
+            update_record(record, observation, prediction, sequence, bellman_target);
             if new_record {
                 if family_fallback {
                     self.family_count = self.family_count.saturating_add(1);
@@ -1306,7 +1362,14 @@ impl ModelCalibrationStore {
                     hardware_regime: observation.hardware_regime,
                     ..ModelTrustRecord::default()
                 });
-            let degraded = update_model(model, observation, prediction, &context, sequence);
+            let degraded = update_model(
+                model,
+                observation,
+                prediction,
+                &context,
+                sequence,
+                bellman_target,
+            );
             if degraded {
                 self.reset_records_for_model(&model_key, observation.hardware_regime);
             }
@@ -1881,6 +1944,7 @@ fn update_record(
     observation: &CalibrationObservation<'_>,
     prediction: &PredictionRecord,
     sequence: u64,
+    bellman_target: Option<f64>,
 ) {
     let signed_error = (observation.actual_utility - prediction.expected_utility).clamp(-2.0, 2.0);
     let normalized_error = (signed_error.abs() / 2.0).clamp(0.0, 1.0);
@@ -1908,6 +1972,38 @@ fn update_record(
     record.authority_gold_count = record.authority_gold_count.saturating_add(1);
     record.signed_error_ema = ema(record.signed_error_ema, signed_error, alpha);
     record.normalized_mae_ema = ema(record.normalized_mae_ema, normalized_error, alpha);
+    if prediction.source == "world-model-temporal" {
+        let advantage_alpha = if record.counterfactual_advantage_count == 0 {
+            1.0
+        } else {
+            EMA_ALPHA
+        };
+        record.counterfactual_advantage_count =
+            record.counterfactual_advantage_count.saturating_add(1);
+        record.counterfactual_signed_error_ema = ema(
+            record.counterfactual_signed_error_ema,
+            signed_error,
+            advantage_alpha,
+        );
+        record.counterfactual_normalized_mae_ema = ema(
+            record.counterfactual_normalized_mae_ema,
+            normalized_error,
+            advantage_alpha,
+        );
+        if let Some(target) = bellman_target {
+            let residual = (prediction.expected_utility - target).clamp(-2.0, 2.0);
+            let normalized = (residual.abs() / 2.0).clamp(0.0, 1.0);
+            let bellman_alpha = if record.bellman_residual_count == 0 {
+                1.0
+            } else {
+                EMA_ALPHA
+            };
+            record.bellman_residual_count = record.bellman_residual_count.saturating_add(1);
+            record.bellman_residual_ema = ema(record.bellman_residual_ema, residual, bellman_alpha);
+            record.bellman_normalized_mae_ema =
+                ema(record.bellman_normalized_mae_ema, normalized, bellman_alpha);
+        }
+    }
     record.coverage_ema = ema(record.coverage_ema, covered, alpha);
     record.quality_ema = ema(record.quality_ema, observation.quality, alpha);
     record.welford_count = record.welford_count.saturating_add(1);
@@ -1943,6 +2039,7 @@ fn update_model(
     prediction: &PredictionRecord,
     context: &ContextFingerprint,
     sequence: u64,
+    bellman_target: Option<f64>,
 ) -> bool {
     let signed_error = (observation.actual_utility - prediction.expected_utility).clamp(-2.0, 2.0);
     let normalized_error = (signed_error.abs() / 2.0).clamp(0.0, 1.0);
@@ -1959,6 +2056,38 @@ fn update_model(
     model.authority_gold_count = model.authority_gold_count.saturating_add(1);
     model.signed_error_ema = ema(model.signed_error_ema, signed_error, alpha);
     model.normalized_mae = ema(model.normalized_mae, normalized_error, alpha);
+    if prediction.source == "world-model-temporal" {
+        let advantage_alpha = if model.counterfactual_advantage_count == 0 {
+            1.0
+        } else {
+            EMA_ALPHA
+        };
+        model.counterfactual_advantage_count =
+            model.counterfactual_advantage_count.saturating_add(1);
+        model.counterfactual_signed_error_ema = ema(
+            model.counterfactual_signed_error_ema,
+            signed_error,
+            advantage_alpha,
+        );
+        model.counterfactual_normalized_mae_ema = ema(
+            model.counterfactual_normalized_mae_ema,
+            normalized_error,
+            advantage_alpha,
+        );
+        if let Some(target) = bellman_target {
+            let residual = (prediction.expected_utility - target).clamp(-2.0, 2.0);
+            let normalized = (residual.abs() / 2.0).clamp(0.0, 1.0);
+            let bellman_alpha = if model.bellman_residual_count == 0 {
+                1.0
+            } else {
+                EMA_ALPHA
+            };
+            model.bellman_residual_count = model.bellman_residual_count.saturating_add(1);
+            model.bellman_residual_ema = ema(model.bellman_residual_ema, residual, bellman_alpha);
+            model.bellman_normalized_mae_ema =
+                ema(model.bellman_normalized_mae_ema, normalized, bellman_alpha);
+        }
+    }
     model.coverage_ema = ema(model.coverage_ema, covered, alpha);
     model.quality_ema = ema(model.quality_ema, observation.quality, alpha);
     model.welford_count = model.welford_count.saturating_add(1);
@@ -2050,6 +2179,12 @@ fn reset_model_authority(model: &mut ModelTrustRecord, hardware: HardwareRegime)
     model.authority_gold_count = 0;
     model.signed_error_ema = 0.0;
     model.normalized_mae = 0.0;
+    model.counterfactual_advantage_count = 0;
+    model.counterfactual_signed_error_ema = 0.0;
+    model.counterfactual_normalized_mae_ema = 0.0;
+    model.bellman_residual_count = 0;
+    model.bellman_residual_ema = 0.0;
+    model.bellman_normalized_mae_ema = 0.0;
     model.coverage_ema = 0.0;
     model.quality_ema = 0.0;
     model.welford_count = 0;
@@ -2072,6 +2207,12 @@ fn reset_record_authority(record: &mut CalibrationRecord, hardware: HardwareRegi
     record.authority_gold_count = 0;
     record.signed_error_ema = 0.0;
     record.normalized_mae_ema = 0.0;
+    record.counterfactual_advantage_count = 0;
+    record.counterfactual_signed_error_ema = 0.0;
+    record.counterfactual_normalized_mae_ema = 0.0;
+    record.bellman_residual_count = 0;
+    record.bellman_residual_ema = 0.0;
+    record.bellman_normalized_mae_ema = 0.0;
     record.coverage_ema = 0.0;
     record.brier_ema = None;
     record.brier_count = 0;
@@ -2107,10 +2248,16 @@ fn valid_restored_record(record: &CalibrationRecord) -> bool {
         && record.authority_gold_count <= record.lifetime_forecast_count
         && record.welford_count == record.authority_gold_count
         && record.brier_count <= record.authority_gold_count
+        && record.counterfactual_advantage_count <= record.authority_gold_count
+        && record.bellman_residual_count <= record.counterfactual_advantage_count
         && (record.brier_count == 0) == record.brier_ema.is_none()
         && [
             record.signed_error_ema,
             record.normalized_mae_ema,
+            record.counterfactual_signed_error_ema,
+            record.counterfactual_normalized_mae_ema,
+            record.bellman_residual_ema,
+            record.bellman_normalized_mae_ema,
             record.coverage_ema,
             record.quality_ema,
             record.welford_mean,
@@ -2120,7 +2267,11 @@ fn valid_restored_record(record: &CalibrationRecord) -> bool {
         .all(f64::is_finite)
         && record.brier_ema.is_none_or(f64::is_finite)
         && (-2.0..=2.0).contains(&record.signed_error_ema)
+        && (-2.0..=2.0).contains(&record.counterfactual_signed_error_ema)
+        && (-2.0..=2.0).contains(&record.bellman_residual_ema)
         && (0.0..=1.0).contains(&record.normalized_mae_ema)
+        && (0.0..=1.0).contains(&record.counterfactual_normalized_mae_ema)
+        && (0.0..=1.0).contains(&record.bellman_normalized_mae_ema)
         && (0.0..=1.0).contains(&record.coverage_ema)
         && (0.0..=1.0).contains(&record.quality_ema)
         && (0.0..=1.0).contains(&record.welford_mean)
@@ -2135,6 +2286,8 @@ fn sanitize_model(model: &mut ModelTrustRecord) -> bool {
     if model.key.producer == ProducerId::Other
         || !valid_action_scope(&model.key.action)
         || model.authority_gold_count > model.lifetime_forecast_count
+        || model.counterfactual_advantage_count > model.authority_gold_count
+        || model.bellman_residual_count > model.counterfactual_advantage_count
         || model.welford_count != model.authority_gold_count
         || model.current_window_count >= 10
         || model.completed_windows.len() > 3
@@ -2142,6 +2295,10 @@ fn sanitize_model(model: &mut ModelTrustRecord) -> bool {
         || [
             model.signed_error_ema,
             model.normalized_mae,
+            model.counterfactual_signed_error_ema,
+            model.counterfactual_normalized_mae_ema,
+            model.bellman_residual_ema,
+            model.bellman_normalized_mae_ema,
             model.coverage_ema,
             model.quality_ema,
             model.welford_mean,
@@ -2155,7 +2312,11 @@ fn sanitize_model(model: &mut ModelTrustRecord) -> bool {
         || model.welford_m2 < 0.0
         || model.welford_m2 > model.welford_count as f64
         || !(-2.0..=2.0).contains(&model.signed_error_ema)
+        || !(-2.0..=2.0).contains(&model.counterfactual_signed_error_ema)
+        || !(-2.0..=2.0).contains(&model.bellman_residual_ema)
         || !(0.0..=1.0).contains(&model.normalized_mae)
+        || !(0.0..=1.0).contains(&model.counterfactual_normalized_mae_ema)
+        || !(0.0..=1.0).contains(&model.bellman_normalized_mae_ema)
         || !(0.0..=1.0).contains(&model.coverage_ema)
         || !(0.0..=1.0).contains(&model.quality_ema)
         || !(0.0..=1.0).contains(&model.welford_mean)
@@ -2260,7 +2421,7 @@ pub(crate) fn canonical_action_class(family: ActuatorFamily, action_key: &str) -
     Some(format!("{}:{class}", family.as_str()))
 }
 
-fn canonical_workload(workload: &str) -> String {
+pub(crate) fn canonical_workload(workload: &str) -> String {
     let workload = workload.trim().to_ascii_lowercase();
     if workload.is_empty()
         || workload.chars().count() > MAX_WORKLOAD_CHARS
@@ -2395,7 +2556,7 @@ mod tests {
             let mut observation =
                 cohort_observation(1, ActuatorFamily::Boost, "boost:Editor", &provenance);
             observation.actual_utility = actual;
-            update_record(&mut record, &observation, &pred(0.05), 1);
+            update_record(&mut record, &observation, &pred(0.05), 1, None);
         }
         assert_eq!(record.interval_contains_total, 1);
         assert_eq!(record.interval_misses_low_total, 1);
@@ -2457,6 +2618,58 @@ mod tests {
         assert_eq!(record.welford_count, 1);
         assert!((record.brier_ema.expect("binary sample") - 0.0625).abs() < 1e-12);
         assert_eq!(record.brier_count, 1);
+    }
+
+    #[test]
+    fn temporal_advantage_and_bellman_calibration_share_decision_exact_once() {
+        let mut store = ModelCalibrationStore::new(LOCAL_ID);
+        let provenance = CalibrationProvenance {
+            local_authority_eligible: true,
+            predictions: vec![prediction("world-model-temporal", 0.30, 0.25)],
+            ..CalibrationProvenance::default()
+        };
+        let observation = CalibrationObservation {
+            decision_id: Some(DecisionId(91)),
+            tier: EvidenceTier::Gold,
+            installation_id: LOCAL_ID,
+            hardware_regime: HARDWARE,
+            family: ActuatorFamily::Boost,
+            action_key: "boost:Editor:pid:42".to_string(),
+            workload: "build".to_string(),
+            process_class: ProcessClass::Foreground,
+            pressure: PressureBand::Moderate,
+            thermal: ThermalBand::Nominal,
+            foreground: ForegroundContext::Active,
+            context_valid: true,
+            quality: 0.96,
+            actual_utility: 0.10,
+            effective: true,
+            provenance: &provenance,
+        };
+
+        assert!(matches!(
+            store.observe_local_gold_with_bellman(&observation, Some(0.05)),
+            CalibrationUpdate::Accepted { forecasts: 1, .. }
+        ));
+        let key = first_key(&store);
+        let record = store.record(&key).expect("temporal calibration record");
+        assert_eq!(record.counterfactual_advantage_count, 1);
+        assert!((record.counterfactual_signed_error_ema + 0.20).abs() < 1e-12);
+        assert!((record.counterfactual_normalized_mae_ema - 0.10).abs() < 1e-12);
+        assert_eq!(record.bellman_residual_count, 1);
+        assert!((record.bellman_residual_ema - 0.25).abs() < 1e-12);
+        assert!((record.bellman_normalized_mae_ema - 0.125).abs() < 1e-12);
+
+        assert_eq!(
+            store.observe_local_gold_with_bellman(&observation, Some(-0.90)),
+            CalibrationUpdate::Ignored(IgnoreReason::Duplicate)
+        );
+        let record = store
+            .record(&key)
+            .expect("same temporal calibration record");
+        assert_eq!(record.counterfactual_advantage_count, 1);
+        assert_eq!(record.bellman_residual_count, 1);
+        assert!((record.bellman_residual_ema - 0.25).abs() < 1e-12);
     }
 
     #[test]

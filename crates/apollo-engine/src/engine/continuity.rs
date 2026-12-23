@@ -167,6 +167,15 @@ pub const fn media_active_from_signals(
     call_in_progress || audio_session_active || playback_moving
 }
 
+/// GPU load is a fraction. Load alone does not identify an interactive game.
+pub fn interactive_gpu_workload(
+    load_fraction: f64,
+    interaction_q: f64,
+    media_active: bool,
+) -> bool {
+    (0.35..=1.0).contains(&load_fraction) && interaction_q >= 0.10 && !media_active
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ContinuityInput {
     pub identity: ContinuityIdentity,
@@ -191,7 +200,11 @@ pub struct ContinuityInput {
     pub idle_cpu_percent: f64,
     pub failures_total: u64,
     pub rollback_failures_total: u64,
+    /// True only for a fresh measurement. An unwritten zero is not audio health.
+    pub media_underruns_fresh: bool,
     pub media_underruns_total: u64,
+    /// Positive device deadline overrun, not an underrun count or a health sample.
+    pub audio_output_overload: bool,
 }
 
 impl Default for ContinuityInput {
@@ -216,7 +229,9 @@ impl Default for ContinuityInput {
             idle_cpu_percent: 0.0,
             failures_total: 0,
             rollback_failures_total: 0,
+            media_underruns_fresh: false,
             media_underruns_total: 0,
+            audio_output_overload: false,
         }
     }
 }
@@ -398,7 +413,9 @@ pub struct ContinuityGuardian {
     canary_cases: u64,
     last_failures_total: u64,
     last_rollback_failures_total: u64,
-    last_media_underruns_total: u64,
+    last_media_underruns_total: Option<u64>,
+    rollout_last_cycle: Option<(u64, u64, u64)>,
+    rollout_blocker: &'static str,
     p95_baseline_samples: VecDeque<f64>,
     p95_baseline_ms: Option<f64>,
     modified_targets: BTreeSet<u64>,
@@ -427,7 +444,9 @@ impl ContinuityGuardian {
             canary_cases: 0,
             last_failures_total: 0,
             last_rollback_failures_total: 0,
-            last_media_underruns_total: 0,
+            last_media_underruns_total: None,
+            rollout_last_cycle: None,
+            rollout_blocker: "warmup",
             p95_baseline_samples: VecDeque::with_capacity(BASELINE_SAMPLES),
             p95_baseline_ms: None,
             modified_targets: BTreeSet::new(),
@@ -451,6 +470,10 @@ impl ContinuityGuardian {
         self.rollout_phase
     }
 
+    pub const fn rollout_blocker(&self) -> &'static str {
+        self.rollout_blocker
+    }
+
     pub const fn counters(&self) -> &ContinuityCounters {
         &self.counters
     }
@@ -465,6 +488,7 @@ impl ContinuityGuardian {
         self.reason = "wake-recovery".to_string();
         self.stable_since_ms = Some(identity.monotonic_ms);
         self.quiet_since_ms = None;
+        self.reset_rollout_evidence(identity.monotonic_ms);
         self.reset_cycle_admission();
     }
 
@@ -473,10 +497,15 @@ impl ContinuityGuardian {
         graph: &CapabilityGraph,
         input: ContinuityInput,
     ) -> ContinuityBudget {
+        let scope_changed = input.identity.daemon_epoch != self.identity.daemon_epoch
+            || input.identity.capability_revision != self.identity.capability_revision;
+        if scope_changed {
+            self.reset_rollout_evidence(input.identity.monotonic_ms);
+        }
         if input.system_wake {
             self.note_wake(input.identity);
         }
-        if input.identity.cycle != self.identity.cycle {
+        if input.identity.cycle != self.identity.cycle || scope_changed {
             self.identity = input.identity;
             self.reset_cycle_admission();
         }
@@ -537,10 +566,25 @@ impl ContinuityGuardian {
     }
 
     fn advance_rollout(&mut self, input: ContinuityInput) {
-        self.observe_rollout_baseline(input);
+        let cycle_key = (
+            input.identity.daemon_epoch,
+            input.identity.capability_revision,
+            input.identity.cycle,
+        );
+        let already_counted = self.rollout_last_cycle.is_some_and(|previous| {
+            previous.0 == cycle_key.0 && previous.1 == cycle_key.1 && previous.2 >= cycle_key.2
+        });
+        if !already_counted {
+            self.rollout_last_cycle = Some(cycle_key);
+        }
         let p95_regression_ok = self
             .p95_baseline_ms
             .is_none_or(|baseline| input.p95_cycle_ms <= baseline * 1.10);
+        let audio_unknown = input.media_active && !input.media_underruns_fresh;
+        let audio_unchanged = !input.media_underruns_fresh
+            || self
+                .last_media_underruns_total
+                .is_none_or(|previous| input.media_underruns_total == previous);
         let healthy = input.p95_cycle_ms.is_finite()
             && input.p95_cycle_ms < 75.0
             && p95_regression_ok
@@ -550,18 +594,42 @@ impl ContinuityGuardian {
             && !input.fluidity_degraded
             && input.failures_total == self.last_failures_total
             && input.rollback_failures_total == self.last_rollback_failures_total
-            && input.media_underruns_total == self.last_media_underruns_total;
+            && !audio_unknown
+            && !input.audio_output_overload
+            && audio_unchanged;
         self.last_failures_total = input.failures_total;
         self.last_rollback_failures_total = input.rollback_failures_total;
-        self.last_media_underruns_total = input.media_underruns_total;
+        if input.media_underruns_fresh {
+            self.last_media_underruns_total = Some(input.media_underruns_total);
+        }
 
         if !healthy {
             self.rollout_phase = ContinuityRolloutPhase::Shadow;
             self.healthy_cycles = 0;
             self.canary_cases = 0;
             self.rollout_started_ms = Some(input.identity.monotonic_ms);
+            self.rollout_blocker = if input.audio_output_overload {
+                "audio-output-overload"
+            } else if audio_unknown {
+                "audio-health-unavailable"
+            } else {
+                "health-regression"
+            };
             return;
         }
+
+        // Late bad samples still reset the window above; a later good sample
+        // from that same cycle must not erase the failure or count it again.
+        if already_counted {
+            return;
+        }
+        self.observe_rollout_baseline(input);
+        self.rollout_blocker = match self.rollout_phase {
+            ContinuityRolloutPhase::Shadow if self.p95_baseline_ms.is_none() => "baseline-pending",
+            ContinuityRolloutPhase::Shadow => "warmup",
+            ContinuityRolloutPhase::Canary => "canary",
+            ContinuityRolloutPhase::Active => "none",
+        };
 
         let started = *self
             .rollout_started_ms
@@ -571,8 +639,10 @@ impl ContinuityGuardian {
                 self.healthy_cycles = self.healthy_cycles.saturating_add(1);
                 if self.healthy_cycles >= SHADOW_HEALTHY_CYCLES
                     && input.identity.monotonic_ms.saturating_sub(started) >= SHADOW_MIN_MS
+                    && self.p95_baseline_ms.is_some()
                 {
                     self.rollout_phase = ContinuityRolloutPhase::Canary;
+                    self.rollout_blocker = "canary";
                     self.canary_cases = 0;
                 }
             }
@@ -580,10 +650,23 @@ impl ContinuityGuardian {
                 self.canary_cases = self.canary_cases.saturating_add(1);
                 if self.canary_cases >= CANARY_CASES {
                     self.rollout_phase = ContinuityRolloutPhase::Active;
+                    self.rollout_blocker = "none";
                 }
             }
             ContinuityRolloutPhase::Active => {}
         }
+    }
+
+    fn reset_rollout_evidence(&mut self, now_ms: u64) {
+        self.rollout_phase = ContinuityRolloutPhase::Shadow;
+        self.rollout_started_ms = Some(now_ms);
+        self.healthy_cycles = 0;
+        self.canary_cases = 0;
+        self.rollout_last_cycle = None;
+        self.rollout_blocker = "warmup";
+        self.last_media_underruns_total = None;
+        self.p95_baseline_ms = None;
+        self.p95_baseline_samples.clear();
     }
 
     fn observe_rollout_baseline(&mut self, input: ContinuityInput) {
@@ -992,6 +1075,8 @@ fn protection_reason(graph: &CapabilityGraph, input: ContinuityInput) -> Option<
         Some("thermal-stale")
     } else if !input.context_fresh {
         Some("context-stale")
+    } else if input.audio_output_overload {
+        Some("audio-output-overload")
     } else if input.stutter_risk || input.fluidity_degraded {
         Some("fluidity-risk")
     } else if input.media_active {

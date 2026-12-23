@@ -19,7 +19,7 @@
 //! threshold counts as a burst, not a rolling average.
 //!
 //! [Welch & Bishop 2006] "An Introduction to the Kalman Filter" — 1D Kalman
-//! filter provides noise-rejected fluidity smoothing and 3-cycle prediction,
+//! filter provides noise-rejected fluidity smoothing and 3-second prediction,
 //! enabling pre-emptive response before degradation is perceivable.
 
 use std::collections::VecDeque;
@@ -124,6 +124,37 @@ impl StutterEvidence {
     }
 }
 
+/// Provenance is part of the observation: zero residency is not missing data.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FluidityGpu {
+    Residency(f32),
+    PowerEstimate(f32),
+    #[default]
+    Unknown,
+}
+
+impl FluidityGpu {
+    pub fn fraction(self) -> Option<f32> {
+        match self {
+            Self::Residency(v) | Self::PowerEstimate(v) if (0.0..=1.0).contains(&v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl From<f32> for FluidityGpu {
+    fn from(value: f32) -> Self {
+        if (0.0..=1.0).contains(&value) {
+            Self::PowerEstimate(value)
+        } else {
+            Self::Unknown
+        }
+    }
+}
+
+const FORECAST_SECONDS: f64 = 3.0;
+
 pub struct FluidityState {
     // ── WindowServer CPU tracking ─────────────────────────────────────────
     /// EMA-smoothed WindowServer CPU%.
@@ -145,7 +176,7 @@ pub struct FluidityState {
 
     // ── GPU / render load ──────────────────────────────────────────────────
     /// GPU utilization 0–1 for rendering workloads.
-    pub gpu_render_load: f32,
+    pub gpu_render_load: FluidityGpu,
 
     // ── Composite fluidity ─────────────────────────────────────────────────
     /// Raw fluidity score this cycle (0–1, 1 = perfectly fluid).
@@ -160,7 +191,7 @@ pub struct FluidityState {
     fluidity_kalman: Kalman1D,
     /// Rate of change of fluidity (positive = improving, negative = degrading).
     pub fluidity_velocity: f32,
-    /// Kalman-predicted fluidity in 3 cycles (~6s).
+    /// Kalman-predicted fluidity three seconds ahead.
     pub fluidity_predicted_3s: f32,
 
     // ── Learning: offender tracking ───────────────────────────────────────
@@ -200,7 +231,7 @@ impl FluidityState {
             launch_name: String::new(),
             launch_cycles_remaining: 0,
 
-            gpu_render_load: 0.0,
+            gpu_render_load: FluidityGpu::Unknown,
 
             fluidity_score: 1.0,
             fluidity_ema: 1.0,
@@ -232,7 +263,7 @@ impl FluidityState {
     /// the learned degraded threshold. Healthy headroom therefore reports zero;
     /// falling fluidity rises smoothly and a projected collapse approaches one.
     pub fn predicted_jank_probability_60s(&self) -> f64 {
-        const REMAINING_HORIZON_SECS: f64 = 57.0;
+        const REMAINING_HORIZON_SECS: f64 = 60.0 - FORECAST_SECONDS;
         const DEGRADED_RISK_FLOOR: f64 = 0.15;
 
         let threshold = self.fluidity_degraded_threshold as f64;
@@ -255,7 +286,7 @@ impl FluidityState {
     pub fn update<I, S>(
         &mut self,
         processes: I,
-        gpu_load: f32,
+        gpu_load: impl Into<FluidityGpu>,
         dt_secs: f32,
         stutter: StutterEvidence,
     ) where
@@ -289,7 +320,7 @@ impl FluidityState {
         self.windowserver_cpu_spike = ws_cpu > self.ws_spike_threshold
             || self.windowserver_cpu_ema > self.ws_spike_threshold * 0.75;
 
-        self.gpu_render_load = gpu_load.clamp(0.0, 1.0);
+        self.gpu_render_load = gpu_load.into();
 
         // ── State Update: Compute fluidity scores ───────────────────────────
         if self.launch_cycles_remaining > 0 {
@@ -324,13 +355,20 @@ impl FluidityState {
         } else {
             0.0
         };
-        let gpu_penalty = self.gpu_render_load * 0.2;
+
         let launch_penalty = if self.launch_active { 0.1 } else { 0.0 };
 
         // The term this module was missing. Additive and bounded like the
         // others, so an unavailable source degrades to exactly the previous
         // behaviour instead of to a silent zero.
         let stutter_penalty = stutter.penalty();
+        // Rendering work on its own is not evidence of a missed frame.
+        let corroboration = if compositor_burst {
+            0.2
+        } else {
+            stutter_penalty.min(0.2)
+        };
+        let gpu_penalty = self.gpu_render_load.fraction().unwrap_or(0.0) * corroboration;
         let raw_score =
             (1.0 - ws_penalty - spike_penalty - gpu_penalty - launch_penalty - stutter_penalty)
                 .clamp(0.0, 1.0);
@@ -342,7 +380,7 @@ impl FluidityState {
         let kalman_pos = self.fluidity_kalman.position() as f32;
         self.fluidity_velocity = self.fluidity_kalman.velocity() as f32;
 
-        let pred = self.fluidity_kalman.predict_ahead((dt_secs * 3.0) as f64) as f32;
+        let pred = self.fluidity_kalman.predict_ahead(FORECAST_SECONDS) as f32;
         self.fluidity_predicted_3s = pred.clamp(0.0, 1.0);
 
         if self.fluidity_kalman.is_initialized() {
@@ -451,10 +489,10 @@ pub struct FluiditySignal {
     /// How much to back off background work (0–1).
     pub backoff_factor: f32,
     /// GPU render load 0–1.
-    pub gpu_render_load: f32,
+    pub gpu_render_load: FluidityGpu,
     /// True when sustained fluidity degradation detected.
     pub fluidity_degraded: bool,
-    /// Kalman-predicted fluidity in 3 cycles.
+    /// Kalman-predicted fluidity three seconds ahead.
     pub fluidity_predicted_3s: f32,
     /// Rate of fluidity change (positive = improving).
     pub fluidity_velocity: f32,
@@ -776,15 +814,27 @@ mod tests {
     }
 
     #[test]
-    fn gpu_load_reduces_fluidity() {
-        let mut state = FluidityState::new();
-        let procs = make_procs(&[("WindowServer", 2.0)]);
-        state.update(procs.clone(), 0.8, 2.0, StutterEvidence::default()); // 80% GPU load
-        assert!(
-            state.fluidity_score < 0.9,
-            "GPU load should reduce fluidity, got {}",
+    fn gpu_activity_needs_corroboration_to_penalize_fluidity() {
+        let score = |gpu, evidence| {
+            let mut state = FluidityState::new();
+            state.update(make_procs(&[("WindowServer", 2.0)]), gpu, 2.0, evidence);
             state.fluidity_score
-        );
+        };
+        let busy = FluidityGpu::Residency(0.9);
+        let quiet = StutterEvidence::default();
+        assert_eq!(score(busy, quiet), score(FluidityGpu::Unknown, quiet));
+        let stalled = StutterEvidence {
+            stall_fraction: 0.5,
+            valid: true,
+            ..quiet
+        };
+        assert!(score(busy, stalled) < score(FluidityGpu::Unknown, stalled));
+        let tiny = StutterEvidence {
+            refault_bytes_per_sec: 16384.0,
+            valid: true,
+            ..quiet
+        };
+        assert!((score(busy, tiny) - score(FluidityGpu::Unknown, tiny)).abs() < 0.001);
     }
 
     #[test]
@@ -826,6 +876,27 @@ mod tests {
             !protected_in_offenders,
             "protected process must not be an offender"
         );
+    }
+
+    #[test]
+    fn host_fluidity_forecast_means_seconds_at_every_cadence() {
+        for dt in [0.3, 2.0] {
+            let mut state = FluidityState::new();
+            for cpu in [4.0, 6.0, 8.0, 10.0, 12.0] {
+                state.update(
+                    make_procs(&[("WindowServer", cpu)]),
+                    0.0,
+                    dt,
+                    StutterEvidence::default(),
+                );
+            }
+            let expected = state.fluidity_kalman.predict_ahead(3.0) as f32;
+            assert!(expected > 0.0 && expected < 1.0 && state.fluidity_velocity.abs() > 1e-4);
+            assert!(
+                (state.fluidity_predicted_3s - expected).abs() < 1e-6,
+                "cadence={dt}"
+            );
+        }
     }
 
     #[test]

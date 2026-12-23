@@ -2,7 +2,7 @@
   'use strict';
 
   const MAX_MESSAGE_BYTES = 16 * 1024;
-  const PHASES = new Set(['started', 'committed', 'dom-ready', 'loaded', 'settled', 'failed', 'abandoned']);
+  const PHASES = new Set(['started', 'committed', 'dom-ready', 'loaded', 'vitals', 'settled', 'failed', 'abandoned']);
   const SOURCES = new Set(['extension-lifecycle', 'extension-vitals']);
   const ERROR_CLASSES = new Set(['network', 'name-resolution', 'connection', 'tls', 'timeout', 'cancelled', 'browser', 'unknown']);
 
@@ -23,7 +23,9 @@
   const SCHEMA_VERSION = 2;
   /// Must match manifest.json. Sent so the daemon can say "EXT v1 STALE"
   /// instead of showing unexplained zeros.
-  const EXTENSION_VERSION = '2.0.2';
+  const EXTENSION_VERSION = '2.0.7';
+  // Fixed upper bounds, in ms; the final bin is above 2048 ms.
+  const INTERACTION_UPPER_MS = [16, 32, 64, 96, 128, 256, 512, 1024, 2048];
   /// Bit positions mirror FeatureCapabilities in webflow_types.rs.
   const CAP_INTERACTION_GROUPING = 1 << 0;
   const CAP_COMPONENT_BREAKDOWN = 1 << 1;
@@ -36,7 +38,7 @@
     const output = {};
     const timing = {
       ttfbMs: 'ttfb_ms', domReadyMs: 'dom_ready_ms', loadMs: 'load_ms',
-      lcpMs: 'lcp_ms', eventDurationMs: 'event_duration_ms',
+      fcpMs: 'first_contentful_paint_ms', lcpMs: 'lcp_ms', eventDurationMs: 'event_duration_ms',
       inpEstimateMs: 'inp_estimate_ms',
       inputDelayTotalMs: 'input_delay_total_ms',
       processingTotalMs: 'processing_total_ms',
@@ -49,12 +51,22 @@
     }
     const cls = boundedInteger(input.clsMilli, 100_000);
     if (cls !== undefined) output.cls_milli = cls;
+    if (typeof input.paintSupported === 'boolean') {
+      output.paint_supported = input.paintSupported;
+    }
     for (const [source, target] of [
       ['longTaskCount', 'long_task_count'], ['resourceCount', 'resource_count'],
       ['interactionCount', 'interaction_count'], ['interactionsDropped', 'interactions_dropped'],
     ]) {
       const value = boundedInteger(input[source], 100_000);
       if (value !== undefined) output[target] = value;
+    }
+    const histogram = input.interactionLatencyHistogram;
+    if (Array.isArray(histogram) && histogram.length === INTERACTION_UPPER_MS.length + 1
+        && histogram.every(count => Number.isInteger(count) && count >= 0 && count <= 256)
+        && histogram.reduce((sum, count) => sum + count, 0) === output.interaction_count
+        && output.interaction_count <= 256 && output.interactions_dropped === 0) {
+      output.interaction_latency_histogram = [...histogram];
     }
     const transfer = boundedInteger(input.transferBytes, 16 * 1024 * 1024 * 1024);
     if (transfer !== undefined) output.transfer_bytes = transfer;
@@ -137,6 +149,22 @@
     get size() { return this.tabs.size; }
     get(tabId) { return this.tabs.get(tabId); }
 
+    commit(tabId, documentId) {
+      let record = this.get(tabId);
+      if (!record || (record.documentId !== undefined && record.documentId !== documentId)) {
+        this.start(tabId);
+        record = this.get(tabId);
+      }
+      record.documentId = documentId;
+      return record;
+    }
+
+    forDocument(tabId, documentId) {
+      if (typeof documentId !== 'string' || !documentId) return undefined;
+      const record = this.get(tabId);
+      return record?.documentId === documentId ? record : undefined;
+    }
+
     start(tabId) {
       const abandoned = this.tabs.get(tabId);
       if (!this.tabSessions.has(tabId)) this.tabSessions.set(tabId, this.random());
@@ -212,6 +240,15 @@
     return values[Math.min(values.length, Math.max(1, rank)) - 1];
   }
 
+  function interactionLatencyHistogram(interactions) {
+    const counts = Array(INTERACTION_UPPER_MS.length + 1).fill(0);
+    for (const interaction of interactions.values()) {
+      const upper = INTERACTION_UPPER_MS.findIndex(bound => interaction.totalMs <= bound);
+      counts[upper < 0 ? counts.length - 1 : upper] += 1;
+    }
+    return counts;
+  }
+
   function componentTotals(interactions) {
     let inputDelay = 0; let processing = 0; let presentation = 0;
     for (const i of interactions.values()) {
@@ -223,7 +260,7 @@
   }
 
   const api = { MAX_MESSAGE_BYTES, SCHEMA_VERSION, EXTENSION_VERSION,
-    FEATURE_CAPABILITIES, CAP_FAST_PROBE, normalizeTransport, foldInteractions, inpEstimateMs, componentTotals,
+    FEATURE_CAPABILITIES, CAP_FAST_PROBE, normalizeTransport, foldInteractions, inpEstimateMs, componentTotals, interactionLatencyHistogram,
     MAX_TRACKED_INTERACTIONS, MIN_INTERACTIONS_FOR_PERCENTILE, NavigationTracker, buildEvent, encodeBounded, normalizeMetrics, randomOpaqueId };
   root.ApolloWebFlowProtocol = api;
   if (typeof module !== 'undefined') module.exports = api;

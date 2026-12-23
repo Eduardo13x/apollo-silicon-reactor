@@ -85,8 +85,13 @@ impl Default for OverflowThresholds {
 impl OverflowThresholds {
     /// RSI nucleus may tighten bands, never loosen them. Floors still hold.
     pub fn apply_rsi_core_tighten(&mut self) {
-        let tighten = crate::engine::shadow_signals::rsi_threshold_tighten();
-        if tighten <= 0.0 {
+        self.tighten(crate::engine::shadow_signals::rsi_threshold_tighten());
+    }
+
+    /// All additive predictors share the same remaining headroom. A later
+    /// adjustment cannot exceed a floor already reached by another model.
+    pub fn tighten(&mut self, tighten: f64) {
+        if !tighten.is_finite() || tighten <= 0.0 {
             return;
         }
         self.bg_pressure = (self.bg_pressure - tighten).max(BG_PRESSURE_FLOOR);
@@ -132,6 +137,7 @@ pub struct OverflowGuard {
     last_decay_check: Instant,
     /// Evitar registrar múltiples eventos del mismo overflow en rápida sucesión.
     last_event_at: Option<Instant>,
+    overflow_this_cycle: bool,
     /// Q-learning RL agent for adaptive threshold tuning (Phase 4).
     pub rl_agent: Option<RlThresholdAgent>,
     /// Device-level offset: shifts base thresholds down on memory-constrained devices.
@@ -200,15 +206,11 @@ pub fn is_build_tool_name(name: &str) -> bool {
     build_tool_long_ac().is_match(name)
 }
 
-/// Query total physical RAM in GB using `sysctl -n hw.memsize`.
+/// Read total RAM without spawning a sysctl process during initialization.
 /// Falls back to 8.0 GB if the query fails (conservative default for M1 Air).
 fn query_ram_gb() -> f64 {
-    std::process::Command::new("sysctl")
-        .args(["-n", "hw.memsize"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+    super::sysctl_direct::read_u64("hw.memsize")
+        .filter(|bytes| *bytes > 0)
         .map(ram_gib_from_bytes)
         .unwrap_or(8.0)
 }
@@ -241,6 +243,14 @@ pub fn device_threshold_offset(ram_gb: f64) -> f64 {
 }
 
 impl OverflowGuard {
+    pub fn begin_cycle(&mut self) {
+        self.overflow_this_cycle = false;
+    }
+
+    pub fn overflow_this_cycle(&self) -> bool {
+        self.overflow_this_cycle
+    }
+
     /// Carga el historial desde disco, o crea uno vacío si no existe.
     /// If `rl_path` is provided, also loads the RL threshold agent from that path.
     pub fn load_or_default(path: &Path, rl_path: Option<&Path>) -> Self {
@@ -255,6 +265,7 @@ impl OverflowGuard {
             path: path.to_path_buf(),
             last_decay_check: Instant::now(),
             last_event_at: None,
+            overflow_this_cycle: false,
             rl_agent,
             device_offset,
             cached_offset: std::cell::Cell::new(None),
@@ -278,6 +289,9 @@ impl OverflowGuard {
         pressure_bands: &[f64; 3],
         compressor_bands: &[f64; 2],
     ) {
+        // A repeated signal still precludes a calm tick. Event history and
+        // neural feedback have different lifetimes.
+        let first_signal = !std::mem::replace(&mut self.overflow_this_cycle, true);
         // B3 fix (round-3): reduce dedup window 60s → 8s so bursts of overflow
         // events (e.g. rapid compressor thrashing during a memory storm) each
         // get registered. Previously, 60s dedup collapsed a burst to a single
@@ -309,7 +323,7 @@ impl OverflowGuard {
         // INVALIDATE: new event → next compute_dynamic_offset must recompute
         // immediately, not honor up-to-30s stale memoized value.
         self.cached_offset.set(None);
-        self.history.total_overflows += 1;
+        self.history.total_overflows = self.history.total_overflows.saturating_add(1);
 
         // Bajar threshold: cada overflow resta 5%, piso en -20%.
         self.history.threshold_offset = (self.history.threshold_offset - 0.05).max(-0.20);
@@ -334,7 +348,7 @@ impl OverflowGuard {
         // to satisfy the borrow checker (compute_dynamic_offset takes &self).
         let dynamic_off_for_rl = self.compute_dynamic_offset();
         let device_offset_snap = self.device_offset;
-        if let Some(rl) = &mut self.rl_agent {
+        if let Some(rl) = self.rl_agent.as_mut().filter(|_| first_signal) {
             let rl_state = RlState::from_metrics_with_bands(
                 memory_pressure,
                 compressor_pressure,
@@ -396,7 +410,7 @@ impl OverflowGuard {
     /// Llamar una vez por ciclo para que las métricas sean precisas.
     ///
     /// `memory_pressure` and `compressor_pressure` feed the RL agent state
-    /// so it can learn from stable (no-overflow) ticks.
+    /// so it can select thresholds from current observations without causal credit.
     pub fn tick_decay(
         &mut self,
         memory_pressure: f64,
@@ -404,14 +418,14 @@ impl OverflowGuard {
         pressure_bands: &[f64; 3],
         compressor_bands: &[f64; 2],
     ) {
-        // RL agent: tick every cycle (stable tick, no overflow).
+        // record_event already performed any eligible RL step. Keep the
+        // decay below, but never apply a second, contradictory calm step.
         // Use adaptive bands from LearnableParams so Q-table state
         // discretization stays aligned with auto-tuned boundaries.
-        let overflows_1h = self.recent_overflow_count_hours(1);
-        // BUG-D fix: compute dynamic offset BEFORE the mutable borrow of rl_agent.
-        let dynamic_off_for_rl = self.compute_dynamic_offset();
-        let device_offset_snap = self.device_offset;
-        if let Some(rl) = &mut self.rl_agent {
+        if !self.overflow_this_cycle && self.rl_agent.is_some() {
+            let overflows_1h = self.recent_overflow_count_hours(1);
+            let dynamic_off_for_rl = self.compute_dynamic_offset();
+            let device_offset_snap = self.device_offset;
             let rl_state = RlState::from_metrics_with_bands(
                 memory_pressure,
                 compressor_pressure,
@@ -422,11 +436,13 @@ impl OverflowGuard {
             // Inform the RL agent whether the compound offset is already at the
             // hard floor (-0.15) so it can suppress Lower5pp rewards that have
             // no real effect (overflow_guard clamps them away anyway).
-            let compound = dynamic_off_for_rl + rl.current_adjustment + device_offset_snap;
-            rl.compound_at_floor = compound <= -0.15 + 0.005;
-            rl.tick(rl_state, false);
-            if rl.total_ticks() % 50 == 0 {
-                rl.persist();
+            if let Some(rl) = &mut self.rl_agent {
+                let compound = dynamic_off_for_rl + rl.current_adjustment + device_offset_snap;
+                rl.compound_at_floor = compound <= -0.15 + 0.005;
+                rl.tick(rl_state, false);
+                if rl.total_ticks() % 50 == 0 {
+                    rl.persist();
+                }
             }
         }
 
@@ -481,14 +497,9 @@ impl OverflowGuard {
     ) -> OverflowThresholds {
         const KD: f64 = 0.30;
         const MAX_D_OFFSET: f64 = 0.05;
-        let d_offset = -(pressure_velocity.max(0.0) * KD).min(MAX_D_OFFSET);
-        let base = self.thresholds(workload_mode);
-        OverflowThresholds {
-            bg_pressure: (base.bg_pressure + d_offset).max(BG_PRESSURE_FLOOR),
-            critical_pressure: (base.critical_pressure + d_offset).max(CRITICAL_PRESSURE_FLOOR),
-            extreme_pressure: (base.extreme_pressure + d_offset).max(EXTREME_PRESSURE_FLOOR),
-            workload_mode: base.workload_mode,
-        }
+        let mut thresholds = self.thresholds(workload_mode);
+        thresholds.tighten((pressure_velocity.max(0.0) * KD).min(MAX_D_OFFSET));
+        thresholds
     }
 
     /// The compound offset actually applied to thresholds this cycle.
@@ -612,6 +623,7 @@ mod tests {
             path: PathBuf::from("/tmp/test_overflow.json"),
             last_decay_check: Instant::now(),
             last_event_at: None,
+            overflow_this_cycle: false,
             rl_agent: None,
             device_offset: 0.0,
             cached_offset: std::cell::Cell::new(None),
@@ -624,10 +636,38 @@ mod tests {
             path: PathBuf::from("/tmp/test_overflow_device.json"),
             last_decay_check: Instant::now(),
             last_event_at: None,
+            overflow_this_cycle: false,
             rl_agent: None,
             device_offset: offset,
             cached_offset: std::cell::Cell::new(None),
         }
+    }
+
+    #[test]
+    fn current_overflow_signal_is_not_lifetime_history_or_a_second_rl_step() {
+        let mut guard = make_guard_with_device_offset(0.0);
+        let directory = tempfile::tempdir().unwrap();
+        guard.path = directory.path().join("history.json");
+        guard.rl_agent = Some(RlThresholdAgent::load_or_default(
+            &directory.path().join("rl.json"),
+        ));
+        guard.history.total_overflows = u64::MAX;
+        guard.begin_cycle();
+        assert!(!guard.overflow_this_cycle());
+        let p = [0.50, 0.80, 0.92];
+        let c = [0.30, 0.60];
+        guard.record_event(0.99, 0.0, &[], "test", 0.40, &p, &c);
+        assert!(guard.overflow_this_cycle());
+        assert_eq!(guard.history.total_overflows, u64::MAX);
+        let ticks = guard.rl_agent.as_ref().unwrap().total_ticks();
+        guard.last_event_at = None; // Simulate a long cycle spanning event dedup.
+        guard.record_event(0.99, 0.0, &[], "test", 0.40, &p, &c);
+        guard.tick_decay(0.99, 0.4, &p, &c);
+        assert_eq!(guard.rl_agent.as_ref().unwrap().total_ticks(), ticks);
+        guard.begin_cycle();
+        assert!(!guard.overflow_this_cycle());
+        guard.tick_decay(0.35, 0.4, &p, &c);
+        assert_eq!(guard.rl_agent.as_ref().unwrap().total_ticks(), ticks + 1);
     }
 
     #[test]
@@ -815,6 +855,28 @@ mod tests {
             aged.recent_overflow_count(7) <= aged.retained_event_count(),
             "the windowed count can never exceed what is retained"
         );
+    }
+
+    #[test]
+    fn derivative_integral_and_seasonal_tightening_share_the_same_absolute_floors() {
+        let guard = make_guard_with_device_offset(-0.03);
+        let mut thresholds = guard.thresholds_with_d_term(WorkloadMode::Build, 0.20);
+        thresholds.tighten(0.05);
+        thresholds.tighten(0.06);
+        for adjustment in [0.01, 0.05, -1.0, f64::NAN, f64::INFINITY] {
+            thresholds.tighten(adjustment);
+            assert_eq!(thresholds.bg_pressure, BG_PRESSURE_FLOOR);
+            assert_eq!(thresholds.critical_pressure, CRITICAL_PRESSURE_FLOOR);
+            assert_eq!(thresholds.extreme_pressure, EXTREME_PRESSURE_FLOOR);
+        }
+        let mut fresh = OverflowThresholds::default();
+        let before = fresh.bg_pressure;
+        fresh.tighten(f64::NAN);
+        fresh.tighten(f64::INFINITY);
+        fresh.tighten(-0.03);
+        assert_eq!(fresh.bg_pressure, before);
+        fresh.tighten(0.02);
+        assert_eq!(fresh.bg_pressure, before - 0.02);
     }
 
     #[test]

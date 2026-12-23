@@ -149,6 +149,7 @@ pub struct SignalIntelligence {
 
     // MPC controller
     mpc: MpcController,
+    mpc_evaluated: bool,
 
     // PID integral term: windowed accumulation of (pressure - target).
     // Uses a ring buffer of (error × dt) values for the last 60 seconds.
@@ -263,6 +264,11 @@ impl Default for SignalIntelligence {
 }
 
 impl SignalIntelligence {
+    /// The compatibility digest uses zero both for Observe and skipped MPC.
+    pub fn mpc_evaluated(&self) -> bool {
+        self.mpc_evaluated
+    }
+
     pub fn new() -> Self {
         Self {
             // Pressure: señal lenta (0–1), poco ruido de medición.
@@ -282,6 +288,7 @@ impl SignalIntelligence {
 
             // MPC con horizonte 3, dt=0.5s por paso.
             mpc: MpcController::new(3, 0.5),
+            mpc_evaluated: false,
 
             pid_integral: 0.0,
             // Target: 0.65 = comfortable pressure for 8GB M1.
@@ -436,6 +443,7 @@ impl SignalIntelligence {
         let run_hazard = all_heavy || (mid_zone && self.utility_hazard > UTIL_THRESHOLD);
         let run_lotka = all_heavy || (mid_zone && self.utility_lotka > UTIL_THRESHOLD);
         let run_mpc = all_heavy || (mid_zone && self.utility_mpc > UTIL_THRESHOLD);
+        self.mpc_evaluated = run_mpc;
 
         // ── 3. Entropía ──────────────────────────────────────────────────
         let entropy_anomaly = if run_entropy {
@@ -780,12 +788,20 @@ impl SignalIntelligence {
     }
 
     /// Feedback al MPC: qué pasó después de ejecutar una acción.
-    pub fn mpc_feedback(&mut self, action: usize, pressure_before: f64, pressure_after: f64) {
-        self.mpc.update_effect(
+    /// Un efecto que baja la presión no se acredita si el host no se sostuvo.
+    pub fn mpc_feedback(
+        &mut self,
+        action: usize,
+        pressure_before: f64,
+        pressure_after: f64,
+        host_held: bool,
+    ) {
+        self.mpc.update_effect_with_host(
             action,
             pressure_before,
             pressure_after,
             self.kf_pressure.velocity(),
+            host_held,
         );
     }
 
@@ -1103,6 +1119,13 @@ impl SignalIntelligence {
         // Check fused state for NaN/Inf/subnormal after update.
         // Matrix inversions in update() can produce subnormals under near-singular covariance.
         // [Goldberg 1991] — subnormals silently corrupt downstream comparisons.
+        self.signal_health.check_slice(self.kf_mv.state());
+    }
+
+    /// A repeated cached receipt is not a new measurement of host load.
+    pub fn tick_mv_host(&mut self, z: &[f64; 8], dt: f64, cpu: Option<f64>) {
+        self.kf_mv.predict(dt);
+        self.kf_mv.update_host(z, cpu);
         self.signal_health.check_slice(self.kf_mv.state());
     }
 
@@ -1701,6 +1724,7 @@ mod tests {
         );
         // Low-utility subsystems should be skipped in mid zone.
         assert_eq!(d.mpc_recommendation, 0, "MPC should be skipped (utility=0)");
+        assert!(!si.mpc_evaluated());
         assert_eq!(
             d.entropy_anomaly, 0.0,
             "Entropy should be skipped (utility=0)"
@@ -2023,39 +2047,54 @@ mod tests {
     /// [Page 1954] "Continuous Inspection Schemes" — detection lag h/(δ-k).
     /// For h=0.12, δ=0.20, k=0.02: lag = 0.12/0.18 ≈ 0.67 cycles → 1-2 cycles.
     #[test]
-    fn bench_cusum_detection_latency() {
+    fn cusum_detection_latency_in_cycles() {
         use crate::engine::cusum::Cusum;
         let mut cusum = Cusum::new(0.50, 0.02, 0.12);
 
         // Warm up at 0.50
         for _ in 0..20 {
             cusum.update(0.50);
+            assert!(!cusum.alarm_high() && !cusum.alarm_low());
         }
 
-        // Sudden shift to 0.70 — should detect within 4 cycles
-        let start = std::time::Instant::now();
-        let mut detected_at = None;
-        for i in 0..10 {
+        let detected_at = (1..=4).find(|_| {
             cusum.update(0.70);
-            if cusum.alarm_high() {
-                detected_at = Some(i + 1);
-                break;
-            }
-        }
-        let elapsed = start.elapsed();
-        eprintln!("CUSUM detection at cycle {detected_at:?}, time {elapsed:?}");
+            cusum.alarm_high()
+        });
         assert!(
             detected_at.is_some(),
-            "CUSUM failed to detect +0.20 regime shift"
+            "CUSUM failed to detect +0.20 regime shift within four cycles"
         );
+    }
+
+    #[test]
+    fn bench_cusum_ten_updates() {
+        use crate::engine::cusum::Cusum;
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        // Measure throughput, not the scheduling delay of one call or the
+        // number of samples to first alarm. Always execute all ten updates.
+        const GROUPS: u32 = 32;
+        let mut samples = [Duration::ZERO; 9];
+        for sample in &mut samples {
+            let mut cusum = Cusum::new(0.50, 0.02, 0.12);
+            let start = Instant::now();
+            for _ in 0..GROUPS {
+                for _ in 0..10 {
+                    cusum.update(black_box(0.70));
+                    black_box(cusum.alarm_high());
+                }
+            }
+            *sample = start.elapsed() / GROUPS;
+            assert_eq!(black_box(cusum).run_length(), GROUPS * 10);
+        }
+        samples.sort_unstable();
+        let median = samples[samples.len() / 2];
+        eprintln!("CUSUM median per ten updates: {median:?}");
         assert!(
-            detected_at.unwrap() <= 4,
-            "CUSUM took {} cycles (expected ≤4)",
-            detected_at.unwrap()
-        );
-        assert!(
-            elapsed.as_micros() < 50,
-            "CUSUM 10 updates too slow: {elapsed:?}"
+            median < Duration::from_micros(50),
+            "CUSUM median per ten updates too slow: {median:?}; samples: {samples:?}"
         );
     }
 

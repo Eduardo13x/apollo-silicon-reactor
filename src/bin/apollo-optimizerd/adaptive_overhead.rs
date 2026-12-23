@@ -248,6 +248,160 @@ impl OverheadBudget {
     }
 }
 
+/// Additional veto for two optional submissions only. Costs refer to the
+/// submitting thread, not elapsed time on an accelerator.
+#[derive(Default)]
+pub(super) struct OptionalLanes {
+    costs: [Option<(Instant, u64)>; 2],
+    wake_sample: Option<Instant>,
+    last_protected_sample: Option<Instant>,
+    resumed_one: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct LaneVeto {
+    pub fabric: bool,
+    pub imagination: bool,
+    pub reason: &'static str,
+}
+
+impl OptionalLanes {
+    pub fn waiting_after_protection(
+        &mut self,
+        protected: bool,
+        sampled: Instant,
+        valid: bool,
+    ) -> bool {
+        if protected {
+            self.last_protected_sample = Some(
+                self.last_protected_sample
+                    .map_or(sampled, |s| s.max(sampled)),
+            );
+            return false; // The protection itself supplies the reason.
+        }
+        if self
+            .last_protected_sample
+            .is_some_and(|s| !valid || sampled <= s)
+        {
+            return true;
+        }
+        self.last_protected_sample = None;
+        false
+    }
+
+    pub fn record(&mut self, imagination: bool, at: Instant, micros: u64) {
+        self.costs[usize::from(imagination)] = Some((at, micros));
+    }
+
+    pub fn wake(&mut self, at: Instant) {
+        self.costs = [None; 2];
+        self.wake_sample = Some(at);
+        self.resumed_one = false;
+    }
+
+    pub fn decide(
+        &mut self,
+        now: Instant,
+        sample: Instant,
+        healthy: bool,
+        contended: bool,
+    ) -> LaneVeto {
+        if let Some(last) = self.wake_sample {
+            if !healthy || contended {
+                self.resumed_one = false;
+                self.wake_sample = Some(last.max(sample));
+            } else if sample > last {
+                self.wake_sample = if self.resumed_one { None } else { Some(sample) };
+                self.resumed_one = true;
+            }
+            if self.wake_sample.is_some() {
+                return LaneVeto {
+                    fabric: !self.resumed_one,
+                    imagination: true,
+                    reason: "wake-recovery",
+                };
+            }
+        }
+        let costs = self.costs.map(|v| {
+            v.filter(|(at, _)| now.saturating_duration_since(*at) < Duration::from_secs(10))
+                .map_or(0, |(_, us)| us)
+        });
+        let defer = contended && costs[0].max(costs[1]) >= 1_000;
+        LaneVeto {
+            fabric: defer && costs[0] >= costs[1],
+            imagination: defer && costs[1] > costs[0],
+            reason: if defer {
+                "recent-dispatch-cost"
+            } else {
+                "none"
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod optional_lane_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_protection_requires_a_distinct_valid_pressure_publication() {
+        let mut lanes = OptionalLanes::default();
+        let a = Instant::now();
+        let b = a + Duration::from_millis(1);
+        assert!(!lanes.waiting_after_protection(true, a, true));
+        assert!(lanes.waiting_after_protection(false, a, true));
+        assert!(lanes.waiting_after_protection(false, b, false));
+        assert!(!lanes.waiting_after_protection(false, b, true));
+        assert!(!lanes.waiting_after_protection(false, b, true));
+    }
+
+    #[test]
+    fn only_costliest_recent_lane_yields_and_never_persists_blame() {
+        let t = Instant::now();
+        let mut lanes = OptionalLanes::default();
+        for (fabric, gpu, expected) in [
+            (0, 0, (false, false)),
+            (999, 999, (false, false)),
+            (1000, 1000, (true, false)),
+            (1010, 4500, (false, true)),
+        ] {
+            lanes.record(false, t, fabric);
+            lanes.record(true, t, gpu);
+            let d = lanes.decide(t, t, true, true);
+            assert_eq!((d.fabric, d.imagination), expected);
+        }
+        assert_eq!(lanes.decide(t, t, true, false).reason, "none");
+        assert_eq!(
+            lanes
+                .decide(t + Duration::from_secs(10), t, true, true)
+                .reason,
+            "none"
+        );
+    }
+
+    #[test]
+    fn wake_needs_distinct_healthy_samples_and_resets_after_interrupt() {
+        let t = Instant::now();
+        let mut lanes = OptionalLanes::default();
+        lanes.wake(t);
+        for (ms, healthy, expected) in [
+            (0, true, (true, true)),
+            (1, true, (false, true)),
+            (1, true, (false, true)),
+            (2, false, (true, true)),
+            (2, true, (true, true)),
+            (3, true, (false, true)),
+            (4, true, (false, false)),
+        ] {
+            let sample = t + Duration::from_millis(ms);
+            let d = lanes.decide(sample, sample, healthy, false);
+            assert_eq!((d.fabric, d.imagination), expected);
+        }
+        lanes.wake(t);
+        assert!(lanes.decide(t, t, true, true).fabric);
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct AdaptiveOverheadGovernor {
     hard: LevelHold,

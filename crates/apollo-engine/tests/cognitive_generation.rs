@@ -76,9 +76,7 @@ fn active_bundle_restores_the_complete_learned_checkpoint() {
         execution_id: None,
         execution_result: String::new(),
     };
-    UnifiedLearner::default()
-        .apply(&mut state, episode)
-        .unwrap();
+    UnifiedLearner.apply(&mut state, episode).unwrap();
     let mut store = GenerationStore::open(dir.path()).unwrap();
     store
         .activate(generation(1).with_learning(state.clone()))

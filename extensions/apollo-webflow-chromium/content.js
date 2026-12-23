@@ -3,32 +3,52 @@
 const EVENT_DURATION_TAIL_THRESHOLD_MS = 40;
 
 const metrics = {
+  // Browser paint milestone, never a claim that content is usable.
+  fcpMs: undefined,
+  paintSupported: false,
   lcpMs: undefined,
   eventDurationMs: undefined,
-  clsMilli: 0,
-  longTaskCount: 0,
-  longTaskTotalMs: 0,
-  resourceCount: 0,
-  transferBytes: 0,
+  // These collectors are not implemented. An unavailable sensor must not
+  // publish a fabricated measured zero into the learning pipeline.
+  clsMilli: undefined,
+  longTaskCount: undefined,
+  longTaskTotalMs: undefined,
+  resourceCount: undefined,
+  transferBytes: undefined,
 };
 let quietTimer;
+let restoredFromCache = false;
 const startedAt = performance.now();
 
 function resetQuietTimer() {
   clearTimeout(quietTimer);
-  quietTimer = setTimeout(report, 750);
+  quietTimer = setTimeout(() => {
+    quietTimer = undefined;
+    report();
+  }, 750);
 }
 
 function observe(type, callback, options = {}) {
   try {
     const observer = new PerformanceObserver((list) => callback(list.getEntries()));
     observer.observe({ type, buffered: true, ...options });
-  } catch (_) {}
+    return true;
+  } catch (_) { return false; }
 }
 
 observe('largest-contentful-paint', (entries) => {
   const last = entries.at(-1);
-  if (last) metrics.lcpMs = last.startTime;
+  if (last && Number.isFinite(last.startTime) && last.startTime !== metrics.lcpMs) {
+    metrics.lcpMs = last.startTime;
+    if (quietTimer === undefined) resetQuietTimer();
+  }
+});
+metrics.paintSupported = observe('paint', (entries) => {
+  const fcp = entries.find((entry) => entry.name === 'first-contentful-paint');
+  if (fcp && Number.isFinite(fcp.startTime) && fcp.startTime >= 0) {
+    metrics.fcpMs = fcp.startTime;
+    resetQuietTimer();
+  }
 });
 // Interactions, grouped by interactionId — not individual entries.
 //
@@ -53,7 +73,7 @@ observe('event', (entries) => {
   if (!p) return;
   folded = p.foldInteractions(entries, folded);
   resetQuietTimer();
-}, { durationThreshold: 0 });
+}, { durationThreshold: 16 }); // Browser EventTiming minimum; faster interactions remain unavailable.
 observe('first-input', (entries) => {
   const p = helpers();
   if (!p) return;
@@ -77,20 +97,25 @@ function eventDurationTailMs() {
 function report() {
   const p = helpers();
   if (!p) return;
-  const navigation = performance.getEntriesByType('navigation')[0];
+  const navigation = restoredFromCache ? undefined : performance.getEntriesByType('navigation')[0];
+  const navigationComplete = Number.isFinite(navigation?.loadEventEnd) && navigation.loadEventEnd > 0;
+  const completedTiming = (value) => Number.isFinite(value) && value > 0 ? value : undefined;
   const components = p.componentTotals(folded.interactions);
   const payload = {
     ...metrics,
+    fcpMs: restoredFromCache ? undefined : metrics.fcpMs,
+    lcpMs: restoredFromCache ? undefined : metrics.lcpMs,
     eventDurationMs: eventDurationTailMs(),
     inpEstimateMs: p.inpEstimateMs(folded.interactions),
     interactionCount: folded.interactions.size,
+    interactionLatencyHistogram: folded.dropped === 0 ? p.interactionLatencyHistogram?.(folded.interactions) : undefined,
     interactionsDropped: folded.dropped,
     inputDelayTotalMs: components.inputDelay,
     processingTotalMs: components.processing,
     presentationTotalMs: components.presentation,
-    ttfbMs: navigation ? navigation.responseStart : undefined,
-    domReadyMs: navigation ? navigation.domContentLoadedEventEnd : undefined,
-    loadMs: navigation ? navigation.loadEventEnd : undefined,
+    ttfbMs: completedTiming(navigation?.responseStart),
+    domReadyMs: completedTiming(navigation?.domContentLoadedEventEnd),
+    loadMs: completedTiming(navigation?.loadEventEnd),
   };
   // Browser clock. The gap to `service_worker_received_at_ms` contains the
   // MV3 cold start, which is the unknown that decides whether any fast path
@@ -102,6 +127,7 @@ function report() {
     if (!chrome.runtime?.id) return;
     chrome.runtime.sendMessage({
       type: 'apollo-webflow-vitals',
+      navigationComplete,
       metrics: payload,
       contentSendStartedAtMs: Math.round(performance.timeOrigin + performance.now()),
     }).catch(() => {});
@@ -116,6 +142,8 @@ addEventListener('pagehide', () => {
   report();
   folded = { interactions: new Map(), dropped: 0 };
 }, { capture: true });
+
+addEventListener('pageshow', (event) => { restoredFromCache ||= event.persisted === true; });
 
 addEventListener('load', resetQuietTimer, { once: true });
 setTimeout(report, Math.max(0, 10_000 - performance.now() + startedAt));

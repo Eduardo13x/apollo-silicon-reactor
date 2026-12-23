@@ -27,8 +27,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Maximum executable file size to pre-read (64 MB).
-/// Larger binaries (e.g. Electron apps) are capped to avoid flooding the cache.
+/// Maximum total advisory bytes for one prediction, including all helper binaries.
 const MAX_PREFETCH_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Minimum interval between warming the same PID (avoid redundant reads).
@@ -66,16 +65,25 @@ fn pid_exe_path(pid: u32) -> Option<PathBuf> {
 
 /// Pre-read a file into the buffer cache using `fcntl(F_RDADVISE)`.
 ///
-/// This is asynchronous — the kernel starts prefetching in the background
-/// and the call returns immediately.  If `F_RDADVISE` fails (e.g. on a
-/// non-macOS platform), falls back to a sequential `read()`.
+/// Submit an advisory request only. A rejected hint must not turn into
+/// synchronous file reads on the daemon's decision thread.
 #[cfg(target_os = "macos")]
 fn advise_prefetch(path: &std::path::Path, max_bytes: u64) -> std::io::Result<u64> {
     use std::os::unix::io::AsRawFd;
 
-    let file = std::fs::File::open(path)?;
-    let file_size = file.metadata()?.len();
-    let prefetch_size = file_size.min(max_bytes);
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let prefetch_size = metadata.len().min(max_bytes);
+    if prefetch_size == 0 {
+        return Ok(0);
+    }
 
     // Try F_RDADVISE first (async, non-blocking).
     let advisory = Radvisory {
@@ -88,21 +96,7 @@ fn advise_prefetch(path: &std::path::Path, max_bytes: u64) -> std::io::Result<u6
         return Ok(prefetch_size);
     }
 
-    // Fallback: sequential read (synchronous but still warms cache).
-    // Read in 256 KB chunks to avoid large stack allocations.
-    let mut total_read = 0u64;
-    let mut buf = vec![0u8; 256 * 1024];
-    use std::io::Read;
-    let mut reader = std::io::BufReader::new(file);
-    while total_read < prefetch_size {
-        let to_read = ((prefetch_size - total_read) as usize).min(buf.len());
-        match reader.read(&mut buf[..to_read]) {
-            Ok(0) => break,
-            Ok(n) => total_read += n as u64,
-            Err(_) => break,
-        }
-    }
-    Ok(total_read)
+    Err(std::io::Error::last_os_error())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -133,10 +127,19 @@ impl CacheWarmer {
 
     /// Pre-warm the file cache for a process's executable.
     ///
-    /// Returns the number of bytes prefetched, or 0 if skipped/failed.
+    /// Returns bytes accepted for advisory prefetch, not measured resident bytes.
     /// Skips if the same executable path was warmed less than
     /// `MIN_WARM_INTERVAL_SECS` ago, even through another helper PID.
     pub fn warm_pid(&mut self, pid: u32) -> u64 {
+        self.warm_coalition_member(pid, 0)
+    }
+
+    /// `already_advised` is cumulative across this prediction, not per PID.
+    pub fn warm_coalition_member(&mut self, pid: u32, already_advised: u64) -> u64 {
+        let remaining = MAX_PREFETCH_BYTES.saturating_sub(already_advised);
+        if remaining == 0 {
+            return 0;
+        }
         let Some(exe_path) = pid_exe_path(pid) else {
             return 0;
         };
@@ -149,12 +152,12 @@ impl CacheWarmer {
             }
         }
 
-        match advise_prefetch(&exe_path, MAX_PREFETCH_BYTES) {
-            Ok(bytes) => {
+        match advise_prefetch(&exe_path, remaining) {
+            Ok(bytes) if bytes > 0 => {
                 self.last_warmed.insert(exe_path, now);
                 bytes
             }
-            Err(_) => 0,
+            _ => 0,
         }
     }
 
@@ -170,6 +173,27 @@ impl CacheWarmer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_fluidity_coalition_budget_is_shared_without_poisoning_dedup() {
+        let mut warmer = CacheWarmer::new();
+        let pid = std::process::id();
+        for spent in [MAX_PREFETCH_BYTES, u64::MAX] {
+            assert_eq!(warmer.warm_coalition_member(pid, spent), 0);
+        }
+        assert_eq!(
+            warmer.warm_coalition_member(pid, MAX_PREFETCH_BYTES - 4096),
+            4096
+        );
+        assert_eq!(warmer.warm_pid(pid), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_fluidity_no_fallback_reads_on_non_regular_files() {
+        assert!(advise_prefetch(std::path::Path::new("/dev/zero"), 4096).is_err());
+    }
 
     #[test]
     fn pid_exe_path_self() {

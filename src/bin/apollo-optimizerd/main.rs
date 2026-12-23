@@ -29,6 +29,7 @@ mod daemon_fluidity_tick;
 mod daemon_freeze_executor;
 mod daemon_holt_winters_tick;
 mod daemon_init;
+mod daemon_ioreport;
 mod daemon_kqueue_tick;
 mod daemon_maintenance_tick;
 mod daemon_markov_tick;
@@ -55,22 +56,196 @@ mod daemon_turbo_manager;
 mod daemon_wake_handler;
 mod daemon_wake_unfreeze;
 mod daemon_warn_limits;
+mod forecast_harness;
+use apollo_engine::engine::model_calibration::expert_memory;
 mod gold_distill_tick;
 mod heterogeneous_tick;
 mod jepa_tick;
+mod kernel_outlook;
+mod launchd_service_collector;
 mod learning_tick;
 mod local_policy_learning;
+mod machine_understanding_tick;
 mod main_loop_msg;
 mod metrics_reporter;
 mod microexperiment_tick;
+mod native_focus;
+mod native_process_response;
 mod networkflow_tick;
+mod perceptual_experience_tick;
 mod process_enrichment;
+mod rsi_measurement;
 mod socket_handler;
 mod survival_evolution_tick;
+mod tail_io;
+mod threshold_attribution;
+mod understanding_admission_worker;
 mod value_scheduler_tick;
 mod webflow_tick;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// A swap/CPU-only publication is not a new host_statistics64 VM reading.
+/// The receipt must belong to the physical VM acquisition, not cache age.
+fn physical_vm_pressure_receipt(
+    pd: &apollo_engine::engine::background_collectors::PressureData,
+    now: Instant,
+) -> Option<(Duration, f64)> {
+    let sampled_at = pd.physical_vm_sample_at()?;
+    let physical_age = now.checked_duration_since(sampled_at)?;
+    (physical_age <= RESPONSIVE_PRESSURE_MAX_AGE).then_some((physical_age, pd.memory_pressure))
+}
+
+/// Survival optional work must be safe under both the previously acquired
+/// Sense snapshot and the latest INDEPENDENT physical VM acquisition.
+fn survival_native_pressure_safe(
+    sense_pressure: f64,
+    latest_native_vm: Option<(Duration, f64)>,
+) -> bool {
+    (0.0..0.70).contains(&sense_pressure)
+        && latest_native_vm.is_some_and(|(age, pressure)| {
+            age <= RESPONSIVE_PRESSURE_MAX_AGE && (0.0..0.70).contains(&pressure)
+        })
+}
+
+/// The world snapshot was populated from a LATER Sense VM acquisition than
+/// the early overhead cache. Scheduler freshness must follow that same
+/// snapshot's physical Source6 generation, never an unrelated cache receipt.
+fn sense_vm_pressure_age(sense_vm: Option<(Instant, u64, f64)>, now: Instant) -> Duration {
+    let Some((acquired_at, generation, pressure)) = sense_vm else {
+        return Duration::MAX;
+    };
+    if generation == 0 || !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
+        return Duration::MAX;
+    }
+    now.checked_duration_since(acquired_at)
+        .filter(|age| *age <= RESPONSIVE_PRESSURE_MAX_AGE)
+        .unwrap_or(Duration::MAX)
+}
+
+/// Owner optional-work admission is subordinate to the hardware lane's
+/// already-computed continuity/pressure/CPU/memory preflight. A fresh VM
+/// receipt alone cannot authorize Source1 native RSS sampling or forecast
+/// training while that preflight explicitly vetoes optional compute.
+fn machine_understanding_optional_admitted(
+    base_safe: bool,
+    hardware: apollo_engine::engine::optional_admission::LaneDecision,
+) -> bool {
+    base_safe && hardware.eligible()
+}
+
+/// Freeze action and attribution together at the exact same planner output.
+/// An ordinal-only join is allowed HERE because `plan_action_intents_with_gpu`
+/// builds the attribution vector from this very `planned` vector, in order;
+/// it is never used to identify a later physical execution.
+fn capture_exact_planned_attributions(
+    actions: &[apollo_engine::engine::action_types::RootAction],
+    attributions: &[apollo_engine::engine::telemetry_medallion::DecisionAttribution],
+) -> Vec<(
+    apollo_engine::engine::action_types::RootAction,
+    apollo_engine::engine::telemetry_medallion::DecisionAttribution,
+)> {
+    if actions.len() != attributions.len()
+        || !actions
+            .iter()
+            .zip(attributions)
+            .all(|(action, attribution)| {
+                apollo_engine::engine::telemetry_medallion::actuator_action_key(action).as_deref()
+                    == Some(attribution.action_key.as_str())
+            })
+    {
+        return Vec::new();
+    }
+    actions
+        .iter()
+        .cloned()
+        .zip(attributions.iter().cloned())
+        .collect()
+}
+
+fn take_exact_applied_attribution(
+    planned: &mut Vec<(
+        apollo_engine::engine::action_types::RootAction,
+        apollo_engine::engine::telemetry_medallion::DecisionAttribution,
+    )>,
+    executed: &apollo_engine::engine::action_types::RootAction,
+) -> Option<apollo_engine::engine::telemetry_medallion::DecisionAttribution> {
+    // Full typed RootAction equality, including the original kernel PID and
+    // birth, priority/tier/value, proposer reason, and variant. Matching only
+    // the reusable action_key would let a different PID (or recycled PID) take
+    // the first planned credit; matching by position is never physical proof.
+    // If execution legitimately rewrote any field, abstain rather than
+    // pretending the original planner issued that different action.
+    let executed_value = serde_json::to_value(executed).ok()?;
+    let mut matched = planned
+        .iter()
+        .enumerate()
+        .filter(|(_, (source, _))| {
+            serde_json::to_value(source).ok().as_ref() == Some(&executed_value)
+        })
+        .map(|(index, _)| index);
+    let position = matched.next()?;
+    // Two truly identical plans lack a unique issuance identity; a single
+    // trace cannot choose either. No last-write/first-write guessing.
+    if matched.next().is_some() {
+        return None;
+    }
+    Some(planned.remove(position).1)
+}
+
+/// KernelOutlook must consume the independent Mach CPU acquisition clock,
+/// never the pressure/swap cache publication clock.
+fn kernel_outlook_cpu_receipt(
+    pd: &apollo_engine::engine::background_collectors::PressureData,
+    now: Instant,
+) -> Option<(Instant, f64)> {
+    let sampled_at = pd.physical_cpu_sample_at()?;
+    (now.checked_duration_since(sampled_at)
+        .is_some_and(|age| age <= Duration::from_secs(3))
+        && pd.cpu_saturation.mean_busy.is_finite()
+        && (0.0..=1.0).contains(&pd.cpu_saturation.mean_busy))
+    .then_some((sampled_at, pd.cpu_saturation.mean_busy))
+}
+
+/// Pair a native sensor Instant to the process-independent monotonic clock.
+/// The clock read is a separate syscall and may span scheduler preemption.
+fn native_acquisition_host_ns(
+    acquired_at: Instant,
+    paired_before: Instant,
+    monotonic_ns: u64,
+    paired_after: Instant,
+) -> Option<u64> {
+    // A long preemption between two clock domains cannot be calibrated
+    // retrospectively. Reject this one physical opportunity instead of
+    // turning an old sample into a false post-action forecast label.
+    let pair_span = paired_after.checked_duration_since(paired_before)?;
+    if pair_span > Duration::from_millis(1) {
+        return None;
+    }
+    // A sample acquired during/after calibration needs its own new bracket;
+    // neither the next cycle nor the last cache publication is a substitute.
+    paired_before.checked_duration_since(acquired_at)?;
+    // Host monotonic was read somewhere within [before, after]. Subtracting
+    // the age at AFTER gives a conservative lower bound on physical time;
+    // the error never promotes pre-issued evidence into the future.
+    let age = paired_after.checked_duration_since(acquired_at)?;
+    monotonic_ns
+        .checked_sub(u64::try_from(age.as_nanos()).ok()?)
+        .filter(|stamp| *stamp > 0)
+}
+
+/// The completed-cycle duration was physically known at the end-of-cycle
+/// stopwatch, before the metrics publisher and owner tail. Delivery time is
+/// not its original outcome timestamp: otherwise a forecast issued during a
+/// suspended tail may retroactively score a preissued elapsed-cycle label.
+fn completed_cycle_original_host_ns(
+    measured_end: Instant,
+    paired_before: Instant,
+    monotonic_ns: u64,
+    paired_after: Instant,
+) -> Option<u64> {
+    native_acquisition_host_ns(measured_end, paired_before, monotonic_ns, paired_after)
+}
 
 /// SIGTERM handler — async-signal-safe: only sets an atomic flag.
 extern "C" fn handle_sigterm(_sig: libc::c_int) {
@@ -101,6 +276,7 @@ fn current_exploration_time() -> apollo_engine::engine::exploration_scheduler::T
 fn capture_exploration_environment(
     state: &SharedState,
     memory_pressure: f64,
+    native_vm_verified: bool,
     build_phase: apollo_engine::engine::build_tracker::BuildPhase,
     cognitive_paused: bool,
     fluidity_degraded_threshold: f32,
@@ -172,7 +348,7 @@ fn capture_exploration_environment(
             hazard_available: hazard.is_some(),
             p_oom_30s: hazard.unwrap_or(f64::NAN),
             circuit_closed,
-            speculation_allowed,
+            speculation_allowed: speculation_allowed && native_vm_verified,
             build_workload: build_active,
             build_phase_idle: !build_active,
             compiler_protection_active: build_active,
@@ -180,6 +356,23 @@ fn capture_exploration_environment(
         },
         current_exploration_time(),
     )
+}
+
+fn publish_effect_verification(
+    state: &SharedState,
+    ledger: &apollo_engine::engine::decision_ledger::DecisionLedger,
+    cycle: u64,
+) {
+    let epoch = {
+        let metrics = state.metrics.lock_recover();
+        if cycle % 10 != 0 && metrics.metrics.effect_verification.schema_version != 0 {
+            return;
+        }
+        metrics.metrics.daemon_epoch
+    };
+    // Build outside the shared metrics lock; no new history or sensor query.
+    let verification = ledger.effect_verification_snapshot(cycle, epoch);
+    state.metrics.lock_recover().metrics.effect_verification = verification;
 }
 
 use apollo_engine::collector::SystemCollector;
@@ -208,8 +401,8 @@ use apollo_engine::engine::daemon_helpers::{
     reflex_state_path, remove_crash_sentinel, rl_threshold_path, rsi_state_path,
     signal_intelligence_path, skills_path, socket_path, survival_evolution_path,
     telemetry_output_dir, temporal_histograms_path, timeline_path, unfreeze_outcome_events,
-    unfreeze_pids_outcome, unfreeze_pids_verified_outcome, wake_state_path, write_frozen_state,
-    write_governor_state, AsyncCommandMetric, AsyncCommandQueue, AsyncCommandSubmitError,
+    unfreeze_pids_verified_outcome, wake_state_path, write_frozen_state, write_governor_state,
+    AsyncCommandMetric, AsyncCommandQueue, AsyncCommandSubmitError,
 };
 use apollo_engine::engine::focus_markov::FocusMarkov;
 use apollo_engine::engine::foreground::{ForegroundDetector, ForegroundState};
@@ -233,9 +426,7 @@ use apollo_engine::engine::policy_store::{
     pending_trial_path, policy_path_root, read_json, write_json, LearnedPolicy,
 };
 use apollo_engine::engine::power_management::detect_battery_status;
-use apollo_engine::engine::predictive_agent::{
-    AgentContext, Intervention, PredictiveAgent, SpecialistVote,
-};
+use apollo_engine::engine::predictive_agent::{AgentContext, PredictiveAgent};
 use apollo_engine::engine::proc_taskinfo;
 use apollo_engine::engine::profile_governor::GovernorInput;
 use apollo_engine::engine::reflex::{
@@ -259,8 +450,8 @@ use apollo_engine::engine::thermal_interrupt::{
     ResourceInterruptActuationWindow, ResourceInterruptState, SentinelConfig,
 };
 use apollo_engine::engine::types::{
-    EnergyConsumerInfo, ForegroundAppInfo, FreezeSource, FrozenEntry, FrozenPidEntry,
-    FrozenStatePersisted, HardPath, LatencyTarget, RootAction, RuntimeMetrics, SafetyPolicy,
+    EnergyConsumerInfo, ForegroundAppInfo, HardPath, LatencyTarget, RootAction, RuntimeMetrics,
+    SafetyPolicy,
 };
 use apollo_engine::engine::usage_model::{usage_model_path_root, UsageModel};
 use apollo_engine::engine::user_profile::{UserProfile, UserProfilePersisted};
@@ -478,14 +669,14 @@ fn swap_reclaim_bypass_active(
     swap_used_bytes: u64,
     swap_total_bytes: u64,
     physical_memory_bytes: u64,
-    p_oom_30s: f64,
+    p_oom_30s: Option<f64>,
 ) -> bool {
     apollo_engine::engine::safety::survival_mode_active_capacity(
         0.0,
         swap_used_bytes,
         swap_total_bytes,
         physical_memory_bytes,
-    ) || p_oom_30s >= 0.95
+    ) || p_oom_30s.is_some_and(|risk| risk >= 0.95)
 }
 
 fn rollback_cognitive_stack(
@@ -943,7 +1134,16 @@ fn main() -> anyhow::Result<()> {
             let frozen_state_path = PathBuf::from(frozen_state_path());
             let governor = load_governor_state(&governor_state_path, profile);
             let wake_state = load_wake_state(&wake_state_path);
-            let frozen_since_boot = load_frozen_state(&frozen_state_path);
+            let wake_state_writer = if dry_run {
+                None
+            } else {
+                daemon_wake_handler::WakeStateWriter::spawn(wake_state_path)
+            };
+            let frozen_since_boot = if dry_run {
+                HashMap::new()
+            } else {
+                load_frozen_state(&frozen_state_path)
+            };
             let state = SharedState {
                 policy: Arc::new(Mutex::new(PolicyState {
                     profile,
@@ -1014,6 +1214,13 @@ fn main() -> anyhow::Result<()> {
                             .unwrap_or(1)
                             .max(1),
                     );
+                    canary.boost_trial.set_enabled(
+                        apollo_engine::engine::canary_intent::load_boost_enabled(
+                            std::path::Path::new(
+                                apollo_engine::engine::daemon_helpers::canary_intent_path(),
+                            ),
+                        ),
+                    );
                     // Disabled is still the default, and only an explicit
                     // recorded `On` lifts it. Without this an operator who
                     // enabled the canary lost it to the next restart — and a
@@ -1072,6 +1279,7 @@ fn main() -> anyhow::Result<()> {
                         vm_consecutive_low: 0,
                         fs_consecutive_high: 0,
                         fs_consecutive_low: 0,
+                        last_proposed_values: Default::default(),
                     },
                 })),
 
@@ -1189,62 +1397,33 @@ fn main() -> anyhow::Result<()> {
                     .update_learned_policy(&policy);
             }
 
-            // C5 fix (round-3): wrap the reactor thread so fast_tick_until is
-            // forcibly cleared if it panics or returns.  Otherwise a dead
-            // reactor would leave the main loop stuck in 500ms-tick mode for
-            // up to REACTOR_FAST_TICK_SECS with stale signal data.
+            // Reactor lifetime owns thermal freshness, not the other sources' fast leases.
             let reactor_state = state.clone();
+            let reactor_urgency = Arc::new(daemon_reactor::ReactorUrgency::default());
+            let reactor_ingress = Arc::clone(&reactor_urgency);
             thread::spawn(move || {
                 // Drop-guard: runs whether the closure panics or returns.
-                struct FastTickGuard {
+                struct ReactorExitGuard {
                     state: SharedState,
                 }
-                impl Drop for FastTickGuard {
+                impl Drop for ReactorExitGuard {
                     fn drop(&mut self) {
-                        // Reactor exited unexpectedly (panic or return). Clear
-                        // fast_tick so the main loop goes back to the normal
-                        // 2s cadence instead of spinning on stale data.
-                        self.state.metrics.lock_recover().fast_tick_until = None;
+                        let mut m = self.state.metrics.lock_recover();
+                        m.thermal_level_real = "unknown".into();
+                        if !self.state.stop.load(Ordering::Acquire)
+                            && !STOP_REQUESTED.load(Ordering::Acquire)
+                        {
+                            m.reactor_status.mode = "degraded".into();
+                            m.reactor_status.health = "stalled".into();
+                        }
                     }
                 }
-                let _guard = FastTickGuard {
+                let _guard = ReactorExitGuard {
                     state: reactor_state.clone(),
                 };
-                let _ = daemon_reactor::run_reactor(reactor_state, &STOP_REQUESTED);
+                let _ =
+                    daemon_reactor::run_reactor(reactor_state, &STOP_REQUESTED, &reactor_ingress);
             });
-
-            // Defensive: if a previous run froze processes and crashed/restarted, unfreeze them on startup.
-            // PID reuse guard: if a process_name was recorded at freeze time, verify the current
-            // process at that PID still has the same name before sending SIGCONT. If names differ,
-            // the PID was recycled — skip SIGCONT (the original process is gone; the new one is
-            // running normally and doesn't need SIGCONT).
-            {
-                let mut frozen_state = state.frozen_state.lock_recover();
-                if !frozen_state.is_empty() {
-                    let outcome = unfreeze_pids_verified_outcome(&frozen_state);
-                    for pid in outcome.forgettable_pids() {
-                        frozen_state.remove(&pid);
-                    }
-                    write_frozen_state(&frozen_state_path, &frozen_state);
-                    let count = outcome.applied_count();
-                    let recovery_events = unfreeze_outcome_events(
-                        "unfreeze:startup_recovery",
-                        "startup-recovery",
-                        0,
-                        &outcome,
-                    );
-                    {
-                        let mut metrics = state.metrics.lock_recover();
-                        metrics.metrics.post_wake_defensive_unfreezes += count;
-                        metrics.metrics.unfreezes_applied += count;
-                        metrics.metrics.throttle_reverted += count;
-                        metrics
-                            .metrics
-                            .actuation
-                            .record_external_events(0, &recovery_events);
-                    }
-                }
-            }
 
             // Crash detection: if the sentinel file from the previous session still exists,
             // the daemon did not shut down cleanly (SIGKILL, kernel panic, OOM).
@@ -1278,6 +1457,36 @@ fn main() -> anyhow::Result<()> {
             // headless instance racing on frozen_state.json. See
             // `daemon_socket_handler::spawn_control_socket` for the full rationale.
             daemon_socket_handler::spawn_control_socket(&state);
+
+            // Only the dedicated same-boot snapshot owns crash recovery.
+            if !dry_run {
+                let mut frozen_state = state.frozen_state.lock_recover();
+                if !frozen_state.is_empty() {
+                    let outcome = unfreeze_pids_verified_outcome(&frozen_state);
+                    for pid in outcome.forgettable_pids() {
+                        frozen_state.remove(&pid);
+                    }
+                    write_frozen_state(&frozen_state_path, &frozen_state);
+                    drop(frozen_state);
+                    let count = outcome.applied_count();
+                    let recovery_events = unfreeze_outcome_events(
+                        "unfreeze:startup_recovery",
+                        "startup-recovery",
+                        0,
+                        &outcome,
+                    );
+                    {
+                        let mut metrics = state.metrics.lock_recover();
+                        metrics.metrics.post_wake_defensive_unfreezes += count;
+                        metrics.metrics.unfreezes_applied += count;
+                        metrics.metrics.throttle_reverted += count;
+                        metrics
+                            .metrics
+                            .actuation
+                            .record_external_events(0, &recovery_events);
+                    }
+                }
+            }
 
             let stop = state.stop.clone();
             ctrlc::set_handler(move || {
@@ -1324,6 +1533,8 @@ fn main() -> anyhow::Result<()> {
                 "adaptive parallel sensing runtime configured"
             );
             let mut collector = SystemCollector::new();
+            let mut tree_cache = None;
+            let mut tree_revision = None;
             let mut thrash = process_enrichment::ThrashState::default();
             let journal_path = PathBuf::from(journal_path());
             let metrics_path = PathBuf::from(metrics_path());
@@ -1368,7 +1579,6 @@ fn main() -> anyhow::Result<()> {
                 coalition_tracker,
                 mut action_queue,
                 mut learning_pipeline,
-                mut ioreport,
                 mut energy_pid_tracker,
                 mut cycle_ipc_tracker,
                 mut unfreeze_decay,
@@ -1432,10 +1642,7 @@ fn main() -> anyhow::Result<()> {
                 apollo_engine::engine::stability_oracle::StabilityOracle::new();
             let hw_path = PathBuf::from(holt_winters_path());
             let mut holt_winters = HoltWinters::load(&hw_path).unwrap_or_default();
-            let mut hw_last_hour: Option<u8> = None;
-            let mut hw_pressure_accum: f64 = 0.0;
-            let mut hw_pressure_count: u32 = 0;
-            let mut hw_predictor_worker = HwPredictorWorker::spawn();
+            let mut hourly_pressure = daemon_holt_winters_tick::HourlyPressure::default();
             let mut sysctl_governor = SysctlGovernor::new(is_root);
             // Hardware capability scaling for SafetyPolicy::for_capabilities().
             // Detected once at startup via detect_hw_caps() (~1ms sysinfo query).
@@ -1472,13 +1679,17 @@ fn main() -> anyhow::Result<()> {
                 );
             // GPU thermal monitoring: integrates with thermal_manager for GPU-aware decisions.
             let mut gpu_mgr = GPUManager::new();
-            // Foreground detection: replaces get_foreground_app() with cached, richer detection.
-            // Wrapped in Arc so it can be shared with the resource sentinel thread.
-            // TTL raised from 200ms → 3s: daemon cycle is ~3s, lsappinfo subprocess
-            // was running every 3rd cycle (200ms TTL < 70ms median cycle). At 3s it
-            // runs at most once per cycle — same freshness, no subprocess stacking.
-            let fg_detector =
-                Arc::new(ForegroundDetector::new().with_cache_ttl(Duration::from_secs(3)));
+            let sleep_notifier =
+                apollo_engine::engine::sleep_notifier::SleepNotifier::with_cycle_signal(
+                    state.cycle_condvar.clone(),
+                );
+            display_turbo.start_background(sleep_notifier.clone());
+            let fg_detector = Arc::new(
+                ForegroundDetector::new()
+                    .with_cache_ttl(Duration::from_secs(3))
+                    .with_background_sampling(sleep_notifier.clone()),
+            );
+            native_focus::bind_detector(&fg_detector);
 
             // Habituation filter (Thompson & Spencer 1966, inspired by memoria-core).
             // Per-cycle update + GC lives in `daemon_cognitive_tick::update_habituation_state`;
@@ -1487,9 +1698,9 @@ fn main() -> anyhow::Result<()> {
             // Track cycle-to-cycle wall time for energy dt calculation.
             let mut last_cycle_instant = Instant::now();
             // Audit fix #5: Background powermetrics polling (replaces 5-cycle IOKit tick).
-            let mut smc_reader = SmcReader::spawn(Duration::from_secs(3));
+            let smc_reader = SmcReader::spawn(Duration::from_secs(3));
             // Background pressure collector: moves memory_pressure + sysctl out of main loop.
-            let mut pressure_collector = PressureCollector::spawn(RESPONSIVE_PRESSURE_INTERVAL);
+            let pressure_collector = PressureCollector::spawn(RESPONSIVE_PRESSURE_INTERVAL);
             // Hierarchical planner — Strangler Fig Phase 0 (advisory only).
             // Reads runtime_metrics.json at 30-s cadence, derives forward-
             // looking hints from observed trends, writes them to
@@ -1547,16 +1758,11 @@ fn main() -> anyhow::Result<()> {
                 frozen_state_path.clone(),
                 resource_interrupt_proposal_tx,
             );
-            // Overflow guard: aprende de eventos OOM y ajusta thresholds adaptativamente.
-            // SleepNotifier: IOKit pre-sleep callback — fires kIOMessageSystemWillSleep
-            // ~30s before the kernel suspends, giving us time to release all SIGSTOP'd
-            // processes so macOS can compress/Jetsam them normally during hibernation.
-            // Without this, frozen processes block Jetsam's target set, leading to
-            // more aggressive kills of other processes (widgets, extensions).
-            let sleep_notifier = apollo_engine::engine::sleep_notifier::SleepNotifier::new();
+            let mut hw_predictor_worker =
+                HwPredictorWorker::spawn_for_power(sleep_notifier.clone());
             tracing::info!(
                 available = sleep_notifier.available,
-                "sleep_notifier: IOKit pre-sleep hook {}",
+                "sleep_notifier: IOKit power hook {}",
                 if sleep_notifier.available {
                     "registered"
                 } else {
@@ -1570,22 +1776,12 @@ fn main() -> anyhow::Result<()> {
             // Predictive agent: LinUCB contextual bandit for proactive interventions.
             let mut predictive_agent =
                 PredictiveAgent::load_or_default(std::path::Path::new(predictive_agent_path()));
-            // Super Learner cross-cycle feedback state: prev pressure + actual
-            // firing signals for each specialist.  Owned by the main loop so the
-            // extracted `daemon_cognitive_tick::apply_specialist_voting` can grade
-            // next cycle's accuracy against what *actually* fired.
-            let mut specialist_feedback = daemon_cognitive_tick::SpecialistFeedbackState::default();
-
-            // ZeroTune: seed with hardware meta-features on cold start.
-            // Reduces warmup from 200→50 cycles by injecting domain knowledge priors.
-            if !predictive_agent.is_active() && predictive_agent.total_cycles() == 0 {
-                let ram_gb = apollo_engine::engine::sysctl_direct::read_u64("hw.memsize")
-                    .unwrap_or(8 * 1024 * 1024 * 1024) as f64
-                    / (1024.0 * 1024.0 * 1024.0);
-                let cores =
-                    apollo_engine::engine::sysctl_direct::read_u64("hw.ncpu").unwrap_or(4) as usize;
-                predictive_agent.meta_seed(ram_gb, cores);
-            }
+            let mut forecast_harness = forecast_harness::ForecastHarness::default();
+            let mut expert_scope = None;
+            let mut expert_session = None;
+            let mut threshold_audit = threshold_attribution::Audit::default();
+            let mut threshold_lowering = None;
+            // Cold starts use the full observation window. No fabricated pulls or rewards.
             // Signal intelligence: Kalman + CUSUM + Entropy + Hazard + LV + MPC.
             // Restore persisted hazard model + MPC effects so the system doesn't cold-start
             // after a reboot (Cox hazard base_rate calibrates over days of observation).
@@ -1744,7 +1940,7 @@ fn main() -> anyhow::Result<()> {
                 // components that need caller-side wiring.
                 let (
                     ls_overflow_history,
-                    ls_frozen_pids,
+                    _historical_frozen_pids,
                     ls_arousal,
                     ls_baselines,
                     restored_lp,
@@ -1771,86 +1967,25 @@ fn main() -> anyhow::Result<()> {
                 if let Some(history) = ls_overflow_history {
                     overflow_guard.import_history(history);
                 }
-                // Restore frozen state from unified persistence.
-                // Migration: learned_state takes precedence on PID conflicts because it
-                // carries richer data (pressure_at_freeze, process_name).  PIDs that
-                // appear only in the legacy file (load_frozen_state above) are merged in
-                // so no freeze entry is silently dropped.
-                if let Some(ls_frozen) = ls_frozen_pids {
-                    let mut frozen_guard = state.frozen_state.lock_recover();
-                    // Rebuild from learned_state — it has the authoritative set.
-                    let mut merged: HashMap<u32, FrozenEntry> = ls_frozen
-                        .frozen
-                        .into_iter()
-                        .map(|e| {
-                            (
-                                e.pid,
-                                FrozenEntry {
-                                    frozen_at: e.since,
-                                    source: FreezeSource::MainLoop,
-                                    pressure_at_freeze: 1.0,
-                                    process_name: e.name,
-                                    start_sec: 0,
-                                    original_jetsam_priority: None,
-                                },
-                            )
-                        })
-                        .collect();
-                    // Merge legacy entries for PIDs not in learned_state.
-                    for (pid, entry) in frozen_guard.iter() {
-                        merged.entry(*pid).or_insert_with(|| entry.clone());
-                    }
-                    *frozen_guard = merged;
-                }
                 restore_monitor = RestoreQualityMonitor::new();
             }
-            // Evolve iter-5 (2026-06-10): clean only truly orphaned boosts.
-            // The durable EffectLedger has already restored by this point, so a
-            // matching PID/start identity still owns its exact prior value and
-            // must NOT be flattened to nice=0 by startup recovery. Legacy or
-            // unowned nice=-10 boosts remain recoverable here (observed: 10
-            // processes at -10 across a restart, including fork descendants).
-            // including a shell and all its children). nice EXACTLY -10 is
-            // Apollo's boost signature (the kernel uses -20 for kernel_task,
-            // other negative values for its own daemons); reset those on the
-            // non-hard-protected set. The current foreground app, if any, is
-            // re-boosted within one cycle by the normal loop.
-            {
-                use sysinfo::{ProcessRefreshKind, RefreshKind, System};
-                let sys = System::new_with_specifics(
-                    RefreshKind::new().with_processes(ProcessRefreshKind::new()),
-                );
-                let mut adopted = 0u64;
-                for (pid, proc) in sys.processes() {
-                    let pid_u32 = pid.as_u32();
-                    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid_u32) };
-                    let hp = apollo_engine::engine::safety::hard_protected_contains(proc.name());
-                    let (start_sec, _) =
-                        apollo_engine::engine::daemon_helpers::pid_start_time(pid_u32);
-                    let effect = apollo_engine::engine::effect_ledger::AppliedEffect::Nice {
-                        pid: pid_u32,
-                        prior: 0,
-                    };
-                    let still_owned =
-                        apollo_engine::engine::effect_ledger::is_global_tracked_identity(
-                            &effect, start_sec,
-                        );
-                    if apollo_engine::engine::effect_ledger::is_orphan_boost_signature(nice, hp)
-                        && !still_owned
-                    {
-                        unsafe {
-                            libc::setpriority(libc::PRIO_PROCESS, pid_u32, 0);
-                        }
-                        adopted += 1;
-                    }
-                }
-                if adopted > 0 {
-                    tracing::info!(
-                        adopted,
-                        "startup: reverted orphan nice=-10 boosts from prior daemon"
-                    );
-                }
+            // A periodic LearnedState checkpoint cannot cover a crash between
+            // the native syscall and its regular EffectLedger record. Merge
+            // fsynced prewrite intents AFTER that checkpoint restore, but
+            // BEFORE enabling normal physical dispatch. Corruption fences
+            // all cooperative native writers; an intent is NEVER Applied.
+            match apollo_engine::engine::effect_ledger::recover_native_undo_wal_global() {
+                Ok(pending) => tracing::info!(
+                    pending,
+                    "recovered exact-birth native prewrite undo intents (physical ACK unknown)"
+                ),
+                Err(error) => tracing::error!(
+                    %error,
+                    "native prewrite WAL invalid; blocking native actuation until recovery"
+                ),
             }
+            // Only the durable EffectLedger can establish ownership for startup undo.
+            // An inherited or externally set nice value is not provenance.
 
             decision_ledger.seed_high_water(telemetry_medallion.decision_id_high_water());
             if let Some(persisted) = restored_decision_ledger {
@@ -1916,20 +2051,11 @@ fn main() -> anyhow::Result<()> {
             // reactive LRU eviction by 20-40% in cache hit ratio.
             let mut page_reclaim = apollo_engine::engine::page_reclaim::PageReclaim::new(is_root);
 
-            // ── IOReport reader (hardware telemetry without subprocess overhead) ─
-            // Provides P/E cluster utilization, GPU%, ANE activity, per-component mW.
-            // Samples the first baseline here; delta is computed each cycle.
-            if ioreport.available {
-                #[cfg(target_os = "macos")]
-                ioreport.begin_sample();
-                println!("[ioreport] IOReport subscription active");
+            let mut ioreport = if dry_run {
+                None
             } else {
-                println!("[ioreport] IOReport unavailable, using SMC fallback");
-            }
-            // Last IOReport snapshot (updated each cycle).
-            let mut last_ioreport: Option<apollo_engine::engine::ioreport::IOReportSnapshot> = None;
-            // Throttle IOReport to every ~2 cycles (≥1s between samples).
-            let mut last_ioreport_sample = Instant::now();
+                daemon_ioreport::IOReportSampler::spawn()
+            };
 
             // G12 fallback: previous cycle's entropy anomaly used as proxy when
             // ioreport_amc_bandwidth_pct is dead (M1 without IOReport entitlement).
@@ -1989,13 +2115,7 @@ fn main() -> anyhow::Result<()> {
             // ── Feature 3: RT Boost for Foreground ───────────────────────────
             // THREAD_TIME_CONSTRAINT_POLICY: guarantee 2ms/10ms to foreground UI thread.
             // Eliminates UI hitches during heavy CPU load (e.g., LLM inference + browser).
-            let mut rt_boosted_pid: Option<u32> = None;
-
-            // ── Feature 4: Post-Wake Suppression ─────────────────────────────
-            // Detect sleep/wake by comparing elapsed time vs cycle interval.
-            // 60s App-Nap window after wake suppresses background update storms.
-            // (reuses last_cycle_instant declared above for energy dt tracking)
-            let mut wake_suppression_until: Option<Instant> = None;
+            let mut rt_boosted_process = None;
 
             // ── SMC Direct Read ──────────────────────────────────────────────
             // Sub-100µs power, lid, sleep/wake, battery telemetry (replaces powermetrics).
@@ -2083,6 +2203,7 @@ fn main() -> anyhow::Result<()> {
             // filtering out short-lived transients that die before execute_actions.
             let mut freeze_candidates: HashMap<u32, u8> = HashMap::new();
             let mut cycle_count: u64 = 0;
+            let mut rsi_receipts = rsi_measurement::WorkReceipts::default();
             // Monotonic origin for `daemon_uptime_secs`. Paired with
             // `cycle_count` because neither answers the operator's question
             // alone: cycles reset on restart and the cadence adapts, so only
@@ -2117,6 +2238,8 @@ fn main() -> anyhow::Result<()> {
                     },
                 );
             let mut overhead_governor = adaptive_overhead::AdaptiveOverheadGovernor::default();
+            let mut optional_lanes = adaptive_overhead::OptionalLanes::default();
+            let mut wake_checkpoint_schedule = learning_tick::WakeCheckpointSchedule::default();
             let adaptive_stutter_path = PathBuf::from(adaptive_stutter_path());
             let mut adaptive_stutter_envelope =
                 adaptive_stutter::AdaptiveStutterEnvelope::load(&adaptive_stutter_path);
@@ -2126,9 +2249,13 @@ fn main() -> anyhow::Result<()> {
                     continuity_daemon_epoch,
                     runtime_capability_graph.revision,
                 );
+            let mut machine_understanding_runtime: Option<
+                machine_understanding_tick::MachineUnderstandingDaemon,
+            > = None;
             value_scheduler_runtime.connect_handoff_jobs(&[
                 apollo_engine::engine::value_scheduler::JobId::HardwarePrediction,
                 apollo_engine::engine::value_scheduler::JobId::SurvivalSimulation,
+                apollo_engine::engine::value_scheduler::JobId::GpuImagination,
             ]);
             let mut survival_evolution_runtime =
                 survival_evolution_tick::SurvivalEvolutionRuntime::load_or_new(
@@ -2320,6 +2447,7 @@ fn main() -> anyhow::Result<()> {
                 } else {
                     apollo_engine::engine::assistant_api::CognitiveCore::new()
                 };
+                core.begin_daemon_epoch();
                 let rsi_status = rsi_runtime.status();
                 core.set_lineage(
                     rsi_status.active_generation,
@@ -2371,23 +2499,25 @@ fn main() -> anyhow::Result<()> {
             // An association moves only over many samples; recomputing it more
             // often buys nothing and costs the loop.
             const PERCEPTUAL_ASSOC_CADENCE_EVENTS: u32 = 32;
-            const PERCEPTUAL_ASSOC_WINDOW: usize = 128;
             let mut perceptual_assoc_countdown: u32 = 1;
+            let mut perceptual_assoc_revision = 0;
             let mut perceptual_associations: Vec<
                 apollo_engine::engine::perceptual_regime::ObservationalAssociation,
             > = Vec::new();
-            let perceptual_last_contention =
-                apollo_engine::engine::perceptual_regime::ContentionSnapshot::default();
+            let mut perceptual_experience =
+                apollo_engine::engine::perceptual_experience::PerceptualEvidenceHistory::default();
             let mut webflow_runtime = webflow_tick::WebFlowRuntime::new(
                 apollo_engine::engine::webflow_controller::WebFlowRolloutPhase::Shadow,
             );
             let mut networkflow_runtime = networkflow_tick::NetworkFlowRuntime::new();
             let mut heterogeneous_runtime: Option<heterogeneous_tick::HeterogeneousRuntime> = None;
             let mut heterogeneous_workload_id = 0_u64;
-            let mut microexperiment_runtime = microexperiment_tick::MicroexperimentRuntime::new(
-                exploration_origin,
-                restored_microexperiment_lab,
-            );
+            let mut microexperiment_runtime =
+                microexperiment_tick::MicroexperimentRuntime::with_epoch(
+                    exploration_origin,
+                    restored_microexperiment_lab,
+                    continuity_daemon_epoch,
+                );
             // Feed-forward pressure relief counter [Hellerstein 2004].
             // Set to N when tabs close / heavy app terminates; decrements each cycle.
             // While > 0, reactor_weight is reduced (anticipate pressure drop).
@@ -2412,15 +2542,11 @@ fn main() -> anyhow::Result<()> {
             // Drained by the unfreeze_decay ODE wiring below so τ learning
             // starts at the correct T0 (actual SIGCONT, not decision time).
             let mut wake_thaw_pids: Vec<u32> = Vec::new();
-            // Pending trial skill: (name, pressure_before). Recorded next cycle.
-            // Restored from LearnedState so a trial started before a crash is still evaluated.
+            // Pending trial skill: (name, pressure_before). Stays pending until a
+            // Gold throttle of its own targets is measured, or the outcome window
+            // expires. Restored from LearnedState so a crash does not drop the name.
             let mut pending_trial_skill: Option<(String, f64)> = restored_trial_skill;
-            // Last specialist votes + chosen intervention for disagreement feedback.
-            // Stored when had_disagreement is true; consumed by learning_tick next cycle.
-            // The initial `None` is overwritten by every path in the cycle body before the
-            // read at the learning_tick call site — mark the init assignment as allowed.
-            #[allow(unused_assignments)]
-            let mut last_specialist_votes: Option<(Vec<SpecialistVote>, Intervention)> = None;
+            let mut pending_trial_since: Option<Instant> = None;
             // System log ingester: polls macOS unified logs for OOM/crash events (Phase 5).
             // Runs in background thread to avoid blocking the daemon hot path with
             // `log show` subprocess latency (100-300ms when it fires).
@@ -2438,6 +2564,22 @@ fn main() -> anyhow::Result<()> {
             let mut zombie_hunter = apollo_engine::engine::zombie_hunter::ZombieHunter::new();
             // Minimum cycle floor: prevent CPU burn from rapid condvar wakeups.
             let mut last_cycle_end = Instant::now() - Duration::from_secs(1);
+            let mut reactor_heartbeat = daemon_reactor::ReactorHeartbeat::new(Instant::now());
+            let mut reactor_event_tail = 0.0;
+            let mut kernel_outlook = kernel_outlook::Projector::default();
+            let mut cpu_evidence_since = None;
+            let mut last_mv_cpu_at = None;
+            let mut native_resource_projector =
+                daemon_signal_tick::NativeResourceProjector::default();
+            let mut native_process_tracker =
+                native_process_response::NativeProcessResponseTracker::default();
+            // Previous completed sample only; gates may restrict optional
+            // work during the *next* cycle, never retroactively this cycle.
+            let mut last_kernel_outlook: Option<(
+                Instant, // projection receipt
+                Instant, // original Mach CPU sample, never the projection time
+                apollo_engine::engine::types::KernelOutlook,
+            )> = None;
             // Prev-cycle smoothed pressure, used by the high-pressure cycle-rate
             // gate (Change C) and the enrichment cache gate (Changes A+B) to
             // throttle Apollo's own hot path under stress. 0.0 on first
@@ -2486,22 +2628,20 @@ fn main() -> anyhow::Result<()> {
             // Keep the last real sample for the responsiveness estimator and a
             // bounded window for an explicitly-labelled scheduler p95.
             let mut last_schedule_jitter_us: u64 = 0;
-            // When that reading was taken. `last_schedule_jitter_us` is only
-            // assigned on a non-zero sample and never cleared, so without a
-            // timestamp it is a value from an unknown past presented as the
-            // present. An absent timestamp means no sample has ever arrived.
+            // Acquisition, not delivery. A measured zero is a valid reading.
             let mut last_schedule_jitter_at: Option<Instant> = None;
             let mut schedule_jitter_samples_us: VecDeque<u64> = VecDeque::with_capacity(120);
+            let mut foreground_switches = latency_monitor::ForegroundSwitchTracker::default();
+            let mut probe_focus = None;
+            let mut probe_focus_since = Instant::now();
+            let mut probe_power_epoch = sleep_notifier.power_epoch();
+            let mut jepa_effect: Option<(jepa_tick::CycleScope, bool)> = None;
+            let mut jepa_advice: Option<jepa_tick::RsiSignal> = None;
+            let mut jepa_last_vm = None;
+            let mut jepa_resumed = None;
             let mut last_fg_name: Option<String> = None;
-            // Cached user context assertion state — assertion signals are collected
-            // every N cycles (amortised); between polls, last-known values are carried
-            // forward to prevent the freeze gate from flickering on/off every cycle.
-            // [Cook et al. 2019] "Caching volatile state in reactive systems"
-            let mut last_user_assertions: (bool, bool, bool) = (false, false, false); // (sleep_assert, call, audio)
-                                                                                      // Phase 0c cache: last ioreg HIDIdleTime sample + when. Lets
-                                                                                      // compute_user_context interpolate idle_secs between every-10-cycle
-                                                                                      // ioreg subprocess spawns. ~25 ms saved per intermediate cycle.
-            let mut last_idle_sample: Option<(f64, Instant)> = None;
+            let mut idle_clock =
+                apollo_engine::engine::user_context::HidIdleClock::start(sleep_notifier.clone());
             // Phase 5.1 wiring (2026-05-16) — last cycle's UserContext, carried
             // forward so `apply_specialist_voting` can compute the
             // user-presence multiplier BEFORE `compute_user_context` runs
@@ -2633,6 +2773,38 @@ fn main() -> anyhow::Result<()> {
 
             let mut decision_stage = DecisionStage::new();
             let mut ais_worker = metrics_reporter::AisRuntimeWorker::spawn();
+            let status_publisher = if dry_run {
+                None
+            } else {
+                tail_io::StatusPublisher::start(&state, sleep_notifier.clone())
+            };
+            let mut assertions_worker = if dry_run {
+                None
+            } else {
+                tail_io::AssertionsWorker::start(sleep_notifier.clone())
+            };
+            let mut jepa_writer = if dry_run {
+                None
+            } else {
+                tail_io::JepaWriter::start(PathBuf::from(jepa_state_path()), sleep_notifier.clone())
+            };
+            let tail_io = if !dry_run
+                && std::env::var("APOLLO_TRIAL_OFF_CYCLE_IO").as_deref() == Ok("1")
+            {
+                match tail_io::TailIo::try_start(
+                    &state,
+                    metrics_path.clone(),
+                    sleep_notifier.clone(),
+                ) {
+                    Ok(workers) => Some(workers),
+                    Err(error) => {
+                        tracing::warn!(%error, "off-cycle I/O trial unavailable; using control");
+                        None
+                    }
+                }
+            } else {
+                None
+            };
             // Sprint 12 perf-fix (2026-05-30). Cross-cycle memoization
             // slot for `companion_of_fg_pids`. See [`CompanionFgCache`]
             // for the invalidation contract. Stays None until the first
@@ -2650,160 +2822,24 @@ fn main() -> anyhow::Result<()> {
 
                 wake_thaw_pids.clear();
                 cycle_count += 1;
+                cognitive_runtime.begin_cycle();
+                overflow_guard.begin_cycle();
+                let prior_threshold_lowering = threshold_lowering.take();
+                let threshold_tick_before =
+                    overflow_guard.rl_agent.as_ref().map(|rl| rl.total_ticks());
                 lf_metrics.inc_cycles();
-                let mut cycle_decision_events =
-                    apollo_engine::engine::decision_ledger::CycleDecisionEvents::default();
-                let preliminary_context = state.latest_context_summary();
-                let _preflight_continuity_budget = {
-                    let metrics = state.metrics.lock_recover();
-                    let context_media = preliminary_context.is_some_and(|summary| {
-                        use apollo_engine::engine::context_agent::TriState;
-                        summary.audio_output == TriState::Yes
-                    });
-                    let visual_contention = preliminary_context
-                        .is_some_and(|summary| summary.visual_change_q >= 0.35)
-                        && metrics.metrics.windowserver_cpu_pct >= 35.0;
-                    continuity_guardian.observe_preflight(
-                        &runtime_capability_graph,
-                        apollo_engine::engine::continuity::ContinuityInput {
-                            identity: apollo_engine::engine::continuity::ContinuityIdentity {
-                                cycle: cycle_count,
-                                daemon_epoch: continuity_daemon_epoch,
-                                capability_revision: runtime_capability_graph.revision,
-                                monotonic_ms: daemon_start.elapsed().as_millis() as u64,
-                            },
-                            pressure_fresh: pressure_collector
-                                .latest()
-                                .is_fresh(RESPONSIVE_PRESSURE_MAX_AGE),
-                            thermal_fresh: !smc_reader.is_stale(Duration::from_secs(30)),
-                            context_fresh: preliminary_context.is_some(),
-                            media_active:
-                                apollo_engine::engine::continuity::media_active_from_signals(
-                                    metrics.metrics.user_call_in_progress,
-                                    metrics.metrics.user_audio_active,
-                                    context_media,
-                                    metrics.metrics.user_media_playback_active,
-                                ),
-                            game_active: metrics.metrics.ioreport_gpu_pct >= 35.0
-                                && preliminary_context
-                                    .is_some_and(|summary| summary.interaction_q >= 0.10)
-                                && !context_media,
-                            visual_contention,
-                            interactive_build: prev_workload_mode == WorkloadMode::Build,
-                            stutter_risk: metrics.metrics.adaptive_stutter_risk != "nominal"
-                                && !metrics.metrics.adaptive_stutter_risk.is_empty(),
-                            fluidity_degraded: metrics.metrics.fluidity_degraded,
-                            useful_proposals: visual_contention,
-                            p95_cycle_ms: metrics.metrics.p95_cycle_ms,
-                            idle_cpu_percent: metrics.metrics.fabric_cpu_percent,
-                            failures_total: metrics.metrics.failures,
-                            rollback_failures_total: metrics.metrics.reverts_failed,
-                            ..apollo_engine::engine::continuity::ContinuityInput::default()
-                        },
-                    )
-                };
-                {
-                    let pressure = pressure_collector.latest().memory_pressure;
-                    let mut executor = daemon_resource_interrupt_tick::ResourceInterruptExecutor {
-                        state: &state,
-                        caps: &caps,
-                        journal_path: &journal_path,
-                        frozen_state_path: &frozen_state_path,
-                        dry_run,
-                        cycle: cycle_count,
-                        memory_pressure: pressure,
-                        continuity_guardian: &mut continuity_guardian,
-                    };
-                    let events = executor.execute_batch(
-                        &resource_interrupt_window,
-                        resource_interrupt_proposal_rx.drain(),
-                    );
-                    cycle_decision_events.extend_buffer(&events);
-                }
-                let async_completion_stats =
-                    async_commands.drain_decision_events(cycle_count, &mut cycle_decision_events);
-                if async_completion_stats.continuity_purges_failed > 0 {
-                    continuity_guardian.cancel_purge_outcome();
-                }
-                let purge_outcome_sample = {
-                    let pressure = pressure_collector.latest();
-                    let metrics = state.metrics.lock_recover();
-                    apollo_engine::engine::continuity::ContinuityOutcomeSample {
-                        pressure: pressure.memory_pressure,
-                        swap_bytes: pressure.swap_used_bytes,
-                        p95_ms: metrics.metrics.p95_cycle_ms,
-                        jitter_ms: metrics.metrics.scheduler_jitter_p95_ms,
-                        refaults_per_sec: pressure.vm_rate.refaults_per_sec(),
-                        media_underruns: 0,
-                    }
-                };
-                if let Some(outcome) = continuity_guardian.observe_purge_outcome(
-                    daemon_start.elapsed().as_millis() as u64,
-                    purge_outcome_sample,
-                ) {
-                    if outcome.horizon_ms >= 30_000 {
-                        cycle_decision_events.push(
-                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
-                                "continuity:purge-outcome",
-                                "host",
-                                cycle_count,
-                                if outcome.harmful {
-                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Reverted
-                                } else {
-                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Applied
-                                },
-                                "continuity-guardian",
-                                format!(
-                                    "30s outcome: pressure {:.3}->{:.3}, p95 {:.1}->{:.1}ms, refaults {:.0}->{:.0}/s",
-                                    outcome.before.pressure,
-                                    outcome.after.pressure,
-                                    outcome.before.p95_ms,
-                                    outcome.after.p95_ms,
-                                    outcome.before.refaults_per_sec,
-                                    outcome.after.refaults_per_sec,
-                                ),
-                            ),
-                        );
+
+                if !dry_run {
+                    let pulse = lf_metrics.reactor_pulses.load(Ordering::Relaxed);
+                    if reactor_heartbeat.stalled(Instant::now(), pulse) {
+                        let mut m = state.metrics.lock_recover();
+                        if m.reactor_status.mode != "degraded" {
+                            m.reactor_status.mode = "degraded".into();
+                            m.reactor_status.health = "stalled".into();
+                            m.thermal_level_real = "unknown".into();
+                        }
                     }
                 }
-                if async_completion_stats.maintenance_purges_applied > 0
-                    || async_completion_stats.cli_purges_applied > 0
-                    || async_completion_stats.continuity_purges_applied > 0
-                {
-                    lf_metrics.maintenance_purge_total.fetch_add(
-                        async_completion_stats
-                            .maintenance_purges_applied
-                            .saturating_add(async_completion_stats.cli_purges_applied)
-                            .saturating_add(async_completion_stats.continuity_purges_applied),
-                        Ordering::Relaxed,
-                    );
-                }
-
-                // Decrement freeze cooldown counters once per cycle.
-                // [Nygard 2018] §8.5 circuit-breaker hold-down decay.
-                state.freeze_cooldown.lock_recover().tick();
-                let throttle_refusal_active = {
-                    let mut c = state.throttle_refusal.lock_recover();
-                    c.tick();
-                    c.active_count() as u32
-                };
-                state
-                    .metrics
-                    .lock_recover()
-                    .metrics
-                    .throttle_refusal_cooldown_active = throttle_refusal_active;
-
-                // ── Feature 4: Post-Wake Suppression ─────────────────────────
-                // If more than 30s passed since the last cycle, the system was
-                // sleeping. Apply 60s App-Nap window to all non-essential
-                // backgrounds so the foreground app restores its state first.
-                // (last_cycle_instant is NOT reset here — must span the full
-                // inter-cycle interval so cycle_dt_secs reflects real wall-clock.)
-                let in_wake_suppression = daemon_feature_gates::apply_post_wake_suppression(
-                    &state,
-                    last_cycle_instant,
-                    &mut wake_suppression_until,
-                );
 
                 // Enforce minimum inter-cycle delay to prevent event-storm CPU burn.
                 // In dry-run the condvar wait is already 100ms; skip the additional floor.
@@ -2868,8 +2904,331 @@ fn main() -> anyhow::Result<()> {
                 let since_last = last_cycle_end.elapsed();
                 if min_inter_cycle_ms > 0 && since_last < Duration::from_millis(min_inter_cycle_ms)
                 {
-                    thread::sleep(Duration::from_millis(min_inter_cycle_ms) - since_last);
+                    sleep_notifier.wait_for_wake_or(
+                        Duration::from_millis(min_inter_cycle_ms) - since_last,
+                        || {
+                            (!battery_low && reactor_urgency.pending(Instant::now()))
+                                || native_focus::pending()
+                        },
+                    );
                 }
+
+                // Enter Recovery before evaluating pending resource proposals.
+                let cycle_power_epoch = sleep_notifier.power_epoch();
+                let native_wake = if dry_run {
+                    None
+                } else {
+                    sleep_notifier.take_wake()
+                };
+                if let Some(io) = &tail_io {
+                    if native_wake.is_some() || sleep_notifier.is_sleeping() {
+                        io.suspend();
+                    }
+                }
+                let mut wake_profile = native_wake
+                    .is_some()
+                    .then(daemon_wake_handler::WakeProfile::start);
+                let wake_drain_time =
+                    daemon_wake_handler::native_latency_ms(native_wake, Instant::now());
+                let daemon_wake_handler::WakeTick {
+                    grace_active,
+                    detected: wake_just_detected,
+                    checkpoint: wake_checkpoint,
+                } = if dry_run {
+                    daemon_wake_handler::WakeTick::default()
+                } else {
+                    daemon_wake_handler::run_wake_tick(
+                        &state,
+                        &mut signal_intel,
+                        &mut outcome_tracker,
+                        &mut wake_unfreeze_queue,
+                        &mut display_turbo,
+                        native_wake,
+                        sleep_notifier.is_sleeping(),
+                    )
+                };
+                if wake_just_detected && wake_profile.is_none() {
+                    wake_profile = Some(daemon_wake_handler::WakeProfile::start());
+                }
+                daemon_wake_handler::mark(&mut wake_profile, "pre_handler");
+                let mut cycle_decision_events =
+                    apollo_engine::engine::decision_ledger::CycleDecisionEvents::default();
+                if wake_just_detected || cycle_power_epoch != probe_power_epoch {
+                    probe_power_epoch = cycle_power_epoch;
+                    forecast_harness.reset();
+                    cognitive_runtime.experts.clear_trust();
+                    cognitive_runtime.resources.invalidate();
+                    jepa_effect = None;
+                    jepa_advice = None;
+                    jepa_last_vm = None;
+                    jepa_resumed = Some(Instant::now());
+                    world_model.clear_transient_predictions();
+                    apollo_engine::engine::cognitive_model::publish_jepa_latent(None);
+                    foreground_switches = Default::default();
+                    probe_focus = None;
+                    probe_focus_since = Instant::now();
+                    last_schedule_jitter_us = 0;
+                    last_schedule_jitter_at = None;
+                    schedule_jitter_samples_us.clear();
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.scheduler_jitter_p95_ms = 0.0;
+                    metrics.metrics.scheduler_jitter_samples = 0;
+                    metrics.metrics.perceptual_latency_sample_count = 0;
+                }
+                if wake_just_detected {
+                    fg_detector.invalidate();
+                    display_turbo.invalidate_display();
+                    tree_revision = None;
+                    idle_clock.invalidate();
+                    last_user_context_for_voting.idle_secs = 0.0;
+                    if let Some(writer) = &jepa_writer {
+                        writer.suspend();
+                    }
+                    let now = Instant::now();
+                    wake_checkpoint_schedule.observe_resume(
+                        now,
+                        native_wake.is_some(),
+                        cycle_power_epoch,
+                    );
+                    if let Some(io) = &tail_io {
+                        io.suspend();
+                    }
+                    optional_lanes.wake(now);
+                    rusage_cpu_prev.clear();
+                    kernel_outlook = kernel_outlook::Projector::default();
+                    cpu_evidence_since = Some(Instant::now());
+                    last_mv_cpu_at = None;
+                    native_resource_projector.invalidate();
+                    native_process_tracker.reset();
+                    last_kernel_outlook = None;
+                    native_focus::discard_pending();
+                    {
+                        let mut metrics = state.metrics.lock_recover();
+                        metrics.metrics.kernel_outlook = Default::default();
+                        metrics.metrics.native_resource_forecast = Default::default();
+                    }
+                    planner_spike_imminent_cached = false;
+                    if let Some(runtime) = heterogeneous_runtime.as_mut() {
+                        runtime.invalidate_for_wake();
+                    }
+                    {
+                        let mut lock = state.metrics.lock_recover();
+                        lock.metrics.wake_callback_to_tick_ms = wake_drain_time;
+                        lock.metrics.wake_callback_to_completed_tick_ms = None;
+                        lock.metrics.fluidity_wakes_total =
+                            lock.metrics.fluidity_wakes_total.saturating_add(1);
+                    }
+                    sysctl_governor.invalidate_after_wake();
+                }
+                if wake_just_detected {
+                    if let Some(worker) = &mut assertions_worker {
+                        worker.invalidate();
+                    }
+                }
+                let assertions = assertions_worker
+                    .as_mut()
+                    .and_then(|worker| worker.poll(cycle_power_epoch))
+                    .filter(|_| sleep_notifier.is_awake_epoch(cycle_power_epoch));
+                let assertions_fresh = assertions.is_some();
+                let (_, asserted_call, asserted_audio) = assertions.unwrap_or_default();
+                let preliminary_context = state.latest_context_summary();
+                let preliminary_focus = fg_detector.detect();
+                let switching_focus = !dry_run
+                    && native_focus::pending_focus_pid()
+                        .is_some_and(|pid| preliminary_focus.pid() != Some(pid));
+                daemon_wake_handler::mark(&mut wake_profile, "pre_reset");
+                let native_residency = ioreport.as_mut().and_then(|source| {
+                    source.poll(
+                        Instant::now(),
+                        wake_just_detected,
+                        sleep_notifier.is_sleeping(),
+                    )
+                });
+                let last_ioreport = native_residency.map(|(_, sample)| sample.clone());
+                let resource_gpu = native_residency.and_then(|(at, s)| {
+                    s.gpu_residency(at.elapsed())?.fraction().map(|v| (*at, v))
+                });
+                let residency_checked_at = Instant::now();
+                let gpu_residency = native_residency
+                    .and_then(|(at, sample)| sample.gpu_residency(at.elapsed()))
+                    .or_else(|| smc_reader.gpu_residency());
+                let measured_gpu_load = gpu_residency
+                    .and_then(|sample| sample.fraction())
+                    .unwrap_or(0.0);
+                daemon_wake_handler::mark(&mut wake_profile, "pre_sensors");
+                let _preflight_continuity_budget = {
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.gpu_active_residency = gpu_residency;
+                    let context_media = preliminary_context.is_some_and(|summary| {
+                        use apollo_engine::engine::context_agent::TriState;
+                        summary.audio_output == TriState::Yes
+                    });
+                    let visual_contention = preliminary_context.is_some_and(|summary| {
+                        summary.measured_visual_change().is_some_and(|q| q >= 0.35)
+                    }) && metrics.metrics.windowserver_cpu_pct >= 35.0;
+                    continuity_guardian.observe_preflight(
+                        &runtime_capability_graph,
+                        apollo_engine::engine::continuity::ContinuityInput {
+                            identity: apollo_engine::engine::continuity::ContinuityIdentity {
+                                cycle: cycle_count,
+                                daemon_epoch: continuity_daemon_epoch,
+                                capability_revision: runtime_capability_graph.revision,
+                                monotonic_ms: daemon_start.elapsed().as_millis() as u64,
+                            },
+                            pressure_fresh: physical_vm_pressure_receipt(
+                                &pressure_collector.latest(),
+                                Instant::now(),
+                            )
+                            .is_some(),
+                            thermal_fresh: daemon_thermal_tick::protection_thermal_source_fresh(
+                                smc_reader.latest().as_ref().map(|hw| hw.sampled_at),
+                                Instant::now(),
+                            ),
+                            context_fresh: preliminary_context.is_some()
+                                && assertions_fresh
+                                && preliminary_focus.is_available()
+                                && !switching_focus,
+                            system_wake: wake_just_detected,
+                            media_active:
+                                apollo_engine::engine::continuity::media_active_from_signals(
+                                    metrics.metrics.user_call_in_progress || asserted_call,
+                                    metrics.metrics.user_audio_active || asserted_audio,
+                                    context_media,
+                                    metrics.metrics.user_media_playback_active,
+                                ),
+                            game_active: preliminary_context.is_some_and(|summary| {
+                                apollo_engine::engine::continuity::interactive_gpu_workload(
+                                    measured_gpu_load,
+                                    summary.sampled_interaction().unwrap_or(0.0),
+                                    context_media,
+                                )
+                            }),
+                            visual_contention,
+                            interactive_build: prev_workload_mode == WorkloadMode::Build,
+                            stutter_risk: metrics.metrics.adaptive_stutter_host_risk != "nominal"
+                                && !metrics.metrics.adaptive_stutter_host_risk.is_empty(),
+                            fluidity_degraded: metrics.metrics.fluidity_degraded,
+                            useful_proposals: visual_contention,
+                            p95_cycle_ms: metrics.metrics.p95_cycle_ms,
+                            idle_cpu_percent: metrics.metrics.fabric_cpu_percent,
+                            failures_total: metrics.metrics.failures,
+                            rollback_failures_total: metrics.metrics.reverts_failed,
+                            // No system-wide underrun measurement is available here.
+                            media_underruns_fresh: false,
+                            audio_output_overload: preliminary_context
+                                .is_some_and(|summary| summary.has_recent_native_output_overload()),
+                            ..apollo_engine::engine::continuity::ContinuityInput::default()
+                        },
+                    )
+                };
+                {
+                    let physical_vm = pressure_collector.latest();
+                    let pressure = physical_vm_pressure_receipt(&physical_vm, Instant::now())
+                        .map_or(f64::NAN, |(_, value)| value);
+                    let mut executor = daemon_resource_interrupt_tick::ResourceInterruptExecutor {
+                        state: &state,
+                        caps: &caps,
+                        journal_path: &journal_path,
+                        frozen_state_path: &frozen_state_path,
+                        dry_run,
+                        cycle: cycle_count,
+                        memory_pressure: pressure,
+                        continuity_guardian: &mut continuity_guardian,
+                    };
+                    daemon_wake_handler::mark(&mut wake_profile, "pre_guard");
+                    let events = executor.execute_batch(
+                        &resource_interrupt_window,
+                        resource_interrupt_proposal_rx.drain(),
+                    );
+                    cycle_decision_events.extend_buffer(&events);
+                    if !sleep_notifier.is_sleeping() {
+                        let focus = executor.restore_native_focus(&resource_interrupt_window);
+                        cycle_decision_events.extend_buffer(&focus);
+                    }
+                }
+                daemon_wake_handler::mark(&mut wake_profile, "pre_interrupt");
+                let async_completion_stats =
+                    async_commands.drain_decision_events(cycle_count, &mut cycle_decision_events);
+                if async_completion_stats.continuity_purges_failed > 0 {
+                    continuity_guardian.cancel_purge_outcome();
+                }
+                let purge_outcome_sample = {
+                    let pressure = pressure_collector.latest();
+                    let metrics = state.metrics.lock_recover();
+                    physical_vm_pressure_receipt(&pressure, Instant::now()).map(
+                        |(_, physical_pressure)| {
+                            apollo_engine::engine::continuity::ContinuityOutcomeSample {
+                                pressure: physical_pressure,
+                                swap_bytes: pressure.swap_used_bytes,
+                                p95_ms: metrics.metrics.p95_cycle_ms,
+                                jitter_ms: metrics.metrics.scheduler_jitter_p95_ms,
+                                refaults_per_sec: pressure.vm_rate.refaults_per_sec(),
+                                media_underruns: 0,
+                            }
+                        },
+                    )
+                };
+                // A swap-only postaction row cannot prove pressure improved
+                // or regressed. Discard causal credit; never borrow a nominal
+                // zero, while undo / independent actuator receipts survive.
+                if purge_outcome_sample.is_none() {
+                    continuity_guardian.cancel_purge_outcome();
+                }
+                if let Some(outcome) = purge_outcome_sample.and_then(|sample| {
+                    continuity_guardian
+                        .observe_purge_outcome(daemon_start.elapsed().as_millis() as u64, sample)
+                }) {
+                    if outcome.horizon_ms >= 30_000 {
+                        cycle_decision_events.push(
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                "continuity:purge-outcome",
+                                "host",
+                                cycle_count,
+                                if outcome.harmful {
+                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Reverted
+                                } else {
+                                    apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Applied
+                                },
+                                "continuity-guardian",
+                                format!(
+                                    "30s outcome: pressure {:.3}->{:.3}, p95 {:.1}->{:.1}ms, refaults {:.0}->{:.0}/s",
+                                    outcome.before.pressure,
+                                    outcome.after.pressure,
+                                    outcome.before.p95_ms,
+                                    outcome.after.p95_ms,
+                                    outcome.before.refaults_per_sec,
+                                    outcome.after.refaults_per_sec,
+                                ),
+                            ),
+                        );
+                    }
+                }
+                if async_completion_stats.maintenance_purges_applied > 0
+                    || async_completion_stats.cli_purges_applied > 0
+                    || async_completion_stats.continuity_purges_applied > 0
+                {
+                    lf_metrics.maintenance_purge_total.fetch_add(
+                        async_completion_stats
+                            .maintenance_purges_applied
+                            .saturating_add(async_completion_stats.cli_purges_applied)
+                            .saturating_add(async_completion_stats.continuity_purges_applied),
+                        Ordering::Relaxed,
+                    );
+                }
+
+                // Decrement freeze cooldown counters once per cycle.
+                // [Nygard 2018] §8.5 circuit-breaker hold-down decay.
+                state.freeze_cooldown.lock_recover().tick();
+                let throttle_refusal_active = {
+                    let mut c = state.throttle_refusal.lock_recover();
+                    c.tick();
+                    c.active_count() as u32
+                };
+                state
+                    .metrics
+                    .lock_recover()
+                    .metrics
+                    .throttle_refusal_cooldown_active = throttle_refusal_active;
 
                 // C8 fix (round-3): halve the normal action-queue budget when
                 // battery < 30% and not charging — same work volume on battery
@@ -2908,7 +3267,43 @@ fn main() -> anyhow::Result<()> {
                 // In dry-run mode skip the kill-switch stat() syscall — tests never
                 // create the kill-switch file, so this check is pure overhead.
                 // [Nygard 2018 §5] eliminate non-observable work from benchmark path.
+                let acknowledge_trial_arm = |arm: &str| {
+                    let mut lock = state.metrics.lock_recover();
+                    let m = &mut lock.metrics;
+                    if m.fluidity_trial_arm != arm {
+                        arm.clone_into(&mut m.fluidity_trial_arm);
+                        m.fluidity_trial_arm_since_cycle = cycle_count;
+                    }
+                    m.fluidity_trial_observed_ms = chrono::Utc::now().timestamp_millis();
+                };
                 if !dry_run && Path::new(kill_switch_path()).exists() {
+                    if let Some(writer) = &jepa_writer {
+                        writer.suspend();
+                    }
+                    native_focus::discard_input();
+                    use apollo_engine::engine::webflow_types as webflow_ingress;
+                    webflow_ingress::discard_process_webflow();
+                    if webflow_runtime.pause(webflow_ingress::webflow_monotonic_ms()) {
+                        let mut metrics = state.metrics.lock_recover();
+                        metrics.metrics.webflow_mode = "paused".to_string();
+                        metrics.metrics.webflow_active_navigations = 0;
+                        metrics.metrics.browser_navigation_timing = None;
+                        metrics.metrics.browser_lcp_p95_ms = None;
+                        metrics.metrics.browser_lcp_navigation_samples = Some(0);
+                        metrics.metrics.browser_latency_samples = 0;
+                    }
+                    if perceptual_experience.suspend() {
+                        telemetry_medallion.invalidate_experience();
+                        perceptual_associations.clear();
+                        macos_adapter.reset_window();
+                        let mut metrics = state.metrics.lock_recover();
+                        perceptual_experience_tick::publish_metrics(
+                            &mut metrics.metrics,
+                            &perceptual_experience,
+                            &perceptual_associations,
+                            perceptual_assoc_revision,
+                        );
+                    }
                     if let Some(lease) = last_markov_prethaw.take() {
                         let report = daemon_markov_tick::release_markov_prewarm_recorded(
                             lease,
@@ -2939,13 +3334,28 @@ fn main() -> anyhow::Result<()> {
                         .governor
                         .clear_predictive_override();
                     apollo_engine::engine::shadow_signals::set_memory_regime_corroborated(false);
+                    kernel_outlook.invalidate_cpu();
+                    forecast_harness.reset();
+                    cognitive_runtime.experts.clear_trust();
+                    cognitive_runtime.resources.invalidate();
+                    cpu_evidence_since = Some(Instant::now());
+                    last_mv_cpu_at = None;
+                    native_resource_projector.invalidate();
+                    native_process_tracker.reset();
+                    last_kernel_outlook = None;
                     // Even when paused, populate basic observability metrics
                     // so the dashboard shows real system state.
                     {
                         let cached = pressure_collector.latest();
                         let mut metrics = state.metrics.lock_recover();
-                        if pressure_collector.data_age() < Duration::from_secs(10) {
-                            metrics.metrics.memory_pressure = cached.memory_pressure;
+                        metrics.metrics.kernel_outlook = Default::default();
+                        metrics.metrics.native_resource_forecast = Default::default();
+                        if let Some((_, physical)) =
+                            physical_vm_pressure_receipt(&cached, Instant::now())
+                        {
+                            metrics.metrics.memory_pressure = physical;
+                        }
+                        if cached.is_fresh(Duration::from_secs(10)) {
                             metrics.metrics.swap_used_bytes = cached.swap_used_bytes;
                             metrics.metrics.swap_total_bytes = cached.swap_total_bytes;
                             metrics.metrics.swap_delta_bps = cached.swap_delta_bps;
@@ -2979,7 +3389,9 @@ fn main() -> anyhow::Result<()> {
                     // the condvar predicate and starts the next cycle
                     // immediately instead of waiting five seconds.
                     {
-                        let pressure = pressure_collector.latest().memory_pressure;
+                        let physical_vm = pressure_collector.latest();
+                        let pressure = physical_vm_pressure_receipt(&physical_vm, Instant::now())
+                            .map_or(f64::NAN, |(_, value)| value);
                         let mut executor =
                             daemon_resource_interrupt_tick::ResourceInterruptExecutor {
                                 state: &state,
@@ -3029,6 +3441,7 @@ fn main() -> anyhow::Result<()> {
                         .metrics
                         .actuation
                         .record_cycle(cycle_count, &cycle_decision_events);
+                    cycle_decision_events.stamp_execution_lineage();
                     let resolved_decisions =
                         decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
                     apollo_engine::engine::effect_ledger::bind_resolved_decision_lineage_global(
@@ -3049,20 +3462,37 @@ fn main() -> anyhow::Result<()> {
                         decision_ledger.censor_empirical_outcome(id);
                     }
                     decision_ledger.attribute_attached_outcomes();
+                    publish_effect_verification(&state, &decision_ledger, cycle_count);
                     decision_ledger.expire(cycle_count);
 
-                    // A kill-switch pause is operational, not experimental: an
-                    // open MicroCanary experiment must still age out past its
+                    // Pause invalidates pending kernel work immediately.
+                    apollo_engine::engine::execute_actions::invalidate_pending_sysctl_requests();
+                    // An open MicroCanary experiment must still age out past its
                     // horizon while paused, or it occupies its
                     // MAX_OPEN_GLOBAL/MAX_OPEN_PER_FAMILY slot for the whole
                     // pause, however long that lasts.
-                    state.micro_canary.lock_recover().expire(cycle_count);
+                    {
+                        let mut canary = state.micro_canary.lock_recover();
+                        canary.boost_trial.cancel("paused");
+                        canary.expire(cycle_count);
+                    }
 
+                    acknowledge_trial_arm("sentinel-only");
+                    if let (Some(writer), Some(checkpoint)) = (&wake_state_writer, wake_checkpoint)
+                    {
+                        writer.submit(checkpoint);
+                    }
                     wait_for_cycle_signal(&state.cycle_condvar, Duration::from_secs(5));
                     continue;
                 }
+                if !dry_run {
+                    acknowledge_trial_arm("normal");
+                }
 
                 let cycle_start = Instant::now();
+                if let Some(profile) = &mut wake_profile {
+                    profile.mark_at("pre_drain", cycle_start);
+                }
                 let _t_sense_start = cycle_start;
 
                 // ── Dry-run ultra-fast-path ───────────────────────────────────
@@ -3141,29 +3571,8 @@ fn main() -> anyhow::Result<()> {
                 );
                 cycle_decision_events.extend_buffer(&wake_unfreeze_output.decision_events);
 
-                // Mark reactor as stalled only if the reactor thread has sent
-                // zero pulses after 60 s — that means the thread itself died,
-                // not just that the system has been quiet.
+                daemon_wake_handler::mark(&mut wake_profile, "thaw");
                 if daemon_start.elapsed() > Duration::from_secs(60) {
-                    let pulses = apollo_engine::engine::lse_counters::LSE_COUNTERS
-                        .snapshot()
-                        .reactor_pulses;
-                    if pulses == 0 {
-                        {
-                            let mut m = state.metrics.lock_recover();
-                            m.reactor_status.mode = "degraded".to_string();
-                            m.reactor_status.health = "stalled".to_string();
-                            m.fast_tick_until = None;
-                        }
-                    } else {
-                        // Reactor thread is alive; health tracks actual events.
-                        let mut m = state.metrics.lock_recover();
-                        if m.reactor_status.mode == "degraded" {
-                            m.reactor_status.mode = "normal".to_string();
-                            m.reactor_status.health = "ok".to_string();
-                        }
-                    }
-
                     // Watchdog: check background collector health every 60 cycles (starting cycle 1).
                     if cycle_count.is_multiple_of(60) {
                         let pressure_alive = pressure_collector.is_alive(120);
@@ -3172,38 +3581,55 @@ fn main() -> anyhow::Result<()> {
                             let mut m = state.metrics.lock_recover();
                             m.metrics.collector_pressure_alive = pressure_alive;
                             m.metrics.collector_smc_alive = smc_alive;
+                            if m.reactor_status.mode == "normal" {
+                                if !pressure_alive || !smc_alive {
+                                    if m.reactor_status.health != "collector-stalled" {
+                                        m.reactor_status.health = "collector-stalled".into();
+                                    }
+                                } else if m.reactor_status.health == "collector-stalled" {
+                                    m.reactor_status.health = "ok".into();
+                                }
+                            }
                         }
                         if !pressure_alive || !smc_alive {
-                            state.metrics.lock_recover().reactor_status.health =
-                                "collector-stalled".to_string();
-                            // Respawn stalled collectors so the main loop gets fresh data.
-                            if !smc_alive {
-                                tracing::warn!("watchdog: SmcReader stalled — respawning");
-                                smc_reader = SmcReader::spawn(Duration::from_secs(3));
-                            }
-                            if !pressure_alive {
-                                tracing::warn!("watchdog: PressureCollector stalled — respawning");
-                                pressure_collector =
-                                    PressureCollector::spawn(RESPONSIVE_PRESSURE_INTERVAL);
-                            }
+                            // A stale native call may still be running. Its thread
+                            // cannot be cancelled safely; replacement would leak
+                            // readers and leave the sentinel on the old cache.
+                            tracing::warn!(
+                                pressure_alive,
+                                smc_alive,
+                                "watchdog: collector data stale; retaining the single reader per source"
+                            );
                         }
                     }
                 }
-                // Sleep/wake detection + post-wake grace window.
-                // Extracted to daemon_wake_handler::run_wake_tick().
-                // [Nygard 2018] bulkhead: staggered SIGCONT avoids 1-3GB decompression spike.
-                let (grace_active, wake_just_detected) = daemon_wake_handler::run_wake_tick(
-                    &state,
-                    &mut signal_intel,
-                    &mut outcome_tracker,
-                    &mut wake_unfreeze_queue,
-                    &mut display_turbo,
-                    &wake_state_path,
-                );
                 if wake_just_detected {
+                    native_focus::discard_input();
+                    daemon_wake_handler::mark(&mut wake_profile, "focus");
+                    state.mach_qos.lock_recover().release_all_app_nap();
+                    daemon_wake_handler::mark(&mut wake_profile, "nap");
+                    telemetry_medallion.invalidate_experience();
+                    if !perceptual_experience.is_suspended() {
+                        perceptual_experience.clear();
+                    }
+                    perceptual_associations.clear();
+                    macos_adapter.reset_window();
+                    {
+                        let mut metrics = state.metrics.lock_recover();
+                        perceptual_experience_tick::publish_metrics(
+                            &mut metrics.metrics,
+                            &perceptual_experience,
+                            &perceptual_associations,
+                            perceptual_assoc_revision,
+                        );
+                    }
+                    apollo_engine::engine::execute_actions::invalidate_pending_sysctl_requests();
+                    state.micro_canary.lock_recover().boost_trial.cancel("wake");
+                    daemon_wake_handler::mark(&mut wake_profile, "percept");
                     gpu_imagination.invalidate_for_wake();
                     gpu_context_epoch = gpu_context_epoch.wrapping_add(0x9e37_79b9_7f4a_7c15);
                     world_model.invalidate_gpu_advice(gpu_context_epoch);
+                    daemon_wake_handler::mark(&mut wake_profile, "gpu_reset");
                     if let Some(lease) = last_markov_prethaw.take() {
                         let report = daemon_markov_tick::release_markov_prewarm_recorded(
                             lease,
@@ -3234,9 +3660,23 @@ fn main() -> anyhow::Result<()> {
                         .governor
                         .clear_predictive_override();
                     apollo_engine::engine::shadow_signals::set_memory_regime_corroborated(false);
+                    daemon_wake_handler::mark(&mut wake_profile, "leases");
                     maintenance_state.observe_wake();
                 }
                 if sleep_notifier.is_sleeping() {
+                    native_focus::discard_input();
+                    if perceptual_experience.suspend() {
+                        telemetry_medallion.invalidate_experience();
+                        perceptual_associations.clear();
+                        macos_adapter.reset_window();
+                        let mut metrics = state.metrics.lock_recover();
+                        perceptual_experience_tick::publish_metrics(
+                            &mut metrics.metrics,
+                            &perceptual_experience,
+                            &perceptual_associations,
+                            perceptual_assoc_revision,
+                        );
+                    }
                     if let Some(lease) = last_markov_prethaw.take() {
                         let report = daemon_markov_tick::release_markov_prewarm_recorded(
                             lease,
@@ -3258,6 +3698,7 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
+                daemon_wake_handler::mark(&mut wake_profile, "suspend");
                 if wake_just_detected || cycle_count.is_multiple_of(256) {
                     let reprobed = platform_adapter.probe();
                     if reprobed.revision != runtime_capability_graph.revision {
@@ -3268,6 +3709,7 @@ fn main() -> anyhow::Result<()> {
                 // Display-Off Turbo: Android Doze-like power management.
                 // Extracted to daemon_turbo_manager::run_turbo_tick().
                 // [Nygard 2018] bulkhead: bound blast radius of display state transitions.
+                daemon_wake_handler::mark(&mut wake_profile, "capabilities");
                 let turbo_output = daemon_turbo_manager::run_turbo_tick(
                     &mut display_turbo,
                     &state,
@@ -3285,7 +3727,14 @@ fn main() -> anyhow::Result<()> {
                 // Use the already-cached context and pressure streams so the
                 // overhead governor protects realtime media and compressor
                 // flow before aggregate p95 has time to report the stutter.
+                daemon_wake_handler::mark(&mut wake_profile, "turbo");
+                let fg_state = fg_detector.detect();
+                let focus_mismatch = !dry_run
+                    && native_focus::pending_focus_pid()
+                        .is_some_and(|pid| fg_state.pid() != Some(pid));
                 let context_summary = state.latest_context_summary();
+                let audio_output_overload = context_summary
+                    .is_some_and(|summary| summary.has_recent_native_output_overload());
                 let context_realtime_media = context_summary.is_some_and(|summary| {
                     use apollo_engine::engine::context_agent::TriState;
                     summary.audio_output == TriState::Yes && summary.audio_input == TriState::Yes
@@ -3295,12 +3744,19 @@ fn main() -> anyhow::Result<()> {
                     summary.audio_output == TriState::Yes
                 });
                 let context_interaction_q = context_summary
-                    .map(|summary| summary.interaction_q)
+                    .and_then(|summary| summary.sampled_interaction())
                     .unwrap_or(0.0);
                 let overhead_pressure = pressure_collector.latest();
-                let overhead_pressure_stale =
-                    !overhead_pressure.is_fresh(RESPONSIVE_PRESSURE_MAX_AGE);
-                let overhead_hardware_stale = smc_reader.is_stale(Duration::from_secs(30));
+                let overhead_vm_receipt =
+                    physical_vm_pressure_receipt(&overhead_pressure, Instant::now());
+                let overhead_pressure_stale = overhead_vm_receipt.is_none();
+                // Match Direct SMC's original physical acquisition TTL.
+                // A 20-second-old temperature cannot both be rejected by
+                // the sensor and accepted by Continuity/optional admission.
+                let overhead_hardware_stale = !daemon_thermal_tick::protection_thermal_source_fresh(
+                    smc_reader.latest().as_ref().map(|hw| hw.sampled_at),
+                    Instant::now(),
+                );
                 let mut overhead_input = {
                     let metrics = state.metrics.lock_recover();
                     adaptive_overhead::OverheadInput {
@@ -3313,12 +3769,15 @@ fn main() -> anyhow::Result<()> {
                         pressure_sample_stale: overhead_pressure_stale,
                         fluidity_degraded: metrics.metrics.fluidity_degraded,
                         realtime_media_active: metrics.metrics.user_call_in_progress
+                            || asserted_call
                             || context_realtime_media,
                         media_output_active: metrics.metrics.user_audio_active
+                            || asserted_audio
                             || context_media_output,
                         interaction_q: context_interaction_q,
                         cpu_max_busy: metrics.metrics.cpu_max_busy,
-                        gpu_render_load: fluidity_state.gpu_render_load as f64,
+                        gpu_render_load: fluidity_state.gpu_render_load.fraction().unwrap_or(0.0)
+                            as f64,
                         hardware_sample_stale: overhead_hardware_stale,
                         compositor_cpu_pct: metrics.metrics.windowserver_cpu_pct as f64,
                         predicted_fluidity_3s: metrics.metrics.fluidity_predicted_3s as f64,
@@ -3337,12 +3796,12 @@ fn main() -> anyhow::Result<()> {
                     adaptive_stutter::StutterObservation::from_overhead(overhead_input),
                 );
                 overhead_input.adaptive_stutter_guarded = matches!(
-                    adaptive_stutter_decision.risk,
+                    adaptive_stutter_decision.host_risk,
                     adaptive_stutter::EnvelopeRisk::Guarded
                         | adaptive_stutter::EnvelopeRisk::Constrained
                 );
                 overhead_input.adaptive_stutter_constrained = matches!(
-                    adaptive_stutter_decision.risk,
+                    adaptive_stutter_decision.host_risk,
                     adaptive_stutter::EnvelopeRisk::Constrained
                 );
                 let continuity_budget = {
@@ -3354,8 +3813,10 @@ fn main() -> anyhow::Result<()> {
                     // realtime flow. Same predicate as the async preflight.
                     let continuity_media_active =
                         apollo_engine::engine::continuity::media_active_from_signals(
-                            metrics.metrics.user_call_in_progress || context_realtime_media,
-                            metrics.metrics.user_audio_active,
+                            metrics.metrics.user_call_in_progress
+                                || asserted_call
+                                || context_realtime_media,
+                            metrics.metrics.user_audio_active || asserted_audio,
                             context_media_output,
                             metrics.metrics.user_media_playback_active,
                         );
@@ -3370,29 +3831,77 @@ fn main() -> anyhow::Result<()> {
                             },
                             pressure_fresh: !overhead_pressure_stale,
                             thermal_fresh: !overhead_hardware_stale,
-                            context_fresh: context_summary.is_some(),
+                            context_fresh: context_summary.is_some()
+                                && assertions_fresh
+                                && fg_state.is_available()
+                                && !focus_mismatch,
                             media_active: continuity_media_active,
-                            game_active: overhead_input.gpu_render_load >= 0.35
-                                && context_interaction_q >= 0.10
-                                && !continuity_media_active,
+                            game_active:
+                                apollo_engine::engine::continuity::interactive_gpu_workload(
+                                    measured_gpu_load.max(overhead_input.gpu_render_load),
+                                    context_interaction_q,
+                                    continuity_media_active,
+                                ),
                             visual_contention: context_interaction_q >= 0.05
                                 && overhead_input.compositor_cpu_pct >= 35.0,
                             interactive_build: prev_workload_mode == WorkloadMode::Build,
-                            stutter_risk: adaptive_stutter_decision.risk
+                            stutter_risk: adaptive_stutter_decision.host_risk
                                 != adaptive_stutter::EnvelopeRisk::Nominal,
                             fluidity_degraded: overhead_input.fluidity_degraded,
                             useful_proposals: context_interaction_q >= 0.05,
-                            system_wake: wake_just_detected,
                             wake_event: context_interaction_q >= 0.05,
                             p95_cycle_ms: overhead_input.p95_cycle_ms,
                             idle_cpu_percent: metrics.metrics.fabric_cpu_percent,
                             failures_total: metrics.metrics.failures,
                             rollback_failures_total: metrics.metrics.reverts_failed,
+                            media_underruns_fresh: false,
+                            audio_output_overload,
                             ..apollo_engine::engine::continuity::ContinuityInput::default()
                         },
                     )
                 };
+                if !continuity_budget.persistence_allowed || !continuity_budget.speculation_allowed
+                {
+                    if let Some(writer) = &jepa_writer {
+                        writer.suspend();
+                    }
+                }
+                if let Some(tail_io) = &tail_io {
+                    if !sleep_notifier.is_awake_epoch(cycle_power_epoch) {
+                        tail_io.suspend();
+                    } else {
+                        tail_io.set_persistence_allowed(
+                            continuity_budget.persistence_allowed && !wake_just_detected,
+                        );
+                    }
+                }
                 let overhead_budget = overhead_governor.observe(overhead_input);
+                let readiness_blocker =
+                    if !overhead_pressure.vm_sample_valid || overhead_pressure_stale {
+                        Some("pressure-stale")
+                    } else if overhead_hardware_stale {
+                        Some("thermal-stale")
+                    } else if continuity_budget.state
+                        != apollo_engine::engine::continuity::ContinuityState::Nominal
+                    {
+                        Some(continuity_budget.reason.as_str())
+                    } else if !overhead_budget.allow_speculation {
+                        Some(overhead_budget.speculation_denial.as_str())
+                    } else {
+                        None
+                    };
+                let lane_contention = overhead_input.fluidity_degraded
+                    || overhead_input.adaptive_stutter_constrained
+                    || (!overhead_pressure_stale
+                        && overhead_pressure.vm_sample_valid
+                        && overhead_input.interaction_q > 0.05
+                        && overhead_input.stall_fraction >= 0.15);
+                let lane_veto = optional_lanes.decide(
+                    Instant::now(),
+                    overhead_pressure.updated_at,
+                    readiness_blocker.is_none(),
+                    lane_contention,
+                );
                 let continuity_counters = continuity_guardian.counters().clone();
                 let continuity_circuit = match continuity_guardian
                     .purge_circuit_state(daemon_start.elapsed().as_millis() as u64)
@@ -3420,6 +3929,24 @@ fn main() -> anyhow::Result<()> {
                     );
                 {
                     let mut metrics = state.metrics.lock_recover();
+                    let reason = match (lane_veto.reason, lane_veto.fabric, lane_veto.imagination) {
+                        ("wake-recovery", true, true) => "wake:both",
+                        ("wake-recovery", _, true) => "wake:imagination",
+                        (_, true, _) => "dispatch-cost:fabric",
+                        (_, _, true) => "dispatch-cost:imagination",
+                        _ => "none",
+                    };
+                    reason.clone_into(&mut metrics.metrics.optional_lane_veto);
+                    let wake_blocker = if lane_veto.reason == "wake-recovery" {
+                        readiness_blocker.unwrap_or(if lane_contention {
+                            "fluidity-risk"
+                        } else {
+                            "next-pressure-sample"
+                        })
+                    } else {
+                        ""
+                    };
+                    wake_blocker.clone_into(&mut metrics.metrics.optional_resume_blocker);
                     metrics.metrics.apollo_overhead_level =
                         overhead_budget.level.as_str().to_string();
                     metrics.metrics.apollo_overhead_full_refresh_cadence =
@@ -3428,8 +3955,18 @@ fn main() -> anyhow::Result<()> {
                         overhead_budget.optional_reason_budget_ms;
                     metrics.metrics.apollo_overhead_policy_speculation_allowed =
                         overhead_budget.allow_speculation;
-                    metrics.metrics.apollo_overhead_speculation_denial =
-                        overhead_budget.speculation_denial.as_str().to_string();
+                    let denial = overhead_budget.speculation_denial.as_str();
+                    metrics.metrics.apollo_overhead_speculation_denial = if denial
+                        == "overhead-budget:stutter"
+                        && !adaptive_stutter_decision.host_cause.is_empty()
+                    {
+                        format!(
+                            "overhead-budget:stutter:{}",
+                            adaptive_stutter_decision.host_cause
+                        )
+                    } else {
+                        denial.to_string()
+                    };
                     metrics.metrics.apollo_overhead_speculation_allowed =
                         overhead_budget.allow_speculation && continuity_budget.speculation_allowed;
                     metrics.metrics.memory_pressure_sample_fresh = !overhead_pressure_stale;
@@ -3443,6 +3980,8 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.continuity_reason = continuity_budget.reason.clone();
                     metrics.metrics.continuity_rollout_phase =
                         continuity_budget.rollout_phase.as_str().to_string();
+                    metrics.metrics.continuity_rollout_blocker =
+                        continuity_guardian.rollout_blocker().to_string();
                     metrics.metrics.continuity_budget_enforced =
                         continuity_budget.adaptive_budget_enforced;
                     metrics.metrics.continuity_reason_budget_ms =
@@ -3478,6 +4017,9 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.continuity_last_purge_outcome = continuity_last_outcome;
                     metrics.metrics.maintenance_purge_policy =
                         "disabled-by-continuity-policy".to_string();
+                    metrics.metrics.maintenance_purge_disabled_policy_cycles =
+                        maintenance_state.disabled_policy_cycles;
+                    metrics.metrics.audio_output_overload_recent = audio_output_overload;
                     metrics.metrics.apollo_overhead_constrained_cycles = metrics
                         .metrics
                         .apollo_overhead_constrained_cycles
@@ -3490,6 +4032,10 @@ fn main() -> anyhow::Result<()> {
                         adaptive_stutter_decision.regime.as_str().to_string();
                     metrics.metrics.adaptive_stutter_risk =
                         adaptive_stutter_decision.risk.as_str().to_string();
+                    metrics.metrics.adaptive_stutter_host_risk =
+                        adaptive_stutter_decision.host_risk.as_str().to_string();
+                    metrics.metrics.adaptive_stutter_host_score =
+                        adaptive_stutter_decision.host_score;
                     metrics.metrics.adaptive_stutter_score = adaptive_stutter_decision.score;
                     metrics.metrics.adaptive_stutter_samples = adaptive_stutter_decision.samples;
                     metrics.metrics.adaptive_stutter_shadow_would_guard_cycles = metrics
@@ -3523,12 +4069,30 @@ fn main() -> anyhow::Result<()> {
                 // Dropping the pressure gate removes ~15-25ms of disk/net I/O at 0.70+ pressure
                 // where the old 0.40 threshold never fired anyway.
                 let use_light = !cycle_count.is_multiple_of(overhead_budget.full_refresh_cadence);
+                // Original lower bound for the physical Sense acquisition.
+                // Never replace this with the time a later consumer publishes
+                // the cached/composite snapshot.
+                daemon_wake_handler::mark(&mut wake_profile, "budgets");
+                let lab_sense_source_started_at = Instant::now();
                 let (mut snapshot, refresh_duration) = if dry_run && use_light {
                     collector.collect_snapshot_no_process_refresh()
                 } else if use_light {
-                    collector.collect_snapshot_light(pressure_collector.latest().memory_pressure)
+                    // VM-only verified cadence evidence: a newly published
+                    // swap/CPU cache row with no physical host_statistics64
+                    // reading is UNKNOWN, not a nominal 0.0 that delays the
+                    // actual Source1 PID+birth census under high pressure.
+                    let cached_vm = pressure_collector.latest();
+                    let physical_vm_hint = cached_vm
+                        .recent_physical_vm_sample_at(RESPONSIVE_PRESSURE_MAX_AGE)
+                        .map(|_| cached_vm.memory_pressure);
+                    daemon_wake_handler::mark(&mut wake_profile, "census_hint");
+                    collector.collect_snapshot_light_profiled(physical_vm_hint, |stage| {
+                        daemon_wake_handler::mark(&mut wake_profile, stage);
+                    })
                 } else {
-                    collector.collect_snapshot()
+                    collector.collect_snapshot_profiled(|stage| {
+                        daemon_wake_handler::mark(&mut wake_profile, stage);
+                    })
                 };
                 lf_metrics.set_refresh_duration_us(refresh_duration.as_micros() as u64);
                 // Phase 0b stage timing: sense complete, reason starts.
@@ -3536,39 +4100,93 @@ fn main() -> anyhow::Result<()> {
                     apollo_engine::engine::lse_counters::CycleStage::Sense,
                     _t_sense_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
+                daemon_wake_handler::mark(&mut wake_profile, "census");
                 let _t_reason_start = Instant::now();
                 // Overlay pressure data from background PressureCollector cache
                 // when it's fresh (< 10s old), avoiding blocking subprocesses on hot path.
+                // Joint Source1+Source6 needs the ORIGINAL timestamp attached
+                // to the very cache value placed into this world snapshot.
+                // Reading data_age() later would race a new cache publication
+                // and accidentally authenticate an older pressure value.
+                let mut joint_pressure_sample_at = None;
+                // Preserve the exact VM acquisition behind Source6. The
+                // effective pressure below also contains thermal/battery
+                // boosts and cannot be certified as a physical Direct fact.
+                let mut understanding_pressure_sample = None;
+                let cached_pressure = pressure_collector.latest();
                 {
-                    let cached_pressure = pressure_collector.latest();
-                    if pressure_collector.data_age() < Duration::from_secs(10) {
-                        snapshot.pressure.memory_pressure = cached_pressure.memory_pressure;
-                        snapshot.pressure.swap_used_bytes = cached_pressure.swap_used_bytes;
-                        snapshot.pressure.swap_total_bytes = cached_pressure.swap_total_bytes;
-                        snapshot.pressure.swap_delta_bytes_per_sec = cached_pressure.swap_delta_bps;
-                        // Flow signal: composite VM thrashing score used by
-                        // the extreme-freeze gate in decide_actions to catch
-                        // active compressor churn even when absolute pressure
-                        // hasn't hit the extreme threshold yet.
-                        snapshot.pressure.thrashing_score = cached_pressure.thrashing_score;
-                        snapshot.pressure.refault_delta_per_sec =
-                            cached_pressure.vm_rate.refaults_per_sec();
+                    if cached_pressure.updated_at.elapsed() < Duration::from_secs(10) {
+                        if let Some(vm_acquired_at) = cached_pressure
+                            .recent_physical_vm_sample_at(RESPONSIVE_PRESSURE_MAX_AGE)
+                        {
+                            // VM was acquired BEFORE the independent CPU
+                            // syscall. A cache publication is not a second
+                            // VM read or a later physical pressure sample.
+                            // An invalid or old VM value must not erase the
+                            // synchronous memory-pressure protection.
+                            snapshot.pressure.memory_pressure = cached_pressure.memory_pressure;
+                            joint_pressure_sample_at = Some(vm_acquired_at);
+                            understanding_pressure_sample = Some((
+                                vm_acquired_at,
+                                cached_pressure.generation,
+                                cached_pressure.memory_pressure,
+                            ));
+                            // Flow signals describe THIS physical VM read;
+                            // missing VM must not become zero thrash/refault.
+                            snapshot.pressure.thrashing_score = cached_pressure.thrashing_score;
+                            snapshot.pressure.refault_delta_per_sec =
+                                cached_pressure.vm_rate.refaults_per_sec();
+                        }
+                        if cached_pressure.swap_sample_valid {
+                            snapshot.pressure.swap_used_bytes = cached_pressure.swap_used_bytes;
+                            snapshot.pressure.swap_total_bytes = cached_pressure.swap_total_bytes;
+                            snapshot.pressure.swap_delta_bytes_per_sec =
+                                cached_pressure.swap_delta_bps;
+                        }
                     }
                 }
                 snapshot.pressure.thermal_level =
                     state.metrics.lock_recover().thermal_level_real.clone();
                 let latency_target = state.policy.lock_recover().latency_target;
 
-                // Foreground detection: use ForegroundDetector instead of get_foreground_app().
-                let fg_state = fg_detector.detect();
+                // Re-read after the census: a switch can arrive while collecting.
+                let focus_observation = if dry_run || sleep_notifier.is_sleeping() {
+                    None
+                } else {
+                    native_focus::take_for_cycle()
+                };
+                let mut fg_state = fg_detector.detect();
+                if let Some((_, activation)) = focus_observation {
+                    foreground_switches = Default::default();
+                    probe_focus_since = Instant::now();
+                    if fg_state.pid() != Some(activation.pid) {
+                        if fg_state.is_available() {
+                            fg_detector.invalidate();
+                        }
+                        fg_state = ForegroundState::Unavailable;
+                    }
+                    if !wake_just_detected {
+                        idle_clock.invalidate();
+                        last_user_context_for_voting.idle_secs = 0.0;
+                    }
+                }
                 let foreground_app = fg_state.name().map(|s| s.to_string());
                 let foreground_pid = fg_state.pid();
                 let foreground_idle = fg_state.is_idle();
                 // Build once early enough for both universal network sensing
                 // and the existing Markov/acceleration paths.
+                daemon_wake_handler::mark(&mut wake_profile, "foreground");
                 let _t_tree_start = Instant::now();
-                let process_tree = daemon_process_collector::build_process_tree(&collector);
+                let revision = (collector.process_census_revision(), cycle_power_epoch);
+                if tree_revision != Some(revision) {
+                    tree_cache = None;
+                    tree_revision = Some(revision);
+                }
+                let process_tree = &*tree_cache.get_or_insert_with(|| {
+                    daemon_process_collector::build_process_tree(&collector)
+                });
                 let process_tree_nanos = _t_tree_start.elapsed().as_nanos();
+                daemon_wake_handler::mark(&mut wake_profile, "tree");
                 let context_audio_active = context_summary.and_then(|summary| {
                     use apollo_engine::engine::context_agent::TriState;
                     match summary.audio_output {
@@ -3584,35 +4202,48 @@ fn main() -> anyhow::Result<()> {
                         | ((summary.permissions.input_monitoring as u16) << 6)
                 });
                 let interaction_active = !foreground_idle
-                    || context_summary.is_some_and(|summary| summary.interaction_q >= 0.05);
+                    || context_summary.is_some_and(|summary| {
+                        summary.sampled_interaction().is_some_and(|q| q >= 0.05)
+                    });
                 if last_netstat_tick.elapsed() >= Duration::from_secs(1) {
                     last_network_flow_stats = network_monitor.tick();
                     last_netstat_tick = Instant::now();
                 }
+                daemon_wake_handler::mark(&mut wake_profile, "network");
                 let network_traffic = last_network_flow_stats.flow_sample();
                 let tcp_sample_age_ms = last_netstat_tick
                     .elapsed()
                     .as_millis()
                     .min(u128::from(u64::MAX)) as u64;
                 let webflow_now_ms = apollo_engine::engine::webflow_types::webflow_monotonic_ms();
-                let webflow_events = apollo_engine::engine::webflow_types::drain_process_webflow(
-                    apollo_engine::engine::webflow_types::MAX_WEBFLOW_EVENTS_PER_CYCLE,
-                );
-                let foreground_browser = foreground_app
-                    .as_deref()
-                    .is_some_and(webflow_tick::is_supported_browser);
+                use apollo_engine::engine::webflow_types as webflow_ingress;
+                let webflow_events = if wake_just_detected
+                    || sleep_notifier.is_sleeping()
+                    || webflow_runtime.is_suspended()
+                {
+                    webflow_ingress::discard_process_webflow();
+                    Vec::new()
+                } else {
+                    webflow_ingress::drain_process_webflow(
+                        webflow_ingress::MAX_WEBFLOW_EVENTS_PER_CYCLE,
+                    )
+                };
+                let foreground_browser = fg_state
+                    .app()
+                    .is_some_and(webflow_tick::is_supported_foreground);
                 let traffic_active = network_traffic
                     .send_bps
                     .saturating_add(network_traffic.recv_bps)
                     >= apollo_engine::engine::network_flow::GENERIC_FLOW_MIN_TRAFFIC_BPS
                     || network_traffic.new_connections > 0;
-                let should_probe_foreground_sockets = webflow_events.is_empty()
+                let should_probe_foreground_sockets = (!foreground_browser
+                    || webflow_events.is_empty())
                     && interaction_active
                     && traffic_active
                     && foreground_pid.is_some();
                 let foreground_socket_active = if should_probe_foreground_sockets {
                     let candidates = networkflow_tick::bounded_family_candidates(
-                        &process_tree,
+                        process_tree,
                         foreground_pid.expect("probe requires foreground PID"),
                     );
                     !apollo_engine::engine::activity_sensor::pids_with_open_sockets(&candidates, 1)
@@ -3633,6 +4264,25 @@ fn main() -> anyhow::Result<()> {
                 );
                 let sleeping = sleep_notifier.is_sleeping();
                 let kill_switch = Path::new(kill_switch_path()).exists();
+                let perceptual_capture_scope =
+                    apollo_engine::engine::perceptual_experience::PerceptualCaptureScope {
+                        daemon_epoch: continuity_daemon_epoch,
+                        session_revision: context_summary.map(|summary| summary.daemon_epoch),
+                        capability_revision: runtime_capability_graph.revision,
+                        permissions_bits: context_permissions_bits,
+                    };
+                let perceptual_scope_changed = perceptual_experience.begin_scope(
+                    perceptual_capture_scope,
+                    webflow_now_ms,
+                    sleeping || kill_switch,
+                );
+                if perceptual_scope_changed {
+                    telemetry_medallion.invalidate_experience();
+                    macos_adapter.reset_window();
+                }
+                if perceptual_scope_changed || perceptual_experience.metrics.retained == 0 {
+                    perceptual_associations.clear();
+                }
                 let thermal_constrained = matches!(
                     snapshot
                         .pressure
@@ -3670,19 +4320,41 @@ fn main() -> anyhow::Result<()> {
                     rollback_failures_total: webflow_rollback_failures,
                     protected_actions_total: 0,
                 });
+                let perceptual_capture_context = if webflow_output.mesh_events.is_empty() {
+                    None
+                } else {
+                    perceptual_experience_tick::capture_context(
+                        &snapshot,
+                        foreground_app.as_deref(),
+                    )
+                };
                 {
                     use apollo_engine::engine::perceptual::adapters::PerceptualAdapter as _;
                     use apollo_engine::engine::perceptual::types::MonotonicMillis;
-                    use apollo_engine::engine::perceptual_regime as perc;
 
                     // The browser adapter translates the vitals events the
                     // WebFlow contract already validated.
+                    let captured_before = perceptual_experience.metrics.captured;
                     for event in &webflow_output.mesh_events {
                         if let Some(envelope) = chromium_adapter.to_envelope(event) {
+                            let sequence = envelope.sequence;
                             for observation in chromium_adapter
                                 .normalize(envelope, MonotonicMillis(webflow_now_ms))
                             {
-                                perceptual_store.record(observation);
+                                if perceptual_store.record(observation.clone()) {
+                                    if let Some(context) = &perceptual_capture_context {
+                                        perceptual_experience.record_at_receipt(
+                                            observation,
+                                            sequence,
+                                            context.clone(),
+                                            perceptual_capture_scope,
+                                            webflow_now_ms,
+                                            apollo_engine::engine::perceptual_experience::ExperienceGranularity::ReportAggregate,
+                                        );
+                                    } else {
+                                        perceptual_experience.refuse_missing_context();
+                                    }
+                                }
                             }
                         }
                     }
@@ -3693,21 +4365,17 @@ fn main() -> anyhow::Result<()> {
                     // heap fields — which measured as roughly +5% cycle p95.
                     // An association needs many samples to move at all, so it
                     // gains nothing from running on every one of them.
-                    perceptual_assoc_countdown = perceptual_assoc_countdown.saturating_sub(1);
+                    let captured = perceptual_experience
+                        .metrics
+                        .captured
+                        .saturating_sub(captured_before);
+                    perceptual_assoc_countdown = perceptual_assoc_countdown
+                        .saturating_sub(captured.min(u64::from(u32::MAX)) as u32);
                     if perceptual_assoc_countdown == 0 {
                         perceptual_assoc_countdown = PERCEPTUAL_ASSOC_CADENCE_EVENTS;
-                        let tail = perceptual_store
-                            .len()
-                            .saturating_sub(PERCEPTUAL_ASSOC_WINDOW);
-                        let joined: Vec<perc::PerceptualRegimeEvidence> = perceptual_store
-                            .iter()
-                            .skip(tail)
-                            .map(|observation| perc::PerceptualRegimeEvidence {
-                                observation: observation.clone(),
-                                contention: perceptual_last_contention.clone(),
-                            })
-                            .collect();
-                        perceptual_associations = perc::associate_by_contender(&joined);
+                        perceptual_associations = perceptual_experience.associations().associations;
+                        perceptual_assoc_revision =
+                            perceptual_experience.metrics.invalidation_revision;
                     }
                 }
                 // The runtime has already converted each page snapshot to one
@@ -3731,55 +4399,36 @@ fn main() -> anyhow::Result<()> {
                     .collect::<Vec<_>>();
                 if !perceptual_delta_events.is_empty() {
                     use apollo_engine::engine::perceptual_regime as perc;
-                    let processes: Vec<(u32, String, f64, u32)> = snapshot
-                        .top_processes
-                        .iter()
-                        .map(|p| (p.pid, p.name.clone(), f64::from(p.cpu_usage), 2))
-                        .collect();
-                    let contention = perc::snapshot_from_processes(
-                        perc::stable_name_hash(foreground_app.as_deref().unwrap_or_default()),
-                        &processes,
-                        |name| {
-                            // Exactly the vetoes the actuator itself applies, so
-                            // "actionable" means the same thing on both sides.
-                            if apollo_engine::engine::safety::is_boost_forbidden(name) {
-                                Some(perc::IneligibilityReason::BrowserFamily)
-                            } else if apollo_engine::engine::decide_actions::is_interactive_app_name(
-                                name,
-                            ) {
-                                Some(perc::IneligibilityReason::Interactive)
-                            } else {
-                                None
-                            }
-                        },
-                        f64::from(snapshot.cpu.global_usage),
-                        snapshot.pressure.memory_pressure,
-                        &snapshot.pressure.thermal_level,
-                    );
-                    for event in perceptual_delta_events {
-                        let identity = event
-                            .site_bucket
-                            .map_or_else(|| event.navigation_id.bytes(), |bucket| bucket.bytes());
-                        let context_hash =
-                            u64::from_le_bytes(identity[..8].try_into().unwrap_or([0; 8]));
-                        perceptual_observatory.record(
-                            perc::PerceptualInteractionEpisode::from_window(
-                                webflow_now_ms,
-                                context_hash,
-                                event.metrics.input_delay_total_ms.unwrap_or(0),
-                                event.metrics.processing_total_ms.unwrap_or(0),
-                                event.metrics.presentation_total_ms.unwrap_or(0),
-                                event
-                                    .transport
-                                    .client_segment_ms()
-                                    .map(|value| value.min(u64::from(u32::MAX)) as u32),
-                                contention.clone(),
-                            ),
-                        );
+                    if let Some(contention) = &perceptual_capture_context {
+                        for event in perceptual_delta_events {
+                            let identity = event.site_bucket.map_or_else(
+                                || event.navigation_id.bytes(),
+                                |bucket| bucket.bytes(),
+                            );
+                            let context_hash =
+                                u64::from_le_bytes(identity[..8].try_into().unwrap_or([0; 8]));
+                            perceptual_observatory.record(
+                                perc::PerceptualInteractionEpisode::from_window(
+                                    webflow_now_ms,
+                                    context_hash,
+                                    event.metrics.input_delay_total_ms.unwrap_or(0),
+                                    event.metrics.processing_total_ms.unwrap_or(0),
+                                    event.metrics.presentation_total_ms.unwrap_or(0),
+                                    event
+                                        .transport
+                                        .client_segment_ms()
+                                        .map(|value| value.min(u64::from(u32::MAX)) as u32),
+                                    contention.clone(),
+                                ),
+                            );
+                        }
                     }
                     perceptual_observatory.expire(webflow_now_ms);
                     perceptual_observatory.segment();
                 }
+                // Admission is a proposal; the closed legacy lease path
+                // below cannot own an exact browser effect.
+                let webflow_effect_owned = false;
                 let networkflow_output =
                     networkflow_runtime.tick(networkflow_tick::NetworkFlowCycleInput {
                         now_ms: webflow_now_ms,
@@ -3789,7 +4438,11 @@ fn main() -> anyhow::Result<()> {
                         foreground_socket_active,
                         traffic: network_traffic,
                         tcp_sample_age_ms,
-                        exact_web_active: webflow_output.observation.active_navigations > 0,
+                        exact_web_active: webflow_tick::owns_exact_flow(
+                            webflow_effect_owned,
+                            webflow_output.admitted,
+                            webflow_output.intent,
+                        ),
                         pressure_constrained: snapshot.pressure.memory_pressure >= 0.85,
                         thermal_constrained,
                         low_power,
@@ -3815,14 +4468,20 @@ fn main() -> anyhow::Result<()> {
                         webflow_output.observation.active_navigations;
                     metrics.metrics.webflow_proposed_total = webflow_output.counters.proposed;
                     metrics.metrics.webflow_admitted_total = webflow_output.counters.admitted;
+                    metrics.metrics.webflow_effect_owned = Some(webflow_effect_owned);
                     metrics.metrics.webflow_skipped_total = webflow_output.counters.skipped;
                     // The extension already reports LCP/INP inside
                     // WebFlowMetrics; before this these fields stayed None
                     // forever because nothing copied them out.
                     metrics.metrics.browser_lcp_p95_ms = webflow_output.lcp_p95_ms;
+                    metrics.metrics.browser_lcp_navigation_samples =
+                        Some(webflow_output.lcp_samples);
+                    metrics.metrics.browser_navigation_timing = webflow_output.navigation_timing;
                     metrics.metrics.browser_event_duration_tail_ms =
                         webflow_output.event_duration_tail_ms;
                     metrics.metrics.browser_inp_estimate_ms = webflow_output.inp_estimate_ms;
+                    metrics.metrics.browser_interaction_distribution =
+                        webflow_output.interaction_distribution;
                     metrics.metrics.browser_interaction_samples = webflow_output.interaction_count;
                     metrics.metrics.browser_interactions_dropped =
                         webflow_output.interactions_dropped;
@@ -3927,25 +4586,12 @@ fn main() -> anyhow::Result<()> {
                         }
                         // Strongest observed association, if any. Co-occurrence
                         // only: the dashboard prints CAUSAL UNTESTED beside it.
-                        if let Some(strongest) = perceptual_associations
-                            .iter()
-                            .max_by_key(|a| (a.confidence_q, a.delta_ms.abs()))
-                        {
-                            metrics.metrics.perceptual_assoc_family =
-                                strongest.contender_family.clone();
-                            metrics.metrics.perceptual_assoc_verdict =
-                                strongest.verdict.as_str().to_string();
-                            metrics.metrics.perceptual_assoc_delta_ms = strongest.delta_ms;
-                            metrics.metrics.perceptual_assoc_component = strongest
-                                .worst_component
-                                .map(|k| k.as_str().to_string())
-                                .unwrap_or_default();
-                            metrics.metrics.perceptual_assoc_samples_with = strongest.samples_with;
-                            metrics.metrics.perceptual_assoc_samples_without =
-                                strongest.samples_without;
-                            metrics.metrics.perceptual_assoc_confidence_q = strongest.confidence_q;
-                            metrics.metrics.perceptual_assoc_actionable = strongest.actionable;
-                        }
+                        perceptual_experience_tick::publish_metrics(
+                            &mut metrics.metrics,
+                            &perceptual_experience,
+                            &perceptual_associations,
+                            perceptual_assoc_revision,
+                        );
                         let counts = perceptual_observatory.correlation_counts();
                         metrics.metrics.perceptual_episodes_stored =
                             perceptual_observatory.episode_count() as u64;
@@ -3974,6 +4620,7 @@ fn main() -> anyhow::Result<()> {
                     }
                     metrics.metrics.browser_latency_samples = webflow_output.vitals_samples;
                     metrics.metrics.network_flow_active = networkflow_output.observation.active;
+                    metrics.metrics.network_flow_observation_only = true;
                     metrics.metrics.network_flow_traffic_bps =
                         networkflow_output.observation.traffic_bps;
                     metrics.metrics.network_flow_confidence_q =
@@ -3993,7 +4640,55 @@ fn main() -> anyhow::Result<()> {
 
                 // Option C starts observationally: one immutable cycle identity
                 // and one global value plan, with no change to legacy execution.
+                use apollo_engine::engine::optional_admission::{
+                    memory_headroom_insufficient, LaneDecision, OptionalAdmissions,
+                };
+                let pressure_valid = overhead_pressure.vm_sample_valid && !overhead_pressure_stale;
+                let memory_contended = memory_headroom_insufficient(
+                    &last_memory_regime,
+                    pressure_valid && overhead_pressure.swap_sample_valid,
+                );
+                let gpu_gate = {
+                    let metrics = state.metrics.lock_recover();
+                    let load = gpu_residency.and_then(|mut sample| {
+                        sample.age_ms = sample
+                            .age_ms
+                            .saturating_add(residency_checked_at.elapsed().as_millis() as u64);
+                        sample.fraction()
+                    });
+                    apollo_engine::engine::gpu_imagination::GpuImaginationGate {
+                        speculation_allowed: metrics.metrics.apollo_overhead_speculation_allowed,
+                        memory_pressure: snapshot.pressure.memory_pressure,
+                        gpu_load: load.map_or(f64::NAN, |native| {
+                            native.max(f64::from(
+                                fluidity_state.gpu_render_load.fraction().unwrap_or(0.0),
+                            ))
+                        }),
+                        gpu_watts: metrics.metrics.energy_gpu_watts,
+                        thermal_nominal: snapshot.pressure.thermal_level == "nominal",
+                        app_launching: metrics.metrics.app_launching,
+                        fluidity_degraded: metrics.metrics.fluidity_degraded,
+                    }
+                };
+                let gpu_context_revision = gpu_context_epoch
+                    ^ ((parallel_runtime.worker_threads as u64) << 32)
+                    ^ (u64::from(memory_contended) << 10)
+                    ^ (u64::from(!gpu_gate.gpu_load.is_finite()) << 9)
+                    ^ (u64::from(gpu_gate.thermal_nominal) << 8)
+                    ^ (u64::from(gpu_gate.gpu_load >= 0.20) << 7)
+                    ^ (u64::from(gpu_gate.memory_pressure >= 0.55) << 6)
+                    ^ (u64::from(gpu_gate.app_launching) << 5)
+                    ^ (u64::from(gpu_gate.fluidity_degraded) << 4)
+                    ^ (u64::from(!gpu_gate.speculation_allowed) << 3)
+                    ^ (u64::from(gpu_gate.gpu_watts.is_some()) << 2)
+                    ^ u64::from(
+                        gpu_gate
+                            .gpu_watts
+                            .is_some_and(|watts| !watts.is_finite() || watts >= 2.5),
+                    );
+                world_model.set_gpu_context_revision(gpu_context_revision);
                 let prior_survival_prearm_advice = survival_prearm_advice.take();
+                daemon_wake_handler::mark(&mut wake_profile, "web");
                 let rsi_enabled = state.rsi_enabled.load(Ordering::Acquire);
                 let rsi_gates = apollo_engine::engine::rsi::rsi_work_gates(
                     rsi_enabled,
@@ -4002,11 +4697,85 @@ fn main() -> anyhow::Result<()> {
                     sleeping,
                     continuity_budget.speculation_allowed,
                     continuity_budget.max_workers,
-                    rsi_runtime.status().lifecycle == "canary-running",
+                    rsi_runtime.canary_running(),
                 );
+                use apollo_engine::engine::continuity::ContinuityState;
+                let waiting_after_protection = optional_lanes.waiting_after_protection(
+                    matches!(
+                        continuity_budget.state,
+                        ContinuityState::Protected
+                            | ContinuityState::Recovery
+                            | ContinuityState::Emergency
+                    ),
+                    overhead_pressure.updated_at,
+                    pressure_valid,
+                );
+                let lane_reason = |veto| {
+                    if waiting_after_protection {
+                        LaneDecision::WaitFreshSample
+                    } else if veto {
+                        LaneDecision::from_gate(if lane_veto.reason == "wake-recovery" {
+                            readiness_blocker.unwrap_or(if lane_contention {
+                                "fluidity-risk"
+                            } else {
+                                "next-pressure-sample"
+                            })
+                        } else {
+                            lane_veto.reason
+                        })
+                    } else {
+                        LaneDecision::Eligible
+                    }
+                };
+                let optional_admissions = OptionalAdmissions::preflight(
+                    &continuity_budget,
+                    lane_reason(lane_veto.fabric),
+                    lane_reason(lane_veto.imagination),
+                    gpu_gate,
+                    kill_switch,
+                    sleeping,
+                    pressure_valid,
+                )
+                .constrain_memory_headroom(memory_contended)
+                .constrain_cpu_headroom(
+                    last_kernel_outlook.as_ref().map(|(_, _, outlook)| outlook),
+                    cycle_count,
+                    prev_workload_mode,
+                    runtime_capability_graph.revision,
+                    last_kernel_outlook
+                        .as_ref()
+                        .is_some_and(|(receipt, sample, _)| {
+                            let now = Instant::now();
+                            now.checked_duration_since(*receipt)
+                                .is_some_and(|age| age <= Duration::from_secs(3))
+                                && now
+                                    .checked_duration_since(*sample)
+                                    .is_some_and(|age| age <= Duration::from_secs(3))
+                        }),
+                );
+                let rsi_interrupted = !rsi_gates.admit || !pressure_valid;
+                rsi_runtime.note_environment(
+                    snapshot.pressure.thermal_level != "nominal",
+                    snapshot.pressure.memory_pressure,
+                );
+                rsi_runtime.censor_stale_arm(cycle_count, rsi_interrupted);
+                if rsi_interrupted {
+                    rsi_receipts = Default::default();
+                }
+                let issue_arm = rsi_runtime.canary_arm_key();
+                let issue_scope = (
+                    runtime_capability_graph.revision,
+                    gpu_context_revision,
+                    context_summary.map(|s| s.daemon_epoch),
+                );
+                let completed_work = rsi_receipts.take(cycle_count, issue_arm, issue_scope);
+                let direct_presentation =
+                    rsi_measurement::presentation(&webflow_output.mesh_events);
+                let measured = completed_work.zip(direct_presentation);
                 let value_metrics =
                     value_scheduler_runtime.tick(value_scheduler_tick::ValueSchedulerTickInput {
                         cycle: cycle_count,
+                        optional_admissions,
                         overhead_level: overhead_budget.level,
                         allow_speculation: overhead_budget.allow_speculation
                             && (continuity_budget.speculation_allowed
@@ -4015,16 +4784,30 @@ fn main() -> anyhow::Result<()> {
                         holt_cadence: overhead_budget.holt_winters.cadence,
                         page_reclaim_cadence: overhead_budget.page_reclaim.cadence,
                         pressure: snapshot.pressure.memory_pressure,
-                        pressure_age: pressure_collector.data_age(),
+                        // Recheck at the actual scheduler consumer: a VM fact
+                        // that was fresh when the overhead governor ran may
+                        // expire while the owner is doing earlier work.
+                        // Consume the ORIGINAL VM receipt that was actually
+                        // overlaid into this Sense snapshot. Overhead's
+                        // earlier, independent cache copy may be from a
+                        // different generation and cannot validate B.
+                        pressure_age: sense_vm_pressure_age(
+                            understanding_pressure_sample,
+                            Instant::now(),
+                        ),
                         thermal_level: &snapshot.pressure.thermal_level,
                         interaction_active,
                         context_epoch: context_summary.map(|summary| summary.daemon_epoch),
-                        context_visual_q: context_summary.map(|summary| summary.visual_change_q),
-                        context_interaction_q: context_summary.map(|summary| summary.interaction_q),
+                        context_visual_q: context_summary
+                            .and_then(|summary| summary.measured_visual_change()),
+                        context_interaction_q: context_summary
+                            .and_then(|summary| summary.sampled_interaction()),
                         context_audio_active,
                         context_permissions_bits,
                         workload: foreground_app.as_deref().unwrap_or("idle"),
                         capability_revision: runtime_capability_graph.revision,
+                        cognitive_model_revision: rsi_runtime.active_generation().0,
+                        gpu_context_revision,
                         kill_switch,
                         sleeping,
                         profile_matches: parallel_runtime.build.expected_profile
@@ -4032,8 +4815,7 @@ fn main() -> anyhow::Result<()> {
                         p95_cycle_ms: overhead_input.p95_cycle_ms,
                         holt_cost_ms: overhead_input.holt_winters_avg_ms,
                         page_reclaim_cost_ms: overhead_input.page_reclaim_avg_ms,
-                        survival_simulation_pending: survival_evolution_runtime
-                            .pending_simulation(),
+                        survival_simulation_pending: survival_evolution_runtime.simulation_ready(),
                         survival_simulation_cost_ms: 6.0,
                         survival_prearm_advice: prior_survival_prearm_advice.as_ref(),
                         survival_prearm_generation: survival_evolution_runtime.generation(),
@@ -4042,6 +4824,154 @@ fn main() -> anyhow::Result<()> {
                         network_observation: Some(networkflow_output.observation),
                         rsi_optional_budget_scale: rsi_runtime.optional_budget_scale(),
                         rsi_family: rsi_runtime.overlay_family(),
+                    });
+                let mut machine_understanding_projection =
+                    value_metrics.world_snapshot.as_deref().and_then(|world| {
+                        // Pair both clocks before any storage/runtime setup;
+                        // the original producer Instant is separately carried
+                        // for exact deduplication across varying tick latency.
+                        let sampled_clock_pair = Instant::now();
+                        let now_ns =
+                            apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns()?;
+                        let sampled_clock_after = Instant::now();
+                        let storage = std::path::Path::new(learned_state_path())
+                            .parent()
+                            .map(|parent| parent.join("machine_understanding"));
+                        let understanding = machine_understanding_runtime.get_or_insert_with(|| {
+                            machine_understanding_tick::MachineUnderstandingDaemon::new(
+                                world,
+                                installation_id.0,
+                                storage,
+                            )
+                        });
+                        // Revalidate the SAME Sense VM receipt at the actual
+                        // owner seam, not only the earlier scheduler handoff.
+                        // No gap may be silently filled with a newer cache
+                        // row or stamped at its delivery/prediction time.
+                        let sense_vm_current = sense_vm_pressure_age(
+                            understanding_pressure_sample,
+                            Instant::now(),
+                        ) != Duration::MAX;
+                        let owner_local_safe = !kill_switch
+                            && !sleeping
+                            && overhead_budget.allow_speculation
+                            && continuity_budget.speculation_allowed
+                            && sense_vm_current
+                            && snapshot.pressure.memory_pressure < 0.55
+                            && value_metrics.pressure_freshness
+                                == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh);
+                        // The earlier preflight can refuse the hardware lane
+                        // because of a REAL optional RSS/worker budget,
+                        // deep-model parking, media, continuity or CPU
+                        // headroom even when our local sensor checks pass.
+                        // Honor its veto for native optional Source1 sampling,
+                        // forecasting, Joint training and research together.
+                        // Descriptive Direct facts remain independently
+                        // validated; this grants no synthetic observation.
+                        let safe = machine_understanding_optional_admitted(
+                            owner_local_safe,
+                            optional_admissions.hardware,
+                        );
+                        let pressure = (value_metrics.pressure_freshness
+                            == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh)
+                            && sense_vm_current)
+                            .then(|| understanding_pressure_sample.map(|(_, _, value)| value))
+                            .flatten();
+                        if let Some(sampled_at) = joint_pressure_sample_at {
+                            understanding.set_joint_pressure_age(now_ns, sampled_at.elapsed());
+                        }
+                        if let Some((sampled_at, generation, raw_pressure)) =
+                            understanding_pressure_sample
+                        {
+                            if sampled_clock_pair
+                                .checked_duration_since(sampled_at)
+                                .filter(|age| *age <= Duration::from_secs(2))
+                                .is_some()
+                            {
+                                if let Some(sample_ns) = native_acquisition_host_ns(
+                                        sampled_at,
+                                        sampled_clock_pair,
+                                        now_ns,
+                                        sampled_clock_after,
+                                ) {
+                                    understanding.set_host_pressure_sample(
+                                        now_ns,
+                                        sample_ns,
+                                        sampled_at,
+                                        generation,
+                                        raw_pressure,
+                                    );
+                                }
+                            }
+                        }
+                        // Reuse the existing Mach host sampler, preserving its
+                        // actual acquisition age and avoiding duplicate cached
+                        // data becoming additional training observations.
+                        let host_cpu = pressure_collector.latest();
+                        // CPU has its OWN acquisition clock and may have
+                        // completed after sampled_clock_pair above. Pair a
+                        // fresh owner receipt with Mach's original Instant;
+                        // using the earlier world pair could drop genuine
+                        // Source6 facts during a background-poll phase race.
+                        let cpu_receipt_instant = Instant::now();
+                        let cpu_receipt_host_ns =
+                            apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
+                        let cpu_receipt_after = Instant::now();
+                        if let Some(cpu_acquired_at) = host_cpu.physical_cpu_sample_at() {
+                            if let Some(receipt_ns) = cpu_receipt_instant
+                                .checked_duration_since(cpu_acquired_at)
+                                .filter(|age| *age <= Duration::from_secs(3))
+                                .and(cpu_receipt_host_ns)
+                            {
+                                if let Some(sample_ns) = native_acquisition_host_ns(
+                                    cpu_acquired_at,
+                                    cpu_receipt_instant,
+                                    receipt_ns,
+                                    cpu_receipt_after,
+                                ) {
+                                    understanding.set_host_cpu_busy_with_receipt(
+                                        now_ns,
+                                        receipt_ns,
+                                        sample_ns,
+                                        cpu_acquired_at,
+                                        host_cpu.cpu_saturation.mean_busy,
+                                    );
+                                }
+                            }
+                        }
+                        // Sysinfo enumerated processes earlier in Sense. Its
+                        // conservative PRE-syscall bound is translated to
+                        // host monotonic, never the potentially delayed
+                        // completion/publication time after a deschedule.
+                        let real_census_ns = collector
+                            .process_refresh_original_bound_at()
+                            .and_then(|physical| native_acquisition_host_ns(
+                                physical,
+                                sampled_clock_pair,
+                                now_ns,
+                                sampled_clock_after,
+                            ));
+                        let view = understanding.tick_with_physical_times(
+                            world,
+                            collector.system(),
+                            collector.last_process_refresh_performed(),
+                            real_census_ns,
+                            &runtime_capability_graph,
+                            pressure,
+                            Some(overhead_input.p95_cycle_ms as f32),
+                            if foreground_idle {
+                                apollo_engine::engine::machine_understanding::WorkloadClass::Idle
+                            } else {
+                                machine_understanding_tick::workload_class(foreground_app.as_deref())
+                            },
+                            safe,
+                            now_ns,
+                            apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns,
+                        );
+                        let _ = view;
+                        state.metrics.lock_recover().metrics.machine_understanding =
+                            understanding.health();
+                        Some(understanding.projection())
                     });
                 survival_evolution_runtime.record_prearm_scheduler_outcome(
                     value_metrics.survival_prearm_would_apply,
@@ -4056,29 +4986,24 @@ fn main() -> anyhow::Result<()> {
                     continuity_budget.speculation_allowed && continuity_budget.persistence_allowed;
                 // Observing a parked cycle is not a Foundry weakness: optional
                 // work did not run, so there is no miss to propose against.
-                let foundry_status = if optional_work_allowed {
-                    let foundry_floor_ms = rsi_runtime.foundry_cost_floor_ms();
-                    rsi_runtime.foundry_mut().observe(
-                        apollo_engine::engine::self_improvement_foundry::FoundryObservation {
-                            cycle: cycle_count,
-                            capability_revision: runtime_capability_graph.revision,
-                            continuity_allows_optional_work: true,
-                            optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
-                            realized_value: if value_metrics.eligible_jobs > 0
-                                && value_metrics.selected_jobs == 0
-                                && value_metrics.budget_skips_total > 0
-                            {
-                                -0.1
-                            } else {
-                                0.0
+                let foundry_status =
+                    if let Some((cost_ms, _)) = completed_work.filter(|_| optional_work_allowed) {
+                        let foundry_floor_ms = rsi_runtime.foundry_cost_floor_ms();
+                        rsi_runtime.foundry_mut().observe(
+                            apollo_engine::engine::self_improvement_foundry::FoundryObservation {
+                                cycle: cycle_count,
+                                capability_revision: runtime_capability_graph.revision,
+                                continuity_allows_optional_work: true,
+                                optional_cost_ms: cost_ms,
+                                realized_value: 0.0, // No attributable utility in a single receipt.
+                                staleness: u8::from(value_metrics.world_snapshot.is_none()),
+                                min_optional_cost_ms: foundry_floor_ms,
                             },
-                            staleness: u8::from(value_metrics.world_snapshot.is_none()),
-                            min_optional_cost_ms: foundry_floor_ms,
-                        },
-                    )
-                } else {
-                    rsi_runtime.foundry().status()
-                };
+                        )
+                    } else {
+                        rsi_runtime.foundry().status()
+                    };
+                daemon_wake_handler::mark(&mut wake_profile, "machine");
                 let rsi_clock = apollo_engine::engine::rsi::RsiClock::wall_now(cycle_count);
                 let rsi_before = rsi_runtime.checkpoint_token();
                 rsi_runtime.set_enabled(rsi_enabled);
@@ -4086,15 +5011,44 @@ fn main() -> anyhow::Result<()> {
                     survival_evolution_runtime.status().blocker
                         != apollo_engine::engine::survival_evolution::SurvivalBlocker::HealthRegression,
                 );
-                if state.rsi_rollback_requested.swap(false, Ordering::AcqRel)
-                    && rsi_runtime
-                        .rollback(
+                // Operator rollback is not a standalone RSI state change: it
+                // must move the committed generation store and the live Core
+                // together. Never consume a request while the store is
+                // unavailable or the coordinated rollback failed.
+                if state.rsi_rollback_requested.load(Ordering::Acquire) {
+                    if rsi_runtime.active_generation().0 == 0 {
+                        if cognitive_generation_store.as_ref().is_some_and(|store| {
+                            store.active_generation() == rsi_runtime.active_generation()
+                                && cognitive_runtime.generation().id
+                                    == rsi_runtime.active_generation()
+                                && store.is_committed(rsi_runtime.active_generation())
+                        }) {
+                            state.rsi_rollback_requested.store(false, Ordering::Release);
+                            tracing::info!("operator rollback has no active generation to retire");
+                        } else {
+                            tracing::error!("operator rollback not consumed: cognitive generation owners are inconsistent at G0");
+                        }
+                    } else if let Some(store) = cognitive_generation_store.as_mut() {
+                        match rollback_cognitive_stack(
+                            &mut rsi_runtime,
+                            store,
+                            &mut cognitive_runtime,
                             apollo_engine::engine::rsi::RollbackReason::Operator,
                             rsi_clock,
-                        )
-                        .is_ok()
-                {
-                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                            Path::new(rsi_state_path()),
+                        ) {
+                            Ok(_) => {
+                                state.rsi_rollback_requested.store(false, Ordering::Release);
+                            }
+                            Err(error) => {
+                                tracing::error!(?error, "operator cognitive rollback blocked");
+                            }
+                        }
+                    } else {
+                        tracing::error!(
+                            "operator rollback deferred: cognitive generation store unavailable"
+                        );
+                    }
                 }
                 let competing_actuation = !state.frozen_state.lock_recover().is_empty()
                     || state.micro_canary.lock_recover().open_len() > 0;
@@ -4107,24 +5061,20 @@ fn main() -> anyhow::Result<()> {
                     },
                     rsi_gates.admit,
                 );
-                let optional_work_ran = value_metrics.selected_jobs > 0;
-                if rsi_gates.observe && optional_work_ran {
+                let optional_work_ran = completed_work.is_some();
+                if let Some(((cost_ms, _), (ux_ms, _))) =
+                    measured.filter(|_| rsi_gates.observe && !competing_actuation)
+                {
                     rsi_runtime.remember_episode(
                         apollo_engine::engine::self_improvement_foundry::ReplayEpisode {
                             cycle: cycle_count,
                             safe: snapshot.pressure.thermal_level == "nominal",
-                            user_latency_ms: overhead_input.p95_cycle_ms,
-                            optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
-                            realized_value: if value_metrics.eligible_jobs > 0
-                                && value_metrics.selected_jobs == 0
-                            {
-                                -0.1
-                            } else {
-                                0.0
-                            },
+                            user_latency_ms: ux_ms,
+                            optional_cost_ms: cost_ms,
+                            realized_value: 0.0,
                             kind: if snapshot.pressure.thermal_level != "nominal" {
                                 apollo_engine::engine::self_improvement_foundry::ReplayKind::Thermal
-                            } else if overhead_input.p95_cycle_ms >= 50.0 {
+                            } else if ux_ms >= 50.0 {
                                 apollo_engine::engine::self_improvement_foundry::ReplayKind::Stutter
                             } else if snapshot.pressure.memory_pressure >= 0.50 {
                                 apollo_engine::engine::self_improvement_foundry::ReplayKind::Pressure
@@ -4151,20 +5101,32 @@ fn main() -> anyhow::Result<()> {
                         });
                     let core_proposal = rsi_runtime.core_proposal(cycle_count);
                     let meta_proposal = rsi_runtime.meta_proposal(cycle_count);
+                    let current_scope = jepa_tick::CycleScope {
+                        cycle: cycle_count,
+                        epoch: cycle_power_epoch,
+                        revision: runtime_capability_graph.revision,
+                        generation: rsi_runtime.active_generation().0,
+                    };
                     let jepa_proposal = rsi_runtime
                         .reflex_policy_proposal(cycle_count, reflex_matcher.pending_kind())
                         .or_else(|| {
-                            let (residual, novelty, ood) = {
-                                let core = cognitive_core
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                (
-                                    core.jepa.residual_ema(),
-                                    core.jepa.novelty(),
-                                    core.jepa.ood(),
-                                )
-                            };
-                            rsi_runtime.jepa_proposal(cycle_count, residual, novelty, ood)
+                            let signal = jepa_advice.take().filter(|signal| {
+                                optional_work_allowed
+                                    && !dry_run
+                                    && !wake_just_detected
+                                    && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                                    && current_scope.follows(signal.scope)
+                                    && sense_vm_pressure_age(
+                                        understanding_pressure_sample,
+                                        Instant::now(),
+                                    ) != Duration::MAX
+                            })?;
+                            rsi_runtime.jepa_proposal(
+                                cycle_count,
+                                signal.residual,
+                                signal.novelty,
+                                signal.ood,
+                            )
                         });
                     let _ = rsi_runtime.admit_next_proposal(
                         [
@@ -4176,15 +5138,17 @@ fn main() -> anyhow::Result<()> {
                         rsi_clock,
                     );
                 }
-                if rsi_gates.observe && rsi_runtime.status().lifecycle == "canary-running" {
+                if rsi_gates.observe && rsi_runtime.canary_running() {
                     let hold = if !optional_work_ran {
                         if !overhead_budget.allow_speculation {
                             "overhead-budget"
                         } else if !continuity_budget.speculation_allowed {
                             "continuity"
                         } else {
-                            "no-optional-work"
+                            "work-receipt-missing"
                         }
+                    } else if direct_presentation.is_none() {
+                        "presentation-unobserved"
                     } else if competing_actuation {
                         "competing-actuation"
                     } else {
@@ -4195,15 +5159,18 @@ fn main() -> anyhow::Result<()> {
                 if rsi_gates.observe {
                     rsi_runtime.pump(
                         rsi_clock,
-                        optional_work_ran.then_some(apollo_engine::engine::rsi::CanaryTickSample {
-                            optional_cost_ms: value_metrics.selection_latency_us as f64 / 1_000.0,
-                            p95_ms: overhead_input.p95_cycle_ms,
-                            fluidity: 1.0 - snapshot.pressure.memory_pressure,
-                            thermal: snapshot.pressure.thermal_level != "nominal",
-                            pressure: snapshot.pressure.memory_pressure,
-                            competing_actuation,
-                            interaction_active,
-                            optional_work_ran,
+                        measured.map(|((cost_ms, work), (presentation_ms, ux))| {
+                            apollo_engine::engine::rsi::CanaryTickSample {
+                                measurement_scope: rsi_measurement::comparison_scope(work, ux),
+                                optional_cost_ms: cost_ms,
+                                p95_ms: overhead_input.p95_cycle_ms,
+                                fluidity: 1.0 / (1.0 + presentation_ms / 16.667),
+                                thermal: snapshot.pressure.thermal_level != "nominal",
+                                pressure: snapshot.pressure.memory_pressure,
+                                competing_actuation,
+                                interaction_active,
+                                optional_work_ran,
+                            }
                         }),
                     );
                     if let Some(event) = rsi_runtime.overlay_decision_event(cycle_count) {
@@ -4215,23 +5182,35 @@ fn main() -> anyhow::Result<()> {
                         snapshot.pressure.swap_used_bytes,
                         snapshot.pressure.swap_total_bytes,
                         snapshot.memory.total_ram,
-                        apollo_engine::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0),
+                        apollo_engine::engine::shadow_signals::get_p_oom_30s(),
                     );
                     if let Some((candidate_id, artifact_hash)) = rsi_runtime.promotable_pair() {
-                        let promoted_evidence_accepted_total =
-                            telemetry_medallion.evidence_promotions().accepted_total();
-                        let guards = apollo_engine::engine::rsi::PromotionGuards {
+                        'prepare: {
+                            let promoted_evidence_sequence = telemetry_medallion
+                                .evidence_promotions()
+                                .next_current_after(
+                                    rsi_runtime.promoted_evidence_consumed_total(),
+                                    Utc::now().timestamp(),
+                                )
+                                .map(|promotion| promotion.acceptance_sequence);
+                            let guards = apollo_engine::engine::rsi::PromotionGuards {
                             p95_ms: overhead_input.p95_cycle_ms,
                             thermal: snapshot.pressure.thermal_level != "nominal",
                             fluidity_degraded: overhead_input.fluidity_degraded,
                             swap_danger,
                             survival_health_ok: survival_evolution_runtime.status().blocker
                                 != apollo_engine::engine::survival_evolution::SurvivalBlocker::HealthRegression,
-                            promoted_evidence_available: promoted_evidence_accepted_total
-                                > rsi_runtime.promoted_evidence_consumed_total(),
+                            promoted_evidence_available: promoted_evidence_sequence.is_some(),
+                            ux_expansion_ready: cognitive_runtime.ux_expansion_ready(),
                         };
-                        let expected_generation = rsi_runtime.next_generation_id();
-                        let prepared_bundle =
+                            if rsi_runtime
+                                .preflight_promotion(candidate_id, artifact_hash, rsi_clock, guards)
+                                .is_err()
+                            {
+                                break 'prepare;
+                            }
+                            let expected_generation = rsi_runtime.next_generation_id();
+                            let prepared_bundle =
                             apollo_engine::engine::cognitive_generation::CognitiveGeneration::new(
                                 expected_generation,
                                 Some(rsi_runtime.active_generation()),
@@ -4242,41 +5221,42 @@ fn main() -> anyhow::Result<()> {
                                 cognitive_runtime.proposed_absorption_states(),
                                 cognitive_runtime.head_parity_snapshot(),
                             );
-                        if let Some(store) = cognitive_generation_store.as_ref() {
-                            // A staged file with an ID RSI has never committed
-                            // is an interrupted candidate, not generation history.
-                            // Remove it before freezing the new learning snapshot.
-                            let _ = store.discard_staged(expected_generation);
-                        }
-                        let checkpoint_ready =
-                            cognitive_generation_store.as_ref().is_some_and(|store| {
-                                store.active_generation() == rsi_runtime.active_generation()
-                                    && cognitive_runtime.generation().id
-                                        == rsi_runtime.active_generation()
-                                    && store.stage(prepared_bundle.clone()).is_ok()
-                            });
-                        if !checkpoint_ready {
-                            tracing::warn!(
+                            if let Some(store) = cognitive_generation_store.as_ref() {
+                                // A staged file with an ID RSI has never committed
+                                // is an interrupted candidate, not generation history.
+                                // Remove it before freezing the new learning snapshot.
+                                let _ = store.discard_staged(expected_generation);
+                            }
+                            let checkpoint_ready =
+                                cognitive_generation_store.as_ref().is_some_and(|store| {
+                                    store.active_generation() == rsi_runtime.active_generation()
+                                        && cognitive_runtime.generation().id
+                                            == rsi_runtime.active_generation()
+                                        && store.stage(prepared_bundle.clone()).is_ok()
+                                });
+                            if !checkpoint_ready {
+                                tracing::warn!(
                                 candidate_id = candidate_id.0,
                                 "RSI promotion withheld: complete cognitive generation is not staged"
                             );
-                        } else {
-                            let rsi_transaction_before = rsi_runtime.clone();
-                            let runtime_transaction_before = cognitive_runtime.clone();
-                            let store_generation_before = rsi_runtime.active_generation();
-                            match apollo_engine::engine::rsi::MutationAuthority::consider(
-                                &mut rsi_runtime,
-                                candidate_id,
-                                artifact_hash,
-                                rsi_clock,
-                                guards,
-                            ) {
-                                Ok(generation) if generation == expected_generation => {
-                                    rsi_runtime.consume_promoted_evidence_through(
-                                        promoted_evidence_accepted_total,
-                                    );
-                                    let activated =
-                                        if let Some(store) = cognitive_generation_store.as_mut() {
+                            } else {
+                                let rsi_transaction_before = rsi_runtime.clone();
+                                let runtime_transaction_before = cognitive_runtime.clone();
+                                let store_generation_before = rsi_runtime.active_generation();
+                                match apollo_engine::engine::rsi::MutationAuthority::consider(
+                                    &mut rsi_runtime,
+                                    candidate_id,
+                                    artifact_hash,
+                                    rsi_clock,
+                                    guards,
+                                ) {
+                                    Ok(generation) if generation == expected_generation => {
+                                        if let Some(sequence) = promoted_evidence_sequence {
+                                            rsi_runtime.consume_promoted_evidence_through(sequence);
+                                        }
+                                        let activated = if let Some(store) =
+                                            cognitive_generation_store.as_mut()
+                                        {
                                             store.activate_staged(generation).is_ok()
                                                 && cognitive_runtime
                                                     .activate(prepared_bundle.clone())
@@ -4292,17 +5272,35 @@ fn main() -> anyhow::Result<()> {
                                         } else {
                                             false
                                         };
-                                    if activated {
-                                        let _ = apollo_engine::engine::rsi::MutationAuthority::install_reflex_policy(
+                                        if activated {
+                                            let _ = apollo_engine::engine::rsi::MutationAuthority::install_reflex_policy(
                                             &mut reflex_matcher,
                                             &rsi_runtime,
                                             generation,
                                         );
-                                    } else {
-                                        tracing::error!(
+                                        } else {
+                                            tracing::error!(
                                             generation = generation.0,
                                             "RSI promotion could not commit the complete cognitive generation; restoring previous stack"
                                         );
+                                            if let Some(store) = cognitive_generation_store.as_mut()
+                                            {
+                                                let _ = store
+                                                    .activate_committed(store_generation_before);
+                                                let _ = store.discard_staged(expected_generation);
+                                            }
+                                            rsi_runtime = rsi_transaction_before;
+                                            cognitive_runtime = runtime_transaction_before;
+                                            let _ = rsi_runtime
+                                                .persist_atomic(Path::new(rsi_state_path()));
+                                        }
+                                    }
+                                    Ok(generation) => {
+                                        tracing::error!(
+                                        expected = expected_generation.0,
+                                        actual = generation.0,
+                                        "RSI promotion returned an unexpected generation; restoring previous stack"
+                                    );
                                         if let Some(store) = cognitive_generation_store.as_mut() {
                                             let _ =
                                                 store.activate_committed(store_generation_before);
@@ -4313,24 +5311,15 @@ fn main() -> anyhow::Result<()> {
                                         let _ =
                                             rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
                                     }
-                                }
-                                Ok(generation) => {
-                                    tracing::error!(
-                                        expected = expected_generation.0,
-                                        actual = generation.0,
-                                        "RSI promotion returned an unexpected generation; restoring previous stack"
-                                    );
-                                    if let Some(store) = cognitive_generation_store.as_mut() {
-                                        let _ = store.activate_committed(store_generation_before);
-                                        let _ = store.discard_staged(expected_generation);
-                                    }
-                                    rsi_runtime = rsi_transaction_before;
-                                    cognitive_runtime = runtime_transaction_before;
-                                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
-                                }
-                                Err(_) => {
-                                    if let Some(store) = cognitive_generation_store.as_ref() {
-                                        let _ = store.discard_staged(expected_generation);
+                                    Err(reason) => {
+                                        tracing::info!(
+                                            candidate_id = candidate_id.0,
+                                            reason,
+                                            "RSI promotion withheld"
+                                        );
+                                        if let Some(store) = cognitive_generation_store.as_ref() {
+                                            let _ = store.discard_staged(expected_generation);
+                                        }
                                     }
                                 }
                             }
@@ -4342,7 +5331,7 @@ fn main() -> anyhow::Result<()> {
                         snapshot.pressure.swap_used_bytes,
                         snapshot.pressure.swap_total_bytes,
                         snapshot.memory.total_ram,
-                        apollo_engine::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0),
+                        apollo_engine::engine::shadow_signals::get_p_oom_30s(),
                     );
                     let reason = if snapshot.pressure.thermal_level != "nominal" {
                         Some(apollo_engine::engine::rsi::RollbackReason::Thermal)
@@ -4382,10 +5371,55 @@ fn main() -> anyhow::Result<()> {
                 if rsi_runtime.checkpoint_token() != rsi_before {
                     let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
                 }
+                // The observational canary is NOT an RSI causal mutation.
+                // Only the current committed GenerationStore, aligned with
+                // RSI and the live CognitiveRuntime, may issue an inference
+                // receipt. Apply after this cycle's promotion/rollback so an
+                // old generation cannot influence the Core later this cycle.
+                if let Some(understanding) = machine_understanding_runtime.as_mut() {
+                    if let Some(now_ns) =
+                        apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns()
+                    {
+                        let parent = rsi_runtime.active_generation();
+                        let retired = understanding.reconcile_owner(parent, now_ns);
+                        let mut admitted = 0;
+                        if rsi_gates.admit
+                            && overhead_budget.allow_speculation
+                            && snapshot.pressure.memory_pressure < 0.55
+                            && cognitive_lineage_aligned
+                            && value_metrics.pressure_freshness
+                                == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh)
+                        {
+                            if let Some(store) = cognitive_generation_store.as_ref() {
+                                admitted = understanding.admit_ready_from_owner(
+                                    store,
+                                    parent,
+                                    cognitive_runtime.generation().id,
+                                    now_ns,
+                                );
+                            }
+                        }
+                        if retired || admitted > 0 {
+                            state.metrics.lock_recover().metrics.machine_understanding =
+                                understanding.health();
+                        }
+                        machine_understanding_projection = Some(understanding.projection());
+                    } else {
+                        // No timestamp means no live provenance for advisory
+                        // authority. The existing Core fallback remains.
+                        machine_understanding_projection = None;
+                    }
+                }
+                let mut rsi_status = rsi_runtime.status();
+                let jepa_scope = jepa_tick::CycleScope {
+                    cycle: cycle_count,
+                    epoch: cycle_power_epoch,
+                    revision: runtime_capability_graph.revision,
+                    generation: rsi_status.active_generation,
+                };
+                let rsi_parent = rsi_status.parent_generation;
+                let rsi_rollbacks = rsi_status.rollbacks;
                 {
-                    let mut metrics = state.metrics.lock_recover();
-                    metrics.metrics.self_improvement_foundry = foundry_status;
-                    let mut rsi_status = rsi_runtime.status();
                     if !rsi_enabled {
                         rsi_status.promotion_blocker = "disabled".to_string();
                     } else if !continuity_budget.speculation_allowed
@@ -4397,75 +5431,100 @@ fn main() -> anyhow::Result<()> {
                             rsi_status.hci_basis = "parked".to_string();
                         }
                     }
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.self_improvement_foundry = foundry_status;
                     metrics.metrics.rsi = rsi_status;
                     metrics.metrics.rsi_evidence_eligible_total =
                         telemetry_medallion.evidence_promotions().accepted_total();
                     metrics.metrics.rsi_evidence_consumed_total =
                         rsi_runtime.promoted_evidence_consumed_total();
                 }
-                {
+                let jepa_cycle_latent = {
+                    daemon_wake_handler::mark(&mut wake_profile, "rsi");
+                    let last_intervention = jepa_effect
+                        .take()
+                        .filter(|(scope, _)| {
+                            jepa_scope.follows(*scope)
+                                && !wake_just_detected
+                                && !dry_run
+                                && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                        })
+                        .map_or(f64::NAN, |(_, changed)| f64::from(changed));
+                    let (input, next_candidates) = {
+                        let guard = state.metrics.lock_recover();
+                        let m = &guard.metrics;
+                        let scars = (rsi_rollbacks.min(8) as f64) / 8.0;
+                        (
+                            jepa_tick::prepare(
+                                m,
+                                runtime_capability_graph.revision,
+                                cycle_count,
+                                rsi_clock.unix_ms,
+                                last_intervention,
+                                scars,
+                            ),
+                            shadow_matcher_next_candidates(&m.markov_prediction_app),
+                        )
+                    };
+                    let input = input.with_sense(
+                        &cached_pressure,
+                        jepa_last_vm,
+                        jepa_resumed,
+                        Instant::now(),
+                    );
+                    let observation = input.observation;
+                    if observation.is_finite() {
+                        jepa_last_vm = cached_pressure.physical_vm_sample_at();
+                    }
                     let mut core = cognitive_core
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    let rsi_lineage = rsi_runtime.status();
-                    core.set_lineage(
-                        rsi_lineage.active_generation,
-                        rsi_lineage.parent_generation,
-                        rsi_lineage.parent_generation,
-                        rsi_lineage.rollbacks,
-                    );
+                    core.set_lineage(jepa_scope.generation, rsi_parent, rsi_parent, rsi_rollbacks);
                     core.attach_capabilities(runtime_capability_graph.snapshot());
-                    let metrics_snapshot = state.metrics.lock_recover().metrics.clone();
-                    let unix_ms = rsi_clock.unix_ms;
-                    let last_intervention =
-                        if metrics_snapshot.throttles_applied + metrics_snapshot.boosts_applied > 0
-                        {
-                            1.0
-                        } else {
-                            0.0
-                        };
-                    let scars = (rsi_runtime.status().rollbacks.min(8) as f64) / 8.0;
-                    let janelia_available = true;
-                    let world_ready = world_model.ready_actions() > 0;
-                    let status = jepa_tick::tick(
+                    let world_ready = world_model.has_ready_actions();
+                    let status = jepa_tick::tick_prepared(
                         &mut core,
-                        &metrics_snapshot,
+                        input,
                         &mut world_model,
-                        runtime_capability_graph.revision,
-                        cycle_count,
-                        unix_ms,
                         optional_work_allowed,
-                        janelia_available,
+                        true,
                         world_ready,
                         &["noop", "throttle:idle"],
-                        last_intervention,
-                        scars,
                     );
-                    let observation = jepa_tick::observation_from_metrics(
-                        &metrics_snapshot,
-                        runtime_capability_graph.revision,
-                        cycle_count,
-                        unix_ms,
-                        last_intervention,
-                        scars,
-                    );
-                    let jepa_usable = status.verdict == "ready" && !status.ood;
+                    let jepa_usable = status.verdict == "ready"
+                        && !status.ood
+                        && status.last_success_cycle == cycle_count
+                        && sleep_notifier.is_awake_epoch(cycle_power_epoch);
+                    jepa_advice = jepa_tick::RsiSignal::from_tick(jepa_scope, &status);
                     let latent = if jepa_usable {
                         core.jepa.last_latent()
                     } else {
                         None
                     };
+                    if let Some(writer) = &mut jepa_writer {
+                        writer.submit(
+                            &core,
+                            cycle_power_epoch,
+                            optional_work_allowed
+                                && !wake_just_detected
+                                && sleep_notifier.is_awake_epoch(cycle_power_epoch),
+                        );
+                    }
+                    drop(core);
                     apollo_engine::engine::cognitive_model::publish_jepa_latent(latent);
-                    let who_candidates = shadow_matcher_who_candidates(
-                        &snapshot.top_processes,
-                        foreground_app.as_deref(),
-                        foreground_pid,
-                    );
-                    let next_candidates =
-                        shadow_matcher_next_candidates(&metrics_snapshot.markov_prediction_app);
+                    let fingerprint = ReflexContextFingerprint::from_observation(&observation);
+                    let who_candidates = if fingerprint.is_finite() {
+                        shadow_matcher_who_candidates(
+                            &snapshot.top_processes,
+                            foreground_app.as_deref(),
+                            foreground_pid,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     let match_report = reflex_matcher.observe(ReflexMatchInput {
                         cycle: cycle_count,
-                        fingerprint: ReflexContextFingerprint::from_observation(&observation),
+                        fingerprint,
                         latent: latent.as_ref(),
                         jepa_usable,
                         who: &who_candidates,
@@ -4489,12 +5548,8 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.jepa = status;
                         metrics.metrics.reflex_match = reflex_matcher.last_status();
                     }
-                    if optional_work_allowed {
-                        if let Ok(bytes) = core.to_bytes() {
-                            let _ = std::fs::write(jepa_state_path(), bytes);
-                        }
-                    }
-                }
+                    latent
+                };
                 {
                     let knobs = rsi_runtime.core_knobs();
                     apollo_engine::engine::shadow_signals::set_rsi_core_overlay(
@@ -4520,21 +5575,45 @@ fn main() -> anyhow::Result<()> {
                         })
                         .cloned()
                 });
-                let survival_simulation_permit = value_handoff.as_ref().and_then(|handoff| {
+                let gpu_imagination_permit = value_handoff.as_ref().and_then(|handoff| {
                     handoff
                         .permits()
                         .iter()
                         .find(|permit| {
                             permit.job_id()
-                                == apollo_engine::engine::value_scheduler::JobId::SurvivalSimulation
+                                == apollo_engine::engine::value_scheduler::JobId::GpuImagination
                         })
                         .cloned()
                 });
+                let current_permit = |p: &apollo_engine::engine::value_scheduler::JobPermit| {
+                    value_metrics.world_snapshot.as_ref().is_some_and(|w| {
+                        apollo_engine::engine::optional_admission::permit_matches(
+                            w.identity,
+                            p.identity(),
+                        )
+                    })
+                };
+                let admission = optional_admissions.bind(
+                    continuity_daemon_epoch,
+                    cycle_count,
+                    value_metrics.world_snapshot.as_ref().map(|w| w.identity),
+                    value_scheduler_active,
+                    hardware_prediction_permit
+                        .as_ref()
+                        .is_some_and(current_permit),
+                    gpu_imagination_permit.as_ref().is_some_and(current_permit),
+                );
+                decision_ledger.record_optional_admission(admission);
+                daemon_wake_handler::mark(&mut wake_profile, "jepa");
                 let fabric_tick_started = Instant::now();
                 let fabric_submitted_before = heterogeneous_runtime
                     .as_ref()
                     .map_or(0, heterogeneous_tick::HeterogeneousRuntime::submitted_total);
-                let fabric_metrics = value_metrics.world_snapshot.as_ref().map(|world| {
+                // Existing workers must still drain; cold start must not spawn them during a veto.
+                let fabric_world = value_metrics.world_snapshot.as_ref().filter(|_| {
+                    heterogeneous_runtime.is_some() || admission.lanes.hardware.eligible()
+                });
+                let fabric_metrics = fabric_world.map(|world| {
                     if heterogeneous_runtime.is_none() {
                         heterogeneous_runtime =
                             Some(heterogeneous_tick::HeterogeneousRuntime::new(world));
@@ -4544,7 +5623,9 @@ fn main() -> anyhow::Result<()> {
                     {
                         1.0
                     } else {
-                        context_summary.map_or(0.0, |summary| summary.visual_change_q)
+                        context_summary
+                            .and_then(|summary| summary.measured_visual_change())
+                            .unwrap_or(0.0)
                     };
                     heterogeneous_workload_id = world.identity.workload_id;
                     heterogeneous_runtime
@@ -4556,10 +5637,14 @@ fn main() -> anyhow::Result<()> {
                             pressure: snapshot.pressure.memory_pressure,
                             p95_cycle_ms: overhead_input.p95_cycle_ms,
                             transition,
-                            interaction: context_summary
-                                .map_or(if interaction_active { 1.0 } else { 0.0 }, |summary| {
-                                    summary.interaction_q
-                                }),
+                            interaction: context_summary.map_or(
+                                if interaction_active { 1.0 } else { 0.0 },
+                                |summary| {
+                                    summary
+                                        .sampled_interaction()
+                                        .unwrap_or(if interaction_active { 1.0 } else { 0.0 })
+                                },
+                            ),
                             // Same normalization the published world feature
                             // vector already uses, so the model and the
                             // snapshot agree on what "io pressure" means.
@@ -4569,20 +5654,9 @@ fn main() -> anyhow::Result<()> {
                                 .map_or(0.0, |flow| {
                                     flow.traffic_bps as f64 / (8.0 * 1024.0 * 1024.0)
                                 }),
-                            optional_allowed: continuity_budget.max_workers > 0
-                                && continuity_budget.optional_rss_bytes > 0
-                                && value_scheduler_tick::optional_job_allowed(
-                                    value_scheduler_active,
-                                    overhead_budget.allow_speculation
-                                        && continuity_budget.speculation_allowed,
-                                    hardware_prediction_permit.is_some(),
-                                ),
-                            continuity_blocked: matches!(
-                                continuity_budget.state,
-                                apollo_engine::engine::continuity::ContinuityState::Protected
-                                    | apollo_engine::engine::continuity::ContinuityState::Emergency
-                                    | apollo_engine::engine::continuity::ContinuityState::Recovery
-                            ) || continuity_budget.deep_models_parked,
+                            admission: admission.lanes.hardware,
+                            optional_allowed: overhead_budget.allow_speculation
+                                && continuity_budget.speculation_allowed,
                             budget_allows_speculation: overhead_budget.allow_speculation
                                 && continuity_budget.speculation_allowed,
                             optional_recovery_healthy: !value_scheduler_active
@@ -4593,12 +5667,25 @@ fn main() -> anyhow::Result<()> {
                             thermal_nominal: snapshot.pressure.thermal_level == "nominal",
                         })
                 });
+                if fabric_metrics
+                    .as_ref()
+                    .is_some_and(|m| m.submitted_total > fabric_submitted_before)
+                {
+                    optional_lanes.record(
+                        false,
+                        Instant::now(),
+                        fabric_tick_started.elapsed().as_micros() as u64,
+                    );
+                }
                 if let Some(permit) = hardware_prediction_permit.as_ref() {
                     let elapsed_us = fabric_tick_started
                         .elapsed()
                         .as_micros()
                         .min(u128::from(u32::MAX)) as u32;
                     let status = match fabric_metrics.as_ref() {
+                        _ if !admission.lanes.hardware.eligible() => {
+                            apollo_engine::engine::value_scheduler::JobCompletionStatus::Cancelled
+                        }
                         Some(metrics) if metrics.submitted_total > fabric_submitted_before => {
                             apollo_engine::engine::value_scheduler::JobCompletionStatus::Succeeded
                         }
@@ -4607,11 +5694,17 @@ fn main() -> anyhow::Result<()> {
                         }
                         None => apollo_engine::engine::value_scheduler::JobCompletionStatus::Failed,
                     };
-                    let _ = value_scheduler_runtime.acknowledge(permit, elapsed_us, status);
+                    let charged_us = if admission.lanes.hardware.eligible() {
+                        elapsed_us
+                    } else {
+                        0
+                    };
+                    let _ = value_scheduler_runtime.acknowledge(permit, charged_us, status);
                 }
                 world_model.set_runtime_cycle(cycle_count);
                 {
                     let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.optional_admission = decision_ledger.optional_admission();
                     metrics.metrics.value_scheduler_phase = value_metrics.phase;
                     metrics.metrics.value_scheduler_blocker = value_metrics.blocker;
                     metrics.metrics.value_scheduler_valid_cycles = value_metrics.valid_cycles;
@@ -4625,6 +5718,8 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.value_scheduler_selected_total = value_metrics.selected_total;
                     metrics.metrics.value_scheduler_budget_us = value_metrics.budget_us;
                     metrics.metrics.value_scheduler_predicted_us = value_metrics.predicted_us;
+                    metrics.metrics.value_scheduler_cognitive_budget =
+                        value_metrics.cognitive_budget.clone();
                     metrics.metrics.value_scheduler_selection_latency_us =
                         value_metrics.selection_latency_us;
                     metrics.metrics.value_scheduler_max_selection_latency_us =
@@ -4723,48 +5818,60 @@ fn main() -> anyhow::Result<()> {
                 let capture_active = screen_capture_cache.check();
                 let secure_input_state =
                     apollo_engine::engine::realtime_signals::secure_event_input_state();
-                let micro_output =
-                    microexperiment_runtime.tick(microexperiment_tick::MicroexperimentTickInput {
-                        cycle: cycle_count,
-                        interaction_activations,
-                        interaction_ttl_band: &interaction_ttl_band,
-                        markov_applied,
-                        workload: foreground_app.as_deref().unwrap_or("idle"),
-                        inherited_safe: !Path::new(kill_switch_path()).exists()
-                            && !sleep_notifier.is_sleeping()
-                            && snapshot.pressure.memory_pressure.is_finite()
-                            && snapshot.pressure.memory_pressure < 0.55
-                            && matches!(
-                                snapshot
-                                    .pressure
-                                    .thermal_level
-                                    .to_ascii_lowercase()
-                                    .as_str(),
-                                "nominal" | "normal"
-                            )
-                            && !degraded,
-                        continuity_safe: matches!(
-                            continuity_budget.state,
-                            apollo_engine::engine::continuity::ContinuityState::Nominal
-                        ),
-                        budget_available: continuity_allows_experiments,
-                        profile_matches: parallel_runtime.build.expected_profile
-                            == parallel_runtime.build.effective_profile,
-                        experiments_enabled: experiments_opted_in,
-                        // `latest_context_summary` already enforces a five
-                        // second freshness bound. Consent and sensor freshness
-                        // are independent facts.
-                        privacy_known: context_summary.is_some(),
-                        secure_input_known: secure_input_state.is_some(),
-                        secure_input: secure_input_state.unwrap_or(false),
-                        screen_capture: capture_active,
-                        camera_active: user_audio || user_call,
-                        sensitive_context: user_call,
-                    });
+                let micro_input = microexperiment_tick::MicroexperimentTickInput {
+                    cycle: cycle_count,
+                    interaction_activations,
+                    interaction_ttl_band: &interaction_ttl_band,
+                    markov_applied,
+                    workload: foreground_app.as_deref().unwrap_or("idle"),
+                    inherited_safe: !Path::new(kill_switch_path()).exists()
+                        && !sleep_notifier.is_sleeping()
+                        && snapshot.pressure.memory_pressure.is_finite()
+                        && snapshot.pressure.memory_pressure < 0.55
+                        && matches!(
+                            snapshot
+                                .pressure
+                                .thermal_level
+                                .to_ascii_lowercase()
+                                .as_str(),
+                            "nominal" | "normal"
+                        )
+                        && !degraded,
+                    continuity_safe: matches!(
+                        continuity_budget.state,
+                        apollo_engine::engine::continuity::ContinuityState::Nominal
+                    ),
+                    budget_available: continuity_allows_experiments,
+                    profile_matches: parallel_runtime.build.expected_profile
+                        == parallel_runtime.build.effective_profile,
+                    experiments_enabled: experiments_opted_in,
+                    // `latest_context_summary` already enforces a five
+                    // second freshness bound. Consent and sensor freshness
+                    // are independent facts.
+                    privacy_known: context_summary.is_some(),
+                    secure_input_known: secure_input_state.is_some(),
+                    secure_input: secure_input_state.unwrap_or(false),
+                    screen_capture: capture_active,
+                    camera_active: user_audio || user_call,
+                    sensitive_context: user_call,
+                };
+                let micro_output = microexperiment_runtime.tick(micro_input);
                 let lab_proposed_total = micro_output.metrics.proposed_total;
                 let lab_eligible_total = micro_output.metrics.eligible_total;
-                let lab_opened_total = micro_output.metrics.randomized_total;
-                let lab_settled_total = micro_output.metrics.pair_gold_total;
+                // C9's causal funnel must not reinterpret historical weak Lab
+                // pair counts as verified new experiments after a restart.
+                // Keep observations/proposals visible, but only an exact
+                // issuer→probe→DecisionId contract can contribute opened or
+                // settled *causal* pair counters.
+                let (lab_opened_total, lab_settled_total) =
+                    if microexperiment_runtime.endpoint_contract_ready(cycle_count) {
+                        (
+                            micro_output.metrics.randomized_total,
+                            micro_output.metrics.pair_gold_total,
+                        )
+                    } else {
+                        (0, 0)
+                    };
                 let micro_metrics = micro_output.metrics;
                 for gold in &micro_output.pair_gold {
                     tracing::info!(
@@ -4834,6 +5941,10 @@ fn main() -> anyhow::Result<()> {
                         endpoint.rejected_incomplete_metadata;
                     metrics
                         .metrics
+                        .microexperiment_endpoint_invalid_utility_clock_total =
+                        endpoint.rejected_utility_clock;
+                    metrics
+                        .metrics
                         .microexperiment_endpoint_capacity_drops_total = endpoint.dropped_capacity;
                     metrics.metrics.microexperiment_endpoint_arms_expired_total =
                         endpoint.expired_arms;
@@ -4861,9 +5972,11 @@ fn main() -> anyhow::Result<()> {
                     .as_ref()
                     .is_some_and(|decision| decision.pause_learning);
                 let mut markov_exploration_environment = || {
+                    let vm = pressure_collector.latest();
                     capture_exploration_environment(
                         &state,
-                        pressure_collector.latest().memory_pressure,
+                        vm.memory_pressure,
+                        physical_vm_pressure_receipt(&vm, Instant::now()).is_some(),
                         build_tracker.phase,
                         markov_cognitive_paused,
                         learnable_params.fluidity_degraded_threshold,
@@ -4874,7 +5987,7 @@ fn main() -> anyhow::Result<()> {
                     temporal_weekday: markov_temporal_weekday,
                     decision_events: markov_decision_events,
                     survival_evidence: markov_survival_evidence,
-                    mut canary_utility_windows,
+                    canary_utility_windows: _markov_unissued_windows,
                     pending_prewarm: markov_pending_prewarm,
                 } = daemon_markov_tick::run_markov_tick(
                     foreground_app.as_deref(),
@@ -4889,7 +6002,7 @@ fn main() -> anyhow::Result<()> {
                     &mut markov_miss_count,
                     &state,
                     &collector,
-                    &process_tree,
+                    process_tree,
                     &coalition_tracker,
                     &mut cache_warmer,
                     &world_model,
@@ -4899,7 +6012,7 @@ fn main() -> anyhow::Result<()> {
                     &mut markov_exploration_environment,
                 );
 
-                {
+                let markov_expert_5s = {
                     let metrics = state.metrics.lock_recover();
                     let qos = foreground_pid.is_some();
                     let prewarm = markov_pending_prewarm.is_some();
@@ -4913,7 +6026,9 @@ fn main() -> anyhow::Result<()> {
                             .as_ref()
                             .map(|p| p.predicted_app.as_str()),
                     );
-                }
+                    (!metrics.metrics.markov_prediction_app.is_empty())
+                        .then_some(metrics.metrics.markov_prediction_5s)
+                };
 
                 // Micro-canary baseline is opened after CognitiveCore proposes
                 // prewarm. Opening it here would score an intervention Markov
@@ -4939,12 +6054,13 @@ fn main() -> anyhow::Result<()> {
                 // A process is considered foreground if it IS the foreground app or a
                 // descendant of it (via process tree), giving accurate foreground family
                 // detection for multi-process apps like Chrome, Electron, etc.
+                daemon_wake_handler::mark(&mut wake_profile, "fabric");
                 let _t_enrich_start = Instant::now();
                 let (proc_snaps, hunt_snaps, apple_platform_pids) =
                     process_enrichment::build_enriched_process_data_with_tree(
                         collector.system(),
                         foreground_pid,
-                        &process_tree,
+                        process_tree,
                         cycle_count,
                         prev_pressure_smooth,
                         hw_cores,
@@ -4958,7 +6074,8 @@ fn main() -> anyhow::Result<()> {
                 );
                 let all_proc_names: Vec<&str> =
                     proc_snaps.iter().map(|p| p.name.as_str()).collect();
-                let hour_of_day = Utc::now().hour() as u8;
+                let utc_now = Utc::now();
+                let hour_of_day = utc_now.hour() as u8;
 
                 // Pre-sleep unfreeze: release every SIGSTOP'd PID before kernel suspends.
                 // Extracted to daemon_process_collector::run_pre_sleep_unfreeze().
@@ -5040,7 +6157,9 @@ fn main() -> anyhow::Result<()> {
                 // Audit fix #5: Read cached hardware data from background SmcReader thread.
                 // No more blocking 500 ms powermetrics calls on the hot path.
                 {
-                    if let Some(hw) = smc_reader.latest() {
+                    if let Some(hw) = smc_reader.latest().filter(|hw| {
+                        daemon_thermal_tick::hardware_sample_fresh(hw.sampled_at, Instant::now())
+                    }) {
                         {
                             let mut m = state.metrics.lock_recover();
                             m.metrics.iokit_snapshots = smc_reader.success_count();
@@ -5053,20 +6172,15 @@ fn main() -> anyhow::Result<()> {
                                 .flatten();
                             m.metrics.iokit_package_watts = hw.power.package_watts;
                         }
-                        // Fix: wire SMC thermal_state → thermal_level_real every cycle.
-                        // Previously thermal_level_real only updated on rare OS thermal events
-                        // (reactor line ~427), leaving it "unknown" indefinitely on idle systems.
-                        let level_str = match hw.thermal_state {
-                            ThermalState::Normal => "nominal",
-                            ThermalState::Moderate => "moderate",
-                            ThermalState::Severe => "serious",
-                            ThermalState::Critical => "critical",
-                        };
-                        state.metrics.lock_recover().thermal_level_real = level_str.to_string();
+                        // The reactor owns the system thermal level; keep the hardware sample independent.
                         state.hardware.lock_recover().last_hw_snapshot = Some(hw);
                     } else {
                         apollo_engine::engine::lse_counters::LSE_COUNTERS
                             .set_iokit_errors(smc_reader.error_count());
+                        let mut m = state.metrics.lock_recover();
+                        m.metrics.iokit_p_cluster_temp = None;
+                        m.metrics.iokit_e_cluster_temp = None;
+                        m.metrics.iokit_package_watts = None;
                     }
                 }
 
@@ -5079,8 +6193,14 @@ fn main() -> anyhow::Result<()> {
                 }
 
                 // Snapshot hardware data once per cycle (avoids 6 redundant mutex+clone operations).
-                let cycle_hw_snap: Option<HardwareSnapshot> =
-                    state.hardware.lock_recover().last_hw_snapshot.clone();
+                let cycle_hw_snap: Option<HardwareSnapshot> = state
+                    .hardware
+                    .lock_recover()
+                    .last_hw_snapshot
+                    .clone()
+                    .filter(|hw| {
+                        daemon_thermal_tick::hardware_sample_fresh(hw.sampled_at, Instant::now())
+                    });
 
                 // ── LearningContext: group the 9 learning subsystems for this cycle ──
                 let mut lctx = LearningContext::new(
@@ -5110,31 +6230,12 @@ fn main() -> anyhow::Result<()> {
                     if let Some(hw) = &cycle_hw_snap {
                         thermal_bailout.evaluate(hw)
                     } else {
-                        thermal_bailout.evaluate(&HardwareSnapshot {
-                            thermal_state:
-                                apollo_engine::engine::iokit_sensors::ThermalState::Normal,
-                            temps: apollo_engine::engine::iokit_sensors::ClusterTemps {
-                                p_cluster_celsius: None,
-                                e_cluster_celsius: None,
-                                gpu_celsius: None,
-                                nand_celsius: None,
-                            },
-                            temps_estimated: false,
-                            sampled_at: Instant::now(),
-                            power: apollo_engine::engine::iokit_sensors::PowerReading {
-                                package_watts: None,
-                                cpu_watts: None,
-                                gpu_watts: None,
-                                dram_watts: None,
-                                ane_watts: None,
-                                ane_util_pct: None,
-                                ane_tflops: None,
-                            },
-                            p_cluster_util: None,
-                            e_cluster_util: None,
-                            battery_percent: None,
-                            battery_watts: None,
-                        })
+                        // Missing/stale Source SMC is Unknown, not a new
+                        // hardware-normal observation timestamped NOW.
+                        // Do not fabricate four cooling confirmations,
+                        // accidentally revert hysteresis, or initiate native
+                        // thermal acts from absent physical evidence.
+                        thermal_bailout.observe_unavailable()
                     }
                 };
                 let thermal_emergency = thermal_action.force_ecores;
@@ -5180,15 +6281,37 @@ fn main() -> anyhow::Result<()> {
                 );
                 cycle_decision_events.extend_buffer(&thermal_freeze_output.decision_events);
 
-                // HwPredictor: schedule hardware signals every 10 cycles (~5s at normal rate).
-                // Cache and bandwidth probes run on a dedicated worker; completed samples
-                // provide advance warning before metrics APIs catch up.
+                // Read birth and switches in one syscall. A result acquired before
+                // the current focus cannot be labelled with the new workload.
+                let fg_sample = foreground_pid.and_then(proc_taskinfo::switches_with_birth);
+                let fg_at = Instant::now();
+                let fg_csw = foreground_switches.observe(foreground_pid, fg_sample, fg_at);
+                let focus = foreground_pid
+                    .zip(fg_sample)
+                    .map(|(pid, (sec, usec, _))| (pid, sec, usec));
+                // Idle is observed context, not a failed foreground lookup.
+                let focus_scope = (foreground_idle, focus);
+                if Some(focus_scope) != probe_focus {
+                    probe_focus = Some(focus_scope);
+                    probe_focus_since = fg_at;
+                }
+                // HwPredictor: don't compete with resume or carry hardware
+                // measurements across a sleep boundary.
+                let probe_allowed = sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                    && !wake_just_detected
+                    && native_wake.is_none();
+                let probe_epoch = probe_allowed.then_some(cycle_power_epoch);
+                let mut probe_sampled_at = None;
                 let (hw_pressure, jitter_us, hw_features) = if let Some(snap) =
-                    hw_predictor_worker.poll_and_schedule(cycle_count)
+                    hw_predictor_worker.poll_when(cycle_count, probe_epoch)
                 {
                     if snap.is_critical() {
-                        state.metrics.lock_recover().fast_tick_until =
-                            Some(Instant::now() + Duration::from_secs(15));
+                        let mut m = state.metrics.lock_recover();
+                        m.fast_tick_until = daemon_reactor::extend_fast_tick(
+                            m.fast_tick_until,
+                            Instant::now() + Duration::from_secs(15),
+                        );
+                        drop(m);
                         println!(
                             "hw_predictor: CRITICAL — jitter={}µs throughput={}Mips cache={}µs → fast-tick engaged",
                             snap.jitter_us, snap.throughput_mips, snap.cache_latency_us
@@ -5199,14 +6322,24 @@ fn main() -> anyhow::Result<()> {
                             snap.jitter_us, snap.throughput_mips, snap.cache_latency_us
                         );
                     }
+                    probe_sampled_at = Some(snap.sampled_at);
                     let feat = HwFeatures {
                         throughput_mips: snap.throughput_mips as f64,
                         jitter_us: snap.jitter_us as f64,
                         cache_latency_us: snap.cache_latency_us as f64,
                     };
-                    (snap.overall, snap.jitter_us, Some(feat))
+                    let labelled = snap.valid_for_learning()
+                        && (focus.is_some() || foreground_idle)
+                        && snap.sampled_at >= probe_focus_since;
+                    (snap.overall, snap.jitter_us, labelled.then_some(feat))
                 } else {
                     (HwPressure::Nominal, 0u64, None)
+                };
+                let probe_current = || {
+                    sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                        && probe_sampled_at.is_some_and(|at| {
+                            at.elapsed() <= latency_monitor::LATENCY_MAX_SAMPLE_AGE
+                        })
                 };
 
                 // ThermalManager + GPUManager tick.
@@ -5230,9 +6363,10 @@ fn main() -> anyhow::Result<()> {
 
                 // EMA interactivity classifier: cpu_wall_ratio per PID from rusage deltas.
                 // Extracted to daemon_rusage_tick::compute_cpu_wall_ratios (Wave 33).
+                daemon_wake_handler::mark(&mut wake_profile, "enrich");
                 let _t_rusage_start = Instant::now();
                 let cpu_wall_ratios = daemon_rusage_tick::compute_cpu_wall_ratios(
-                    &snapshot,
+                    &mut snapshot,
                     &mut last_rusage_at,
                     &mut rusage_cpu_prev,
                 );
@@ -5303,16 +6437,10 @@ fn main() -> anyhow::Result<()> {
                         local_consolidator.total_system1_updates;
                 }
 
-                let mut reactor_weight = apollo_engine::engine::lse_counters::LSE_COUNTERS
-                    .snapshot()
-                    .reactor_event_weight;
-                reactor_weight = (reactor_weight * 0.75).clamp(0.0, 1.0);
-                // Persist the decayed value back so the next snapshot reads the
-                // post-decay state, not the pre-decay sticky 1.0. Without this,
-                // reactor_weight stays pinned at 1.0 after any reactor pulse until
-                // metrics_reporter overwrites it.
-                apollo_engine::engine::lse_counters::LSE_COUNTERS
-                    .set_reactor_event_weight(reactor_weight);
+                let mut reactor_weight = daemon_reactor::event_weight(
+                    reactor_event_tail,
+                    reactor_urgency.take(Instant::now()),
+                );
 
                 // kqueue: consume VM pressure events (kernel push, zero latency).
                 // Extracted to daemon_kqueue_tick::run_kqueue_tick (Wave 26).
@@ -5330,6 +6458,7 @@ fn main() -> anyhow::Result<()> {
                     &identity_cache,
                     Some(lf_metrics),
                 );
+                reactor_event_tail = reactor_weight;
 
                 // hw_predictor can elevate pressure before standard metrics catch up.
                 let hw_boost = match hw_pressure {
@@ -5341,13 +6470,17 @@ fn main() -> anyhow::Result<()> {
                     ((snapshot.cpu.global_usage as f64 / 100.0) + hw_boost).clamp(0.0, 1.0);
                 let batt_boost = battery_pressure_boost(&power_mgr);
 
-                // ── IOReport: P/E cluster utilization + real power telemetry ──
                 // ── Per-cycle sensor telemetry pass (Strangler Fig extraction) ──
-                // IOReport delta, SMC direct, KPC IPC, Rosetta poll, per-process
+                // Cached IOReport, SMC direct, KPC IPC, Rosetta poll, per-process
                 // energy ranking + hint maps, syscall-aware JIT detection,
                 // IOPMrootDomain thermal, and upstream boost factors (mem-bw,
                 // SMC thermal, battery overheat). No lock acquisition, never
                 // blocks. See `daemon_sensor_tick` module. [Fowler 2004]
+                if !sleep_notifier.is_sleeping() {
+                    if let Some(source) = ioreport.as_mut() {
+                        source.request_sample(Instant::now());
+                    }
+                }
                 let daemon_sensor_tick::SensorTickOutput {
                     kpc_snap,
                     energy_pid_results,
@@ -5366,9 +6499,7 @@ fn main() -> anyhow::Result<()> {
                     &snapshot,
                     cycle_count,
                     cycle_dt_secs,
-                    &mut ioreport,
-                    &mut last_ioreport,
-                    &mut last_ioreport_sample,
+                    last_ioreport.as_ref(),
                     &smc_direct,
                     &mut last_smc,
                     &mut kpc_reader,
@@ -5376,6 +6507,10 @@ fn main() -> anyhow::Result<()> {
                     &mut energy_pid_tracker,
                     &mut syscall_classifier,
                 );
+                {
+                    let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.sampled_process_io_mbps = energy_pid_tracker.sampled_io_mbps();
+                }
 
                 // ── Feature 1: LLM Inference Mode ─────────────────────────────
                 // Detect ollama/llama.cpp/MLX and boost pressure gates aggressively.
@@ -5403,7 +6538,7 @@ fn main() -> anyhow::Result<()> {
                     &state,
                     &thermal_action,
                     foreground_pid,
-                    &mut rt_boosted_pid,
+                    &mut rt_boosted_process,
                     &mut continuity_guardian,
                 );
 
@@ -5474,6 +6609,108 @@ fn main() -> anyhow::Result<()> {
                     .sum();
                 let interactive_heavy = interactive_cpu_sum >= 60.0;
 
+                // Prepare bounded process/session observations before taking
+                // the shared metrics lock. The process-pair scan, policy read,
+                // map rebuild, and energy ranking can allocate or take time;
+                // none needs access to metrics while it runs.
+                let energy_summary = lctx.energy_tracker.session_summary();
+                let energy_top_consumers = lctx
+                    .energy_tracker
+                    .top_consumers(5)
+                    .into_iter()
+                    .map(|e| EnergyConsumerInfo {
+                        name: e.name,
+                        current_watts: e.current_watts,
+                        percentage: e.percentage_of_total,
+                    })
+                    .collect();
+
+                // Cache-contention observations and blocked decision events
+                // retain their original sequence and protection gates. The
+                // metrics field previously passed here was assigned from this
+                // very same per-cycle pressure snapshot.
+                let contention = {
+                    let system_ipc = kpc_snap.as_ref().map(|k| k.ipc).unwrap_or(0.0);
+                    let proc_list: Vec<(u32, String, f32)> = proc_snaps
+                        .iter()
+                        .map(|p| (p.pid, p.name.clone(), p.cpu_percent))
+                        .collect();
+                    let pressure = snapshot.pressure.memory_pressure;
+                    let contention =
+                        contention_detector.tick(system_ipc, &proc_list, pressure, 15.0);
+                    if contention.score > 0.45 && pressure > 0.30 && !contention.pairs.is_empty() {
+                        let policy_prot = state
+                            .policy
+                            .lock_recover()
+                            .learned_policy
+                            .protected_patterns
+                            .clone();
+                        for pair in &contention.pairs {
+                            if pair.confidence() < 0.25 {
+                                continue;
+                            }
+                            let protected = |name: &str| {
+                                is_protected_name(name)
+                                    || policy_prot.iter().any(|p| {
+                                        name.to_ascii_lowercase().contains(&p.to_ascii_lowercase())
+                                    })
+                            };
+                            if protected(&pair.heavy_name) || protected(&pair.light_name) {
+                                for (pid, tier) in [
+                                    (pair.heavy_pid, SchedulingTier::Foreground),
+                                    (pair.light_pid, SchedulingTier::Background),
+                                ] {
+                                    let tier_name = match tier {
+                                        SchedulingTier::Foreground => "foreground",
+                                        SchedulingTier::Normal => "normal",
+                                        SchedulingTier::Background => "background",
+                                    };
+                                    cycle_decision_events.push(
+                                        apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                                            format!("contention:mach_tier:{tier_name}"),
+                                            format!("pid:{pid}"),
+                                            cycle_count,
+                                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                                            "contention-separation",
+                                            "protected by contention safety gate",
+                                        ),
+                                    );
+                                }
+                                continue;
+                            }
+                            for (pid, tier) in [
+                                (pair.heavy_pid, SchedulingTier::Foreground),
+                                (pair.light_pid, SchedulingTier::Background),
+                            ] {
+                                cycle_decision_events.push(contention_mach_tier_blocked_event(
+                                    cycle_count,
+                                    pid,
+                                    tier,
+                                    "contention Mach tier requires unified cognitive admission",
+                                ));
+                            }
+                        }
+                    }
+                    // GC dead PIDs after evaluating this cycle, every 100 cycles.
+                    if cycle_count.is_multiple_of(100) {
+                        let alive: std::collections::HashSet<u32> =
+                            proc_snaps.iter().map(|p| p.pid).collect();
+                        contention_detector.gc(&alive);
+                    }
+                    contention
+                };
+
+                let win = {
+                    let proc_pairs: Vec<(u32, &str)> = proc_snaps
+                        .iter()
+                        .map(|p| (p.pid, p.name.as_str()))
+                        .collect();
+                    // Reuse the per-cycle foreground snapshot; detect() may
+                    // spawn lsappinfo or osascript and must remain outside
+                    // the global state.metrics lock.
+                    window_sensor.tick(&proc_pairs, fg_state.name())
+                };
+
                 // Populate real pressure metrics for observability.
                 // Phase 0 lock-decomp instrumentation: time wait + hold of
                 // the longest known metrics-lock hold (~410 LoC).
@@ -5515,11 +6752,8 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.cpu_pegged_fraction = pd.cpu_saturation.pegged_fraction;
                     if let Ok(tracker) = apollo_engine::engine::contention_tracker::global().lock()
                     {
-                        // Threshold 0.85: Darwin's ri_runnable_time accumulates
-                        // run-queue wait time on EVERY scheduling quantum, so the
-                        // baseline ratio for any moderately active process is
-                        // already ~0.7 under cpu_mean_busy ~0.4. 0.85 means
-                        // "actually starved", not "compitiendo bajo carga normal".
+                        // Keep the existing conservative gate on the estimated
+                        // off-CPU share; runnable time alone includes execution.
                         metrics.metrics.stall_fraction = tracker.stall_fraction(0.85);
                         // Same journey: the compositor-CPU reading cannot see
                         // run-queue starvation, so fluidity never did either.
@@ -5539,6 +6773,8 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.reactor_events_mem = rs_mem;
                         metrics.metrics.reactor_events_thermal = rs_thermal;
                         metrics.metrics.reactor_events_spawn = rs_spawn;
+                        metrics.metrics.reactor_spawn_wake_requests =
+                            metrics.reactor_status.spawn_wake_requests;
                         metrics.metrics.reactor_events_power = rs_power;
                         metrics.metrics.reactor_last_event_at = rs_last_at;
                         metrics.metrics.reactor_last_error = rs_last_err;
@@ -5584,9 +6820,9 @@ fn main() -> anyhow::Result<()> {
                         _ => None,
                     };
                     metrics.metrics.foreground_idle = foreground_idle;
+                    metrics.metrics.foreground_detection_state = fg_state.as_str().to_string();
 
                     // Energy tracking metrics.
-                    let energy_summary = lctx.energy_tracker.session_summary();
                     metrics.metrics.energy_savings_wh = Some(energy_summary.estimated_savings_wh);
                     metrics.metrics.energy_co2_avoided_g =
                         Some(energy_summary.estimated_co2_avoided_kg * 1000.0);
@@ -5620,57 +6856,39 @@ fn main() -> anyhow::Result<()> {
                         .and_then(|h| h.power.package_watts)
                         .map(|w| w as f64)
                         .or(last_smc.as_ref().and_then(|s| s.system_power_watts));
-                    metrics.metrics.energy_top_consumers = lctx
-                        .energy_tracker
-                        .top_consumers(5)
-                        .into_iter()
-                        .map(|e| EnergyConsumerInfo {
-                            name: e.name,
-                            current_watts: e.current_watts,
-                            percentage: e.percentage_of_total,
-                        })
-                        .collect();
+                    metrics.metrics.energy_top_consumers = energy_top_consumers;
 
                     // Process tree metrics (informational).
                     metrics.metrics.process_tree_groups = process_tree.group_count();
                     metrics.metrics.process_tree_total = process_tree.len();
 
-                    // IOReport hardware telemetry — DEPRECATED on macOS 26+
-                    // (requires Apple-private entitlements unavailable to
-                    // third-party binaries). When subscription is None, fall
-                    // expose cluster fields as unavailable zeros and preserve
-                    // package power from the public powermetrics path. Do not
-                    // relabel aggregate CPU as P-cluster activity.
-                    // Published unconditionally: derived from the Option, so
-                    // the no-snapshot path — the live one on macOS 26+ — can
-                    // no longer leave the status empty and have it read as
-                    // "no opinion" instead of "the sensor is gone".
+                    // Keep the old scalar fields compatible, but do not infer
+                    // per-subsystem availability from a partial subscription.
                     metrics.metrics.ioreport_ane_observation =
                         apollo_engine::engine::ioreport::ane_observation_of(last_ioreport.as_ref())
                             .to_string();
-                    // Whether the cluster/GPU percentages below are
-                    // measurements at all. The else branch writes zeros the
-                    // comment above already calls "unavailable zeros"; this is
-                    // what tells them apart from a genuinely idle machine.
                     metrics.metrics.ioreport_available = last_ioreport.is_some();
-                    if let Some(ref ir) = last_ioreport {
-                        metrics.metrics.ioreport_p_cluster_pct = ir.p_cluster_pct;
-                        metrics.metrics.ioreport_e_cluster_pct = ir.e_cluster_pct;
-                        metrics.metrics.ioreport_gpu_pct = ir.gpu_pct;
-                        metrics.metrics.ioreport_ane_busy = ir.ane_busy;
-                        metrics.metrics.ioreport_cpu_mw = ir.cpu_mw;
-                        metrics.metrics.ioreport_total_watts = ir.total_watts();
+                    let empty_ioreport =
+                        apollo_engine::engine::ioreport::IOReportSnapshot::default();
+                    let ir = last_ioreport.as_ref().unwrap_or(&empty_ioreport);
+                    metrics.metrics.ioreport_p_cluster_pct = ir.p_cluster_pct;
+                    metrics.metrics.ioreport_e_cluster_pct = ir.e_cluster_pct;
+                    metrics.metrics.ioreport_p_cluster_cores = ir.p_cluster_cores;
+                    metrics.metrics.ioreport_e_cluster_cores = ir.e_cluster_cores;
+                    metrics.metrics.ioreport_gpu_pct = ir.gpu_pct;
+                    metrics.metrics.ioreport_ane_busy = ir.ane_busy;
+                    metrics.metrics.ioreport_cpu_mw = ir.cpu_mw;
+                    let watts = ir.total_watts();
+                    metrics.metrics.ioreport_total_watts = if watts > 0.0 {
+                        watts
                     } else {
-                        metrics.metrics.ioreport_p_cluster_pct = 0.0;
-                        metrics.metrics.ioreport_e_cluster_pct = 0.0;
-                        metrics.metrics.ioreport_gpu_pct = 0.0;
-                        metrics.metrics.ioreport_total_watts = cycle_hw_snap
+                        cycle_hw_snap
                             .as_ref()
                             .and_then(|h| h.power.package_watts)
                             .map(f64::from)
                             .or_else(|| last_smc.as_ref().and_then(|s| s.system_power_watts))
-                            .unwrap_or(0.0);
-                    }
+                            .unwrap_or(0.0)
+                    };
 
                     // SMC direct metrics. 2026-05-14: bit-rotted on macOS 26
                     // Tahoe — AppleSMC userclient struct layout changed.
@@ -5721,86 +6939,9 @@ fn main() -> anyhow::Result<()> {
                     //   4. Pressure > 0.30 (only under real load)
                     //
                     // [Apple WWDC21 "Optimize for Apple Silicon" — P/E cluster semantics]
-                    {
-                        let system_ipc = kpc_snap.as_ref().map(|k| k.ipc).unwrap_or(0.0);
-                        let proc_list: Vec<(u32, String, f32)> = proc_snaps
-                            .iter()
-                            .map(|p| (p.pid, p.name.clone(), p.cpu_percent))
-                            .collect();
-                        let pressure = metrics.metrics.memory_pressure;
-                        let contention =
-                            contention_detector.tick(system_ipc, &proc_list, pressure, 15.0);
-                        metrics.metrics.contention_score = contention.score;
-                        metrics.metrics.contention_heavy_count = contention.heavy_count;
-                        metrics.metrics.contention_pairs_active = contention.pairs.len() as u32;
-
-                        // Apply cluster separation for confirmed pairs.
-                        if contention.score > 0.45
-                            && pressure > 0.30
-                            && !contention.pairs.is_empty()
-                        {
-                            let policy_prot = state
-                                .policy
-                                .lock_recover()
-                                .learned_policy
-                                .protected_patterns
-                                .clone();
-                            for pair in &contention.pairs {
-                                if pair.confidence() < 0.25 {
-                                    continue;
-                                }
-                                // [Saltzer & Kaashoek 2009] single truth point.
-                                let protected = |name: &str| {
-                                    is_protected_name(name)
-                                        || policy_prot.iter().any(|p| {
-                                            name.to_ascii_lowercase()
-                                                .contains(&p.to_ascii_lowercase())
-                                        })
-                                };
-                                if protected(&pair.heavy_name) || protected(&pair.light_name) {
-                                    for (pid, tier) in [
-                                        (pair.heavy_pid, SchedulingTier::Foreground),
-                                        (pair.light_pid, SchedulingTier::Background),
-                                    ] {
-                                        let tier_name = match tier {
-                                            SchedulingTier::Foreground => "foreground",
-                                            SchedulingTier::Normal => "normal",
-                                            SchedulingTier::Background => "background",
-                                        };
-                                        cycle_decision_events.push(
-                                            apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
-                                                format!("contention:mach_tier:{tier_name}"),
-                                                format!("pid:{pid}"),
-                                                cycle_count,
-                                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
-                                                "contention-separation",
-                                                "protected by contention safety gate",
-                                            ),
-                                        );
-                                    }
-                                    continue;
-                                }
-                                for (pid, tier) in [
-                                    (pair.heavy_pid, SchedulingTier::Foreground),
-                                    (pair.light_pid, SchedulingTier::Background),
-                                ] {
-                                    cycle_decision_events.push(contention_mach_tier_blocked_event(
-                                        cycle_count,
-                                        pid,
-                                        tier,
-                                        "contention Mach tier requires unified cognitive admission",
-                                    ));
-                                }
-                            }
-                        }
-
-                        // GC dead PIDs every 100 cycles
-                        if cycle_count.is_multiple_of(100) {
-                            let alive: std::collections::HashSet<u32> =
-                                proc_snaps.iter().map(|p| p.pid).collect();
-                            contention_detector.gc(&alive);
-                        }
-                    }
+                    metrics.metrics.contention_score = contention.score;
+                    metrics.metrics.contention_heavy_count = contention.heavy_count;
+                    metrics.metrics.contention_pairs_active = contention.pairs.len() as u32;
 
                     // Window/app lifecycle sensor — process diff for tab/app events.
                     // [Hellerstein 2004] Feed-forward: act on disturbance (tab close),
@@ -5809,41 +6950,21 @@ fn main() -> anyhow::Result<()> {
                     // [Pirolli & Card 1999] session phase | [Denning 1968] pressure floor
                     // Window sensor: full delta with session intelligence.
                     // [Pirolli & Card 1999] session phase | [Denning 1968] pressure floor
-                    let (win_tab_delta, win_freed_heavy) = {
-                        let fg_name = match fg_detector.detect() {
-                            ForegroundState::App(ref a) => a.name.clone(),
-                            _ => String::new(),
-                        };
-                        let proc_pairs: Vec<(u32, &str)> = proc_snaps
-                            .iter()
-                            .map(|p| (p.pid, p.name.as_str()))
-                            .collect();
-                        let win = window_sensor.tick(
-                            &proc_pairs,
-                            if fg_name.is_empty() {
-                                None
-                            } else {
-                                Some(fg_name.as_str())
-                            },
-                        );
-                        metrics.metrics.window_tab_delta = win.tab_delta;
-                        metrics.metrics.window_renderer_count = win.renderer_count;
-                        metrics.metrics.window_freed_heavy_app = win.freed_heavy_app;
-                        metrics.metrics.window_tab_velocity_ema = win.tab_velocity_ema;
-                        metrics.metrics.window_pressure_floor = win.pressure_floor_correction;
-                        metrics.metrics.window_session_phase = format!("{:?}", win.session_phase);
-                        metrics.metrics.window_workload_intent =
-                            format!("{:?}", win.workload_intent);
-                        // Lift to outer scope for reactor_weight section.
-                        win_session_phase = win.session_phase;
-                        win_workload_intent = win.workload_intent;
-                        win_pressure_floor = win.pressure_floor_correction;
-                        (win.tab_delta, win.freed_heavy_app)
-                    };
+                    metrics.metrics.window_tab_delta = win.tab_delta;
+                    metrics.metrics.window_renderer_count = win.renderer_count;
+                    metrics.metrics.window_freed_heavy_app = win.freed_heavy_app;
+                    metrics.metrics.window_tab_velocity_ema = win.tab_velocity_ema;
+                    metrics.metrics.window_pressure_floor = win.pressure_floor_correction;
+                    metrics.metrics.window_session_phase = format!("{:?}", win.session_phase);
+                    metrics.metrics.window_workload_intent = format!("{:?}", win.workload_intent);
+                    // Lift to outer scope for reactor_weight section.
+                    win_session_phase = win.session_phase;
+                    win_workload_intent = win.workload_intent;
+                    win_pressure_floor = win.pressure_floor_correction;
                     // Feed-forward relief: tabs closed or heavy app quit → RAM freed soon.
-                    if win_tab_delta < -1 || win_freed_heavy {
+                    if win.tab_delta < -1 || win.freed_heavy_app {
                         window_relief_cycles = window_relief_cycles.max(3);
-                    } else if win_tab_delta < 0 {
+                    } else if win.tab_delta < 0 {
                         window_relief_cycles = window_relief_cycles.max(2);
                     }
 
@@ -5854,9 +6975,18 @@ fn main() -> anyhow::Result<()> {
                         let fl_sig = daemon_fluidity_tick::run_fluidity_tick(
                             daemon_fluidity_tick::FluidityTickInput {
                                 proc_snaps: &proc_snaps,
-                                cycle_hw_snap: cycle_hw_snap.as_ref(),
+                                gpu: daemon_fluidity_tick::fluidity_gpu(
+                                    gpu_residency.map(|mut s| {
+                                        s.age_ms = s.age_ms.saturating_add(
+                                            residency_checked_at.elapsed().as_millis() as u64,
+                                        );
+                                        s
+                                    }),
+                                    smc_reader.gpu_watts_sample(),
+                                    hw_cores,
+                                    Instant::now(),
+                                ),
                                 cycle_dt_secs: cycle_dt_secs as f32,
-                                hardware_cores: hw_cores,
                                 stutter: apollo_engine::engine::fluidity::StutterEvidence {
                                     refault_bytes_per_sec: cycle_refault_pages_per_sec.max(0.0)
                                         * memory_capabilities.page_size_bytes as f64,
@@ -5872,6 +7002,7 @@ fn main() -> anyhow::Result<()> {
                         .fl_signal;
 
                         // Wire into RuntimeMetrics for status/dashboard reporting
+                        metrics.metrics.fluidity_gpu = fl_sig.gpu_render_load;
                         metrics.metrics.fluidity_score = fl_sig.fluidity_score;
                         metrics.metrics.window_op_active = fl_sig.window_op_active;
                         metrics.metrics.app_launching = fl_sig.app_launching;
@@ -5885,6 +7016,9 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.si_p_jank_60s = p_jank_60s;
                         // Also update windowserver_cpu_pct (existing field)
                         metrics.metrics.windowserver_cpu_pct = fl_sig.windowserver_cpu_ema;
+                        metrics.metrics.windowserver_cpu_observed =
+                            local_policy_learning::windowserver_cpu_observation(&snapshot)
+                                .is_some();
                     }
 
                     // Build progress tick — updates build_tracker.phase and
@@ -6023,25 +7157,24 @@ fn main() -> anyhow::Result<()> {
 
                 // Phase 3: Feature-based workload classification.
                 let workload_mode: WorkloadMode = {
-                    let ratios: Vec<f64> = snapshot
+                    let (sum, count) = snapshot
                         .top_processes
                         .iter()
-                        .filter_map(|p| p.cpu_wall_ratio.map(|r| r as f64))
-                        .collect();
-                    let avg_cpu_wall_ratio = if ratios.is_empty() {
-                        0.0
-                    } else {
-                        ratios.iter().sum::<f64>() / ratios.len() as f64
-                    };
+                        .filter_map(|p| p.cpu_wall_ratio)
+                        .fold((0.0, 0u32), |(sum, n), ratio| {
+                            (sum + f64::from(ratio), n + 1)
+                        });
+                    let avg_cpu_wall_ratio = (count > 0).then(|| sum / f64::from(count));
                     let build_tool_count = all_proc_names
                         .iter()
                         .filter(|n| is_build_tool_name(n))
                         .count() as f64;
-                    let gpu_watts = cycle_hw_snap
-                        .as_ref()
-                        .and_then(|h| h.power.gpu_watts)
-                        .unwrap_or(0.0);
-                    let gpu_active = if gpu_watts > 2.0 { 1.0 } else { 0.0 };
+                    let gpu_active = gpu_residency.and_then(|mut sample| {
+                        sample.age_ms = sample
+                            .age_ms
+                            .saturating_add(residency_checked_at.elapsed().as_millis() as u64);
+                        sample.fraction()
+                    });
                     let total_rss_gb = snapshot
                         .top_processes
                         .iter()
@@ -6189,6 +7322,7 @@ fn main() -> anyhow::Result<()> {
                 // signal-intelligence block (Kalman/CUSUM/Entropy/Hazard/LV/MPC
                 // + ODE + downstream forecasting). Nests the existing tiny
                 // ReasonSignalTick span — independent counter, intentional.
+                daemon_wake_handler::mark(&mut wake_profile, "rusage_policy");
                 let _t_signalintel_start = Instant::now();
                 maintenance_state
                     .tick_compressor_status(snapshot.pressure.swap_delta_bytes_per_sec);
@@ -6215,6 +7349,107 @@ fn main() -> anyhow::Result<()> {
                     &fluidity_state,
                     cycle_count,
                 );
+                // Freeze the prediction now, not when a future label arrives.
+                let forecast_issued_at = Instant::now();
+                let origin = expert_memory::Origin {
+                    installation: installation_id,
+                    hardware: hierarchy_hardware,
+                    generation: cognitive_runtime.generation().id.0,
+                };
+                let scope = (origin, runtime_capability_graph.revision);
+                cognitive_runtime.resources.bind(origin);
+                let session_changed =
+                    value_metrics
+                        .world_snapshot
+                        .as_deref()
+                        .is_some_and(|world| {
+                            let session =
+                                (world.identity.daemon_epoch, world.identity.session_revision);
+                            expert_session
+                                .replace(session)
+                                .is_some_and(|old| old != session)
+                        });
+                if cognitive_runtime.experts.bind(origin)
+                    || expert_scope.is_some_and(|previous| previous != scope)
+                    || session_changed
+                {
+                    cognitive_runtime.experts.clear_trust();
+                    cognitive_runtime.resources.invalidate();
+                    native_resource_projector.invalidate();
+                    forecast_harness.invalidate_scope();
+                }
+                expert_scope = Some(scope);
+                cognitive_runtime.experts.report.qualified.fill(false);
+                let mut resource_signals = None;
+                let pressure_forecast = value_metrics.world_snapshot.as_deref().and_then(|world| {
+                    let physical = understanding_pressure_sample?;
+                    if dry_run
+                        || kill_switch
+                        || wake_just_detected
+                        || !sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                        || maintenance_state.is_purge_recent(30)
+                        || prev_cog_decision.as_ref().is_some_and(|d| d.pause_learning)
+                        || sense_vm_pressure_age(Some(physical), forecast_issued_at)
+                            == Duration::MAX
+                        || physical.2 != snapshot.pressure.memory_pressure_raw
+                        || (physical.2 == 0.0 && snapshot.pressure.memory_pressure != 0.0)
+                        || jepa_resumed.is_some_and(|floor| physical.0 <= floor)
+                    {
+                        return None;
+                    }
+                    let identity =
+                        apollo_engine::engine::cognitive_contract::CognitiveIdentity::try_new(
+                            world.identity,
+                            cognitive_runtime.generation().id,
+                        )
+                        .ok()?;
+                    let allow_candidate = continuity_budget.state == ContinuityState::Nominal
+                        && !thermal_emergency
+                        && overhead_budget.allow_speculation
+                        && !continuity_budget.deep_models_parked;
+                    let trial = if allow_candidate && runtime_capability_graph.revision != 0 {
+                        let signals = expert_memory::Signals {
+                            jepa_novelty: jepa_advice
+                                .filter(|s| s.scope == jepa_scope && !s.ood)
+                                .map(|s| s.novelty),
+                            world_drift: (world_model.curated_observations() > 0)
+                                .then_some(world_model.natural_drift),
+                            markov_within_5s: markov_expert_5s,
+                            mpc: lctx
+                                .signal_intel
+                                .mpc_evaluated()
+                                .then_some(signal_digest.mpc_recommendation),
+                            nars_drift: (!lctx.outcome_tracker.drift_detector.is_empty())
+                                .then(|| lctx.outcome_tracker.nars_drift_score()),
+                            rsi_canary: (rsi_enabled
+                                && rsi_runtime.active_generation().0 == origin.generation)
+                                .then(|| rsi_runtime.canary_running()),
+                        };
+                        resource_signals = Some(signals);
+                        cognitive_runtime.experts.propose(
+                            forecast_issued_at,
+                            workload_mode,
+                            physical.2,
+                            signal_digest.pressure_predicted_5s,
+                            signals,
+                        )
+                    } else {
+                        None
+                    };
+                    Some(forecast_harness::Forecast {
+                        identity,
+                        trial,
+                        mode: workload_mode,
+                        cycle: cycle_count,
+                        issued_at: forecast_issued_at,
+                        physical,
+                        allow_candidate,
+                        predicted: [
+                            signal_digest.pressure_predicted_5s,
+                            signal_digest.pressure_predicted_30s,
+                        ],
+                    })
+                });
                 last_pressure_velocity = new_lpv;
                 prev_entropy_anomaly = new_entropy;
                 lf_metrics.record_stage(
@@ -6288,6 +7523,143 @@ fn main() -> anyhow::Result<()> {
                     (reclaim, normalized, regime, swap_forecast)
                 };
                 last_memory_regime = memory_regime.clone();
+                let resource_permitted;
+                let mv_cpu_observation = {
+                    let pd = pressure_collector.latest();
+                    let descriptive_pressure = forecast_harness
+                        .descriptive(pressure_forecast.filter(|_| normalized_memory_state.valid));
+                    let mut metrics = state.metrics.lock_recover();
+                    let now = Instant::now();
+                    let awake = !kill_switch
+                        && !sleeping
+                        && sleep_notifier.is_awake_epoch(cycle_power_epoch);
+                    let cpu = awake
+                        .then(|| daemon_signal_tick::host_cpu_after(&pd, now, cpu_evidence_since))
+                        .flatten();
+                    let memory = normalized_memory_state.valid.then_some((
+                        signal_digest.pressure_predicted_5s,
+                        signal_digest.pressure_predicted_30s,
+                        signal_digest.p_oom_30s,
+                    ));
+                    let mut outlook = kernel_outlook.project(
+                        cycle_count,
+                        now,
+                        cpu,
+                        memory,
+                        &metrics.thermal_level_real,
+                        kernel_outlook::EvaluationScope {
+                            workload: workload_mode,
+                            capability_revision: runtime_capability_graph.revision,
+                            may_probe: optional_admissions.hardware.eligible()
+                                && overhead_budget.allow_speculation
+                                && normalized_memory_state.valid
+                                && metrics.thermal_level_real == "nominal",
+                            // No worker or new sensor; this scope cannot select
+                            // the challenger even when its forecast wins.
+                            passive_observation: !kill_switch
+                                && !sleeping
+                                && normalized_memory_state.valid
+                                && normalized_memory_state.pressure < 0.55
+                                && metrics.thermal_level_real == "nominal"
+                                && !matches!(
+                                    continuity_budget.state,
+                                    ContinuityState::Recovery | ContinuityState::Emergency
+                                ),
+                        },
+                    );
+                    // Project raw hazards first. Only the descriptive values
+                    // sent to the ledger use the prior, paired selection.
+                    outlook.pressure_5s = descriptive_pressure.map(|p| p[0]);
+                    outlook.pressure_30s = descriptive_pressure.map(|p| p[1]);
+                    if let Some(busy) = outlook.cpu_observed_busy {
+                        if let Some(system) = pd
+                            .cpu_saturation
+                            .mean_system
+                            .filter(|v| (0.0..=busy).contains(v))
+                        {
+                            outlook.cpu_system_busy = Some(system);
+                            outlook.cpu_user_busy = Some(busy - system);
+                        }
+                        outlook.cpu_max_core_busy = (0.0..=1.0)
+                            .contains(&pd.cpu_saturation.max_busy)
+                            .then_some(pd.cpu_saturation.max_busy);
+                        outlook.cpu_pegged_core_fraction = (0.0..=1.0)
+                            .contains(&pd.cpu_saturation.pegged_fraction)
+                            .then_some(pd.cpu_saturation.pegged_fraction);
+                    }
+                    // Missing CPU never mints a cross-cycle CPU permission;
+                    // only a source-stamped native sample can restrict work.
+                    let accepted = cpu.filter(|_| outlook.cpu_observed_busy.is_some());
+                    last_kernel_outlook = accepted.map(|(at, _)| (now, at, outlook.clone()));
+                    metrics.metrics.kernel_outlook = outlook;
+                    resource_permitted = awake
+                        && optional_admissions.hardware.eligible()
+                        && normalized_memory_state.valid
+                        && normalized_memory_state.pressure < 0.55
+                        && metrics.thermal_level_real == "nominal";
+                    metrics.metrics.native_resource_forecast = native_resource_projector.tick(
+                        cycle_count,
+                        now,
+                        &pd,
+                        (awake && runtime_capability_graph.revision != 0)
+                            .then_some((runtime_capability_graph.revision, workload_mode)),
+                        cpu_evidence_since,
+                        !dry_run
+                            && !wake_just_detected
+                            && continuity_budget.state == ContinuityState::Nominal
+                            && !continuity_budget.deep_models_parked
+                            && optional_admissions.hardware.eligible()
+                            && overhead_budget.allow_speculation
+                            && normalized_memory_state.valid
+                            && normalized_memory_state.pressure < 0.55
+                            && !thermal_emergency
+                            && metrics.thermal_level_real == "nominal"
+                            && !maintenance_state.is_purge_recent(30)
+                            && !prev_cog_decision.as_ref().is_some_and(|d| d.pause_learning),
+                    );
+                    if let Some(fits) = native_resource_projector.fit_snapshot() {
+                        if let Some(seed) = cognitive_runtime.experts.take_native_seed() {
+                            native_resource_projector.seed_fits(seed, now);
+                        } else {
+                            cognitive_runtime.experts.save_native(fits);
+                        }
+                    }
+                    accepted
+                };
+                // Freeze the five independent source clocks before dispatch.
+                // In particular, publishing a cached GPU fraction is not a new acquisition.
+                let resource_samples =
+                    resource_signals
+                        .filter(|_| resource_permitted)
+                        .map(|signals| {
+                            let ram = (snapshot.memory.total_ram > 0
+                                && snapshot.memory.used_ram <= snapshot.memory.total_ram)
+                                .then(|| {
+                                    (
+                                        lab_sense_source_started_at,
+                                        snapshot.memory.used_ram as f64
+                                            / snapshot.memory.total_ram as f64,
+                                    )
+                                });
+                            let watts = smc_reader.package_sample();
+                            let fluidity = collector
+                                .process_refresh_original_bound_at()
+                                .filter(|_| {
+                                    !overhead_pressure_stale
+                                        && local_policy_learning::windowserver_cpu_observation(
+                                            &snapshot,
+                                        )
+                                        .is_some()
+                                })
+                                .map(|at| (at, f64::from(fluidity_state.fluidity_score)));
+                            let samples = [mv_cpu_observation, resource_gpu, ram, watts, fluidity]
+                                .map(|s| {
+                                    s.filter(|(at, _)| {
+                                        cpu_evidence_since.is_none_or(|floor| *at > floor)
+                                    })
+                                });
+                            (signals, samples)
+                        });
                 let continuity_identity = apollo_engine::engine::continuity::ContinuityIdentity {
                     cycle: cycle_count,
                     daemon_epoch: continuity_daemon_epoch,
@@ -6384,6 +7756,62 @@ fn main() -> anyhow::Result<()> {
                 // Wire ODE σ into SignalDigest. [Øksendal 2003 §3] diffusion term.
                 let mut signal_digest = signal_digest;
                 signal_digest.swap_net_rate_volatility = reclaim_forecast.net_rate_volatility;
+
+                // Freeze a pre-action observational context before Markov,
+                // adaptive QoS or the root dispatcher can modify the host.
+                // This DOES NOT call Medallion::observe or advance Gold. This
+                // composite Sense snapshot is NOT independently certified
+                // Source1/Source6 Direct, UX latency, or net energy.
+                // Do not sample or allocate additional experimental context
+                // during protected fluidity, or borrow a 5-10s-old cached
+                // pressure value as if it were a fresh same-cycle sensor.
+                let lab_source6_vm = understanding_pressure_sample
+                    .filter(|(_, generation, value)| {
+                        *generation > 0 && value.is_finite() && (0.0..=1.0).contains(value)
+                    })
+                    .map(|(sampled_at, generation, _)| {
+                        apollo_engine::engine::telemetry_medallion::LabPreactionPhysicalSource {
+                            source_id: apollo_engine::engine::machine_understanding::SourceId(6),
+                            generation,
+                            sampled_at,
+                        }
+                    });
+                if overhead_budget.allow_speculation
+                    && !overhead_input.fluidity_degraded
+                    && pressure_collector.data_age() <= Duration::from_secs(5)
+                    && lab_source6_vm.is_some()
+                {
+                    let lab_preaction_runtime =
+                        apollo_engine::engine::telemetry_medallion::TelemetryRuntime::capture(
+                            &state.metrics.lock_recover().metrics,
+                            continuity_daemon_epoch,
+                        );
+                    let lab_preaction_empty_outcomes =
+                        apollo_engine::engine::execute_actions::ExecuteOutcomes::default();
+                    let _ = telemetry_medallion.capture_lab_preaction_projected(
+                        &apollo_engine::engine::telemetry_medallion::TelemetryObservation {
+                            snapshot: &snapshot,
+                            hardware: None,
+                            runtime: &lab_preaction_runtime,
+                            capabilities: Some(&caps),
+                            signal: &signal_digest,
+                            workload: workload_mode.as_str(),
+                            cycle: cycle_count,
+                            outcomes: &lab_preaction_empty_outcomes,
+                            intervention:
+                                apollo_engine::engine::predictive_agent::Intervention::Observe,
+                            applied_intervention: None,
+                            purge_recent: false,
+                            nars_drift_score: 0.0,
+                            nars_beliefs_total: 0,
+                            natural_drift: 0.0,
+                            arousal_level: 0.0,
+                        },
+                        lab_sense_source_started_at,
+                        Instant::now(),
+                        lab_source6_vm.expect("checked physical VM source"),
+                    );
+                }
 
                 // Publish shadow signals for decide_actions' shadow-mode ActionContext.
                 // Consumed by ShadowEvaluator via shadow_signals::get_* — keeps
@@ -6492,10 +7920,6 @@ fn main() -> anyhow::Result<()> {
                         .adaptive_governor
                         .last_ml_classification()
                         .workload;
-                    let (hw_tp, hw_jt, hw_cl) = match &hw_features {
-                        Some(f) => (f.throughput_mips, f.jitter_us, f.cache_latency_us),
-                        None => (800.0, 50.0, 5000.0),
-                    };
                     // Cable B: OutcomeTracker → PredictiveAgent context.
                     // low_value_ratio tells LinUCB how much of its effort is wasted.
                     let lv_ratio = {
@@ -6530,19 +7954,18 @@ fn main() -> anyhow::Result<()> {
                         let swap_raw_norm = (snapshot.pressure.swap_delta_bytes_per_sec
                             / NET_RATE_CEILING_BPS)
                             .clamp(0.0, 1.0);
-                        let cpu_mean = {
-                            let procs = &snapshot.top_processes;
-                            if procs.is_empty() {
-                                0.0
-                            } else {
-                                (procs.iter().map(|p| p.cpu_usage as f64).sum::<f64>()
-                                    / procs.len() as f64
-                                    / 100.0)
-                                    .clamp(0.0, 1.0)
-                            }
-                        };
+                        let cpu_mean = mv_cpu_observation
+                            .filter(|(at, _)| {
+                                last_mv_cpu_at.is_none_or(|last| *at > last)
+                                    && at.elapsed() <= Duration::from_secs(3)
+                                    && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                            })
+                            .map(|(at, value)| {
+                                last_mv_cpu_at = Some(at);
+                                value
+                            });
                         let thermal_f64 = match snapshot.pressure.thermal_level.as_str() {
-                            "light" => 0.33,
+                            "light" | "moderate" => 0.33,
                             "serious" => 0.66,
                             "critical" => 1.0,
                             _ => 0.0,
@@ -6556,10 +7979,11 @@ fn main() -> anyhow::Result<()> {
                             (signal_digest.lyapunov_exponent / 2.0).clamp(0.0, 1.0),
                             ode_net_rate_norm, // [4] ode_net_rate
                             ode_t_sat_urgency, // [5] ode_t_sat
-                            cpu_mean,          // [6] cpu_saturation
+                            0.0,               // [6] masked; supplied separately by Mach
                             thermal_f64,       // [7] thermal_stress
                         ];
-                        lctx.signal_intel.tick_mv(&z_mv, cycle_dt_secs);
+                        lctx.signal_intel
+                            .tick_mv_host(&z_mv, cycle_dt_secs, cpu_mean);
                     }
 
                     // LinUCB slot 0: blend 1D→MV8 pressure over 200 cycles.
@@ -6571,13 +7995,11 @@ fn main() -> anyhow::Result<()> {
                         (1.0 - alpha) * signal_digest.pressure_smooth
                             + alpha * lctx.signal_intel.kf_mv_pressure()
                     };
-                    let agent_ctx = AgentContext::build(
+                    let agent_ctx = AgentContext::build_with_hardware(
                         agent_pressure,
                         swap_forecast.swap_trend,
                         swap_forecast.time_to_swap_critical,
-                        hw_tp,
-                        hw_jt,
-                        hw_cl,
+                        hw_features.as_ref().filter(|_| probe_current()),
                         prev_workload,
                         hour_of_day,
                         reactor_weight,
@@ -6624,7 +8046,15 @@ fn main() -> anyhow::Result<()> {
                         &state,
                         &mut lctx,
                         &signal_digest,
-                        &mut specialist_feedback,
+                        if continuity_budget.state == ContinuityState::Nominal
+                            && !thermal_emergency
+                            && snapshot.pressure.memory_pressure < 0.80
+                            && snapshot.pressure.memory_pressure_raw < 0.80
+                        {
+                            forecast_harness.discounts(pressure_forecast)
+                        } else {
+                            [0.0; 2]
+                        },
                         overflow_thresholds,
                         linucb_choice,
                         linucb_confidence,
@@ -6635,7 +8065,6 @@ fn main() -> anyhow::Result<()> {
                         &world_model,
                         &maintenance_state,
                     );
-                    last_specialist_votes = voting_out.disagreement_record;
                     (voting_out.intervention, voting_out.applied_intervention)
                 };
 
@@ -6657,9 +8086,7 @@ fn main() -> anyhow::Result<()> {
                 if signal_digest.pressure_integral > 0.5 {
                     let ki = 0.02;
                     let integral_adjustment = (signal_digest.pressure_integral * ki).min(0.05);
-                    overflow_thresholds.bg_pressure -= integral_adjustment;
-                    overflow_thresholds.critical_pressure -= integral_adjustment;
-                    overflow_thresholds.extreme_pressure -= integral_adjustment;
+                    overflow_thresholds.tighten(integral_adjustment);
                 }
 
                 // Holt-Winters seasonal forecasting: accumulate samples, observe hourly,
@@ -6702,11 +8129,9 @@ fn main() -> anyhow::Result<()> {
                 if holt_allowed {
                     daemon_holt_winters_tick::run_holt_winters_tick(
                         snapshot.pressure.memory_pressure,
-                        hour_of_day,
+                        utc_now.timestamp().div_euclid(3600),
                         &mut holt_winters,
-                        &mut hw_pressure_accum,
-                        &mut hw_pressure_count,
-                        &mut hw_last_hour,
+                        &mut hourly_pressure,
                         &state,
                         &mut overflow_thresholds,
                     );
@@ -6730,14 +8155,14 @@ fn main() -> anyhow::Result<()> {
                 // If UI responsiveness is degraded, boost reactor_weight to trigger
                 // faster/more aggressive scheduling decisions.
                 let _latency_score_val = {
-                    let probe_jitter = hw_features.as_ref().map(|_| jitter_us);
+                    let probe_jitter = probe_current().then_some(jitter_us);
                     if latency_monitor::push_schedule_jitter_sample(
                         &mut schedule_jitter_samples_us,
                         probe_jitter,
                         120,
                     ) {
                         last_schedule_jitter_us = jitter_us;
-                        last_schedule_jitter_at = Some(Instant::now());
+                        last_schedule_jitter_at = probe_sampled_at;
                     }
                     // `unwrap_or(0.0)` used to turn "could not read the
                     // foreground process" into "the foreground process is
@@ -6750,22 +8175,16 @@ fn main() -> anyhow::Result<()> {
                             .find(|s| s.pid == pid)
                             .map(|s| s.cpu_percent as f64)
                     });
-                    let fg_csw = foreground_pid
-                        .and_then(proc_taskinfo::get_task_info)
-                        .map(|ti| {
-                            // Rough csw/s: divide cumulative by uptime (capped).
-                            let uptime = proc_snaps
-                                .iter()
-                                .find(|s| s.pid == foreground_pid.unwrap_or(0))
-                                .map(|s| s.process_uptime_secs.max(1))
-                                .unwrap_or(1);
-                            ti.context_switches as f64 / uptime as f64
-                        });
+                    let fg_csw = fg_csw.filter(|_| {
+                        sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                            && fg_at.elapsed() <= latency_monitor::LATENCY_MAX_SAMPLE_AGE
+                    });
                     let observation = latency_monitor::LatencyObservation {
                         jitter_us: last_schedule_jitter_at.map(|_| last_schedule_jitter_us as f64),
-                        windowserver_cpu: Some(
-                            local_policy_learning::windowserver_cpu(&snapshot) as f64
-                        ),
+                        windowserver_cpu: local_policy_learning::windowserver_cpu_observation(
+                            &snapshot,
+                        )
+                        .map(f64::from),
                         foreground_cpu: fg_cpu,
                         foreground_csw_per_sec: fg_csw,
                         has_foreground: foreground_pid.is_some(),
@@ -6773,6 +8192,16 @@ fn main() -> anyhow::Result<()> {
                         sample_age: last_schedule_jitter_at.map(|at| at.elapsed()),
                     };
                     let assessment = latency_monitor::assess_latency(&observation);
+                    let jitter_fresh = observation
+                        .sample_age
+                        .is_some_and(|age| age <= latency_monitor::LATENCY_MAX_SAMPLE_AGE)
+                        && sleep_notifier.is_awake_epoch(cycle_power_epoch);
+                    // No repeated allocation/selection under the shared metrics lock.
+                    let updated_jitter_p95 = probe_jitter.map(|_| {
+                        apollo_engine::engine::daemon_helpers::compute_p95(
+                            schedule_jitter_samples_us.make_contiguous(),
+                        ) / 1_000.0
+                    });
                     if assessment.score.is_some() {
                         let regressed = matches!(
                             assessment.health,
@@ -6780,6 +8209,8 @@ fn main() -> anyhow::Result<()> {
                                 | latency_monitor::LatencyHealth::Broken
                         );
                         cognitive_runtime.record_host_ux(regressed);
+                    } else {
+                        cognitive_runtime.note_host_ux_unmeasured();
                     }
                     let latency = latency_monitor::compute_latency(&LatencySignals {
                         jitter_us: last_schedule_jitter_us as f64,
@@ -6812,30 +8243,81 @@ fn main() -> anyhow::Result<()> {
                             use apollo_engine::engine::perceptual::types::MonotonicMillis;
                             macos_adapter.observe(
                                 ForegroundResponseSample {
-                                    foreground_hash:
-                                        apollo_engine::engine::perceptual_regime::stable_name_hash(
-                                            metrics
-                                                .metrics
-                                                .foreground_app
-                                                .as_ref()
-                                                .map_or("", |app| app.name.as_str()),
-                                        ),
+                                    foreground_hash: metrics.metrics.foreground_app.as_ref()
+                                        .filter(|app| !app.name.is_empty())
+                                        .map_or(0, |app| apollo_engine::engine::perceptual_regime::stable_name_hash(&app.name)),
                                     perceptual_latency_score: assessment.score.unwrap_or(0.0),
                                     fluidity_score: f64::from(metrics.metrics.fluidity_score),
-                                    // Evidence, not an inference from a score
-                                    // that may have been computed from a
-                                    // missing reading.
-                                    human_active: assessment.score.is_some_and(|score| score > 0.0),
+                                    // A present score is the measurement, including
+                                    // a responsive zero. A missing score stays
+                                    // inactive so it cannot enter the average.
+                                    human_active: assessment.measured() && interaction_active,
                                 },
                                 webflow_now_ms,
                             );
                             if let Some(envelope) = macos_adapter.close_window(webflow_now_ms) {
+                                let sequence = envelope.sequence;
                                 for observation in macos_adapter
                                     .normalize(envelope, MonotonicMillis(webflow_now_ms))
                                 {
-                                    perceptual_store.record(observation);
+                                    if perceptual_store.record(observation.clone()) {
+                                        if let Some(world) = value_metrics.world_snapshot.as_ref() {
+                                            let self_started = apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
+                                            let observation_result =
+                                                perceptual_experience_tick::ingest_native_experience(
+                                                    &mut telemetry_medallion,
+                                                    &observation,
+                                                    sequence,
+                                                    world.identity,
+                                                    webflow_now_ms,
+                                                );
+                                            let self_finished = apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
+                                            if let Err(error) = &observation_result {
+                                                tracing::debug!(
+                                                    ?error,
+                                                    "native experience observation not admitted"
+                                                );
+                                            }
+                                            if let (Some(start), Some(end)) =
+                                                (self_started, self_finished)
+                                            {
+                                                let _ = perceptual_experience_tick::record_self_observation_cost(
+                                                    &mut telemetry_medallion,
+                                                    &snapshot, world.identity, cycle_count,
+                                                    start, end, observation_result.is_ok(),
+                                                    physical_vm_pressure_receipt(&pressure_collector.latest(), Instant::now()).is_some(),
+                                                    !smc_reader.is_stale(Duration::from_secs(30)),
+                                                );
+                                            }
+                                        }
+                                        if let Some(context) =
+                                            perceptual_capture_context.clone().or_else(|| {
+                                                perceptual_experience_tick::capture_context(
+                                                    &snapshot,
+                                                    foreground_app.as_deref(),
+                                                )
+                                            })
+                                        {
+                                            perceptual_experience.record_at_receipt(
+                                                observation,
+                                                sequence,
+                                                context,
+                                                perceptual_capture_scope,
+                                                webflow_now_ms,
+                                                apollo_engine::engine::perceptual_experience::ExperienceGranularity::ProxyWindow,
+                                            );
+                                        } else {
+                                            perceptual_experience.refuse_missing_context();
+                                        }
+                                    }
                                 }
                             }
+                            perceptual_experience_tick::publish_metrics(
+                                &mut metrics.metrics,
+                                &perceptual_experience,
+                                &perceptual_associations,
+                                perceptual_assoc_revision,
+                            );
                         }
                         metrics.metrics.perceptual_latency_health =
                             assessment.health.as_str().to_string();
@@ -6876,12 +8358,16 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.perceptual_latency_score = assessment.score.unwrap_or(0.0);
                         metrics.metrics.perceptual_latency_source =
                             "scheduler-windowserver-foreground-proxy".to_string();
-                        metrics.metrics.scheduler_jitter_p95_ms =
-                            apollo_engine::engine::daemon_helpers::compute_p95(
-                                schedule_jitter_samples_us.make_contiguous(),
-                            ) / 1_000.0;
-                        metrics.metrics.scheduler_jitter_samples =
-                            schedule_jitter_samples_us.len() as u64;
+                        if let Some(p95) = updated_jitter_p95 {
+                            metrics.metrics.scheduler_jitter_p95_ms = p95;
+                        }
+                        // Retain the last value for conservative continuity checks;
+                        // dashboard and learning require a nonzero fresh count.
+                        metrics.metrics.scheduler_jitter_samples = if jitter_fresh {
+                            schedule_jitter_samples_us.len() as u64
+                        } else {
+                            0
+                        };
                     }
                     latency.score
                 };
@@ -6980,6 +8466,11 @@ fn main() -> anyhow::Result<()> {
                     &mut causal_confidence,
                     &lctx.outcome_tracker.drift_detector,
                 );
+                CausalGraph::cap_regressed_throttle_priors(
+                    &mut causal_confidence,
+                    &lctx.outcome_tracker.experience,
+                    snapshot.pressure.memory_pressure,
+                );
                 let mut causal_impact = lctx.causal_graph.impact_map();
                 // World-model Mode-2 snapshot (2026-06-11): Gold-only action
                 // predictions + Rubin do-nothing drift, queried before actions.
@@ -6998,7 +8489,7 @@ fn main() -> anyhow::Result<()> {
                         ),
                         workload_mode.as_str(),
                     );
-                    world_model.attach_context(telemetry_medallion.trusted_view());
+                    telemetry_medallion.attach_world_model(&mut world_model);
                     world_model.attach_distill_prior(telemetry_medallion.distill_prior().clone());
                     apollo_engine::engine::cognitive_model::publish_tick_scales(
                         telemetry_medallion.distill_prior(),
@@ -7011,12 +8502,12 @@ fn main() -> anyhow::Result<()> {
 
                 // User context "telepathy" — extracted to
                 // `daemon_cognitive_tick::compute_user_context`.
-                // Phase 0c sub-stage: pmset+ioreg can be latent.
+                // The assertion subprocess never runs in this stage.
+                daemon_wake_handler::mark(&mut wake_profile, "signals");
                 let _t_uc_start = Instant::now();
                 let mut user_context = daemon_cognitive_tick::compute_user_context(
-                    cycle_count,
-                    &mut last_user_assertions,
-                    &mut last_idle_sample,
+                    idle_clock.poll(cycle_count),
+                    assertions,
                     cycle_hw_snap.as_ref(),
                 );
                 // The one audio signal that works from a root daemon. See
@@ -7066,7 +8557,7 @@ fn main() -> anyhow::Result<()> {
                     snapshot.pressure.swap_used_bytes,
                     snapshot.pressure.swap_total_bytes,
                     snapshot.memory.total_ram,
-                    signal_digest.p_oom_30s,
+                    Some(signal_digest.p_oom_30s),
                 );
                 let empty_hab: HashSet<u32> = HashSet::new();
                 let effective_habituated: &HashSet<u32> = if reclaim_bypass {
@@ -7150,6 +8641,7 @@ fn main() -> anyhow::Result<()> {
                 // table — every declared CycleStage MUST have ≥1 producer
                 // [Hellerstein 2004 §3 observability invariant + Sprint 9
                 // silent-telemetry-death `4b13a39`].
+                daemon_wake_handler::mark(&mut wake_profile, "context");
                 let _t_decide_start = Instant::now();
                 {
                     let _ = daemon_skill_tick::run_skill_tick(
@@ -7171,6 +8663,13 @@ fn main() -> anyhow::Result<()> {
                         &decide_interactive,
                     );
                 }
+                let threshold_observation = pressure_forecast.filter(|f| {
+                    is_root
+                        && !dry_run
+                        && normalized_memory_state.valid
+                        && f.physical.2 == snapshot.pressure.memory_pressure
+                        && !lctx.overflow_guard.overflow_this_cycle()
+                });
                 let decision = {
                     // S4 cutover (2026-06-06): pass shared Arc to decision_stage.
                     let qos_arc = state.mach_qos.clone();
@@ -7235,6 +8734,52 @@ fn main() -> anyhow::Result<()> {
                     apollo_engine::engine::lse_counters::CycleStage::ReasonDecide,
                     _t_decide_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
+                let threshold_probe = threshold_observation.and_then(|f| {
+                    let step = lctx.overflow_guard.rl_agent.as_ref()?.last_lowering()?;
+                    if !prior_threshold_lowering.is_some_and(
+                        |(preceding, identity, previous_step): (
+                            u64,
+                            apollo_engine::engine::cognitive_contract::CognitiveIdentity,
+                            u64,
+                        )| {
+                            preceding.checked_add(1) == Some(cycle_count)
+                                && identity.generation == f.identity.generation
+                                && identity.world.shares_authority_with(f.identity.world)
+                                && identity.world.revision < f.identity.world.revision
+                                && step == previous_step
+                                && Some(step) == threshold_tick_before
+                        },
+                    ) {
+                        return None;
+                    }
+                    let floor = apollo_engine::engine::overflow_guard::BG_PRESSURE_FLOOR;
+                    if !user_context.is_recently_active()
+                        || user_context.call_in_progress
+                        || decision.context
+                            != apollo_engine::engine::types::InteractiveContext::BackgroundPressure
+                        || overflow_thresholds.bg_pressure <= floor
+                        || lctx.overflow_guard.applied_offset(workload_mode) <= -0.15
+                    {
+                        return None;
+                    }
+                    // Neither floor bound: all other terms are fixed in
+                    // this snapshot, so reversing the exact 5pp step is
+                    // additive. CPU, swap and thermal gates are rechecked.
+                    let mut hold = overflow_thresholds;
+                    hold.bg_pressure += 0.05;
+                    if apollo_engine::engine::decide_actions::context_from_pressure(
+                        &snapshot, &hold,
+                    ) != apollo_engine::engine::types::InteractiveContext::InteractiveFocus
+                    {
+                        return None;
+                    }
+                    Some(threshold_attribution::Probe::from_decision(
+                        f.identity,
+                        cycle_count,
+                        step,
+                        &decision.actions,
+                    ))
+                });
                 // Janelia funnel, half one (J5): `opportunities_seen` is
                 // `decision.janelia_opportunities_seen`, bumped inside
                 // `decide_actions` unconditionally at the scope check —
@@ -7259,6 +8804,9 @@ fn main() -> anyhow::Result<()> {
                 // También propagar los nuevos campos de observabilidad de DecisionOutput.
                 {
                     let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.decide_family_lineage_us = decision.lineage_us;
+                    metrics.metrics.decide_native_path_us = decision.native_path_us;
+                    metrics.metrics.decide_native_path_queries = decision.native_path_queries;
                     for name in &decision.low_value_skipped {
                         if metrics.metrics.top_skipped_processes.len() < 12
                             && !metrics.metrics.top_skipped_processes.contains(name)
@@ -7370,6 +8918,14 @@ fn main() -> anyhow::Result<()> {
                         foreground_app.as_deref(),
                     )
                 };
+                let mut host_regression_drops = Vec::new();
+                let (initial_filtered, initial_drops) =
+                    daemon_action_safety::partition_host_regressed_throttles(
+                        initial_filtered,
+                        &lctx.outcome_tracker.experience,
+                        snapshot.pressure.memory_pressure,
+                    );
+                host_regression_drops.extend(initial_drops);
                 let mut acc = ActionAccumulator::with_capacity(initial_filtered.len() + 16);
                 acc.extend_raw(
                     initial_filtered,
@@ -7395,8 +8951,15 @@ fn main() -> anyhow::Result<()> {
                         snapshot.pressure.memory_pressure,
                         overflow_thresholds.bg_pressure,
                     );
+                    let (cluster_actions, cluster_drops) =
+                        daemon_action_safety::partition_host_regressed_throttles(
+                            cluster_out.new_actions,
+                            &lctx.outcome_tracker.experience,
+                            snapshot.pressure.memory_pressure,
+                        );
+                    host_regression_drops.extend(cluster_drops);
                     acc.extend_raw(
-                        cluster_out.new_actions,
+                        cluster_actions,
                         EmitContext::new(
                             ActionPhase::ClusterActions,
                             "main.rs::3152 cluster_actions",
@@ -7569,7 +9132,7 @@ fn main() -> anyhow::Result<()> {
                     foreground_pid,
                     &all_proc_names,
                     hour_of_day,
-                    hw_features,
+                    hw_features.filter(|_| probe_current()),
                     &state,
                     signal_digest.pressure_smooth,
                     &unfreeze_decay,
@@ -7586,8 +9149,16 @@ fn main() -> anyhow::Result<()> {
                 );
                 let heuristic_critical_pids = heuristic_pass.heuristic_critical_pids;
                 let heuristic_stats = heuristic_pass.heuristic_stats;
+                host_regression_drops.extend(heuristic_pass.withheld);
+                let (heuristic_actions, heuristic_regression) =
+                    daemon_action_safety::partition_host_regressed_throttles(
+                        heuristic_pass.additional_actions,
+                        &lctx.outcome_tracker.experience,
+                        snapshot.pressure.memory_pressure,
+                    );
+                host_regression_drops.extend(heuristic_regression);
                 acc.extend_raw(
-                    heuristic_pass.additional_actions,
+                    heuristic_actions,
                     EmitContext::new(
                         ActionPhase::Heuristic,
                         "main.rs::3210 heuristic_pass",
@@ -7609,6 +9180,13 @@ fn main() -> anyhow::Result<()> {
                         acc.view(),
                         snapshot.pressure.refault_delta_per_sec,
                     );
+                    let (stale_new, stale_drops) =
+                        daemon_action_safety::partition_host_regressed_throttles(
+                            stale_new,
+                            &lctx.outcome_tracker.experience,
+                            snapshot.pressure.memory_pressure,
+                        );
+                    host_regression_drops.extend(stale_drops);
                     acc.extend_raw(
                         stale_new,
                         EmitContext::new(
@@ -7730,6 +9308,13 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                     }
+                    let (zombie_actions, zombie_drops) =
+                        daemon_action_safety::partition_host_regressed_throttles(
+                            zombie_actions,
+                            &lctx.outcome_tracker.experience,
+                            snapshot.pressure.memory_pressure,
+                        );
+                    host_regression_drops.extend(zombie_drops);
                     if !zombie_actions.is_empty() {
                         tracing::info!(
                             detected = dead_weight.len(),
@@ -7766,7 +9351,13 @@ fn main() -> anyhow::Result<()> {
                         foreground_pid,
                         &state.mach_qos,
                     );
+                    cycle_decision_events.record_dropped(reconcile.receipts_dropped);
                     for receipt in &reconcile.receipts {
+                        state
+                            .micro_canary
+                            .lock_recover()
+                            .boost_trial
+                            .observe_restore(receipt);
                         let outcome = match receipt.disposition {
                             apollo_engine::engine::effect_ledger::ReconcileDisposition::Reverted => {
                                 apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Reverted
@@ -7777,18 +9368,18 @@ fn main() -> anyhow::Result<()> {
                             apollo_engine::engine::effect_ledger::ReconcileDisposition::NoOp => {
                                 apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::NoOp
                             }
+                            apollo_engine::engine::effect_ledger::ReconcileDisposition::Blocked => {
+                                apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Blocked
+                            }
                         };
                         let action_key = receipt.action_key();
                         let target = receipt.target();
-                        let family = action_key
-                            .split_once(':')
-                            .map_or(action_key, |(prefix, _)| prefix);
-                        let parent = receipt.parent_decision_id.or_else(|| {
-                            // Compatibility for an effect restored from a
-                            // checkpoint written before EffectLedger carried
-                            // DecisionId lineage itself.
-                            decision_ledger.latest_applied_parent_for(&target, family)
-                        });
+                        // Only the effect's own persistent lineage can name
+                        // the parent. Legacy effects without DecisionId are
+                        // descriptive rollbacks, not child receipts: a PID
+                        // may have been recycled or an imported/conflicted
+                        // Applied episode may share the same family string.
+                        let parent = receipt.parent_decision_id;
                         let mut event =
                             apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
                                 action_key,
@@ -7796,9 +9387,19 @@ fn main() -> anyhow::Result<()> {
                                 cycle_count,
                                 outcome,
                                 "effect-ledger-reconcile",
-                                format!("expired effect reconciliation: {:?}", receipt.effect),
+                                if receipt.disposition
+                                    == apollo_engine::engine::effect_ledger::ReconcileDisposition::Blocked
+                                {
+                                    format!(
+                                        "protected process: expired effect reconciliation: {:?}",
+                                        receipt.effect
+                                    )
+                                } else {
+                                    format!("expired effect reconciliation: {:?}", receipt.effect)
+                                },
                             );
                         event.proposal.hierarchy.parent = parent;
+                        event.reversion_reason = receipt.reason;
                         if let Some(parent_id) = parent {
                             if let Some(context) = decision_ledger.cognitive_context_for(parent_id)
                             {
@@ -7817,8 +9418,6 @@ fn main() -> anyhow::Result<()> {
                         metrics.metrics.reverts_applied += reconcile.reverted;
                         metrics.metrics.reverts_failed += reconcile.failed;
                     }
-                    let live: Vec<u32> = hunt_snaps.iter().map(|h| h.pid).collect();
-                    apollo_engine::engine::effect_ledger::cleanup_global(&live);
                 }
 
                 // Survival mode: overflow recording, swap streak, purge, threshold decay.
@@ -7841,6 +9440,13 @@ fn main() -> anyhow::Result<()> {
                     &mut continuity_guardian,
                 );
                 cycle_decision_events.extend_buffer(&survival_output.decision_events);
+                let observed_lowering = lctx.overflow_guard.rl_agent.as_ref().and_then(|rl| {
+                    rl.last_lowering().filter(|&step| {
+                        !lctx.overflow_guard.overflow_this_cycle()
+                            && threshold_tick_before.and_then(|old| old.checked_add(1))
+                                == Some(step)
+                    })
+                });
 
                 // Shadow-only Survival Evolution observes only already-computed
                 // detector outputs. Its worker receives data, never sensors or
@@ -7849,23 +9455,31 @@ fn main() -> anyhow::Result<()> {
                     apollo_engine::engine::survival_evolution::SurvivalSourceAvailability {
                         memory: true,
                         stutter: true,
-                        thermal: cycle_hw_snap.is_some(),
-                        gpu: cycle_hw_snap.is_some(),
+                        thermal: cycle_hw_snap.as_ref().is_some_and(|hw| {
+                            !hw.temps_estimated && hw.temps.p_cluster_celsius.is_some()
+                        }),
+                        gpu: cycle_hw_snap.as_ref().is_some_and(|hw| {
+                            !hw.temps_estimated && hw.temps.gpu_celsius.is_some()
+                        }),
                         media: context_audio_active.is_some(),
                         zombie: true,
                         hang: false,
                         network: false,
                         energy: false,
                     };
-                let survival_monotonic_ms = daemon_start.elapsed().as_millis() as u64;
+                daemon_wake_handler::mark(&mut wake_profile, "decide");
+                let survival_observed_at = Instant::now();
+                let survival_monotonic_ms = survival_observed_at
+                    .duration_since(daemon_start)
+                    .as_millis() as u64;
                 let survival_signals = survival_evolution_tick::normalize_incident_signals(
                     survival_evolution_tick::SurvivalSignalInputs {
                         memory_active: survival_output.active,
                         real_overflow: survival_output.real_overflow,
                         memory_severity: survival_output.severity,
-                        stutter_active: adaptive_stutter_decision.risk
+                        stutter_active: adaptive_stutter_decision.host_risk
                             != adaptive_stutter::EnvelopeRisk::Nominal,
-                        stutter_score: adaptive_stutter_decision.score,
+                        stutter_score: adaptive_stutter_decision.host_score,
                         thermal_active: thermal_predicted_throttle > 0,
                         gpu_throttled: gpu_thermal_throttled,
                         media_active: context_audio_active.unwrap_or(false),
@@ -7884,19 +9498,73 @@ fn main() -> anyhow::Result<()> {
                         protected_admissions_total: acceleration_lease.protected_admissions_total(),
                     }
                 };
-                if let Some(world) = value_metrics.world_snapshot.as_deref() {
-                    let survival_runtime_output = survival_evolution_runtime.tick(
-                        survival_evolution_tick::SurvivalRuntimeTickInput {
-                            world,
-                            cycle: cycle_count,
-                            monotonic_ms: survival_monotonic_ms,
-                            p95_ms: overhead_input.p95_cycle_ms,
-                            health: survival_health,
-                            signals: &survival_signals,
-                            sources: survival_sources,
-                            permit: survival_simulation_permit,
-                        },
+                // Only a pre-budgeted reservation can become an executable
+                // Survival grant. Revalidate at the physical consumer seam,
+                // not at the much earlier world-planning cut. The scheduler
+                // mints a NEW generation/deadline; the reservation's old
+                // provisional deadline is never extended or acknowledged.
+                let survival_dispatch_safe = !kill_switch
+                    && !Path::new(kill_switch_path()).exists()
+                    && !sleeping
+                    && !sleep_notifier.is_sleeping()
+                    && overhead_budget.allow_speculation
+                    && !overhead_input.fluidity_degraded
+                    && continuity_budget.speculation_allowed
+                    && !continuity_budget.deep_models_parked
+                    && !matches!(
+                        continuity_budget.state,
+                        apollo_engine::engine::continuity::ContinuityState::Protected
+                            | apollo_engine::engine::continuity::ContinuityState::Emergency
+                            | apollo_engine::engine::continuity::ContinuityState::Recovery
+                    )
+                    && !rsi_interrupted
+                    && !competing_actuation
+                    && value_scheduler_active
+                    && survival_evolution_runtime.simulation_ready()
+                    && survival_native_pressure_safe(
+                        snapshot.pressure.memory_pressure,
+                        physical_vm_pressure_receipt(&pressure_collector.latest(), Instant::now()),
+                    )
+                    && value_scheduler_tick::survival_cycle_p95_safe(overhead_input.p95_cycle_ms)
+                    && matches!(
+                        snapshot
+                            .pressure
+                            .thermal_level
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "nominal" | "normal" | "moderate" | "fair"
+                    )
+                    && parallel_runtime.build.expected_profile
+                        == parallel_runtime.build.effective_profile;
+                let survival_simulation_permit = value_scheduler_runtime
+                    .issue_survival_near_dispatch(
+                        value_metrics.world_snapshot.as_deref(),
+                        survival_evolution_runtime.generation(),
+                        survival_dispatch_safe,
                     );
+                if let Some(world) = value_metrics.world_snapshot.as_deref() {
+                    if let Some(permit) = survival_simulation_permit.as_ref() {
+                        rsi_receipts.issue_survival(cycle_count, issue_arm, issue_scope, permit);
+                    }
+                    let survival_deadline_at =
+                        survival_simulation_permit.as_ref().and_then(|permit| {
+                            value_scheduler_runtime.survival_permit_deadline_at(permit)
+                        });
+                    let survival_runtime_output = survival_evolution_runtime
+                        .tick_with_scheduler_deadline_from_capture(
+                            survival_evolution_tick::SurvivalRuntimeTickInput {
+                                world,
+                                cycle: cycle_count,
+                                monotonic_ms: survival_monotonic_ms,
+                                p95_ms: overhead_input.p95_cycle_ms,
+                                health: survival_health,
+                                signals: &survival_signals,
+                                sources: survival_sources,
+                                permit: survival_simulation_permit,
+                            },
+                            survival_deadline_at,
+                            survival_observed_at,
+                        );
                     {
                         // The runtime has counted these since it was written and
                         // nothing read them — they carried a dead-code warning
@@ -7934,13 +9602,33 @@ fn main() -> anyhow::Result<()> {
                         elapsed_us: 0,
                         status:
                             apollo_engine::engine::value_scheduler::JobCompletionStatus::Cancelled,
+                        completed_at: Instant::now(),
                     });
                 }
                 for completion in survival_runtime_completions {
-                    let _ = value_scheduler_runtime.acknowledge(
+                    let disposition = value_scheduler_runtime.acknowledge_survival_actual(
                         &completion.permit,
                         completion.elapsed_us,
                         completion.status,
+                        completion.completed_at,
+                    );
+                    // The scheduler owns optional execution authority. Only
+                    // after this exact grant has been ACKed can Survival
+                    // accept/persist the worker's strategy. A stale permit
+                    // is no longer silently credited by the engine first.
+                    let accepted_simulation = survival_evolution_runtime.finalize_scheduler_ack(
+                        &completion.permit,
+                        disposition,
+                        value_metrics.world_snapshot.as_deref(),
+                        survival_monotonic_ms,
+                    );
+                    rsi_receipts.complete_survival(
+                        &completion.permit,
+                        completion.elapsed_us,
+                        disposition == apollo_engine::engine::value_scheduler::CompletionDisposition::Accepted
+                            && completion.status
+                                == apollo_engine::engine::value_scheduler::JobCompletionStatus::Succeeded
+                            && accepted_simulation,
                     );
                 }
 
@@ -7955,10 +9643,7 @@ fn main() -> anyhow::Result<()> {
                 // so credit for the next pressure drop is attributed to the
                 // thermal event, not to Apollo's coincident intervention.
                 {
-                    let thermal_throttling_now = state
-                        .hardware
-                        .lock_recover()
-                        .last_hw_snapshot
+                    let thermal_throttling_now = cycle_hw_snap
                         .as_ref()
                         .map(|hw| !matches!(hw.thermal_state, ThermalState::Normal))
                         .unwrap_or(false);
@@ -8055,6 +9740,10 @@ fn main() -> anyhow::Result<()> {
                             .and_then(|h| h.temps.p_cluster_celsius)
                             .map(|t| t as f64)
                     });
+                let host_held = lctx.outcome_tracker.host_held_against_last(
+                    f64::from(signal_digest.fluidity_score),
+                    state.metrics.lock_recover().metrics.stall_fraction,
+                );
                 daemon_neuro_tick::apply_neuromodulator(
                     &mut lctx,
                     &signal_digest,
@@ -8064,14 +9753,17 @@ fn main() -> anyhow::Result<()> {
                     cpu_temp_celsius,
                     ode_t_sat_urgency,
                     unfreeze_decay.tau_novelty(),
+                    host_held,
                 );
-                // G14 — ODE Surprise Arousal: inject leading ODE prediction error
-                // into arousal EMA before kernel pressure reacts.
-                // [Schultz 1997 RPE] — prediction error is the primary arousal driver.
+                // A pressure fall is a surprise reward only when the host held.
                 {
-                    let ode_rss_surprise = (ode_t_sat_urgency
-                        * (-signal_digest.pressure_velocity).max(0.0))
-                    .clamp(0.0, 1.0);
+                    let (_, ode_rss_surprise) =
+                        apollo_engine::engine::neuromodulator::pressure_fall_reward(
+                            host_held,
+                            signal_digest.pressure_smooth,
+                            signal_digest.pressure_velocity,
+                            ode_t_sat_urgency,
+                        );
                     arousal_state.inject_ode_surprise(ode_rss_surprise);
                 }
 
@@ -8097,32 +9789,73 @@ fn main() -> anyhow::Result<()> {
                 // normal interactive apps stop being flagged in the first
                 // place; this block is the safety net.
                 let recovery_targets = proc_recovery.get_recovery_targets();
+                let mut recovery_freezes = Vec::new();
                 for target in &recovery_targets {
                     if heuristic_critical_pids.contains(&target.pid) {
                         continue;
                     }
                     let (ss, su) = pid_start_time(target.pid);
-                    acc.push_freeze(
+                    recovery_freezes.push((
                         target.pid,
-                        target.name.clone(),
-                        format!(
-                            "memory-leak recovery: prob={:.2} rss={}MB attempts={}",
-                            target.leak_probability,
-                            target.rss_bytes / 1024 / 1024,
-                            target.recovery_attempts,
+                        target.leak_probability,
+                        RootAction::freeze_full(
+                            target.pid,
+                            target.name.clone(),
+                            format!(
+                                "memory-leak recovery: prob={:.2} rss={}MB attempts={}",
+                                target.leak_probability,
+                                target.rss_bytes / 1024 / 1024,
+                                target.recovery_attempts,
+                            ),
+                            ss,
+                            su,
+                            DecisionReason::PressureContext,
                         ),
-                        DecisionReason::PressureContext,
-                        ss,
-                        su,
+                    ));
+                }
+                let (recovery_kept, recovery_drops) =
+                    daemon_action_safety::partition_host_regressed_throttles(
+                        recovery_freezes
+                            .iter()
+                            .map(|(_, _, action)| action.clone())
+                            .collect(),
+                        &lctx.outcome_tracker.experience,
+                        snapshot.pressure.memory_pressure,
+                    );
+                host_regression_drops.extend(recovery_drops);
+                for action in recovery_kept {
+                    let RootAction::FreezeProcess {
+                        pid,
+                        name,
+                        reason,
+                        decision_reason,
+                        start_sec,
+                        start_usec,
+                    } = action
+                    else {
+                        continue;
+                    };
+                    let probability = recovery_freezes
+                        .iter()
+                        .find(|(target_pid, _, _)| *target_pid == pid)
+                        .map(|(_, probability, _)| *probability)
+                        .unwrap_or(0.0);
+                    acc.push_freeze(
+                        pid,
+                        name,
+                        reason,
+                        decision_reason,
+                        start_sec,
+                        start_usec,
                         EmitContext::new(
                             ActionPhase::Survival,
                             "main.rs::3302 proc_recovery_freeze",
                             "memory_leak_recovery",
                         )
-                        .with_producer_probability(target.leak_probability as f32),
+                        .with_producer_probability(probability as f32),
                         lf_metrics,
                     );
-                    proc_recovery.record_kill_attempt(target.pid);
+                    proc_recovery.record_kill_attempt(pid);
                 }
 
                 // ── Feature 5: Wakeup Budget Enforcer ───────────────────────
@@ -8147,7 +9880,6 @@ fn main() -> anyhow::Result<()> {
                     &proc_snaps,
                     foreground_pid,
                     llm_active,
-                    in_wake_suppression,
                     &storms,
                     &mut continuity_guardian,
                 );
@@ -8391,6 +10123,16 @@ fn main() -> anyhow::Result<()> {
                 // unavailable world snapshot preserves the legacy action list
                 // instead of constructing a synthetic state.
                 let planner_context = value_metrics.world_snapshot.as_ref().and_then(|world| {
+                    // Reuse the degradation controller's existing rolling
+                    // execution-failure window for Apollo self-health. The
+                    // lifetime failures/cycles ratio becomes inert over long
+                    // uptimes and can hide a fresh burst; this 60 s signal is
+                    // fed by the same ExecuteOutcomes failures while retaining
+                    // the historical totals for observability elsewhere.
+                    let recent_failure_rate = {
+                        let policy = state.policy.lock_recover();
+                        f64::from(policy.degradation.failure_rate_60s())
+                    };
                     let metrics = state.metrics.lock_recover();
                     let ais_fresh = metrics_reporter::ais_snapshot_is_fresh(
                         cycle_count,
@@ -8421,7 +10163,7 @@ fn main() -> anyhow::Result<()> {
                     };
                     let performance_awareness =
                         metrics_reporter::performance_awareness(&metrics.metrics);
-                    let learned = apollo_engine::engine::shadow_signals::get_jepa_latent().and_then(|z| {
+                    let learned = jepa_cycle_latent.filter(|_| sleep_notifier.is_awake_epoch(cycle_power_epoch)).and_then(|z| {
                         if z.iter().all(|value| value.is_finite()) {
                             Some(
                                 apollo_engine::engine::unified_cognitive_state::LearnedProjection::jepa(
@@ -8432,65 +10174,144 @@ fn main() -> anyhow::Result<()> {
                             None
                         }
                     });
+                    let runtime = &metrics.metrics;
+                    let unit = |value: f64| value.clamp(0.0, 1.0) as f32;
+                    let global_cpu = unit(f64::from(snapshot.cpu.global_usage) / 100.0);
+                    let cpu_pegged = unit(runtime.cpu_pegged_fraction);
+                    let stall = unit(runtime.stall_fraction);
+                    let swap_growth = unit(runtime.swap_delta_bps.max(0.0) / (64.0 * 1024.0 * 1024.0));
+                    let refault_pressure = unit(runtime.refault_delta_per_sec.max(0.0) / 10_000.0);
+                    let thrashing_pressure = unit(snapshot.pressure.thrashing_score / 50_000.0);
+                    let jitter_us = runtime.scheduler_jitter_p95_ms.max(0.0) * 1_000.0;
+                    let jitter_pressure = unit((jitter_us - 50.0) / (2_000.0 - 50.0));
+                    let fluidity_degradation = unit(1.0 - f64::from(runtime.fluidity_score));
+                    let perceptual_latency = unit(runtime.perceptual_latency_score);
+                    let disk_capacity_pressure = if snapshot.disks.is_empty() {
+                        None
+                    } else {
+                        let total = snapshot.disks.iter().map(|disk| disk.total_space).sum::<u64>();
+                        let available = snapshot
+                            .disks
+                            .iter()
+                            .map(|disk| disk.available_space)
+                            .sum::<u64>();
+                        (total > 0).then(|| unit(1.0 - available as f64 / total as f64))
+                    };
+                    let mut scheduling_values = vec![global_cpu, cpu_pegged];
+                    if runtime.scheduler_jitter_samples > 0 {
+                        scheduling_values.push(jitter_pressure);
+                    }
+                    let mut visual_values = vec![fluidity_degradation];
+                    if runtime.perceptual_latency_sample_count > 0
+                        && runtime.perceptual_latency_withhold.is_empty()
+                    {
+                        visual_values.push(perceptual_latency);
+                    }
+                    if let Some(cpu) = local_policy_learning::windowserver_cpu_observation(&snapshot) {
+                        visual_values.push(unit(f64::from(cpu) / 100.0));
+                    }
+                    let mut io_network_values = vec![thrashing_pressure];
+                    if let Some(disk_pressure) = disk_capacity_pressure {
+                        io_network_values.push(disk_pressure);
+                    }
+                    if !snapshot.networks.is_empty() {
+                        io_network_values.push(unit(runtime.network_retransmit_ratio / 100.0));
+                        io_network_values.push(unit(runtime.network_listen_drop_rate));
+                    }
+                    let thermal_pressure = match snapshot.pressure.thermal_level.as_str() {
+                        "nominal" | "normal" => Some(0.0),
+                        "fair" | "moderate" | "warm" => Some(0.35),
+                        "serious" | "high" => Some(0.75),
+                        "critical" => Some(1.0),
+                        _ => None,
+                    };
+                    let mut energy_thermal_values = thermal_pressure.into_iter().collect::<Vec<_>>();
+                    if let Some(gpu) = runtime.gpu_active_residency.and_then(|sample| sample.fraction()) {
+                        energy_thermal_values.push(unit(gpu));
+                    }
+                    let energy_thermal = if energy_thermal_values.is_empty() {
+                        apollo_engine::engine::unified_cognitive_state::RegionInput::unavailable()
+                    } else {
+                        apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(energy_thermal_values)
+                    };
+                    let p_oom_30s = apollo_engine::engine::shadow_signals::get_p_oom_30s()
+                        .filter(|value| value.is_finite())
+                        .map(unit);
+                    let temporal_causal = p_oom_30s
+                        .map(|p_oom| {
+                            apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                                p_oom,
+                            ])
+                        })
+                        .unwrap_or_else(|| {
+                            apollo_engine::engine::unified_cognitive_state::RegionInput::unavailable()
+                        });
+                    let failure_rate = unit(recent_failure_rate);
+                    let self_performance = if runtime.cycles > 0 {
+                        apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                            unit(runtime.daemon_cycle_p95_ms / 75.0),
+                            failure_rate,
+                        ])
+                    } else {
+                        apollo_engine::engine::unified_cognitive_state::RegionInput::unavailable()
+                    };
+                    // Experience traces use the shared POSIX host monotonic
+                    // clock, not WebFlow's process-relative Instant epoch.
+                    // Mixing them silently expires or future-dates real stages.
+                    let experience_now_ns = apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
                     match apollo_engine::engine::unified_cognitive_state::UnifiedState::encode(
                         world,
                         &runtime_capability_graph,
                         apollo_engine::engine::unified_cognitive_state::UnifiedStateInputs {
+                            understanding: machine_understanding_projection.clone(),
+                            experience: experience_now_ns.and_then(|now_ns| {
+                                world_model.experience_snapshot(world.identity, now_ns).map(|snapshot| {
+                                    apollo_engine::engine::unified_cognitive_state::ExperienceProjection {
+                                        snapshot,
+                                        now_ns,
+                                    }
+                                })
+                            }),
                             generation: cognitive_runtime.generation().id,
                             workload: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                (snapshot.cpu.global_usage / 100.0).clamp(0.0, 1.0),
+                                global_cpu,
+                                cpu_pegged,
+                                stall,
                             ]),
-                            memory: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
+                            memory: value_scheduler_tick::ValueSchedulerTickMetrics::memory_region(value_metrics.pressure_freshness, vec![
                                 snapshot.pressure.memory_pressure as f32,
                                 if snapshot.memory.total_ram > 0 {
                                     snapshot.memory.used_ram as f32 / snapshot.memory.total_ram as f32
                                 } else {
-                                    0.0
+                                    f32::NAN
                                 },
                                 snapshot.pressure.compressor_occupancy as f32,
+                                swap_growth,
+                                refault_pressure,
                             ]),
-                            scheduling: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                (snapshot.cpu.global_usage / 100.0).clamp(0.0, 1.0),
-                            ]),
-                            visual: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                (metrics.metrics.windowserver_cpu_pct / 100.0).clamp(0.0, 1.0),
-                            ]),
-                            io_network: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                snapshot.pressure.thrashing_score as f32,
-                            ]),
+                            scheduling: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(scheduling_values),
+                            visual: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(visual_values),
+                            io_network: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(io_network_values),
                             media: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                f32::from(metrics.metrics.user_audio_active),
+                                f32::from(runtime.user_audio_active),
+                                f32::from(runtime.user_call_in_progress),
                             ]),
-                            energy_thermal: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                f32::from(matches!(
-                                    snapshot.pressure.thermal_level.as_str(),
-                                    "serious" | "high" | "critical"
-                                )),
+                            energy_thermal,
+                            thermal_pressure,
+                            survival: value_scheduler_tick::ValueSchedulerTickMetrics::memory_region(value_metrics.pressure_freshness, vec![
+                                refault_pressure,
+                                snapshot.pressure.memory_pressure as f32,
+                                swap_growth,
                             ]),
-                            survival: apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                snapshot.pressure.refault_delta_per_sec as f32,
-                            ]),
-                            temporal_causal: apollo_engine::engine::shadow_signals::get_p_oom_30s()
-                                .filter(|value| value.is_finite())
-                                .map(|value| {
-                                    apollo_engine::engine::unified_cognitive_state::RegionInput::fresh(vec![
-                                        value as f32,
-                                    ])
-                                })
-                                .unwrap_or_else(|| {
-                                    apollo_engine::engine::unified_cognitive_state::RegionInput::stale(
-                                        Vec::new(),
-                                    )
-                                }),
+                            temporal_causal,
+                            self_performance,
                             learned,
                             legacy: apollo_engine::engine::unified_cognitive_state::LegacyCoreSignals {
-                                pressure: Some(snapshot.pressure.memory_pressure as f32),
-                                ram_occupancy: Some(if snapshot.memory.total_ram > 0 {
+                                pressure: (value_metrics.pressure_freshness == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh)).then_some(snapshot.pressure.memory_pressure as f32),
+                                ram_occupancy: (snapshot.memory.total_ram > 0).then(|| {
                                     snapshot.memory.used_ram as f32 / snapshot.memory.total_ram as f32
-                                } else {
-                                    0.0
                                 }),
-                                compressor: Some(snapshot.pressure.compressor_occupancy as f32),
+                                compressor: (value_metrics.pressure_freshness == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh)).then_some(snapshot.pressure.compressor_occupancy as f32),
                             },
                         },
                     ) {
@@ -8512,6 +10333,10 @@ fn main() -> anyhow::Result<()> {
                 let mut cognitive_probability_last = 0.0_f32;
                 let mut cognitive_confidence_last = 0.0_f32;
                 let mut cognitive_uncertainty_last = 0.0_f32;
+                let mut cognitive_experience_advice = None;
+                let mut cognitive_experience_readiness =
+                    apollo_engine::engine::experience_dynamics::ExperienceReadinessStatus::default(
+                    );
                 let mut cognitive_recommended = 0_u64;
                 let mut cognitive_abstained = 0_u64;
                 let mut cognitive_failed = 0_u64;
@@ -8526,6 +10351,12 @@ fn main() -> anyhow::Result<()> {
                 let mut cognitive_root_actions = Vec::new();
                 let mut cognitive_funnel_mismatch = 0_u64;
                 let mut cognitive_nomination_capacity_drops = acc_telemetry.adaptive_capacity_drops;
+                let mut cognitive_planning_terminals = Vec::new();
+                let mut cognitive_planning_terminal_overflow = None;
+                let cognitive_early_terminals;
+                let cognitive_early_terminal_overflow;
+                let mut cognitive_mechanical_exceptions =
+                    apollo_engine::engine::cognitive_contract::MechanicalExceptionCounts::default();
                 let mut admitted_markov_prewarm = None;
                 let mut admitted_markov_prewarm_context = None;
                 let (mut actions, _adaptive_projection_expected, adaptive_after) = if let Some((
@@ -8535,7 +10366,40 @@ fn main() -> anyhow::Result<()> {
                 )) =
                     planner_context
                 {
+                    // Consume temporal knowledge at the actual Core boundary,
+                    // but do not mutate nominations, head factors or authority.
+                    // No app-stage controlled pairs currently exist, so the
+                    // verified-benefit parameter is intentionally None and
+                    // the comparison against NoAction must abstain.
+                    let experience_now =
+                        apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
+                    cognitive_experience_readiness = experience_now.map_or_else(
+                        Default::default,
+                        |now_ns| apollo_engine::engine::experience_dynamics::ExperienceReadinessStatus::observe(
+                            planner_state.experience(), planner_state.identity.world, now_ns,
+                        ),
+                    );
+                    cognitive_experience_advice = experience_now
+                            .and_then(|now_ns| {
+                                let hypothesis = planner_state.experience_hypothesis(
+                                    planner_state.identity.world,
+                                    now_ns,
+                                )?;
+                                let estimate = apollo_engine::engine::experience_dynamics::estimate_experience_preparation(
+                                    Some(hypothesis),
+                                    None,
+                                    Default::default(),
+                                    planner_state.identity.world,
+                                    hypothesis.context,
+                                    now_ns,
+                                    10.0,
+                                );
+                                Some(apollo_engine::engine::experience_dynamics::ExperienceAdvisoryStatus::from_advice(
+                                    hypothesis, estimate,
+                                ))
+                            });
                     let planning = batch.into_planning_inputs(planner_state.identity, cycle_count);
+                    cognitive_mechanical_exceptions = planning.mechanical_exceptions;
                     cognitive_nomination_capacity_drops = cognitive_nomination_capacity_drops
                         .saturating_add(planning.nominations_dropped as u64);
                     let teacher_intents = markov_pending_prewarm
@@ -8549,11 +10413,14 @@ fn main() -> anyhow::Result<()> {
                             factors: apollo_engine::engine::unified_cognitive_heads::HeadFactors::empty(),
                             nominations: planning.nominations,
                             teacher_intents,
+                            unavailable_sources: Vec::new(),
                             ais_awareness,
                             performance_awareness,
                             canary_eligible: false,
                         },
                     );
+                    cognitive_early_terminals = output.early_terminals.clone();
+                    cognitive_early_terminal_overflow = output.early_terminal_overflow;
                     match output.decision_state {
                         apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Decided => {}
                         apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Recommended => {
@@ -8572,6 +10439,8 @@ fn main() -> anyhow::Result<()> {
                     let mut adaptive_projection_expected = 0;
                     let mut adaptive_after = 0;
                     if let Some(plan) = output.plan.as_ref() {
+                        cognitive_planning_terminals = plan.terminal_records.clone();
+                        cognitive_planning_terminal_overflow = plan.terminal_overflow;
                         cognitive_recommended = plan.recommendations.len() as u64;
                         if let Some(decision) = plan.decisions.first() {
                             cognitive_route_last = "apply";
@@ -8614,49 +10483,49 @@ fn main() -> anyhow::Result<()> {
                                 {
                                     return None;
                                 }
-                                apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored(
+                                apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
                                     plan.identity,
                                     decision.intent.clone(),
                                     decision.support.clone(),
                                     decision.expected.clone(),
                                     decision.producer_probability,
                                     decision.producer_confidence,
+                                    Some(decision.proposal_id),
                                 )
                                 .ok()
                             });
                             cycle_cognitive_contexts.extend(plan.decisions.iter().filter_map(
                                 |decision| {
-                                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored(
+                                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
                                         plan.identity,
                                         decision.intent.clone(),
                                         decision.support.clone(),
                                         decision.expected.clone(),
                                         decision.producer_probability,
                                         decision.producer_confidence,
+                                        Some(decision.proposal_id),
                                     )
                                     .ok()
                                 },
                             ));
                             let materialization =
                                 apollo_engine::engine::cognitive_model::CognitiveCore::materialize_unified_report(plan);
-                            {
-                                let mut pending = cycle_cognitive_contexts.iter_mut();
-                                for outcome in &materialization.outcomes {
-                                    if let Some(context) =
-                                        pending.find(|context| context.intent == outcome.intent)
-                                    {
-                                        context.stamp_materialization(
-                                            outcome.materialization_id,
-                                            outcome.terminal_reason,
-                                        );
-                                    }
+                            for outcome in &materialization.outcomes {
+                                if !apollo_engine::engine::cognitive_contract::stamp_materialization_for_proposal(
+                                    &mut cycle_cognitive_contexts,
+                                    outcome.proposal_id,
+                                    outcome.materialization_id,
+                                    outcome.terminal_reason,
+                                ) {
+                                    cognitive_funnel_mismatch =
+                                        cognitive_funnel_mismatch.saturating_add(1);
                                 }
                             }
                             if let Some(context) = admitted_markov_prewarm_context.as_mut() {
-                                if let Some(outcome) = materialization
-                                    .outcomes
-                                    .iter()
-                                    .find(|outcome| outcome.intent == context.intent)
+                                if let Some(outcome) =
+                                    materialization.outcomes.iter().find(|outcome| {
+                                        context.proposal_id() == Some(outcome.proposal_id)
+                                    })
                                 {
                                     context.stamp_materialization(
                                         outcome.materialization_id,
@@ -8707,15 +10576,74 @@ fn main() -> anyhow::Result<()> {
                             actions = materialization.actions;
                             cognitive_runtime.record_materialized(adaptive_after);
                         } else {
-                            cognitive_rollout_withheld = plan.decisions.len() as u64;
+                            let accounting = apollo_engine::engine::decision_ledger::record_shadow_withholds(
+                                &mut cycle_decision_events,
+                                cycle_count,
+                                plan.decisions.iter().map(|decision| {
+                                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
+                                        plan.identity,
+                                        decision.intent.clone(),
+                                        decision.support.clone(),
+                                        decision.expected.clone(),
+                                        decision.producer_probability,
+                                        decision.producer_confidence,
+                                        Some(decision.proposal_id),
+                                    )
+                                    .ok()
+                                    .map(|context| (decision.proposal_id.sequence, context))
+                                }),
+                            );
+                            cognitive_rollout_withheld = accounting.recorded;
+                            cognitive_funnel_mismatch =
+                                cognitive_funnel_mismatch.saturating_add(accounting.unreceipted);
                         }
                     }
                     actions.extend(planning.mechanical.into_iter().map(|(action, _)| action));
                     (actions, adaptive_projection_expected, adaptive_after)
                 } else {
-                    let output = cognitive_runtime.decide(
-                        apollo_engine::engine::cognitive_runtime::CognitiveRequest::default(),
-                    );
+                    let mut unavailable_nominations = Vec::new();
+                    let mut unavailable_sources = Vec::new();
+                    let mut actions = Vec::new();
+                    for entry in batch.entries {
+                        match entry {
+                            apollo_engine::engine::cognitive_contract::AccumulatedAction::Adaptive(
+                                nomination,
+                            ) => unavailable_nominations.push(nomination),
+                            apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical {
+                                action,
+                                ..
+                            } if apollo_engine::engine::cognitive_contract::is_legacy_adaptive_root_action(&action) => {
+                                unavailable_sources.push(
+                                    apollo_engine::engine::cognitive_contract::NominationSource::LegacyAdapter,
+                                );
+                            }
+                            apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical {
+                                action,
+                                ..
+                            } => {
+                                cognitive_mechanical_exceptions.record(&action);
+                                actions.push(action);
+                            }
+                        }
+                    }
+                    if markov_pending_prewarm
+                        .as_ref()
+                        .and_then(|pending| pending.teacher_intent(cycle_count))
+                        .is_some()
+                    {
+                        unavailable_sources.push(
+                            apollo_engine::engine::cognitive_contract::NominationSource::Markov,
+                        );
+                    }
+                    let output =
+                        cognitive_runtime
+                            .decide(apollo_engine::engine::cognitive_runtime::CognitiveRequest {
+                            nominations: unavailable_nominations,
+                            unavailable_sources,
+                            ..apollo_engine::engine::cognitive_runtime::CognitiveRequest::default()
+                        });
+                    cognitive_early_terminals = output.early_terminals.clone();
+                    cognitive_early_terminal_overflow = output.early_terminal_overflow;
                     match output.decision_state {
                         apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Abstained(_) => {
                             cognitive_route_last = "abstain";
@@ -8730,18 +10658,6 @@ fn main() -> anyhow::Result<()> {
                             cognitive_route_last = "recommend";
                         }
                     }
-                    let actions: Vec<RootAction> = batch
-                            .entries
-                            .into_iter()
-                            .filter_map(|entry| match entry {
-                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical {
-                                    action,
-                                    ..
-                                } if !apollo_engine::engine::cognitive_contract::is_legacy_adaptive_root_action(&action) => Some(action),
-                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Adaptive(_) => None,
-                                apollo_engine::engine::cognitive_contract::AccumulatedAction::Mechanical { .. } => None,
-                            })
-                            .collect();
                     debug_assert!(matches!(
                         output.decision_state,
                         apollo_engine::engine::cognitive_runtime::CognitiveDecisionState::Abstained(
@@ -8750,39 +10666,34 @@ fn main() -> anyhow::Result<()> {
                     ));
                     (actions, 0, 0)
                 };
-                if admitted_markov_prewarm.is_some() {
-                    if let Some(req) = canary_utility_windows.take() {
-                        if !telemetry_medallion.open_lab_utility_window(
-                            req.served_ledger_id,
-                            apollo_engine::engine::telemetry_medallion::ActuatorFamily::MarkovPrewarm,
-                            req.horizon_cycles,
-                            cycle_count,
-                        ) {
-                            state
-                                .micro_canary
-                                .lock_recover()
-                                .abandon_not_comparable(req.experiment_id);
-                        }
-                    }
-                } else if let Some(req) = canary_utility_windows.take() {
-                    state
-                        .micro_canary
-                        .lock_recover()
-                        .abandon_not_comparable(req.experiment_id);
-                }
                 let mut prewarm = daemon_markov_tick::apply_pending_prewarm(
                     markov_pending_prewarm,
                     admitted_markov_prewarm.as_ref(),
                     admitted_markov_prewarm_context.as_ref(),
                     &state,
                     &collector,
-                    &process_tree,
+                    process_tree,
                     &coalition_tracker,
                     &mut cache_warmer,
                     &frozen_state_path,
                     &mut continuity_guardian,
                     cycle_count,
+                    last_markov_prethaw.is_some(),
+                    |req| {
+                        req.experiment_id == req.issue.experiment_id
+                            && req.served_ledger_id == req.issue.correlation.ledger_correlation_id()
+                            && req.horizon_cycles == req.issue.horizon_cycles
+                            && telemetry_medallion.open_markov_canary_preaction(
+                                &req.issue,
+                                continuity_daemon_epoch,
+                                Instant::now(),
+                            )
+                    },
                 );
+                if let Some(lease) = prewarm.lease.take() {
+                    debug_assert!(last_markov_prethaw.is_none());
+                    last_markov_prethaw = Some(lease);
+                }
                 let (side_admission_admitted, side_admission_blocked) =
                     apollo_engine::engine::cognitive_model::account_side_bridge_admission(
                         cognitive_side_bridge_materialized,
@@ -8844,6 +10755,15 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
+                // Bind an exact, bounded owner-local event group to the
+                // preaction-issued arm. A cache warm is not a RootAction ACK:
+                // the independent Ledger/Journal still validates the actual
+                // terminal receipt before consuming any utility.
+                telemetry_medallion.witness_markov_owner_events(
+                    &prewarm_events,
+                    &prewarm.owner_member_births,
+                    cycle_count,
+                );
                 cycle_decision_events.extend_buffer(&prewarm_events);
                 {
                     let rlcd = cognitive_runtime.rlcd_summary();
@@ -8855,6 +10775,10 @@ fn main() -> anyhow::Result<()> {
                         .cognitive_funnel_mismatch_total
                         .saturating_add(cognitive_funnel_mismatch);
                     metrics.metrics.cognitive_last_materialized = adaptive_after as u64;
+                    // Cycle-local, zero-authority diagnosis: clear stale data
+                    // when this cycle lacked a comparable measured trace.
+                    metrics.metrics.experience_advice = cognitive_experience_advice;
+                    metrics.metrics.experience_readiness = cognitive_experience_readiness;
                     metrics.metrics.cognitive_route_last = cognitive_route_last.to_string();
                     metrics.metrics.cognitive_probability_last = cognitive_probability_last;
                     metrics.metrics.cognitive_confidence_last = cognitive_confidence_last;
@@ -8867,6 +10791,11 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.cognitive_rlcd_brier = rlcd.mean_brier;
                     metrics.metrics.cognitive_rlcd_utility = rlcd.mean_utility;
                     metrics.metrics.cognitive_rlcd_recalibrated_total = rlcd_recalibrated_total;
+                    metrics.metrics.cognitive_rlcd_compiled_bounds_reads_total =
+                        cognitive_status.rlcd_compiled_bounds_reads;
+                    metrics.metrics.cognitive_rlcd_legacy_ignored_total =
+                        cognitive_status.rlcd_legacy_ignored;
+                    metrics.metrics.cognitive_rlcd_lookup = cognitive_status.rlcd_lookup;
                     metrics.metrics.cognitive_gate_memory_capped_total =
                         cognitive_status.gate_memory_capped;
                     metrics.metrics.cognitive_rlcd_matched_total =
@@ -8918,6 +10847,24 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.cognitive_recommend_action_budget_total =
                         cognitive_status.recommend_action_budget;
                     metrics.metrics.cognitive_stale_target_total = cognitive_status.stale_targets;
+                    metrics.metrics.cognitive_plan_decisive_vetoed_total =
+                        cognitive_status.decisive_vetoed;
+                    metrics
+                        .metrics
+                        .cognitive_plan_nomination_capacity_dropped_total =
+                        cognitive_status.nomination_capacity_dropped;
+                    metrics
+                        .metrics
+                        .cognitive_plan_terminal_conservation_mismatch_total =
+                        cognitive_status.terminal_conservation_mismatches;
+                    metrics.metrics.cognitive_planning_terminals = cognitive_planning_terminals;
+                    metrics.metrics.cognitive_planning_terminal_overflow =
+                        cognitive_planning_terminal_overflow;
+                    metrics.metrics.cognitive_early_terminals = cognitive_early_terminals;
+                    metrics.metrics.cognitive_early_terminal_overflow =
+                        cognitive_early_terminal_overflow;
+                    metrics.metrics.cognitive_mechanical_exceptions =
+                        cognitive_mechanical_exceptions;
                     let gap = &cognitive_status.apply_floor_gap;
                     metrics.metrics.cognitive_apply_floor_gap =
                         apollo_engine::engine::types::ApplyFloorGap {
@@ -8925,6 +10872,7 @@ fn main() -> anyhow::Result<()> {
                             uncertainty: gap.uncertainty,
                             authority: gap.authority,
                             calibration: gap.calibration,
+                            systemic: gap.systemic,
                             distance_lt_neg_50: gap.distance_lt_neg_50,
                             distance_neg_50_to_neg_20: gap.distance_neg_50_to_neg_20,
                             distance_neg_20_to_neg_10: gap.distance_neg_20_to_neg_10,
@@ -9051,7 +10999,7 @@ fn main() -> anyhow::Result<()> {
                     daemon_action_safety::apply_pre_exec_safety_filters_with_report(
                         &mut actions,
                         foreground_pid,
-                        &process_tree,
+                        process_tree,
                         foreground_app.as_deref(),
                         &fg_detector,
                         thermal_emergency,
@@ -9082,6 +11030,7 @@ fn main() -> anyhow::Result<()> {
                 // ── Chromium Renderer Manager ────────────────────────────────────
                 // Extracted to daemon_chromium_tick::run_chromium_tick (Wave 11).
                 // [Denning 1968] Working Set | [Jones 2011] Chromium Multi-Process Architecture
+                daemon_wake_handler::mark(&mut wake_profile, "core");
                 let _t_chrom_start = Instant::now();
                 // 2026-05-13: removed watchdog skip on chromium tick — was
                 // suppressing chromium_gate_regime + chromium_renderers_frozen
@@ -9152,7 +11101,9 @@ fn main() -> anyhow::Result<()> {
                         &world_model,
                         workload_mode.as_str(),
                         &mut continuity_guardian,
+                        &mut wake_profile,
                     );
+                    daemon_wake_handler::mark(&mut wake_profile, "chromium");
                     cycle_decision_events.extend_buffer(&chromium_output.decision_events);
                     lf_metrics.record_stage(
                         apollo_engine::engine::lse_counters::CycleStage::ReasonChromium,
@@ -9234,6 +11185,7 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.budgets.boost_denied_cooldown = 0;
 
                     let mut pre_dispatch_stage_drops: Vec<(RootAction, &'static str)> = Vec::new();
+                    pre_dispatch_stage_drops.append(&mut host_regression_drops);
                     let mut grace_input = Vec::with_capacity(actions.len());
                     let mut cognitive_throttle_policy_drops = 0_u64;
                     for action in actions {
@@ -9245,7 +11197,7 @@ fn main() -> anyhow::Result<()> {
                             .is_some_and(|intent| {
                                 cycle_cognitive_contexts
                                     .iter()
-                                    .any(|context| context.intent == intent)
+                                    .any(|context| context.intent.same_materialized_actuator(&intent))
                             });
                         if grace_active
                             && cognitive_action
@@ -9348,7 +11300,7 @@ fn main() -> anyhow::Result<()> {
                     let confirmed_actions: Vec<RootAction> = confirmed_actions.into_iter().filter_map(|a| {
                         let cognitive_freeze = apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(&a)
                             .ok()
-                            .is_some_and(|intent| cycle_cognitive_contexts.iter().any(|context| context.intent == intent));
+                            .is_some_and(|intent| cycle_cognitive_contexts.iter().any(|context| context.intent.same_materialized_actuator(&intent)));
                         if let RootAction::FreezeProcess { pid, name: ref freeze_name, ref reason, .. } = a {
                             // query_memory_profile falls back to proc_pid_rusage (~3µs)
                             // when task_for_pid fails (ad-hoc signing). No timeout needed.
@@ -9590,9 +11542,14 @@ fn main() -> anyhow::Result<()> {
                     // Audit fix #4b: Unfreeze stuck frozen processes (IPC deadlock recovery).
                     let stuck_pids = wait_graph::find_stuck_frozen(&frozen_pids);
                     if !stuck_pids.is_empty() {
-                        let outcome = apollo_engine::engine::daemon_helpers::unfreeze_pids_outcome(
-                            stuck_pids.iter().copied(),
-                        );
+                        let mut frozen_map = state.frozen_state.lock_recover();
+                        let entries = stuck_pids
+                            .iter()
+                            .filter_map(|pid| {
+                                frozen_map.get(pid).cloned().map(|entry| (*pid, entry))
+                            })
+                            .collect();
+                        let outcome = unfreeze_pids_verified_outcome(&entries);
                         let recovery_events = daemon_wake_unfreeze::recovery_unfreeze_events(
                             &outcome,
                             cycle_count,
@@ -9600,7 +11557,6 @@ fn main() -> anyhow::Result<()> {
                             "deadlock-recovery",
                         );
                         cycle_decision_events.extend_buffer(&recovery_events);
-                        let mut frozen_map = state.frozen_state.lock_recover();
                         for pid in outcome.forgettable_pids() {
                             frozen_map.remove(&pid);
                         }
@@ -9712,6 +11668,17 @@ fn main() -> anyhow::Result<()> {
                             .iter()
                             .map(|drop| (drop.action.clone(), drop.reason.as_str())),
                     );
+                    let unattributed_admission =
+                        apollo_engine::engine::cognitive_model::close_unattributed_admission(
+                            &cognitive_root_actions,
+                            &admitted,
+                            &admission_blocked_actions,
+                        );
+                    admission_blocked_actions.extend(unattributed_admission.iter().cloned());
+                    // The same pairs must reach the decision drain. Otherwise the
+                    // context stays unmatched and is later labeled as an admitted
+                    // action that missed the queue.
+                    pre_dispatch_stage_drops.extend(unattributed_admission);
                     let cognitive_admission =
                         apollo_engine::engine::cognitive_model::account_unified_admission(
                             &cognitive_root_actions,
@@ -9774,6 +11741,10 @@ fn main() -> anyhow::Result<()> {
                         .metrics
                         .cognitive_admission_blocked_survival_total
                         .saturating_add(admission_classes.survival);
+                    metrics.metrics.cognitive_admission_blocked_continuity_total = metrics
+                        .metrics
+                        .cognitive_admission_blocked_continuity_total
+                        .saturating_add(admission_classes.continuity);
                     metrics.metrics.cognitive_admission_blocked_safety_total = metrics
                         .metrics
                         .cognitive_admission_blocked_safety_total
@@ -9839,22 +11810,12 @@ fn main() -> anyhow::Result<()> {
                 // requests and rank equivalent accelerators using conservative
                 // World Model utility. Specialist safety gates still run again
                 // in dispatch immediately before root execution.
-                let gpu_gate = {
-                    let metrics = state.metrics.lock_recover();
-                    apollo_engine::engine::gpu_imagination::GpuImaginationGate {
-                        speculation_allowed: metrics.metrics.apollo_overhead_speculation_allowed,
-                        memory_pressure: snapshot.pressure.memory_pressure,
-                        gpu_load: metrics
-                            .metrics
-                            .ioreport_gpu_pct
-                            .max(fluidity_state.gpu_render_load as f64),
-                        gpu_watts: metrics.metrics.energy_gpu_watts,
-                        thermal_nominal: snapshot.pressure.thermal_level == "nominal",
-                        app_launching: metrics.metrics.app_launching,
-                        fluidity_degraded: metrics.metrics.fluidity_degraded,
-                    }
-                };
-                let gpu_external_candidates = {
+                let gpu_preparation = admission.lanes.imagination.eligible();
+                daemon_wake_handler::mark(&mut wake_profile, "safety");
+                let portfolio_started = Instant::now();
+                let gpu_external_candidates = if !gpu_preparation {
+                    Vec::new()
+                } else {
                     let metrics = state.metrics.lock_recover();
                     daemon_dispatch_tick::build_gpu_candidate_portfolio(
                         &world_model,
@@ -9862,22 +11823,8 @@ fn main() -> anyhow::Result<()> {
                         &metrics.metrics,
                     )
                 };
-                let gpu_context_revision = gpu_context_epoch
-                    ^ ((parallel_runtime.worker_threads as u64) << 32)
-                    ^ (u64::from(gpu_gate.thermal_nominal) << 8)
-                    ^ (u64::from(gpu_gate.gpu_load >= 0.20) << 7)
-                    ^ (u64::from(gpu_gate.memory_pressure >= 0.55) << 6)
-                    ^ (u64::from(gpu_gate.app_launching) << 5)
-                    ^ (u64::from(gpu_gate.fluidity_degraded) << 4)
-                    ^ (u64::from(!gpu_gate.speculation_allowed) << 3)
-                    ^ (u64::from(gpu_gate.gpu_watts.is_some()) << 2)
-                    ^ u64::from(
-                        gpu_gate
-                            .gpu_watts
-                            .is_some_and(|watts| !watts.is_finite() || watts >= 2.5),
-                    );
-                world_model.set_gpu_context_revision(gpu_context_revision);
-                let (final_actions, plan_report) =
+                let portfolio_us = portfolio_started.elapsed().as_micros() as u64;
+                let (final_actions, mut plan_report) =
                     daemon_dispatch_tick::plan_action_intents_with_gpu(
                         final_actions,
                         &world_model,
@@ -9888,12 +11835,49 @@ fn main() -> anyhow::Result<()> {
                         daemon_dispatch_tick::GpuPlannerRuntime {
                             cycle: cycle_count,
                             context_revision: gpu_context_revision,
+                            admission: admission.lanes.imagination,
                             worker: &mut gpu_imagination,
                             gate: gpu_gate,
                             external_candidates: gpu_external_candidates,
                         },
                     );
+                // Freeze the exact owned RootAction and its matching
+                // attribution at the planner's emitter. Audit traces arrive
+                // later, after dispatch may block, reorder or rewrite work.
+                // Never attempt to rebuild PID+birth authority from an
+                // action_key-only queue at that later seam.
+                let mut exact_planned_attributions = capture_exact_planned_attributions(
+                    &final_actions,
+                    &plan_report.decision_attributions,
+                );
+                if gpu_preparation {
+                    optional_lanes.record(
+                        true,
+                        Instant::now(),
+                        portfolio_us.saturating_add(u64::from(
+                            plan_report.gpu_imagination_submit_elapsed_us,
+                        )),
+                    );
+                }
+                if let Some(permit) = gpu_imagination_permit.as_ref() {
+                    let status = if plan_report.gpu_imagination_submit_outcome == "submitted" {
+                        apollo_engine::engine::value_scheduler::JobCompletionStatus::Succeeded
+                    } else {
+                        apollo_engine::engine::value_scheduler::JobCompletionStatus::Cancelled
+                    };
+                    let accepted = value_scheduler_runtime.acknowledge(
+                        permit,
+                        plan_report.gpu_imagination_submit_elapsed_us,
+                        status,
+                    );
+                    if !rsi_interrupted && !competing_actuation
+                        && status == apollo_engine::engine::value_scheduler::JobCompletionStatus::Succeeded
+                        && accepted == apollo_engine::engine::value_scheduler::CompletionDisposition::Accepted {
+                        rsi_receipts.issue(cycle_count,issue_arm,issue_scope);
+                    }
+                }
                 if let Some(result) = plan_report.gpu_imagination_result.as_ref() {
+                    rsi_receipts.complete(result);
                     world_model.attach_gpu_imagination(result);
                     telemetry_medallion.observe_gpu_imagination(result, cycle_count);
                 }
@@ -10069,8 +12053,21 @@ fn main() -> anyhow::Result<()> {
                                 .gpu_imagination_jobs_submitted_total
                                 .saturating_add(1);
                         }
-                        "busy" | "overhead-budget" | "memory-pressure" | "gpu-busy"
-                        | "gpu-power" | "thermal" | "app-launch" | "fluidity" => {
+                        _ if !admission.lanes.imagination.eligible() => {
+                            metrics.metrics.gpu_imagination_skips_total = metrics
+                                .metrics
+                                .gpu_imagination_skips_total
+                                .saturating_add(1);
+                        }
+                        "busy"
+                        | "overhead-budget"
+                        | "memory-pressure"
+                        | "gpu-busy"
+                        | "gpu-power"
+                        | "thermal"
+                        | "app-launch"
+                        | "fluidity"
+                        | "scheduler-no-permit" => {
                             metrics.metrics.gpu_imagination_skips_total = metrics
                                 .metrics
                                 .gpu_imagination_skips_total
@@ -10128,6 +12125,58 @@ fn main() -> anyhow::Result<()> {
                         plan_report.temporal_fluidity_delta;
                     metrics.metrics.world_model_sequence_energy_delta =
                         plan_report.temporal_energy_delta;
+                    metrics.metrics.world_model_sequence_baseline_vector =
+                        plan_report.temporal_baseline_forecast.values().to_vec();
+                    metrics.metrics.world_model_sequence_baseline_axes =
+                        plan_report.temporal_baseline_forecast.observed_axes;
+                    metrics.metrics.world_model_sequence_action_vector = plan_report
+                        .temporal_selected_action_forecast
+                        .values()
+                        .to_vec();
+                    metrics.metrics.world_model_sequence_action_axes =
+                        plan_report.temporal_selected_action_forecast.observed_axes;
+                    metrics
+                        .metrics
+                        .world_model_sequence_action_minus_baseline_vector =
+                        plan_report.temporal_action_minus_baseline.values().to_vec();
+                    metrics
+                        .metrics
+                        .world_model_sequence_action_minus_baseline_axes =
+                        plan_report.temporal_action_minus_baseline.observed_axes;
+                    metrics.metrics.world_model_sequence_no_action_won =
+                        plan_report.temporal_no_action_won;
+                    metrics.metrics.world_model_sequence_no_action_reason =
+                        plan_report.temporal_no_action_reason.unwrap_or_default();
+                    metrics.metrics.world_model_sequence_supported_axes =
+                        plan_report.temporal_selected_supported_axes;
+                    metrics.metrics.world_model_sequence_empirical_support =
+                        plan_report.temporal_selected_empirical_support;
+                    metrics
+                        .metrics
+                        .world_model_sequence_transition_calibration_risk =
+                        plan_report.temporal_selected_transition_calibration_risk;
+                    metrics.metrics.world_model_sequence_decision_value_support =
+                        plan_report.temporal_selected_decision_value_support;
+                    metrics
+                        .metrics
+                        .world_model_sequence_decision_value_calibration_risk =
+                        plan_report.temporal_selected_decision_value_calibration_risk;
+                    metrics
+                        .metrics
+                        .world_model_sequence_decision_value_calibrated =
+                        plan_report.temporal_selected_decision_value_calibrated;
+                    metrics.metrics.world_model_sequence_model_influence =
+                        plan_report.temporal_selected_model_influence;
+                    metrics.metrics.world_model_sequence_out_of_support =
+                        plan_report.temporal_selected_out_of_support;
+                    metrics.metrics.world_model_bottleneck_dominant =
+                        plan_report.world_bottleneck_dominant.unwrap_or_default();
+                    metrics.metrics.world_model_bottleneck_coupled =
+                        plan_report.world_bottleneck_coupled.join(",");
+                    metrics.metrics.world_model_bottleneck_available_axes =
+                        plan_report.world_bottleneck_available_axes;
+                    metrics.metrics.world_model_bottleneck_baseline_axes =
+                        plan_report.world_bottleneck_baseline_axes;
                     metrics
                         .metrics
                         .world_model_sequence_authoritative_expected_gain =
@@ -10169,6 +12218,15 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
 
+                // A same-pid conflict is a terminal policy decision. Name it before
+                // the unmatched-context fallback can call it a missing bridge.
+                let planner_conflict_drops = std::mem::take(&mut plan_report.conflict_dropped);
+                pre_dispatch_stage_drops.extend(
+                    planner_conflict_drops
+                        .into_iter()
+                        .map(|action| (action, "planner-conflict")),
+                );
+
                 // Priority action queue: preserve proposal-time cognitive context
                 // across cross-cycle deferral. Mechanical actions remain untagged.
                 // Contexts that disappeared before this seam are explicit Blocked
@@ -10186,9 +12244,9 @@ fn main() -> anyhow::Result<()> {
                         )
                         .ok()
                         .and_then(|intent| {
-                            unmatched_cycle_contexts
-                                .iter()
-                                .position(|context| context.intent == intent)
+                            unmatched_cycle_contexts.iter().position(|context| {
+                                context.intent.same_materialized_actuator(&intent)
+                            })
                         });
                     if let Some(index) = matched {
                         let context = unmatched_cycle_contexts.remove(index);
@@ -10208,9 +12266,9 @@ fn main() -> anyhow::Result<()> {
                         )
                         .ok()
                         .and_then(|intent| {
-                            unmatched_cycle_contexts
-                                .iter()
-                                .position(|context| context.intent == intent)
+                            unmatched_cycle_contexts.iter().position(|context| {
+                                context.intent.same_materialized_actuator(&intent)
+                            })
                         });
                     if let Some(index) = matched {
                         let context = unmatched_cycle_contexts.remove(index);
@@ -10244,9 +12302,9 @@ fn main() -> anyhow::Result<()> {
                         )
                         .ok()
                         .and_then(|intent| {
-                            unmatched_cycle_contexts
-                                .iter()
-                                .position(|context| context.intent == intent)
+                            unmatched_cycle_contexts.iter().position(|context| {
+                                context.intent.same_materialized_actuator(&intent)
+                            })
                         });
                     if let Some(index) = matched {
                         let context = unmatched_cycle_contexts.remove(index);
@@ -10268,23 +12326,39 @@ fn main() -> anyhow::Result<()> {
                         );
                     }
                 }
-                let revoked_not_queued = unmatched_cycle_contexts.len() as u64;
-                pre_dispatch_blocked_contexts.extend(unmatched_cycle_contexts.into_iter().map(
-                    |context| {
-                        (
+                let mut revoked_not_queued = 0_u64;
+                let mut materialization_terminals: Vec<(
+                    apollo_engine::engine::cognitive_contract::CognitiveDecisionContext,
+                    &'static str,
+                )> = Vec::new();
+                for context in unmatched_cycle_contexts {
+                    if let Some(detail) =
+                        apollo_engine::engine::cognitive_model::materialization_terminal_detail(
+                            context.materialization_reason(),
+                        )
+                    {
+                        materialization_terminals.push((context, detail));
+                    } else {
+                        revoked_not_queued = revoked_not_queued.saturating_add(1);
+                        pre_dispatch_blocked_contexts.push((
                             context,
                             "admitted unified action did not reach the action queue",
-                        )
-                    },
-                ));
+                        ));
+                    }
+                }
                 let dropped_contexts = action_queue.drain_dropped_cognitive_contexts();
-                let revoked_backpressure = dropped_contexts.len() as u64;
-                pre_dispatch_blocked_contexts.extend(dropped_contexts.into_iter().map(|context| {
-                    (
-                        context,
-                        "admitted unified action was dropped by action-queue backpressure",
-                    )
-                }));
+                let mut revoked_backpressure = 0_u64;
+                let mut revoked_queue_superseded = 0_u64;
+                for (context, reason) in dropped_contexts {
+                    if reason == apollo_engine::engine::action_queue::QUEUE_DROP_SUPERSEDED {
+                        revoked_queue_superseded = revoked_queue_superseded.saturating_add(1);
+                    } else if reason == apollo_engine::engine::action_queue::QUEUE_DROP_BACKPRESSURE
+                    {
+                        revoked_backpressure = revoked_backpressure.saturating_add(1);
+                    }
+                    pre_dispatch_blocked_contexts.push((context, reason));
+                }
+                let revoked_drop_overflow = action_queue.take_dropped_context_overflow();
                 let mut revoked_identity = 0_u64;
                 let mut revoked_not_dispatched = 0_u64;
                 // Phase A2 (Sprint 2 2026-05-07) — post-drain identity re-verify.
@@ -10295,18 +12369,21 @@ fn main() -> anyhow::Result<()> {
                 // [Idempotency Pattern — 1001 patterns slide 7]
                 let mut dispatch_cognitive_contexts = Vec::new();
                 let mut final_actions: Vec<RootAction> = Vec::new();
+                let mut identity_lost_events = Vec::new();
                 for queued in action_queue.drain_cycle_tagged() {
                     if pid_identity_still_valid(&queued.action, &identity_cache, lf_metrics) {
                         if let Some(context) = queued.cognitive_context {
                             dispatch_cognitive_contexts.push(context);
                         }
                         final_actions.push(queued.action);
-                    } else if let Some(context) = queued.cognitive_context {
+                    } else {
                         revoked_identity = revoked_identity.saturating_add(1);
-                        pre_dispatch_blocked_contexts.push((
-                            context,
-                            "queued unified action lost process identity before dispatch",
-                        ));
+                        identity_lost_events.push(
+                            apollo_engine::engine::execute_actions::identity_lost_before_dispatch_event(
+                                &queued.action,
+                                queued.cognitive_context,
+                            ),
+                        );
                     }
                 }
                 // Update backpressure metrics (observable in runtime_metrics.json).
@@ -10333,9 +12410,11 @@ fn main() -> anyhow::Result<()> {
                     .as_ref()
                     .is_some_and(|decision| decision.pause_learning);
                 let mut qos_exploration_environment = || {
+                    let vm = pressure_collector.latest();
                     capture_exploration_environment(
                         &state,
-                        pressure_collector.latest().memory_pressure,
+                        vm.memory_pressure,
+                        physical_vm_pressure_receipt(&vm, Instant::now()).is_some(),
                         build_tracker.phase,
                         qos_cognitive_paused,
                         learnable_params.fluidity_degraded_threshold,
@@ -10391,6 +12470,9 @@ fn main() -> anyhow::Result<()> {
                             }
                         })
                     });
+                if let Some(activation) = focus_observation.filter(|_| !kill_switch && !sleeping) {
+                    native_focus::record_policy_arrival(activation, foreground_pid);
+                }
                 let acceleration_output = daemon_cycle_tail::update_acceleration_lease(
                     &state,
                     &mut acceleration_lease,
@@ -10402,7 +12484,7 @@ fn main() -> anyhow::Result<()> {
                     build_resources,
                     user_context.idle_secs,
                     flow_acceleration_hint,
-                    &process_tree,
+                    process_tree,
                     &proc_snaps,
                     &mut io_shaper,
                     &world_model,
@@ -10417,28 +12499,26 @@ fn main() -> anyhow::Result<()> {
                     // lease, this call may release an existing lease but cannot
                     // acquire a new adaptive QoS/I/O effect out of band.
                     false,
+                    &mut |req: daemon_cycle_tail::CanaryWindowRequest| {
+                        req.experiment_id == req.issue.experiment_id
+                            && req.served_ledger_id
+                                == req.issue.correlation.ledger_correlation_id()
+                            && req.horizon_cycles == req.issue.horizon_cycles
+                            && telemetry_medallion.open_lab_utility_window_preaction(
+                                req.served_ledger_id,
+                                apollo_engine::engine::telemetry_medallion::ActuatorFamily::InteractionQos,
+                                req.horizon_cycles,
+                                cycle_count,
+                                continuity_daemon_epoch,
+                                Instant::now(),
+                            )
+                    },
                 );
-                // Micro-canary QoS: both windows open here, before `observe`, so the
-                // baseline is the previous cycle's summary and precedes the acceleration
-                // that just ran. Same ordering property as the markov path, pinned by the
-                // medallion tests.
-                if let Some(req) = acceleration_output.canary_utility_windows {
-                    // One window, for the arm served this cycle. The medallion
-                    // scores a system-wide objective over the window, so two
-                    // windows opened on the same cycle would subtract one
-                    // delta from itself and call the zero an effect.
-                    if !telemetry_medallion.open_lab_utility_window(
-                        req.served_ledger_id,
-                        apollo_engine::engine::telemetry_medallion::ActuatorFamily::InteractionQos,
-                        req.horizon_cycles,
-                        cycle_count,
-                    ) {
-                        state
-                            .micro_canary
-                            .lock_recover()
-                            .abandon_not_comparable(req.experiment_id);
-                    }
-                }
+                // QoS now opens the exact typed window *inside* the owner
+                // callback, strictly before its optional control withholding
+                // or lease acquisition. No retrospective Gold or preaction
+                // baseline can be synthesized after the action has run.
+                let _reserved_qos_window = acceleration_output.canary_utility_windows;
                 cycle_decision_events.extend_buffer(&acceleration_output.decision_events);
                 // Snapshot causal QoS preferences before exec_outcomes consumes final_actions.
                 // FreezeProcess actions for CPU-dominant processes will be upgraded to
@@ -10469,7 +12549,14 @@ fn main() -> anyhow::Result<()> {
                 // remains visible after the inner block closes (where the
                 // record_stage call lives).
                 let _t_execute_start_outer;
-                let (mut exec_outcomes, causal_qos_upgrades, counterfactual_holdouts) = {
+                let (
+                    mut exec_outcomes,
+                    causal_qos_upgrades,
+                    counterfactual_holdouts,
+                    boost_trial_window,
+                    measurement_forecasts,
+                    native_pre_samples,
+                ) = {
                     use daemon_dispatch_tick::{run_dispatch_tick, DispatchTickInput};
                     // Build the coalition guard: tracker + envelope are owned
                     // long-lived in this scope; the guard is a thin borrow
@@ -10483,18 +12570,71 @@ fn main() -> anyhow::Result<()> {
                         apollo_engine::engine::lse_counters::CycleStage::Reason,
                         _t_reason_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     );
+                    daemon_wake_handler::mark(&mut wake_profile, "arbitrate");
                     _t_execute_start_outer = Instant::now();
                     let dispatch_cognitive_paused = prev_cog_decision
                         .as_ref()
                         .is_some_and(|decision| decision.pause_learning);
                     let mut dispatch_exploration_environment = || {
+                        let vm = pressure_collector.latest();
                         capture_exploration_environment(
                             &state,
-                            pressure_collector.latest().memory_pressure,
+                            vm.memory_pressure,
+                            physical_vm_pressure_receipt(&vm, Instant::now()).is_some(),
                             build_tracker.phase,
                             dispatch_cognitive_paused,
                             learnable_params.fluidity_degraded_threshold,
                         )
+                    };
+                    let mut boost_pair_gates = micro_input.pair_gates();
+                    boost_pair_gates.inherited_safe &=
+                        joint_pressure_sample_at.is_some_and(|sampled_at| {
+                            sampled_at.elapsed() <= RESPONSIVE_PRESSURE_MAX_AGE
+                        });
+                    // No persistent source or new sensor: this is a
+                    // current-cycle witness from the existing Mach reader.
+                    // Forecasts are admitted only if their *original* sample
+                    // is still recent when the process broker is reached.
+                    let native_dispatch_outlook = last_kernel_outlook
+                        .as_ref()
+                        .and_then(|(issued, sampled, outlook)| {
+                            value_metrics.world_snapshot.as_ref()
+                                .filter(|world| world.identity.daemon_epoch == continuity_daemon_epoch)
+                                .map(|_| daemon_dispatch_tick::NativeDispatchOutlook {
+                                    outlook,
+                                    cpu_sample_at: *sampled,
+                                    outlook_issued_at: *issued,
+                                    daemon_epoch: continuity_daemon_epoch,
+                                    pressure_fresh: value_metrics.pressure_freshness
+                                        == Some(apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh)
+                                        && !sleep_notifier.is_sleeping()
+                                        && joint_pressure_sample_at.is_some_and(|sampled| {
+                                            Instant::now()
+                                                .checked_duration_since(sampled)
+                                                .is_some_and(|age| age <= Duration::from_secs(3))
+                                        }),
+                                })
+                        });
+                    let native_pre_samples = if native_dispatch_outlook.is_some()
+                        && !dispatch_cognitive_paused
+                        && !sleep_notifier.is_sleeping()
+                        && !kill_switch
+                    {
+                        let response_scope = value_metrics.world_snapshot.as_ref().map(|world| {
+                            native_process_response::OwnerScope {
+                                daemon_epoch: world.identity.daemon_epoch,
+                                capability_revision: world.identity.capability_revision,
+                                workload_id: world.identity.workload_id,
+                            }
+                        });
+                        native_process_response::NativeProcessResponseTracker::capture_pre(
+                            &final_actions,
+                            response_scope,
+                            cycle_count,
+                            dry_run,
+                        )
+                    } else {
+                        Vec::new()
                     };
                     let output = run_dispatch_tick(DispatchTickInput {
                         state: &state,
@@ -10517,10 +12657,18 @@ fn main() -> anyhow::Result<()> {
                             .latest()
                             .cpu_saturation
                             .pegged_fraction,
+                        native_outlook: native_dispatch_outlook,
                         world_model: &world_model,
+                        temporal_action_forecasts: &plan_report.temporal_action_forecasts,
+                        cognitive_contexts: &dispatch_cognitive_contexts,
                         workload: workload_mode.as_str(),
                         cycle_count,
                         foreground_pid,
+                        trial_world: value_metrics
+                            .world_snapshot
+                            .as_ref()
+                            .map(|world| world.identity),
+                        boost_pair_gates,
                         exploration_scheduler: &mut exploration_scheduler,
                         telemetry_medallion: &mut telemetry_medallion,
                         reflex_broker: Some(&mut acceleration_lease),
@@ -10530,11 +12678,15 @@ fn main() -> anyhow::Result<()> {
                             .as_ref()
                             .is_some_and(|advice| advice.temporal_boost_support),
                         exploration_environment: &mut dispatch_exploration_environment,
+                        experience: Some(&lctx.outcome_tracker.experience),
                     });
                     (
                         output.outcomes,
                         output.causal_qos_upgrades,
                         output.counterfactual_holdouts,
+                        output.boost_trial_window,
+                        output.measurement_forecasts,
+                        native_pre_samples,
                     )
                 };
                 causal_qos_upgrades_cycle += causal_qos_upgrades;
@@ -10544,9 +12696,7 @@ fn main() -> anyhow::Result<()> {
                 for context in &dispatch_cognitive_contexts {
                     let represented = exec_outcomes
                         .decision_events
-                        .as_slice()
-                        .iter()
-                        .any(|event| event.proposal.cognitive_context.as_ref() == Some(context));
+                        .contains_cognitive_context(context);
                     if !represented {
                         revoked_not_dispatched = revoked_not_dispatched.saturating_add(1);
                         exec_outcomes.decision_events.push(
@@ -10561,6 +12711,22 @@ fn main() -> anyhow::Result<()> {
                             .with_cognitive_context(context.clone()),
                         );
                     }
+                }
+                for (context, detail) in materialization_terminals {
+                    exec_outcomes.decision_events.push(
+                        apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
+                            "unified:materialization",
+                            "cognitive-core",
+                            cycle_count,
+                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Rejected,
+                            "materialization",
+                            detail,
+                        )
+                        .with_cognitive_context(context),
+                    );
+                }
+                for event in identity_lost_events {
+                    exec_outcomes.decision_events.push(event);
                 }
                 for (context, detail) in pre_dispatch_blocked_contexts {
                     exec_outcomes.decision_events.push(
@@ -10587,6 +12753,16 @@ fn main() -> anyhow::Result<()> {
                         .metrics
                         .cognitive_execution_revoked_backpressure_total
                         .saturating_add(revoked_backpressure);
+                    metrics.metrics.cognitive_execution_revoked_superseded_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_superseded_total
+                        .saturating_add(revoked_queue_superseded);
+                    metrics
+                        .metrics
+                        .cognitive_execution_revoked_drop_overflow_total = metrics
+                        .metrics
+                        .cognitive_execution_revoked_drop_overflow_total
+                        .saturating_add(revoked_drop_overflow);
                     metrics.metrics.cognitive_execution_revoked_identity_total = metrics
                         .metrics
                         .cognitive_execution_revoked_identity_total
@@ -10742,30 +12918,10 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                // EnergyTracker: record savings for newly frozen processes.
-                // Estimate watts saved using the process tree's aggregate CPU data
-                // combined with the current CPU power reading from the hw snapshot.
-                if exec_outcomes.freezes_applied > 0 {
-                    let cpu_watts = cycle_hw_snap
-                        .as_ref()
-                        .and_then(|h| h.power.cpu_watts)
-                        .unwrap_or(0.0) as f64;
-                    let total_cpu_pct: f64 = snapshot
-                        .top_processes
-                        .iter()
-                        .map(|p| p.cpu_usage as f64)
-                        .sum::<f64>()
-                        .max(0.01);
-                    let frozen_state = state.frozen_state.lock_recover();
-                    for p in &snapshot.top_processes {
-                        if frozen_state.contains_key(&p.pid) && p.cpu_usage > 0.0 {
-                            let fraction = (p.cpu_usage as f64) / total_cpu_pct;
-                            let saved_watts = fraction * cpu_watts;
-                            // Record savings for 1 cycle duration (will accumulate over time).
-                            lctx.energy_tracker.record_savings(saved_watts, 30.0);
-                        }
-                    }
-                }
+                // Measured watt-hours are credited when the outcome resolver sees a
+                // host-effective result. The CPU share at SIGSTOP is not that
+                // measurement: the process is still in this snapshot, and a
+                // later fluidity or stall regression must not be prepaid.
 
                 // ── Cognitive gate: pause_learning ───────────────────────────────────
                 // UCHS < 0.40 (recovery mode) → skip weight updates this cycle.
@@ -10802,12 +12958,23 @@ fn main() -> anyhow::Result<()> {
                 // actuator independently of the cognitive learning gate.
                 // A recovery-mode pause must not erase what Apollo or macOS
                 // did; it only pauses downstream parameter updates.
-                let mut attribution_by_key: HashMap<_, VecDeque<_>> = HashMap::new();
-                for attribution in plan_report.decision_attributions.iter().cloned() {
-                    attribution_by_key
-                        .entry(attribution.action_key.clone())
-                        .or_default()
-                        .push_back(attribution);
+                // Medallion currently stages a single attribution per model
+                // key. Do not pass even individually authenticated records
+                // into its key-only FIFO when MULTIPLE applied actions of the
+                // same class can consume them in a different order.
+                let mut applied_key_counts = HashMap::<String, usize>::new();
+                for trace in exec_outcomes
+                    .audit_traces
+                    .iter()
+                    .filter(|trace| trace.applied)
+                {
+                    if let Some(key) =
+                        apollo_engine::engine::telemetry_medallion::actuator_action_key(
+                            &trace.intended_action,
+                        )
+                    {
+                        *applied_key_counts.entry(key).or_default() += 1;
+                    }
                 }
                 for trace in exec_outcomes
                     .audit_traces
@@ -10819,16 +12986,50 @@ fn main() -> anyhow::Result<()> {
                     ) else {
                         continue;
                     };
-                    if let Some(attribution) = attribution_by_key
-                        .get_mut(&key)
-                        .and_then(VecDeque::pop_front)
-                    {
+                    if applied_key_counts.get(&key) != Some(&1) {
+                        continue;
+                    }
+                    if let Some(mut attribution) = take_exact_applied_attribution(
+                        &mut exact_planned_attributions,
+                        &trace.intended_action,
+                    ) {
+                        attribution.world_model_forecast = measurement_forecasts.get(&key).copied();
                         telemetry_medallion.stage_decision_attribution(attribution);
                     }
                 }
-                let causal_runtime_context = state.metrics.lock_recover().metrics.clone();
+                // This boot identity already exists, but RuntimeMetrics may not
+                // publish it until the cycle tail. Stamp measurement contexts
+                // before the first observation so the first window is not
+                // accidentally indistinguishable from legacy saved evidence.
+                daemon_wake_handler::mark(&mut wake_profile, "dispatch");
+                let causal_runtime_context =
+                    apollo_engine::engine::telemetry_medallion::TelemetryRuntime::capture(
+                        &state.metrics.lock_recover().metrics,
+                        continuity_daemon_epoch,
+                    );
+                // The owner event bus includes rollback/QoS/local effects
+                // missing from root-only traces. A missing or competing
+                // physical receipt must censor, never become treatment.
+                telemetry_medallion
+                    .censor_lab_windows_from_cycle_events(&cycle_decision_events, cycle_count);
                 gold_distill.prepare(&mut telemetry_medallion);
-                telemetry_medallion.observe(
+                // Close only on the SAME physical VM sample that was
+                // projected into this Sense snapshot. A later collector
+                // publication is neither a new result nor a valid timestamp.
+                if let Some((sampled_at, generation, raw_pressure)) = understanding_pressure_sample
+                {
+                    let _ = telemetry_medallion.stage_lab_after_physical_source(
+                        cycle_count,
+                        continuity_daemon_epoch,
+                        apollo_engine::engine::telemetry_medallion::LabPreactionPhysicalSource {
+                            source_id: apollo_engine::engine::machine_understanding::SourceId(6),
+                            generation,
+                            sampled_at,
+                        },
+                        raw_pressure,
+                    );
+                }
+                telemetry_medallion.observe_captured(
                     apollo_engine::engine::telemetry_medallion::TelemetryObservation {
                         snapshot: &snapshot,
                         hardware: cycle_hw_snap.as_ref(),
@@ -10847,7 +13048,21 @@ fn main() -> anyhow::Result<()> {
                         arousal_level: arousal_state.level as f64,
                     },
                 );
-                gold_distill.tick(&mut telemetry_medallion, &causal_runtime_context);
+                gold_distill.tick(&mut telemetry_medallion);
+                // A late observation is not sufficient proof of pre-action
+                // provenance: only windows reserved before treatment qualify.
+                if let Some(correlation) = boost_trial_window {
+                    if telemetry_medallion
+                        .lab_window_baseline(correlation)
+                        .is_none()
+                    {
+                        state
+                            .micro_canary
+                            .lock_recover()
+                            .boost_trial
+                            .cancel("measurement-unavailable");
+                    }
+                }
                 let mut causal_actuator_gold = 0_u64;
                 let new_gold_evidence = telemetry_medallion.drain_new_gold_evidence();
                 let system1_struggling = lctx.outcome_tracker.heuristic_is_struggling();
@@ -10939,7 +13154,7 @@ fn main() -> anyhow::Result<()> {
                 // Refresh the facade after observation so metrics history and
                 // dashboard consume this cycle's context and any outcomes that
                 // just matured. Dispatch already used the prior-cycle model.
-                world_model.attach_context(telemetry_medallion.trusted_view());
+                telemetry_medallion.attach_world_model(&mut world_model);
                 world_model.attach_distill_prior(telemetry_medallion.distill_prior().clone());
                 apollo_engine::engine::cognitive_model::publish_tick_scales(
                     telemetry_medallion.distill_prior(),
@@ -10994,6 +13209,7 @@ fn main() -> anyhow::Result<()> {
                         .as_nanos()
                         .min(u64::MAX as u128) as u64,
                 );
+                daemon_wake_handler::mark(&mut wake_profile, "effects");
                 let _t_learn_start = Instant::now();
 
                 // Learning tick: outcome tracking, causal graph, RL cables, predictive
@@ -11001,6 +13217,9 @@ fn main() -> anyhow::Result<()> {
                 // learning_tick.rs for readability; behaviour is unchanged.
                 // Skipped when UCHS recovery mode active (cognitive_pause).
                 if !cognitive_pause {
+                    if pending_trial_skill.is_some() && pending_trial_since.is_none() {
+                        pending_trial_since = Some(Instant::now());
+                    }
                     let microexperiment_checkpoint = (continuity_budget.persistence_allowed
                         && cycle_count.is_multiple_of(100))
                     .then(|| microexperiment_runtime.persisted());
@@ -11024,18 +13243,20 @@ fn main() -> anyhow::Result<()> {
                         &mut prev_package_watts,
                         &mut prev_workload_mode,
                         &mut arousal_state,
-                        pending_trial_skill.clone(),
-                        last_specialist_votes
-                            .as_ref()
-                            .map(|(v, i)| (v.as_slice(), *i)),
+                        &mut pending_trial_skill,
+                        &mut pending_trial_since,
+                        is_root,
                         &mut log_ingester,
                         &mut learnable_params,
                         ls_path.to_str().unwrap_or(""),
                         persist_generations,
                         skills_path(),
                         &mut nested_learner,
-                        sleep_notifier.is_sleeping(),
+                        !sleep_notifier.is_awake_epoch(cycle_power_epoch),
                         continuity_budget.persistence_allowed,
+                        (wake_just_detected && native_wake.is_some())
+                            .then_some(continuity_daemon_epoch),
+                        &mut wake_checkpoint_schedule,
                         ode_t_sat_urgency,
                         &maintenance_state,
                         &cognitive_state.meta_cognition,
@@ -11069,6 +13290,7 @@ fn main() -> anyhow::Result<()> {
                   // 2026-05-12: ReasonNeuro stage instrumentation. Was the
                   // largest unmeasured chunk of REASON — blind spot when
                   // p95 spikes under stress.
+                daemon_wake_handler::mark(&mut wake_profile, "learn");
                 let _t_neuro_start = Instant::now();
                 let cog_decision = daemon_neuro_tick::run_neurocognitive_tick(
                     &mut lctx,
@@ -11129,36 +13351,49 @@ fn main() -> anyhow::Result<()> {
                     &world_model,
                     unified_learning_health.health(),
                 );
-                metrics_reporter::merge_cycle_metrics(
+                let metrics_checkpoint = metrics_reporter::merge_cycle_metrics(
                     &state,
                     &exec_outcomes,
                     &network_monitor,
-                    decision.reactor_event_weight,
                     &decision.blockers,
                     current_profile,
                     &governor_decision,
                     &lctx,
                     &mut ais_worker,
                     &overflow_thresholds,
-                    &cycle_start,
                     reactor_weight,
                     &mut override_was_active,
                     &mut critical_failure_timestamps,
                     Path::new(&timeline_path),
-                    Path::new(&metrics_path),
                     cycle_count,
                     continuity_daemon_epoch,
-                    sleep_notifier.is_sleeping(),
+                    !sleep_notifier.is_awake_epoch(cycle_power_epoch),
                     continuity_budget.optional_rss_bytes > 0
                         && !continuity_budget.deep_models_parked,
                     continuity_budget.persistence_allowed,
                 );
+                daemon_wake_handler::mark(&mut wake_profile, "metrics");
+                let metrics_checkpoint = if tail_io.is_none() {
+                    if let Some(snapshot) = metrics_checkpoint
+                        .as_ref()
+                        .filter(|_| sleep_notifier.is_awake_epoch(cycle_power_epoch))
+                    {
+                        apollo_engine::engine::daemon_helpers::write_metrics(
+                            &metrics_path,
+                            snapshot,
+                        );
+                    }
+                    None
+                } else {
+                    metrics_checkpoint
+                };
 
                 // Phase 0b stage timing: learn complete, persist starts.
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::Learn,
                     _t_learn_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
+                daemon_wake_handler::mark(&mut wake_profile, "metrics_io");
                 let _t_persist_start = Instant::now();
 
                 // ── Enriched telemetry + UCHS neurocognitive metrics ────────────────────
@@ -11385,7 +13620,9 @@ fn main() -> anyhow::Result<()> {
                 // sentinel wakes the existing condvar, so an observation that
                 // arrives after this point starts the next cycle immediately.
                 {
-                    let pressure = pressure_collector.latest().memory_pressure;
+                    let physical_vm = pressure_collector.latest();
+                    let pressure = physical_vm_pressure_receipt(&physical_vm, Instant::now())
+                        .map_or(f64::NAN, |(_, value)| value);
                     let mut executor = daemon_resource_interrupt_tick::ResourceInterruptExecutor {
                         state: &state,
                         caps: &caps,
@@ -11401,6 +13638,10 @@ fn main() -> anyhow::Result<()> {
                         resource_interrupt_proposal_rx.drain(),
                     );
                     cycle_decision_events.extend_buffer(&events);
+                    if !sleep_notifier.is_sleeping() {
+                        let focus = executor.restore_native_focus(&resource_interrupt_window);
+                        cycle_decision_events.extend_buffer(&focus);
+                    }
                 }
 
                 if let Some(coordinated) =
@@ -11451,8 +13692,142 @@ fn main() -> anyhow::Result<()> {
                     .metrics
                     .actuation
                     .record_cycle(cycle_count, &cycle_decision_events);
-                let resolved_decisions =
-                    decision_ledger.ingest_cycle_events(&mut cycle_decision_events);
+                cycle_decision_events.stamp_execution_lineage();
+                // Final causal censor MUST precede destructive Ledger ingest:
+                // post-observe effect restores/resource interrupts appear in
+                // this bus but disappear when ingest_cycle_events drains it.
+                // Keep both actions on the same physical owner batch; the
+                // later tail check only catches truly post-ingest activity.
+                let physical = understanding_pressure_sample.filter(|sample| {
+                    !cognitive_pause
+                        && !kill_switch
+                        && !dry_run
+                        && !wake_just_detected
+                        && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                        && !maintenance_state.is_purge_recent(30)
+                        && applied_predictive_intervention.is_none()
+                        && sense_vm_pressure_age(Some(*sample), Instant::now()) != Duration::MAX
+                });
+                if !cognitive_pause {
+                    predictive_agent.observe_advisory_cycle(
+                        cycle_count,
+                        cycle_power_epoch,
+                        physical,
+                        &cycle_decision_events,
+                    );
+                    if continuity_budget.persistence_allowed
+                        && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                    {
+                        predictive_agent.maybe_persist();
+                    }
+                }
+                // Capture actual changes before the ledger drains the cycle.
+                // Missing receipts never become a fabricated no-action label.
+                jepa_effect = if !dry_run
+                    && !cognitive_pause
+                    && !kill_switch
+                    && sleep_notifier.is_awake_epoch(cycle_power_epoch)
+                {
+                    jepa_tick::intervention(cycle_count, &cycle_decision_events)
+                        .map(|changed| (jepa_scope, changed))
+                } else {
+                    None
+                };
+                threshold_lowering = threshold_observation
+                    .filter(|f| {
+                        physical == Some(f.physical)
+                            && cognitive_runtime.is_current_for(f.identity)
+                            && !prev_cog_decision.as_ref().is_some_and(|d| d.pause_learning)
+                            && !survival_output.real_overflow
+                    })
+                    .zip(observed_lowering)
+                    .map(|(f, step)| (cycle_count, f.identity, step));
+                if let Some(probe) = threshold_probe {
+                    threshold_audit.observe(
+                        &probe,
+                        &cycle_decision_events,
+                        cognitive_runtime.is_current_for(probe.identity)
+                            && !survival_output.real_overflow
+                            && sleep_notifier.is_awake_epoch(cycle_power_epoch),
+                    );
+                }
+                let clean_forecast = pressure_forecast.filter(|f| {
+                    physical == Some(f.physical)
+                        && normalized_memory_state.valid
+                        && !survival_output.real_overflow
+                        && cognitive_runtime.is_current_for(f.identity)
+                        && !prev_cog_decision.as_ref().is_some_and(|d| d.pause_learning)
+                });
+                forecast_harness
+                    .close_cycle(clean_forecast, matches!(jepa_effect, Some((_, false))));
+                cognitive_runtime.resources.advance(
+                    clean_forecast
+                        .zip(resource_samples)
+                        .filter(|(f, _)| f.allow_candidate && jepa_effect.is_some())
+                        .map(|(f, (signals, samples))| expert_memory::resources::Frame {
+                            identity: f.identity,
+                            cycle: f.cycle,
+                            mode: f.mode,
+                            signals,
+                            samples,
+                            issued: Instant::now(),
+                        }),
+                    matches!(jepa_effect, Some((_, false))),
+                );
+                if let Some((trial, at, actual, selected)) = forecast_harness.settled.take() {
+                    cognitive_runtime
+                        .experts
+                        .resolve(trial, at, actual, selected);
+                }
+                let resolved_decisions = telemetry_medallion.ingest_cycle_events_with_lab_censor(
+                    &mut decision_ledger,
+                    &mut cycle_decision_events,
+                    cycle_count,
+                );
+                // The QoS owner may later restore a lease, but it cannot
+                // invent the Applied parent DecisionId before Ledger ingest.
+                // Bind only exact typed owner receipts from this real batch;
+                // a same-PID action or a cache receipt is not a parent ACK.
+                acceleration_lease.bind_canary_applied_decisions(&resolved_decisions);
+                // Native pre-samples have no effect on action admission. Only
+                // exact locally Applied broker receipts open a later per-app
+                // observation; the measured result remains descriptive.
+                let process_response_scope = value_metrics
+                    .world_snapshot
+                    .as_ref()
+                    .filter(|world| {
+                        !kill_switch
+                            && !sleep_notifier.is_sleeping()
+                            && !prev_cog_decision
+                                .as_ref()
+                                .is_some_and(|decision| decision.pause_learning)
+                            && world.identity.daemon_epoch == continuity_daemon_epoch
+                    })
+                    .map(|world| native_process_response::OwnerScope {
+                        daemon_epoch: world.identity.daemon_epoch,
+                        capability_revision: world.identity.capability_revision,
+                        workload_id: world.identity.workload_id,
+                    });
+                native_process_tracker.open_confirmed(
+                    native_pre_samples,
+                    &resolved_decisions,
+                    process_response_scope,
+                );
+                for (decision_id, response) in native_process_tracker.observe(
+                    process_response_scope,
+                    cycle_count,
+                    Instant::now(),
+                ) {
+                    let accepted =
+                        decision_ledger.attach_native_process_response(decision_id, response);
+                    native_process_tracker.acknowledge_response(accepted);
+                    if !accepted {
+                        tracing::debug!(
+                            decision = decision_id.0,
+                            "native process response censored: decision no longer matches applied owner"
+                        );
+                    }
+                }
                 // EffectLedger owns the lifetime of reversible kernel state, so
                 // bind its live entries to the stable DecisionIds assigned by
                 // the ledger. This keeps apply -> rollback lineage intact even
@@ -11512,6 +13887,7 @@ fn main() -> anyhow::Result<()> {
                 // learning health cache for this cycle was already built
                 // further up; it is not the attributed result.
                 decision_ledger.attribute_attached_outcomes();
+                publish_effect_verification(&state, &decision_ledger, cycle_count);
                 for id in telemetry_medallion.drain_learning_evidence_losses() {
                     if decision_ledger.abandon_learning(id) {
                         tracing::warn!(
@@ -11538,6 +13914,7 @@ fn main() -> anyhow::Result<()> {
                 if !cognitive_pause {
                     for mut episode in decision_ledger.learning_ready(cycle_count) {
                         let decision_id = episode.decision_id;
+                        let mut response = None;
                         let measured_intervention = matches!(
                             episode.gate,
                             apollo_engine::engine::unified_cognitive_learning::GateOutcome::Admitted
@@ -11557,14 +13934,15 @@ fn main() -> anyhow::Result<()> {
                                 // once final evidence arrives.
                                 continue;
                             };
-                            let authoritative_gold = episode.gate
-                                == apollo_engine::engine::unified_cognitive_learning::GateOutcome::Admitted
-                                && telemetry_medallion
-                                .evidence_trains_learners(&evidence)
-                                && episode.attribution
-                                    == apollo_engine::engine::unified_cognitive_learning::AttributionQuality::Local
-                                && evidence.confounder_count == 0
-                                && evidence.context_before.valid;
+                            let authoritative_gold = apollo_engine::engine::unified_cognitive_learning::authoritative_actuator_gold(
+                                episode.gate,
+                                episode.attribution,
+                                telemetry_medallion.evidence_trains_learners(&evidence),
+                                evidence.objective,
+                                evidence.utility.apollo_utility,
+                                evidence.confounder_count,
+                                evidence.context_before.valid,
+                            );
                             if let Err(error) = episode
                                 .finalize_with_actuator_evidence(&evidence, authoritative_gold)
                             {
@@ -11576,6 +13954,14 @@ fn main() -> anyhow::Result<()> {
                                 continue;
                             }
                             if authoritative_gold {
+                                response =
+                                    decision_ledger.learning_outcome(decision_id).and_then(|o| {
+                                        cognitive_runtime.resources.prepare_response(
+                                            decision_id,
+                                            &evidence,
+                                            o,
+                                        )
+                                    });
                                 let feedback = apollo_engine::engine::unified_cognitive_learning::RlcdOutcomeFeedback {
                                 objective: evidence.objective,
                                 horizon_cycles: evidence.horizon_cycles,
@@ -11594,22 +13980,28 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        match cognitive_runtime.observe(episode) {
+                        let observed = cognitive_runtime.observe(episode);
+                        if observed.is_ok() {
+                            if let Some(sample) = response {
+                                cognitive_runtime.resources.learn_accepted(sample);
+                            }
+                        }
+                        match observed {
                             Ok(()) | Err("duplicate-learning-episode") => {
                                 if decision_ledger.acknowledge_learning(decision_id) {
                                     telemetry_medallion.acknowledge_learning_evidence(decision_id);
                                 }
                             }
-                            Err(
-                                error @ ("learning-generation-mismatch"
-                                | "learning-world-authority-mismatch"
-                                | "learning-decision-id-zero"),
-                            ) => {
+                            Err(error)
+                                if apollo_engine::engine::cognitive_runtime::CognitiveRuntime::learning_handoff_is_terminal(
+                                    error,
+                                ) =>
+                            {
                                 tracing::warn!(
                                     ?error,
                                     decision_id = decision_id.0,
                                     runtime_generation = cognitive_runtime.generation().id.0,
-                                    "dropping unified learning episode that cannot belong to the active authority"
+                                    "dropping unified learning episode that cannot be retried"
                                 );
                                 if decision_ledger.acknowledge_learning(decision_id) {
                                     telemetry_medallion.acknowledge_learning_evidence(decision_id);
@@ -11631,7 +14023,13 @@ fn main() -> anyhow::Result<()> {
                 decision_ledger.expire(cycle_count);
                 {
                     let rlcd = cognitive_runtime.rlcd_summary();
+                    let [short, long] = forecast_harness.status();
                     let mut metrics = state.metrics.lock_recover();
+                    metrics.metrics.pressure_forecast_5s = short;
+                    metrics.metrics.expert_forecasts = cognitive_runtime.experts.report;
+                    metrics.metrics.resource_experts = cognitive_runtime.resources.status();
+                    metrics.metrics.pressure_forecast_30s = long;
+                    metrics.metrics.threshold_credit = threshold_audit.status();
                     metrics.metrics.cognitive_rlcd_records = rlcd.record_count as u64;
                     metrics.metrics.cognitive_rlcd_mature_records = rlcd.mature_records as u64;
                     metrics.metrics.cognitive_rlcd_gold_observations = rlcd.observations;
@@ -11641,6 +14039,10 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.cognitive_rlcd_utility = rlcd.mean_utility;
                     metrics.metrics.cognitive_rlcd_recalibrated_total =
                         cognitive_runtime.status().rlcd_recalibrated;
+                    metrics.metrics.cognitive_learning_lineage_rejected_total =
+                        cognitive_runtime.status().learning_lineage_rejected;
+                    metrics.metrics.cognitive_learning_scope_rejected =
+                        cognitive_runtime.status().learning_scope_rejected;
                 }
                 // Janelia funnel, half three (J5): the evaluation side. Only
                 // decisions that just received a real `ObservedOutcome` this
@@ -11781,21 +14183,33 @@ fn main() -> anyhow::Result<()> {
                 // Endpoint wire, cycle tail. Decisions resolved now reach the
                 // lab on the next cycle; their measured utility arrives later
                 // still, when the medallion resolves that decision to Gold.
+                let issued_canary_arms = state
+                    .micro_canary
+                    .lock_recover()
+                    .issued_at_cycle(cycle_count);
+                microexperiment_runtime.observe_issued_canary_arms(&issued_canary_arms);
                 microexperiment_runtime.observe_decisions(&resolved_decisions, cycle_count);
-                // Each arm that just acquired a real decision identity opens a
-                // measurement window. The medallion measures that window without
-                // admitting it as evidence, so no learning aggregate moves and
-                // the Gold queue keeps belonging to the causal graph above.
-                for binding in microexperiment_runtime.drain_new_bindings() {
-                    telemetry_medallion.open_lab_utility_window(
-                        binding.decision_id,
-                        binding.family,
-                        u64::from(binding.horizon_cycles),
-                        cycle_count,
-                    );
+                // These bindings belong to the distinct Lab PairId emitter.
+                // The existing preaction windows belong to MicroCanary's
+                // locally issued ProbeCorrelation, NOT to Lab. A coincident
+                // numeric DecisionId/family/cycle is not an exact Lab issuer
+                // receipt, and retrospective window opening would create
+                // postaction evidence. Drain only; Lab remains unproven.
+                let _unproven_lab_bindings = microexperiment_runtime.drain_new_bindings();
+                // Final owner event check before releasing the utility outbox.
+                // Some restore/failure receipts arrive after observe(); they
+                // must still censor a just-resolved same-cycle sample.
+                telemetry_medallion
+                    .censor_lab_windows_from_cycle_events(&cycle_decision_events, cycle_count);
+                let raw_arm_utilities = telemetry_medallion.drain_lab_utility();
+                {
+                    let mut canary = state.micro_canary.lock_recover();
+                    canary.boost_trial.observe_decisions(&resolved_decisions);
+                    for sample in &raw_arm_utilities {
+                        canary.boost_trial.observe_sample(*sample);
+                    }
                 }
-                let microexperiment_utilities: Vec<_> = telemetry_medallion
-                    .drain_lab_utility()
+                let microexperiment_utilities: Vec<_> = raw_arm_utilities
                     .into_iter()
                     .map(|sample| {
                         apollo_engine::engine::microexperiment_endpoints::EndpointUtilitySample {
@@ -11806,6 +14220,22 @@ fn main() -> anyhow::Result<()> {
                         }
                     })
                     .collect();
+                // Bind utility to the issuer's exact local DecisionId receipt
+                // BEFORE asking MicroCanary to close an arm. The journal is an
+                // independent provenance gate; Gold remains disabled.
+                microexperiment_runtime.observe_utilities(&microexperiment_utilities, cycle_count);
+                // Journal can censor a *previously completed* physical pair
+                // when an original receipt later conflicts. Revoke its exact
+                // MicroCanary sequential confidence before admitting any new
+                // samples; Lab has already withdrawn its persisted gate credit.
+                let revoked_canary_pairs =
+                    microexperiment_runtime.drain_revoked_canary_experiments();
+                if !revoked_canary_pairs.is_empty() {
+                    let mut canary = state.micro_canary.lock_recover();
+                    for experiment_id in revoked_canary_pairs {
+                        canary.revoke_closed_pair_receipt(experiment_id);
+                    }
+                }
                 // A utility sample whose key belongs to a canary arm closes that
                 // arm. Everything else goes to the endpoint adapter as before.
                 {
@@ -11835,25 +14265,48 @@ fn main() -> anyhow::Result<()> {
                             );
                             continue;
                         }
-                        let extra =
-                            decision_ledger.dispositions_for_ledger_correlation(sample.decision_id);
+                        let journal_issue =
+                            microexperiment_runtime.authenticated_canary_sample(sample);
+                        if journal_issue.is_none()
+                            || journal_issue.as_ref()
+                                != canary.issued_for_ledger_id(sample.decision_id).as_ref()
+                        {
+                            // A generic local Ledger disposition, missing or
+                            // incompatible issuer, old epoch, or partial
+                            // evidence is not an authenticated experimental arm.
+                            canary.censor(
+                                experiment_id,
+                                Some(is_treatment),
+                                apollo_engine::engine::micro_canary::CensorCause::MissingReceipt,
+                            );
+                            continue;
+                        }
                         if let Some(pair) = canary.settle_from_observed_receipt(
                             sample.decision_id,
                             sample.resolved_cycle,
                             sample.utility_micros,
-                            &extra,
+                            &[],
                         ) {
                             let m = canary.metrics();
                             let (issued, honoured) = (m.control_issued, m.control_honoured);
                             drop(canary);
                             let outcome = microexperiment_runtime
                                 .consume_exploration_pair(&pair, issued, honoured);
+                            canary = state.micro_canary.lock_recover();
+                            // MicroCanary's estimator saw the closed pair
+                            // before the Lab validated BOTH exact Journal
+                            // receipts. A rejected/duplicate pair cannot
+                            // retain sequential causal authority.
+                            let outcome = microexperiment_tick::enforce_closed_pair_receipts(
+                                &mut canary,
+                                pair.experiment_id,
+                                outcome,
+                            );
                             tracing::info!(
                                 ?outcome,
                                 effect_micros = pair.effect_micros(),
                                 "micro-canary pair closed"
                             );
-                            canary = state.micro_canary.lock_recover();
                         }
                     }
                     // Abandon anything that aged past its horizon this cycle.
@@ -11865,10 +14318,17 @@ fn main() -> anyhow::Result<()> {
                     // persisted, so nothing else clears it.
                     canary.expire(cycle_count);
                 }
-                microexperiment_runtime.observe_utilities(&microexperiment_utilities, cycle_count);
-
                 // Push estado a suscriptores activos (menubar, etc.)
-                socket_handler::broadcast_current_status(&state);
+                daemon_wake_handler::mark(&mut wake_profile, "telemetry");
+                if let Some(publisher) = &status_publisher {
+                    if state
+                        .subscribers
+                        .try_lock()
+                        .is_ok_and(|subs| !subs.is_empty())
+                    {
+                        publisher.publish(cycle_power_epoch);
+                    }
+                }
 
                 // Analytics: record this cycle's metrics for trend tracking.
                 {
@@ -11893,40 +14353,31 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
 
-                // Persist UserProfile every 10 cycles (~5 min at 30 s/cycle) so learning
-                // survives daemon restarts.
-                {
-                    let cycles = state.metrics.lock_recover().metrics.cycles;
-                    if cycles % 10 == 0 {
-                        let persisted = state
-                            .policy
-                            .lock_recover()
-                            .adaptive_governor
-                            .user_profile
-                            .to_persisted();
+                // The A/B arms differ in where I/O runs, not what is allowed.
+                let sleeping = !sleep_notifier.is_awake_epoch(cycle_power_epoch);
+                let profile_due = cycle_count.is_multiple_of(10)
+                    && !sleeping
+                    && !wake_just_detected
+                    && continuity_budget.persistence_allowed;
+                if let Some(tail_io) = &tail_io {
+                    if sleeping {
+                        tail_io.suspend();
+                    }
+                    tail_io.submit_checkpoint(metrics_checkpoint, profile_due, cycle_power_epoch);
+                } else if profile_due {
+                    let persisted = state
+                        .policy
+                        .lock_recover()
+                        .adaptive_governor
+                        .user_profile
+                        .to_persisted();
+                    if sleep_notifier.is_awake_epoch(cycle_power_epoch) {
                         write_json(&state.user_profile_path, &persisted, Some(0o600));
                     }
                 }
 
-                let fast = state
-                    .metrics
-                    .lock_recover()
-                    .fast_tick_until
-                    .map(|t| Instant::now() < t)
-                    .unwrap_or(false);
-                last_cycle_end = Instant::now();
-                // Cache prev-cycle pressure for the high-pressure cycle-rate
-                // gate (Change C) on the next iteration. Smoothed value to
-                // avoid one-shot spikes flipping the daemon to 1 Hz.
+                daemon_wake_handler::mark(&mut wake_profile, "publish");
                 prev_pressure_smooth = signal_digest.pressure_smooth;
-                lf_metrics.set_cycle_time_us(cycle_start.elapsed().as_micros() as u64);
-                // Phase 0b stage timing: persist complete, cycle done.
-                lf_metrics.record_stage(
-                    apollo_engine::engine::lse_counters::CycleStage::Persist,
-                    _t_persist_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
-                );
-                lf_metrics.finish_stage_cycle();
-                lf_metrics.commit();
 
                 // ── recently_applied cache cleanup (SuperPlan iter 3) ──────────
                 // O(n) sweep every 60 cycles to amortize. Drops expired entries
@@ -12016,11 +14467,88 @@ fn main() -> anyhow::Result<()> {
                     }
                 }
 
-                // Periodic sync of lock-free hot path metrics to the Mutex-protected state
-                // once every 5 cycles (~1.5s - 10s depending on load). Reduces lock contention.
-                if cycle_count.is_multiple_of(5) {
-                    let snap = lf_metrics.snapshot();
-                    state.metrics.lock_recover().sync_from_lockfree(&snap);
+                // Sample after the synchronous tail and before intentional waits.
+                // The on-disk snapshot written within the cycle sees the previous sample.
+                last_cycle_end = Instant::now();
+                if wake_just_detected {
+                    if let Some(mut profile) = wake_profile {
+                        profile.mark_at("cleanup", last_cycle_end);
+                        profile.report(continuity_daemon_epoch, cycle_count);
+                    }
+                    let completed_ms =
+                        daemon_wake_handler::native_latency_ms(native_wake, last_cycle_end);
+                    state
+                        .metrics
+                        .lock_recover()
+                        .metrics
+                        .wake_callback_to_completed_tick_ms = completed_ms;
+                    tracing::info!(
+                        target: "apollo.wake",
+                        daemon_epoch = continuity_daemon_epoch,
+                        cycle_count,
+                        callback_to_completed_tick_ms = ?completed_ms,
+                        callback_to_cycle_start_ms = ?daemon_wake_handler::native_latency_ms(native_wake, cycle_start),
+                        tail_io_off_cycle = tail_io.is_some(),
+                        "first active control cycle completed after wake"
+                    );
+                }
+                if let (Some(writer), Some(checkpoint)) = (&wake_state_writer, wake_checkpoint) {
+                    writer.submit(checkpoint);
+                }
+                let elapsed = last_cycle_end.duration_since(cycle_start);
+                lf_metrics.set_cycle_time_us(elapsed.as_micros() as u64);
+                lf_metrics.record_stage(
+                    apollo_engine::engine::lse_counters::CycleStage::Persist,
+                    last_cycle_end
+                        .duration_since(_t_persist_start)
+                        .as_nanos()
+                        .min(u64::MAX as u128) as u64,
+                );
+                lf_metrics.finish_stage_cycle();
+                lf_metrics.commit();
+                let lockfree = cycle_count.is_multiple_of(5).then(|| lf_metrics.snapshot());
+                let fast = {
+                    let mut m = state.metrics.lock_recover();
+                    metrics_reporter::record_completed_cycle(&mut m.metrics, elapsed);
+                    daemon_cycle_tail::publish_completed_stages(&mut m.metrics, lf_metrics);
+                    if let Some(snap) = lockfree.as_ref() {
+                        m.sync_from_lockfree(snap);
+                    }
+                    m.fast_tick_until
+                        .is_some_and(|until| last_cycle_end < until)
+                        && (power_mgr.battery_status.is_charging
+                            || power_mgr.battery_status.percentage >= 20)
+                };
+                // Original end-of-cycle stopwatch receipt. Publish only to
+                // the candidate understanding owner, for ingestion NEXT tick.
+                // A real elapsed duration is not rolling p95 and not UX
+                // latency; its descriptor/baselines are deliberately distinct.
+                // Sample clock conversion MUST use last_cycle_end itself:
+                // recording CLOCK_MONOTONIC here as if the result were newly
+                // acquired would let a late tail deliver a preissued label
+                // as a false prospectively resolved forecast.
+                let completed_clock_before = Instant::now();
+                let completed_clock_host_ns =
+                    apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns();
+                let completed_clock_after = Instant::now();
+                if let (Some(understanding), Some(world), Some(completed_ns)) = (
+                    machine_understanding_runtime.as_mut(),
+                    value_metrics.world_snapshot.as_deref(),
+                    completed_clock_host_ns.and_then(|host| {
+                        completed_cycle_original_host_ns(
+                            last_cycle_end,
+                            completed_clock_before,
+                            host,
+                            completed_clock_after,
+                        )
+                    }),
+                ) {
+                    understanding.set_completed_cycle_sample(
+                        world.identity,
+                        cycle_count,
+                        completed_ns,
+                        elapsed,
+                    );
                 }
                 // Reactive: condvar.wait_timeout instead of thread::sleep.
                 // Wakes immediately on reactor events; otherwise max 500ms (fast) or 2s (idle).
@@ -12034,6 +14562,18 @@ fn main() -> anyhow::Result<()> {
                     Duration::from_millis(500)
                 } else {
                     Duration::from_secs(2)
+                };
+                let wait_duration = if !dry_run && !continuity_budget.deep_models_parked {
+                    machine_understanding_runtime
+                        .as_ref()
+                        .and_then(|understanding| {
+                            understanding.joint_sample_wait(
+                                apollo_engine::engine::daemon_helpers::shared_host_monotonic_ns()?,
+                            )
+                        })
+                        .map_or(wait_duration, |due| wait_duration.min(due))
+                } else {
+                    wait_duration
                 };
                 // C2 fix (round-3): use `wait_timeout_while` so the predicate
                 // and the wait release are a single atomic operation. The
@@ -12130,50 +14670,8 @@ fn main() -> anyhow::Result<()> {
                 }
             }
 
-            // Chromium renderer cleanup: exact SIGCONT disposition per PID.
-            {
-                let cleanup = chromium_mgr.shutdown_cleanup_outcome();
-                for pid in &cleanup.applied_pids {
-                    shutdown_decision_events.push(
-                        apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
-                            "unfreeze:chromium_shutdown",
-                            format!("pid:{pid}"),
-                            cycle_count,
-                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Reverted,
-                            "shutdown-recovery",
-                            "renderer SIGCONT applied",
-                        ),
-                    );
-                }
-                if !cleanup.applied_pids.is_empty() {
-                    let mut frozen_state = state.frozen_state.lock_recover();
-                    for pid in &cleanup.applied_pids {
-                        frozen_state.remove(pid);
-                    }
-                }
-                for pid in &cleanup.failed_pids {
-                    shutdown_decision_events.push(
-                        apollo_engine::engine::decision_ledger::ActuatorDecisionEvent::local(
-                            "unfreeze:chromium_shutdown",
-                            format!("pid:{pid}"),
-                            cycle_count,
-                            apollo_engine::engine::decision_ledger::ActuatorDecisionOutcome::Failed,
-                            "shutdown-recovery",
-                            "renderer SIGCONT failed",
-                        ),
-                    );
-                }
-                if !cleanup.applied_pids.is_empty() || !cleanup.failed_pids.is_empty() {
-                    tracing::info!(
-                        applied = cleanup.applied_pids.len(),
-                        failed = cleanup.failed_pids.len(),
-                        "chromium: shutdown cleanup completed"
-                    );
-                }
-            }
-
-            // Final verified release of main-loop frozen processes.
-            {
+            // All freeze producers share the verified ownership map.
+            if !dry_run {
                 let mut frozen_state = state.frozen_state.lock_recover();
                 let outcome = unfreeze_pids_verified_outcome(&frozen_state);
                 for pid in outcome.forgettable_pids() {
@@ -12182,24 +14680,6 @@ fn main() -> anyhow::Result<()> {
                 write_frozen_state(&frozen_state_path, &frozen_state);
                 shutdown_decision_events.extend_buffer(&unfreeze_outcome_events(
                     "unfreeze:shutdown",
-                    "shutdown-recovery",
-                    cycle_count,
-                    &outcome,
-                ));
-            }
-
-            // Resource-interrupt PIDs do not retain a FrozenEntry, but every
-            // existing direct SIGCONT still receives an exact bounded receipt.
-            {
-                let interrupt_pids: Vec<u32> = state
-                    .resource_interrupt
-                    .interrupt_frozen_pids
-                    .lock_recover()
-                    .drain()
-                    .collect();
-                let outcome = unfreeze_pids_outcome(interrupt_pids.into_iter());
-                shutdown_decision_events.extend_buffer(&unfreeze_outcome_events(
-                    "unfreeze:shutdown_interrupt",
                     "shutdown-recovery",
                     cycle_count,
                     &outcome,
@@ -12239,6 +14719,7 @@ fn main() -> anyhow::Result<()> {
                 .metrics
                 .actuation
                 .record_cycle(cycle_count, &shutdown_decision_events);
+            shutdown_decision_events.stamp_execution_lineage();
             let shutdown_resolved =
                 decision_ledger.ingest_cycle_events(&mut shutdown_decision_events);
             telemetry_medallion.stage_decision_episodes(&shutdown_resolved);
@@ -12249,10 +14730,11 @@ fn main() -> anyhow::Result<()> {
                 Duration::from_secs(2),
             );
             for completion in survival_shutdown.completions {
-                let _ = value_scheduler_runtime.acknowledge(
+                let _ = value_scheduler_runtime.acknowledge_survival_actual(
                     &completion.permit,
                     completion.elapsed_us,
                     completion.status,
+                    completion.completed_at,
                 );
             }
             if !survival_shutdown.persisted {
@@ -12278,21 +14760,6 @@ fn main() -> anyhow::Result<()> {
             ) {
                 tracing::warn!("adaptive-stutter: final checkpoint timed out");
             }
-            // On clean shutdown, clear the pending trial: the result can't be measured
-            // reliably after a restart since system pressure state will differ.
-            let frozen_snap_shutdown: FrozenStatePersisted = {
-                let fg = state.frozen_state.lock_recover();
-                FrozenStatePersisted {
-                    frozen: fg
-                        .iter()
-                        .map(|(pid, e)| FrozenPidEntry {
-                            pid: *pid,
-                            since: e.frozen_at,
-                            name: e.process_name.clone(),
-                        })
-                        .collect(),
-                }
-            };
             LearnedState::persist_improved(
                 &signal_intel,
                 &outcome_tracker,
@@ -12300,7 +14767,7 @@ fn main() -> anyhow::Result<()> {
                 &skill_registry,
                 &effectiveness_tracker,
                 Some(overflow_guard.export_history()),
-                Some(frozen_snap_shutdown),
+                None,
                 ls_path,
                 persist_generations,
                 last_restore_quality,
@@ -12312,6 +14779,7 @@ fn main() -> anyhow::Result<()> {
                 Some(nested_learner.clone()),
                 &maintenance_state,
                 apollo_engine::engine::learned_state::LearnedStateSupplement {
+                    single_checkpoint_encoding: false,
                     local_consolidator: Some(
                         local_consolidator.checkpoint_snapshot(Utc::now().timestamp()),
                     ),
@@ -12365,10 +14833,587 @@ mod tests {
     //! call count `< 30` (one per fg-burst or graph mutation).
 
     use super::{
+        capture_exact_planned_attributions, completed_cycle_original_host_ns,
         fingerprint_top_processes, governor_memory_evidence, is_dev_tool_name,
-        shadow_matcher_who_candidates, swap_reclaim_bypass_active, wait_for_cycle_signal,
-        CompanionFgCache,
+        kernel_outlook_cpu_receipt, machine_understanding_optional_admitted,
+        native_acquisition_host_ns, physical_vm_pressure_receipt, sense_vm_pressure_age,
+        shadow_matcher_who_candidates, swap_reclaim_bypass_active, take_exact_applied_attribution,
+        wait_for_cycle_signal, CompanionFgCache,
     };
+
+    #[test]
+    fn pass21_survival_latest_native_vm_worsened_pressure_must_veto_optional_grant() {
+        use super::survival_native_pressure_safe;
+        use std::time::Duration;
+        let observed = Duration::from_millis(200);
+        assert!(!survival_native_pressure_safe(0.30, Some((observed, 0.85))),
+            "a fresh XNU VM pressure spike overrides earlier low Sense: no speculative Survival dispatch");
+        assert!(
+            !survival_native_pressure_safe(0.85, Some((observed, 0.30))),
+            "a fresh low native value does not erase an earlier unsafe Sense snapshot"
+        );
+        assert!(
+            !survival_native_pressure_safe(0.30, Some((observed, f64::NAN))),
+            "invalid physical pressure is never nominal"
+        );
+        assert!(
+            !survival_native_pressure_safe(0.30, None),
+            "no source6 VM cannot grant work"
+        );
+        assert!(
+            survival_native_pressure_safe(0.30, Some((observed, 0.55))),
+            "two independently acquired safe pressure witnesses remain eligible"
+        );
+    }
+
+    /// Historical r14 model-key veto retained as a regression oracle only.
+    /// Runtime r15 uses the exact typed RootAction join instead of this key-
+    /// only fallback; neither generic keys nor queue position prove PID+birth.
+    fn take_unambiguous_applied_attribution(
+        planned: &mut std::collections::HashMap<
+            String,
+            std::collections::VecDeque<
+                apollo_engine::engine::telemetry_medallion::DecisionAttribution,
+            >,
+        >,
+        key: &str,
+    ) -> Option<apollo_engine::engine::telemetry_medallion::DecisionAttribution> {
+        planned
+            .get_mut(key)
+            .filter(|candidates| candidates.len() == 1)
+            .and_then(std::collections::VecDeque::pop_front)
+    }
+
+    #[test]
+    fn planned_singleton_model_key_cannot_transfer_credit_to_foreign_pid_or_recycled_birth() {
+        use apollo_engine::engine::action_types::RootAction;
+        use apollo_engine::engine::audit_types::DecisionReason;
+        use apollo_engine::engine::telemetry_medallion::{
+            actuator_action_key, DecisionAttribution,
+        };
+        let action = |pid, start_sec| RootAction::SetMemorystatus {
+            pid,
+            start_sec,
+            start_usec: 71,
+            priority: 10,
+            reason: "bounded native jetsam change".into(),
+            decision_reason: DecisionReason::MemoryBudget,
+        };
+        let a = action(4001, 101);
+        let b = action(4002, 201);
+        let same_pid_new_birth = action(4001, 102);
+        let model_key = actuator_action_key(&a).unwrap();
+        assert_eq!(actuator_action_key(&b).as_deref(), Some(model_key.as_str()));
+        let attribution = |owner: &str| DecisionAttribution {
+            action_key: model_key.clone(),
+            proposer: owner.to_string(),
+            ..Default::default()
+        };
+        let mut singleton = capture_exact_planned_attributions(&[a.clone()], &[attribution("A")]);
+        assert_eq!(
+            take_exact_applied_attribution(&mut singleton, &b),
+            None,
+            "a unique model key cannot substitute for the issued PID identity"
+        );
+        assert_eq!(
+            take_exact_applied_attribution(&mut singleton, &same_pid_new_birth),
+            None,
+            "PID reuse with a new kernel birth cannot inherit the old plan"
+        );
+        assert_eq!(
+            take_exact_applied_attribution(&mut singleton, &a)
+                .map(|attribution| attribution.proposer),
+            Some("A".to_string()),
+            "the original valid issue still has its exact available owner"
+        );
+        let mut two = capture_exact_planned_attributions(
+            &[a.clone(), b.clone()],
+            &[attribution("A"), attribution("B")],
+        );
+        assert_eq!(
+            take_exact_applied_attribution(&mut two, &b).map(|attribution| attribution.proposer),
+            Some("B".to_string()),
+            "second PID must get its own attribution despite first planned PID being blocked"
+        );
+        let mut indistinguishable = capture_exact_planned_attributions(
+            &[a.clone(), a.clone()],
+            &[attribution("first"), attribution("second")],
+        );
+        assert_eq!(
+            take_exact_applied_attribution(&mut indistinguishable, &a),
+            None,
+            "duplicate identical planned intents have no exact unique issuer"
+        );
+        assert!(
+            capture_exact_planned_attributions(&[a, b], &[attribution("A")]).is_empty(),
+            "partial / truncated planner metadata must not create an ordinal issuer"
+        );
+    }
+
+    #[test]
+    fn applied_second_pid_cannot_take_first_planned_pid_attribution_on_shared_key() {
+        use apollo_engine::engine::action_types::RootAction;
+        use apollo_engine::engine::audit_types::DecisionReason;
+        use apollo_engine::engine::telemetry_medallion::{
+            actuator_action_key, DecisionAttribution,
+        };
+        use std::collections::{HashMap, VecDeque};
+        let action = |pid, start_sec| RootAction::SetMemorystatus {
+            pid,
+            start_sec,
+            start_usec: 12,
+            priority: 10,
+            reason: "physical native priority".into(),
+            decision_reason: DecisionReason::MemoryBudget,
+        };
+        let (blocked_first, applied_second) = (action(4101, 100), action(4202, 200));
+        let key = actuator_action_key(&blocked_first).expect("real model key");
+        assert_eq!(
+            actuator_action_key(&applied_second).as_deref(),
+            Some(key.as_str()),
+            "two different kernel incarnations share one legitimate model class"
+        );
+        let mut planned = HashMap::from([(
+            key.clone(),
+            VecDeque::from([
+                DecisionAttribution {
+                    action_key: key.clone(),
+                    proposer: "first-pid-blocked".into(),
+                    ..Default::default()
+                },
+                DecisionAttribution {
+                    action_key: key.clone(),
+                    proposer: "second-pid-applied".into(),
+                    ..Default::default()
+                },
+            ]),
+        )]);
+        // The only applied audit trace belongs to PID 4202. A FIFO keyed
+        // solely by generic memorystatus:priority:10 assigns PID 4101's
+        // provenance to that effect. With no identity in the attribution
+        // record, fail closed rather than guessing which row was applied.
+        assert_eq!(
+            take_unambiguous_applied_attribution(&mut planned, &key),
+            None,
+            "never transfer a blocked PID's proposer and forecast onto another physical action"
+        );
+        let unique = "boost:UniqueEditor".to_string();
+        let mut singleton = HashMap::from([(
+            unique.clone(),
+            VecDeque::from([DecisionAttribution {
+                action_key: unique.clone(),
+                proposer: "actual-owner".into(),
+                ..Default::default()
+            }]),
+        )]);
+        assert_eq!(
+            take_unambiguous_applied_attribution(&mut singleton, &unique).map(|a| a.proposer),
+            Some("actual-owner".to_string()),
+            "unambiguous real applied actions must retain their learning"
+        );
+    }
+
+    #[test]
+    fn source1_forecast_joint_cannot_spend_hardware_optional_work_after_preflight_veto() {
+        use apollo_engine::engine::continuity::{
+            ContinuityBudget, ContinuityRolloutPhase, ContinuityState,
+        };
+        use apollo_engine::engine::optional_admission::{LaneDecision, OptionalAdmissions};
+        // Physical VM may be fresh and the old local predicate "safe" while
+        // continuity has explicitly set an independent optional-resource veto.
+        for denied in [
+            LaneDecision::Budget,
+            LaneDecision::CpuHeadroom,
+            LaneDecision::Media,
+            LaneDecision::WaitFreshSample,
+            LaneDecision::PressureStale,
+            LaneDecision::Parked,
+            LaneDecision::Continuity,
+        ] {
+            assert!(
+                !machine_understanding_optional_admitted(true, denied),
+                "a {denied:?} hardware preflight veto must suppress optional RSS/Forecast/Joint"
+            );
+        }
+        assert!(machine_understanding_optional_admitted(
+            true,
+            LaneDecision::Eligible
+        ));
+        assert!(!machine_understanding_optional_admitted(
+            false,
+            LaneDecision::Eligible
+        ));
+        // Exercise the actual production preflight, not merely enum fixtures.
+        // The old local owner predicate did not test either resource limit.
+        let nominal = ContinuityBudget {
+            state: ContinuityState::Nominal,
+            reason: "normal".to_string(),
+            rollout_phase: ContinuityRolloutPhase::Active,
+            adaptive_budget_enforced: true,
+            reason_budget_ms: 20,
+            max_workers: 1,
+            optional_rss_bytes: 16 * 1024 * 1024,
+            persistence_allowed: true,
+            speculation_allowed: true,
+            deep_models_parked: false,
+            max_soft_actions: 2,
+            fallback_poll: std::time::Duration::from_secs(10),
+        };
+        let preflight = |budget: &ContinuityBudget| {
+            OptionalAdmissions::preflight(
+                budget,
+                LaneDecision::Eligible,
+                LaneDecision::Eligible,
+                Default::default(),
+                false,
+                false,
+                true,
+            )
+            .hardware
+        };
+        assert_eq!(preflight(&nominal), LaneDecision::Eligible);
+        assert!(machine_understanding_optional_admitted(
+            true,
+            preflight(&nominal)
+        ));
+        for constrained in [
+            ContinuityBudget {
+                optional_rss_bytes: 0,
+                ..nominal.clone()
+            },
+            ContinuityBudget {
+                max_workers: 0,
+                ..nominal.clone()
+            },
+            ContinuityBudget {
+                deep_models_parked: true,
+                ..nominal.clone()
+            },
+            ContinuityBudget {
+                state: ContinuityState::Protected,
+                reason: "media-active".into(),
+                ..nominal.clone()
+            },
+        ] {
+            assert!(!machine_understanding_optional_admitted(
+                true,
+                preflight(&constrained)
+            ));
+        }
+    }
+
+    #[test]
+    fn completed_cycle_direct_must_not_be_retimestamped_after_its_forecast_issue() {
+        use std::time::{Duration, Instant};
+        let before = Instant::now();
+        let measured_end = before - Duration::from_millis(600);
+        let after = before + Duration::from_micros(50);
+        // The reference physical cycle ended at host ~1.4 s. A forecast
+        // genuinely issued at host 1.6 s cannot use the same label as its
+        // prospective outcome just because the owner published at 2.0 s.
+        let original = completed_cycle_original_host_ns(measured_end, before, 2_000_000_000, after)
+            .expect("short well-bracketed clock conversion");
+        assert_eq!(
+            original, 1_399_950_000,
+            "use the original endpoint and the conservative end of the clock bracket, not the later publication"
+        );
+        assert_eq!(
+            completed_cycle_original_host_ns(
+                measured_end,
+                before,
+                2_000_000_000,
+                before + Duration::from_millis(5),
+            ),
+            None,
+            "an unbounded cross-clock gap cannot reconstruct a physical label"
+        );
+        assert_eq!(
+            completed_cycle_original_host_ns(after, before, 2_000_000_000, after,),
+            None,
+            "a future stopwatch cannot become a past acquisition"
+        );
+        assert_eq!(
+            completed_cycle_original_host_ns(measured_end, before, 1, after,),
+            None,
+            "underflow is unknown, never a fabricated host timestamp"
+        );
+    }
+
+    #[test]
+    fn source6_scheduler_and_owner_must_use_exact_sense_vm_receipt_not_earlier_overhead_cache() {
+        use apollo_engine::engine::background_collectors::PressureData;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let earlier = PressureData {
+            generation: 6,
+            vm_sample_valid: true,
+            vm_sampled_at: Some(now - Duration::from_secs(3)),
+            memory_pressure: 0.30,
+            updated_at: now,
+            ..PressureData::default()
+        };
+        let sense_b = Some((now - Duration::from_millis(180), 7, 0.46));
+        assert!(physical_vm_pressure_receipt(&earlier, now).is_none());
+        assert_eq!(
+            sense_vm_pressure_age(sense_b, now),
+            Duration::from_millis(180),
+            "fresh Sense B keeps its own age; earlier overhead budget veto stays independent"
+        );
+        let fresh_earlier = PressureData {
+            vm_sampled_at: Some(now - Duration::from_millis(50)),
+            ..earlier.clone()
+        };
+        assert!(physical_vm_pressure_receipt(&fresh_earlier, now).is_some());
+        assert_eq!(
+            sense_vm_pressure_age(None, now),
+            Duration::MAX,
+            "fresh Overhead A is not proof that the world Sense B contains VM Direct"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(Some((now, 0, 0.4)), now),
+            Duration::MAX,
+            "generation zero cannot be a physical Source6 receipt"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(Some((now - Duration::from_secs(3), 8, 0.4)), now),
+            Duration::MAX,
+            "a stale Sense B cannot inherit freshness from newer A"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(Some((now + Duration::from_millis(1), 8, 0.4)), now),
+            Duration::MAX,
+            "future physical timestamp cannot be authenticated"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(Some((now - Duration::from_millis(50), 8, f64::NAN)), now),
+            Duration::MAX,
+            "nonfinite physical pressure is not Direct"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(sense_b, now + Duration::from_millis(300)),
+            Duration::from_millis(480),
+            "replaying the same physical receipt cannot reset its acquisition age"
+        );
+        assert_eq!(
+            sense_vm_pressure_age(sense_b, now + Duration::from_secs(3)),
+            Duration::MAX,
+            "a later owner cannot reactivate a stale physical generation"
+        );
+    }
+
+    #[test]
+    fn swap_only_or_cpu_only_publication_cannot_grant_new_source6_vm_safety() {
+        use apollo_engine::engine::background_collectors::PressureData;
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let valid = PressureData {
+            generation: 7,
+            vm_sample_valid: true,
+            vm_sampled_at: Some(now - Duration::from_millis(450)),
+            memory_pressure: 0.68,
+            updated_at: now - Duration::from_millis(20),
+            ..Default::default()
+        };
+        assert_eq!(
+            physical_vm_pressure_receipt(&valid, now),
+            Some((Duration::from_millis(450), 0.68)),
+            "only the original physical VM age can authorize optional Source6"
+        );
+        let swap_only = PressureData {
+            vm_sample_valid: false,
+            swap_sample_valid: true,
+            memory_pressure: 0.0,
+            updated_at: now,
+            ..valid.clone()
+        };
+        assert_eq!(
+            physical_vm_pressure_receipt(&swap_only, now),
+            None,
+            "fresh swap publication is not a fresh physical pressure reading"
+        );
+        let cpu_only = PressureData {
+            cpu_generation: 9,
+            updated_at: now,
+            vm_sample_valid: false,
+            ..valid.clone()
+        };
+        assert_eq!(physical_vm_pressure_receipt(&cpu_only, now), None);
+        let expired = PressureData {
+            vm_sampled_at: Some(now - Duration::from_secs(4)),
+            updated_at: now,
+            ..valid.clone()
+        };
+        assert_eq!(physical_vm_pressure_receipt(&expired, now), None);
+        let future = PressureData {
+            vm_sampled_at: Some(now + Duration::from_millis(10)),
+            ..valid
+        };
+        assert_eq!(physical_vm_pressure_receipt(&future, now), None);
+    }
+
+    #[test]
+    fn physical_cpu_vm_and_rss_conversion_never_promotes_acquisition_across_clock_preemption() {
+        use std::time::{Duration, Instant};
+        let origin = Instant::now();
+        let sensor_at = origin + Duration::from_millis(400);
+        let before = origin + Duration::from_millis(700);
+        let after = before + Duration::from_millis(800);
+        // The former conversion would assign 1.2s to a real 0.4s sensor,
+        // letting a pre-issued 0.5s→1.2s prediction score retroactively.
+        assert_eq!(
+            native_acquisition_host_ns(sensor_at, before, 1_500_000_000, after),
+            None,
+            "large cross-clock preemption must censor, not promote"
+        );
+        let narrow_after = before + Duration::from_micros(100);
+        let physical =
+            native_acquisition_host_ns(sensor_at, before, 700_050_000, narrow_after).unwrap();
+        assert!((399_900_000..=400_100_000).contains(&physical));
+        assert!(
+            physical < 500_000_000,
+            "preaction physical fact stays preaction"
+        );
+        assert_eq!(
+            native_acquisition_host_ns(sensor_at, before, 700_050_000, narrow_after),
+            Some(physical),
+            "same original sensor cannot mint another stamp on replay"
+        );
+        assert_eq!(
+            native_acquisition_host_ns(
+                before + Duration::from_millis(1),
+                before,
+                700_050_000,
+                narrow_after
+            ),
+            None,
+            "future acquisition cannot be mapped using an old bracket"
+        );
+        assert_eq!(
+            native_acquisition_host_ns(sensor_at, before, 1, narrow_after),
+            None,
+            "underflow cannot invent physical timestamp zero"
+        );
+    }
+
+    #[test]
+    fn operator_rollback_is_committed_and_coordinated_across_all_three_owners() {
+        use apollo_engine::engine::cognitive_generation::{CognitiveGeneration, GenerationStore};
+        use apollo_engine::engine::cognitive_runtime::{CognitiveRollout, CognitiveRuntime};
+        use apollo_engine::engine::rsi::{
+            foundry_proposal, replay_episodes, CanaryTickSample, GenerationId, MutationAuthority,
+            PromotionGuards, RollbackReason, RsiClock, RsiLifecycle, RsiRuntime,
+        };
+
+        // A synthetic *contract fixture* to reach G1, not host evidence or
+        // authorization to enable causal Lab gates in production.
+        let tick = |cycle| RsiClock {
+            cycle,
+            unix_ms: 1_000 + cycle * 3_000,
+        };
+        let mut rsi = RsiRuntime::new();
+        let id = rsi
+            .ingest_proposal(foundry_proposal(10, -0.10), tick(10))
+            .unwrap();
+        assert_eq!(
+            rsi.materialize(id, tick(11), None).unwrap(),
+            RsiLifecycle::Materializing
+        );
+        assert_eq!(
+            rsi.replay(id, &replay_episodes(12), tick(12)).unwrap(),
+            RsiLifecycle::Shadow
+        );
+        assert_eq!(
+            rsi.record_shadow(id, 7.2, tick(13)).unwrap(),
+            RsiLifecycle::CanaryPending
+        );
+        assert_eq!(
+            rsi.start_canary(id, tick(14)).unwrap(),
+            RsiLifecycle::CanaryRunning
+        );
+        let mut cycle = 15;
+        let mut ready = false;
+        for i in 0..48 {
+            let pressure = if i < 18 { 0.20 } else { 0.45 };
+            let sample = if rsi.optional_budget_scale() < 0.999 {
+                let mut sample = CanaryTickSample::overlay(16.0, 6.0, pressure);
+                sample.fluidity = 0.82;
+                sample
+            } else {
+                CanaryTickSample::overlay(24.0, 8.0, pressure)
+            };
+            if rsi.canary_tick(id, sample, tick(cycle)).unwrap() == RsiLifecycle::EvidencePending {
+                ready = true;
+                break;
+            }
+            cycle += 1;
+        }
+        assert!(
+            ready,
+            "fixture's independent treatment/control windows must close"
+        );
+        assert_eq!(
+            rsi.attribute_and_survive(id, tick(cycle + 1)).unwrap(),
+            RsiLifecycle::SurvivalPending
+        );
+        assert_eq!(
+            rsi.attribute_and_survive(id, tick(cycle + 2)).unwrap(),
+            RsiLifecycle::PromotionPending
+        );
+        let (_, hash) = rsi.promotable_pair().unwrap();
+        assert_eq!(
+            MutationAuthority::consider(&mut rsi, id, hash, tick(100), PromotionGuards::nominal())
+                .unwrap(),
+            GenerationId(1)
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let rsi_path = tmp.path().join("rsi.json");
+        let mut store = GenerationStore::open(tmp.path().join("generations")).unwrap();
+        let mut cognitive = CognitiveRuntime::new(CognitiveRollout::Active);
+        store
+            .activate(CognitiveGeneration::new(GenerationId(0), None, 1))
+            .unwrap();
+        let next = CognitiveGeneration::new(GenerationId(1), Some(GenerationId(0)), 1)
+            .with_learning(cognitive.learning().clone());
+        store.activate(next.clone()).unwrap();
+        cognitive.activate(next).unwrap();
+        rsi.persist_atomic(&rsi_path).unwrap();
+
+        assert_eq!(rsi.active_generation(), GenerationId(1));
+        assert_eq!(store.active_generation(), GenerationId(1));
+        assert_eq!(cognitive.generation().id, GenerationId(1));
+        let rolled = super::rollback_cognitive_stack(
+            &mut rsi,
+            &mut store,
+            &mut cognitive,
+            RollbackReason::Operator,
+            tick(110),
+            &rsi_path,
+        )
+        .expect("operator rollback must never change RSI without the committed Core");
+        assert_eq!(rolled, GenerationId(0));
+        assert_eq!(rsi.active_generation(), rolled);
+        assert_eq!(store.active_generation(), rolled);
+        assert_eq!(cognitive.generation().id, rolled);
+        assert_eq!(
+            RsiRuntime::load(&rsi_path).unwrap().active_generation(),
+            rolled
+        );
+        let recovered_store = GenerationStore::open(tmp.path().join("generations")).unwrap();
+        assert_eq!(recovered_store.active_generation(), rolled);
+        assert!(recovered_store.load_committed_generation(rolled).is_ok());
+    }
+
+    #[test]
+    fn background_watchdog_does_not_multiply_native_collectors() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert_eq!(production.matches("SmcReader::spawn(").count(), 1);
+        assert_eq!(production.matches("PressureCollector::spawn(").count(), 1);
+        assert!(production.contains("smc_reader.cache_arc()"));
+    }
     use apollo_engine::collector::ProcessStats;
     use std::collections::HashSet;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -12548,8 +15593,8 @@ mod tests {
             .expect("C8 must copy PlanReport lineage onto events before ingest");
         let after_attach = &production[attach..];
         let ingest = after_attach
-            .find("decision_ledger.ingest_cycle_events(&mut cycle_decision_events);")
-            .expect("the ledger must ingest the attached events");
+            .find("telemetry_medallion.ingest_cycle_events_with_lab_censor(")
+            .expect("the ledger must ingest the attached events after final causal censor");
         let count = after_attach
             .find("telemetry_medallion.observe_closed_loop_decisions(&resolved_decisions);")
             .expect("C9 must count ledger links after attach_causal_influence and ingest");
@@ -12877,15 +15922,89 @@ mod tests {
             (4.5 * gib as f64) as u64,
             8 * gib,
             16 * gib,
-            0.0,
+            Some(0.0),
         ));
-        assert!(swap_reclaim_bypass_active(8 * gib, 8 * gib, 16 * gib, 0.0,));
-        assert!(swap_reclaim_bypass_active(4 * gib, 4 * gib, 8 * gib, 0.0,));
+        assert!(swap_reclaim_bypass_active(
+            8 * gib,
+            8 * gib,
+            16 * gib,
+            Some(0.0),
+        ));
+        assert!(swap_reclaim_bypass_active(
+            4 * gib,
+            4 * gib,
+            8 * gib,
+            Some(0.0),
+        ));
     }
 
     #[test]
     fn swap_reclaim_bypass_still_honors_oom_probability() {
-        assert!(swap_reclaim_bypass_active(0, 0, 0, 0.95));
-        assert!(!swap_reclaim_bypass_active(0, 0, 0, 0.94));
+        assert!(swap_reclaim_bypass_active(0, 0, 0, Some(0.95)));
+        assert!(!swap_reclaim_bypass_active(0, 0, 0, Some(0.94)));
+        assert!(!swap_reclaim_bypass_active(0, 0, 0, None));
+    }
+
+    #[test]
+    fn kernel_outlook_cpu_must_use_native_acquisition_not_vm_publication_time() {
+        use apollo_engine::engine::background_collectors::PressureData;
+        use apollo_engine::engine::cpu_saturation::CpuSaturation;
+        use apollo_engine::engine::workload_classifier::WorkloadMode;
+        let now = Instant::now();
+        let mut cached = PressureData {
+            cpu_generation: 5,
+            cpu_sampled_at: Some(now - Duration::from_secs(4)),
+            updated_at: now,
+            cpu_saturation: CpuSaturation {
+                per_core_busy: vec![0.9],
+                mean_busy: 0.9,
+                ..Default::default()
+            },
+            ..PressureData::default()
+        };
+        // A recent VM/swap update must NOT make a four-second-old Mach CPU
+        // result eligible for the independent prospective CPU forecast.
+        assert_eq!(kernel_outlook_cpu_receipt(&cached, now), None);
+
+        // VM+swap can both fail while Mach CPU continues to produce native
+        // counters. Their stale pressure publication MUST NOT hide a new CPU.
+        cached.updated_at = now - Duration::from_secs(10);
+        cached.cpu_sampled_at = Some(now - Duration::from_millis(500));
+        assert_eq!(
+            kernel_outlook_cpu_receipt(&cached, now),
+            cached.cpu_sampled_at.map(|at| (at, 0.9))
+        );
+        let mut projector = super::kernel_outlook::Projector::default();
+        let scope = super::kernel_outlook::EvaluationScope {
+            workload: WorkloadMode::Idle,
+            capability_revision: 5,
+            may_probe: false,
+            passive_observation: true,
+        };
+        let first = projector.project(
+            1,
+            now,
+            kernel_outlook_cpu_receipt(&cached, now),
+            None,
+            "nominal",
+            scope,
+        );
+        assert_eq!(first.cpu_observed_busy, Some(0.9));
+        assert_eq!(first.pressure_5s, None, "no invented VM observation");
+        // Replaying the same immutable CPU observation is not another
+        // independent forecast label. Keep the original physical Instant.
+        let replay = projector.project(
+            2,
+            now,
+            kernel_outlook_cpu_receipt(&cached, now),
+            None,
+            "nominal",
+            scope,
+        );
+        assert_eq!(replay.cpu_forecasts_scored, 0);
+        assert_eq!(
+            kernel_outlook_cpu_receipt(&cached, now),
+            kernel_outlook_cpu_receipt(&cached, now)
+        );
     }
 }

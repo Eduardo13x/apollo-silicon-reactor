@@ -12,7 +12,7 @@ use apollo_engine::engine::audit_types::{DecisionReason, PolicyDecisionTrace};
 use apollo_engine::engine::credit_assignment::AttributionConfidence;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId,
-    DecisionLedger, SurvivalSupportTag,
+    DecisionLedger, PredictionRecord, SurvivalSupportTag,
 };
 use apollo_engine::engine::evidence::{EvidenceCandidate, EvidenceReplicationKey};
 use apollo_engine::engine::execute_actions::ExecuteOutcomes;
@@ -28,6 +28,10 @@ use apollo_engine::engine::microexperiment_lab::{
     ArmKind, ExecutionClosure, HorizonClosure, MicroexperimentLab, PairCandidate, PairEndpoint,
     PairGates, PairProgress, RollbackClosure,
 };
+use apollo_engine::engine::model_calibration::{
+    CalibrationObservation, CalibrationProvenance, ForegroundContext, ModelCalibrationStore,
+    PressureBand, ProcessClass, ThermalBand,
+};
 use apollo_engine::engine::predictive_agent::Intervention;
 use apollo_engine::engine::signal_intelligence::SignalDigest;
 use apollo_engine::engine::survival_evolution::{
@@ -39,8 +43,9 @@ use apollo_engine::engine::survival_evolution::{
 };
 use apollo_engine::engine::telemetry_context_admission::ContextTier;
 use apollo_engine::engine::telemetry_medallion::{
-    actuator_action_key, ActionModelStats, ActuatorFamily, EvidenceProvenance, HardwareRegime,
-    TelemetryContextSummary, TelemetryMedallion, TelemetryObservation, WorldStateDelta,
+    actuator_action_key, ActionModelStats, ActuatorFamily, EvidenceProvenance, EvidenceTier,
+    HardwareRegime, TelemetryContextSummary, TelemetryMedallion, TelemetryObservation,
+    WorldStateDelta, WORLD_AXIS_FLUIDITY, WORLD_AXIS_PRESSURE,
 };
 use apollo_engine::engine::types::{CapabilityReport, RuntimeMetrics};
 use apollo_engine::engine::world_model::WorldModel;
@@ -50,9 +55,8 @@ use chrono::Utc;
 const LOCAL_ID: InstallationId = InstallationId(0x1020_3040_5060_7080);
 const ACTION_KEY: &str = "boost:Editor";
 const WORKLOAD: &str = "idle";
-// PUBLICATION_CADENCE is 8. Two Gold arm resolutions increment revision
-// before Promote; diet + those two must land on a multiple of 8 so the
-// promotion itself is the update attach_context copies.
+// Seed retained historical samples, including ids 39/40 used by the paired
+// promotion. Publication must not depend on the passive sample cadence.
 const PASSIVE_SAMPLES: u64 = 46;
 const CONTROL_ACTION_ID: u64 = 39;
 const TREATMENT_ACTION_ID: u64 = 40;
@@ -98,7 +102,11 @@ fn mature_action_model(now_unix: i64) -> ActionModelStats {
             fluidity: 0.01,
             pressure: -0.01,
             ..WorldStateDelta::default()
-        },
+        }
+        .with_observed_axes(
+            WorldStateDelta::axis_bit(WORLD_AXIS_FLUIDITY)
+                | WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE),
+        ),
         state_evidence_mass: 20.0,
         quality_ema: 1.0,
         last_cycle: PASSIVE_SAMPLES,
@@ -107,6 +115,53 @@ fn mature_action_model(now_unix: i64) -> ActionModelStats {
         installation_id: LOCAL_ID,
         ..ActionModelStats::default()
     }
+}
+
+fn calibrated_world_model_store(context: &TelemetryContextSummary) -> ModelCalibrationStore {
+    let hardware = HardwareRegime::from_context(context);
+    let provenance = CalibrationProvenance {
+        local_authority_eligible: true,
+        proposer: "world-model".to_string(),
+        predictions: vec![PredictionRecord {
+            source: "world-model-temporal".to_string(),
+            expected_utility: 0.05,
+            uncertainty: 0.10,
+            horizon_cycles: 4,
+            positive_probability: None,
+            binary_target: None,
+        }],
+        ..CalibrationProvenance::default()
+    };
+    let mut calibration = ModelCalibrationStore::new(LOCAL_ID);
+    for sample in 0..20_u64 {
+        let observation = CalibrationObservation {
+            decision_id: Some(DecisionId(10_000 + sample)),
+            tier: EvidenceTier::Gold,
+            installation_id: LOCAL_ID,
+            hardware_regime: hardware,
+            family: ActuatorFamily::Boost,
+            action_key: ACTION_KEY.to_string(),
+            workload: WORKLOAD.to_string(),
+            process_class: ProcessClass::Foreground,
+            pressure: PressureBand::Moderate,
+            thermal: ThermalBand::Nominal,
+            foreground: ForegroundContext::Active,
+            context_valid: true,
+            quality: 0.98,
+            actual_utility: 0.05,
+            effective: true,
+            provenance: &provenance,
+        };
+        let update = calibration.observe_local_gold_with_bellman(&observation, Some(0.05));
+        assert!(
+            matches!(
+                update,
+                apollo_engine::engine::model_calibration::CalibrationUpdate::Accepted { .. }
+            ),
+            "each calibration sample must be accepted exactly once"
+        );
+    }
+    calibration
 }
 
 fn snapshot_at(_cycle: u64, memory_pressure: f64, _now_unix: i64) -> SystemSnapshot {
@@ -569,7 +624,11 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
                 fluidity: 0.06,
                 pressure: -0.01,
                 ..WorldStateDelta::default()
-            },
+            }
+            .with_observed_axes(
+                WorldStateDelta::axis_bit(WORLD_AXIS_FLUIDITY)
+                    | WorldStateDelta::axis_bit(WORLD_AXIS_PRESSURE),
+            ),
             4,
             0.98,
             before.timestamp_unix + 4,
@@ -841,18 +900,106 @@ fn the_later_decision_differs_for_a_reason_the_ledger_can_name() {
         evidence.observed_effect(),
         "the later decision differs"
     );
+    let after_uncalibrated = world.plan_temporal_sequence(&[ACTION_KEY.to_string()], WORKLOAD);
+    let after_uncalibrated_score = after_uncalibrated
+        .action_scores
+        .get(ACTION_KEY)
+        .copied()
+        .expect("scorer ranked the learned action after promotion");
+    assert_eq!(
+        before_score.expected_gain, after_uncalibrated_score.expected_gain,
+        "causal promotion alone must not bypass decision-value calibration"
+    );
+    assert_eq!(
+        after_uncalibrated_score.evidence_id,
+        Some(evidence.evidence_id()),
+        "the trusted causal edge is visible even while its model influence is gated"
+    );
+
+    // Real local Gold now calibrates the exact temporal advantage that the
+    // planner consumes. Only after this exact-once calibration boundary may
+    // the trusted causal forecast influence the later decision score.
+    let calibration_context = medallion
+        .latest()
+        .cloned()
+        .expect("live Gold context provides the restore hardware regime");
+    let calibration = calibrated_world_model_store(&calibration_context);
+    assert_eq!(
+        calibration
+            .records()
+            .map(|record| record.counterfactual_advantage_count)
+            .sum::<u64>(),
+        20,
+        "twenty real temporal advantage samples are present before persistence"
+    );
+    let mut calibrated_snapshot = medallion.snapshot();
+    calibrated_snapshot.model_calibration = Some(calibration.snapshot());
+    medallion.restore(calibrated_snapshot);
+    assert_eq!(
+        medallion
+            .model_calibration()
+            .records()
+            .map(|record| record.counterfactual_advantage_count)
+            .sum::<u64>(),
+        20,
+        "decision-value calibration survives compatible restore"
+    );
+    assert!(
+        medallion.trusted_view().current.is_none(),
+        "restart restore must not reuse a persisted context as live Gold"
+    );
+    observe(
+        &mut medallion,
+        24,
+        0.40,
+        now_unix,
+        &ExecuteOutcomes::default(),
+        &runtime,
+    );
+    world.attach_context(medallion.trusted_view());
     let after = world.plan_temporal_sequence(&[ACTION_KEY.to_string()], WORKLOAD);
     let after_score = after
         .action_scores
         .get(ACTION_KEY)
         .copied()
-        .expect("scorer ranked the learned action after promotion");
-    assert_ne!(
-        before_score.expected_gain, after_score.expected_gain,
-        "the later decision differs"
+        .expect("calibrated scorer ranks the learned action");
+    assert!(
+        after_score.out_of_support,
+        "restart context is deliberately outside the narrow passive-training envelope"
     );
     assert_eq!(
-        after_score.evidence_id,
+        after_score.model_influence, 0.0,
+        "calibration and causal authority must not revive an OOD forecast"
+    );
+    assert_eq!(
+        before_score.expected_gain, after_score.expected_gain,
+        "calibrated but OOD imagination remains advisory-only"
+    );
+
+    // Re-enter the exact passive-training envelope with a fresh monotonic
+    // timestamp/cycle. This is a read-only decision context, not a new Gold
+    // transition, so it cannot mint evidence or attribution by itself.
+    let live_context = medallion.latest().expect("fresh post-restore Gold context");
+    let mut supported_context = dynamics_context(PASSIVE_SAMPLES, now_unix);
+    supported_context.cycle = live_context.cycle.saturating_add(1);
+    supported_context.timestamp_unix = live_context.timestamp_unix.saturating_add(1);
+    let mut supported_view = medallion.trusted_view();
+    supported_view.current = Some(&supported_context);
+    world.attach_context(supported_view);
+    let supported = world.plan_temporal_sequence(&[ACTION_KEY.to_string()], WORKLOAD);
+    let supported_score = supported
+        .action_scores
+        .get(ACTION_KEY)
+        .copied()
+        .expect("calibrated in-support scorer ranks the learned action");
+    assert!(!supported_score.out_of_support);
+    assert!(supported_score.model_influence > 0.0);
+    assert_ne!(
+        before_score.expected_gain, supported_score.expected_gain,
+        "the later decision differs only after calibration and support both hold"
+    );
+    assert_eq!(
+        supported_score.evidence_id,
         Some(evidence.evidence_id()),
         "the later decision differs for a reason the ledger can name"
     );

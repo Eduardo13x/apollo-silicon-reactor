@@ -18,7 +18,7 @@
 //! No network, no actuation, no AIS.
 
 use crate::engine::cognitive_contract::{ActionNomination, NominationSource, UnifiedIntent};
-use crate::engine::cognitive_targeting::rank;
+use crate::engine::cognitive_targeting::{rank_with_veto, WorldVeto};
 use crate::engine::gold_distill::{DistillPrior, CONFIDENCE_USE};
 use crate::engine::jepa::LATENT_DIM;
 use crate::engine::rsi::GenerationId;
@@ -82,6 +82,7 @@ impl MaterializationDisposition {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MaterializationOutcome {
+    pub proposal_id: crate::engine::cognitive_contract::ProposalId,
     pub intent: UnifiedIntent,
     pub disposition: MaterializationDisposition,
     /// Position of this Apply inside the plan. Not a success counter.
@@ -167,6 +168,7 @@ pub struct AdmissionClassBreakdown {
     pub rate_limit: u64,
     pub concurrency: u64,
     pub policy: u64,
+    pub continuity: u64,
     pub unknown: u64,
 }
 
@@ -186,6 +188,7 @@ impl AdmissionClassBreakdown {
             .saturating_add(self.rate_limit)
             .saturating_add(self.concurrency)
             .saturating_add(self.policy)
+            .saturating_add(self.continuity)
             .saturating_add(self.unknown)
     }
 
@@ -205,6 +208,7 @@ impl AdmissionClassBreakdown {
             AdmissionBlockClass::RateLimit => &mut self.rate_limit,
             AdmissionBlockClass::Concurrency => &mut self.concurrency,
             AdmissionBlockClass::Policy => &mut self.policy,
+            AdmissionBlockClass::Continuity => &mut self.continuity,
             AdmissionBlockClass::Unknown => &mut self.unknown,
         };
         *bucket = bucket.saturating_add(1);
@@ -225,6 +229,7 @@ impl AdmissionClassBreakdown {
         self.rate_limit = self.rate_limit.saturating_add(other.rate_limit);
         self.concurrency = self.concurrency.saturating_add(other.concurrency);
         self.policy = self.policy.saturating_add(other.policy);
+        self.continuity = self.continuity.saturating_add(other.continuity);
         self.unknown = self.unknown.saturating_add(other.unknown);
         self
     }
@@ -242,7 +247,37 @@ pub enum PostAdmissionStop {
     Backpressure,
     IdentityLost,
     NotDispatched,
+    QueueSuperseded,
 }
+
+/// A floor-passing nomination that did not materialize already has its
+/// terminal. `None` means the projection did materialize, so a missing queue
+/// entry is a later stop. Any other reason stays a materialization terminal
+/// and must not be rewritten as an admission or queue rejection.
+pub fn materialization_terminal_detail(reason: &str) -> Option<&'static str> {
+    match reason {
+        "materialized" => None,
+        "duplicate" => Some("duplicate"),
+        "equivalent" => Some("equivalent"),
+        "stale" => Some("stale"),
+        "already-satisfied" => Some("already-satisfied"),
+        "cooldown" => Some("cooldown"),
+        "unsupported" => Some("unsupported"),
+        "resource-unavailable" => Some("resource-unavailable"),
+        "invalid-precondition" => Some("invalid-precondition"),
+        "insufficient-evidence" => Some("insufficient-evidence"),
+        "policy-block" => Some("policy-block"),
+        "budget-block" => Some("budget-block"),
+        "materialization-error" => Some("materialization-error"),
+        "expired" => Some("expired"),
+        "other" => Some("other"),
+        _ => Some("materialization-unstamped"),
+    }
+}
+
+/// Queued action whose pid/start no longer matches the live process.
+pub const IDENTITY_LOST_BEFORE_DISPATCH: &str =
+    "queued unified action lost process identity before dispatch";
 
 pub fn classify_post_admission_stop(reason: &str) -> Option<PostAdmissionStop> {
     match reason {
@@ -252,10 +287,11 @@ pub fn classify_post_admission_stop(reason: &str) -> Option<PostAdmissionStop> {
         "admitted unified action was dropped by action-queue backpressure" => {
             Some(PostAdmissionStop::Backpressure)
         }
-        "queued unified action lost process identity before dispatch" => {
-            Some(PostAdmissionStop::IdentityLost)
-        }
+        IDENTITY_LOST_BEFORE_DISPATCH => Some(PostAdmissionStop::IdentityLost),
         "admitted unified action did not reach dispatch" => Some(PostAdmissionStop::NotDispatched),
+        "admitted unified action was superseded while already queued" => {
+            Some(PostAdmissionStop::QueueSuperseded)
+        }
         _ => None,
     }
 }
@@ -314,6 +350,9 @@ pub enum AdmissionBlockClass {
     RateLimit,
     Concurrency,
     Policy,
+    /// Continuity guardian or protected state refused the action. This is not
+    /// a survival-simulation veto and not an apply-floor miss.
+    Continuity,
     Unknown,
 }
 
@@ -334,12 +373,16 @@ impl AdmissionBlockClass {
             Self::RateLimit => "rate-limit",
             Self::Concurrency => "concurrency",
             Self::Policy => "policy",
+            Self::Continuity => "continuity",
             Self::Unknown => "unknown",
         }
     }
 }
 
 pub fn classify_admission_block(reason: &str) -> AdmissionBlockClass {
+    if reason.contains("continuity") {
+        return AdmissionBlockClass::Continuity;
+    }
     if reason.contains("minute-cap") || reason.contains("rate-limit") {
         AdmissionBlockClass::RateLimit
     } else if reason.contains("per-cycle") || reason.contains("concurrency") {
@@ -355,7 +398,7 @@ pub fn classify_admission_block(reason: &str) -> AdmissionBlockClass {
         AdmissionBlockClass::Thermal
     } else if reason.contains("pressure") || reason.contains("resource-interrupt") {
         AdmissionBlockClass::Pressure
-    } else if reason.contains("survival") || reason.contains("continuity") {
+    } else if reason.contains("survival") {
         AdmissionBlockClass::Survival
     } else if reason.contains("authority") || reason.contains("did not admit") {
         AdmissionBlockClass::Authority
@@ -365,11 +408,15 @@ pub fn classify_admission_block(reason: &str) -> AdmissionBlockClass {
         AdmissionBlockClass::Interaction
     } else if reason.contains("conflict") {
         AdmissionBlockClass::Conflict
-    } else if reason.contains("recently-applied") || reason.contains("cooldown") {
+    } else if reason.contains("recently-applied")
+        || reason.contains("cooldown")
+        || reason.contains("duplicate-equivalent")
+    {
         AdmissionBlockClass::Cooldown
     } else if reason.contains("policy")
         || reason.contains("unsupported-actuator")
         || reason.contains("insufficient-expected-gain")
+        || reason.contains("materialization-incompatibility")
     {
         AdmissionBlockClass::Policy
     } else if reason.contains("safety") {
@@ -493,7 +540,10 @@ pub fn account_unified_admission(
         else {
             return false;
         };
-        let Some(index) = remaining.iter().position(|candidate| *candidate == intent) else {
+        let Some(index) = remaining
+            .iter()
+            .position(|candidate| candidate.same_materialized_actuator(&intent))
+        else {
             return false;
         };
         remaining.swap_remove(index);
@@ -518,6 +568,45 @@ pub fn account_unified_admission(
         .input
         .saturating_sub(counts.admitted + counts.blocked);
     counts
+}
+
+/// Reason stamped when a materialized Unified action is absent from both the
+/// admitted list and the named block list. It is not an execution.
+pub const ADMISSION_UNATTRIBUTED: &str = "admission-unattributed";
+
+/// Materialized Unified actions that no admission list names. The caller
+/// appends these pairs before accounting and stamping so the absence keeps
+/// the exact reason instead of disappearing into an unattributed total.
+pub fn close_unattributed_admission(
+    materialized: &[RootAction],
+    admitted: &[RootAction],
+    blocked: &[(RootAction, &'static str)],
+) -> Vec<(RootAction, &'static str)> {
+    let mut remaining: Vec<&RootAction> = materialized.iter().collect();
+    let mut consume = |action: &RootAction| {
+        let Ok(intent) = crate::engine::cognitive_contract::UnifiedIntent::from_root_action(action)
+        else {
+            return;
+        };
+        let Some(index) = remaining.iter().position(|candidate| {
+            crate::engine::cognitive_contract::UnifiedIntent::from_root_action(candidate)
+                .is_ok_and(|candidate| candidate.same_materialized_actuator(&intent))
+        }) else {
+            return;
+        };
+        remaining.swap_remove(index);
+    };
+    for action in admitted {
+        consume(action);
+    }
+    for (action, _) in blocked {
+        consume(action);
+    }
+    remaining
+        .into_iter()
+        .cloned()
+        .map(|action| (action, ADMISSION_UNATTRIBUTED))
+        .collect()
 }
 
 impl BridgeResolutionCounts {
@@ -574,6 +663,14 @@ impl MaterializationTerminalBreakdown {
 
     pub fn accounts(self, selected_apply: u64) -> bool {
         self.materialized.saturating_add(self.terminal_failure()) == selected_apply
+    }
+
+    /// `PassedFloor = Materialized + MaterializationTerminals`.
+    /// The two sides are the materialized counter and every other disposition.
+    /// An unnamed disposition keeps the sum, but this check stays false until
+    /// that disposition has its own counter.
+    pub fn passed_floor_holds(self, passed_floor: u64) -> bool {
+        self.unclassified == 0 && self.accounts(passed_floor)
     }
 }
 
@@ -726,7 +823,7 @@ fn project_apply(
                 Some(RootAction::SetThreadQoS {
                     pid: process.target.pid,
                     name: process.target.name.clone(),
-                    thread_index: qos.thread_index,
+                    thread_id: qos.thread_id,
                     tier: qos.tier.clone(),
                     reason: process.rationale.reason.clone(),
                     decision_reason: process.rationale.decision_reason.clone(),
@@ -1335,6 +1432,7 @@ impl CognitiveCore {
                     }
                 };
             outcomes.push(MaterializationOutcome {
+                proposal_id: decision.proposal_id,
                 intent: decision.intent.clone(),
                 family: intent_family(&decision.intent),
                 terminal_reason: disposition.as_str(),
@@ -1369,11 +1467,22 @@ impl CognitiveCore {
         teachers: &TeacherEvidence,
         perception: &AdaptivePerception,
     ) -> CoreTick {
-        let mut owned = perception.clone();
-        if owned.teacher_throttles.is_empty() && !teachers.nominated_throttles.is_empty() {
-            owned.teacher_throttles = teachers.nominated_throttles.clone();
-        }
-        let ranked = rank(&owned);
+        Self::decide_tick_with_veto(generation, z, teachers, perception, |_, _| false)
+    }
+
+    pub(crate) fn decide_tick_with_veto(
+        generation: GenerationId,
+        z: &SharedZ,
+        teachers: &TeacherEvidence,
+        perception: &AdaptivePerception,
+        consult: impl FnMut(WorldVeto, &ProcessObservation) -> bool,
+    ) -> CoreTick {
+        let teacher_throttles = if perception.teacher_throttles.is_empty() {
+            &teachers.nominated_throttles
+        } else {
+            &perception.teacher_throttles
+        };
+        let ranked = rank_with_veto(perception, teacher_throttles, consult).selection;
         let mut frame = ApolloDecisionFrame::empty(generation);
         frame.state.z_has_jepa = z.jepa.is_some();
         frame.state.janelia_memory =
@@ -1482,7 +1591,7 @@ impl CognitiveCore {
                 out.push(RootAction::SetThreadQoS {
                     pid: t.pid,
                     name: t.name.clone(),
-                    thread_index: t.thread_index,
+                    thread_id: t.thread_id,
                     tier: t.tier.clone(),
                     reason: t.reason.clone(),
                     decision_reason: t.decision_reason.clone(),
@@ -1566,7 +1675,7 @@ impl CognitiveCore {
                 RootAction::SetThreadQoS {
                     pid,
                     name,
-                    thread_index,
+                    thread_id,
                     tier,
                     affinity_tag,
                     reason,
@@ -1579,7 +1688,7 @@ impl CognitiveCore {
                     ThreadQosTarget {
                         pid: *pid,
                         name: name.clone(),
-                        thread_index: *thread_index,
+                        thread_id: *thread_id,
                         tier: tier.clone(),
                         affinity_tag: *affinity_tag,
                         reason: reason.clone(),
@@ -1587,7 +1696,7 @@ impl CognitiveCore {
                         start_sec: *start_sec,
                         start_usec: *start_usec,
                     },
-                    |a, b| a.pid == b.pid && a.name == b.name && a.thread_index == b.thread_index,
+                    |a, b| a.pid == b.pid && a.name == b.name && a.thread_id == b.thread_id,
                 ),
                 _ => {}
             }
@@ -1668,7 +1777,7 @@ impl CognitiveCore {
                 RootAction::SetThreadQoS {
                     pid,
                     name,
-                    thread_index,
+                    thread_id,
                     tier,
                     reason,
                     decision_reason,
@@ -1683,7 +1792,7 @@ impl CognitiveCore {
                         targets.iter().any(|t| {
                             t.pid == *pid
                                 && t.name == *name
-                                && t.thread_index == *thread_index
+                                && t.thread_id == *thread_id
                                 && t.tier == *tier
                                 && t.affinity_tag == *affinity_tag
                                 && t.reason == *reason
@@ -1752,8 +1861,70 @@ mod tests {
             Some(PostAdmissionStop::NotDispatched)
         );
         assert_eq!(
+            classify_post_admission_stop(
+                "admitted unified action was superseded while already queued"
+            ),
+            Some(PostAdmissionStop::QueueSuperseded)
+        );
+        assert_eq!(
             classify_post_admission_stop("safety:protected-process"),
             None
+        );
+    }
+
+    #[test]
+    fn a_materialization_terminal_is_not_a_missed_queue() {
+        assert_eq!(materialization_terminal_detail("materialized"), None);
+        for reason in [
+            "duplicate",
+            "equivalent",
+            "stale",
+            "already-satisfied",
+            "cooldown",
+            "unsupported",
+            "resource-unavailable",
+            "invalid-precondition",
+            "insufficient-evidence",
+            "policy-block",
+            "budget-block",
+            "materialization-error",
+            "expired",
+            "other",
+        ] {
+            assert_eq!(materialization_terminal_detail(reason), Some(reason));
+            assert_eq!(classify_post_admission_stop(reason), None);
+        }
+        assert_eq!(
+            materialization_terminal_detail(""),
+            Some("materialization-unstamped")
+        );
+        assert_eq!(
+            materialization_terminal_detail("not-a-disposition"),
+            Some("materialization-unstamped")
+        );
+        assert_eq!(
+            classify_post_admission_stop("materialization-unstamped"),
+            None
+        );
+    }
+
+    #[test]
+    fn deep_scan_refusals_keep_a_named_admission_class() {
+        assert_eq!(
+            classify_admission_block("materialization-incompatibility:deep-scan-downgrade"),
+            AdmissionBlockClass::Policy
+        );
+        assert_eq!(
+            classify_admission_block("duplicate-equivalent:deep-scan-hint-recent"),
+            AdmissionBlockClass::Cooldown
+        );
+        assert_eq!(
+            classify_admission_block("duplicate-equivalent:recently-applied"),
+            AdmissionBlockClass::Cooldown
+        );
+        assert_eq!(
+            classify_admission_block("insufficient-expected-gain:deep-scan-skip"),
+            AdmissionBlockClass::Policy
         );
     }
 
@@ -1764,6 +1935,13 @@ mod tests {
         let probability =
             crate::engine::cognitive_contract::BoundedProbability::try_new(0.90).unwrap();
         crate::engine::unified_cognitive_heads::UnifiedDecision {
+            proposal_id: crate::engine::cognitive_contract::ProposalId::new(
+                crate::engine::cognitive_contract::CognitiveIdentity {
+                    world: crate::engine::world_state::WorldIdentity::default(),
+                    generation: GenerationId(0),
+                },
+                0,
+            ),
             intent,
             source,
             expected: crate::engine::cognitive_contract::ExpectedOutcome {
@@ -1810,6 +1988,8 @@ mod tests {
         .unwrap();
         let plan = crate::engine::unified_cognitive_heads::UnifiedPlan {
             identity,
+            terminal_records: Vec::new(),
+            terminal_overflow: None,
             decisions: vec![
                 materialization_decision(
                     boost,
@@ -1830,6 +2010,8 @@ mod tests {
             rejections: Vec::new(),
             outcome: crate::engine::unified_cognitive_heads::PlanOutcome::Decided,
             stale_targets: 0,
+            decisive_vetoed: 0,
+            nomination_capacity_dropped: 0,
             budget_withheld: 0,
             duplicates_dropped: 0,
             candidate_capacity_dropped: 0,
@@ -1852,6 +2034,118 @@ mod tests {
             report.count(MaterializationDisposition::MaterializationError),
             0
         );
+    }
+
+    #[test]
+    fn memory_policy_keeps_its_decision_after_the_root_action_drops_the_name() {
+        use crate::engine::cognitive_contract::{
+            stamp_matching_admissions, CognitiveDecisionContext, CognitiveIdentity,
+            CognitiveProcessTarget, IntentRationale, MemoryPolicyIntent,
+        };
+        use crate::engine::decision_ledger::{ActuatorDecisionOutcome, CycleDecisionEvents};
+        use crate::engine::execute_actions::decision_event_for_root_action;
+
+        let rationale = IntentRationale {
+            reason: "pressure".into(),
+            decision_reason: DecisionReason::PressureContext,
+        };
+        let named = UnifiedIntent::MemoryPolicy(MemoryPolicyIntent {
+            target: Some(CognitiveProcessTarget {
+                pid: 42,
+                name: "Safari".into(),
+                start_sec: 10,
+                start_usec: 20,
+            }),
+            priority: 10,
+            rationale: rationale.clone(),
+        });
+        let other_process = UnifiedIntent::MemoryPolicy(MemoryPolicyIntent {
+            target: Some(CognitiveProcessTarget {
+                pid: 42,
+                name: "Mail".into(),
+                start_sec: 10,
+                start_usec: 20,
+            }),
+            priority: 10,
+            rationale: rationale.clone(),
+        });
+        let identity = CognitiveIdentity::try_new(
+            crate::engine::world_state::WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..crate::engine::world_state::WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let plan = crate::engine::unified_cognitive_heads::UnifiedPlan {
+            identity,
+            terminal_records: Vec::new(),
+            terminal_overflow: None,
+            decisions: vec![materialization_decision(
+                named.clone(),
+                crate::engine::cognitive_contract::NominationSource::NativeTargeting,
+            )],
+            recommendations: Vec::new(),
+            abstentions: Vec::new(),
+            support: crate::engine::cognitive_contract::BoundedSupportSet::new(),
+            rejections: Vec::new(),
+            outcome: crate::engine::unified_cognitive_heads::PlanOutcome::Decided,
+            stale_targets: 0,
+            decisive_vetoed: 0,
+            nomination_capacity_dropped: 0,
+            budget_withheld: 0,
+            duplicates_dropped: 0,
+            candidate_capacity_dropped: 0,
+            abstentions_dropped: 0,
+            floor_gap: crate::engine::unified_cognitive_heads::ApplyFloorGap::default(),
+        };
+        let report = CognitiveCore::materialize_unified_report(&plan);
+        assert_eq!(report.materialized_count(), 1);
+        let action = report.actions[0].clone();
+        let reconstructed = UnifiedIntent::from_root_action(&action).expect("memory policy");
+        assert_ne!(named, reconstructed);
+        assert!(named.same_materialized_actuator(&reconstructed));
+        assert!(!named.same_materialized_actuator(&other_process));
+        let admission = account_unified_admission(&[action.clone()], &[action.clone()], &[]);
+        assert!(admission.conserves());
+        assert_eq!(admission.admitted, 1);
+
+        let mut context = CognitiveDecisionContext::try_new(
+            identity,
+            named,
+            crate::engine::cognitive_contract::BoundedSupportSet::new(),
+            plan.decisions[0].expected.clone(),
+        )
+        .expect("named memory decision");
+        context.stamp_materialization(
+            report.outcomes[0].materialization_id,
+            report.outcomes[0].terminal_reason,
+        );
+        stamp_matching_admissions(std::slice::from_mut(&mut context), &[action.clone()], &[]);
+        assert_eq!(context.admission_reason(), "admitted");
+        assert!(context.admission_id().is_some());
+
+        let mut events = CycleDecisionEvents::default();
+        assert!(events.push(decision_event_for_root_action(
+            &action,
+            ActuatorDecisionOutcome::Applied,
+            "memorystatus written".into(),
+        )));
+        assert_eq!(
+            events.attach_cognitive_contexts(std::slice::from_ref(&context)),
+            1
+        );
+        events.stamp_execution_lineage();
+        let stored = events.as_slice()[0]
+            .proposal
+            .cognitive_context
+            .as_ref()
+            .expect("execution keeps the named decision");
+        assert_eq!(stored.admission_id(), context.admission_id());
+        assert_eq!(stored.execution_result(), "applied");
+        assert!(stored.execution_id().is_some());
     }
 
     fn production_half(src: &str) -> &str {
@@ -2111,7 +2405,7 @@ mod tests {
             RootAction::SetThreadQoS {
                 pid: 9,
                 name: "Worker".into(),
-                thread_index: 2,
+                thread_id: 2,
                 tier: "utility".into(),
                 reason: "heuristic".into(),
                 decision_reason: DecisionReason::ThreadQoSRouting,

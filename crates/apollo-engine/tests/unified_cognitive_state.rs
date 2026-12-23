@@ -4,8 +4,9 @@ use apollo_engine::engine::capability_graph::{
 use apollo_engine::engine::cognitive_model::SharedZ;
 use apollo_engine::engine::rsi::GenerationId;
 use apollo_engine::engine::unified_cognitive_state::{
-    LearnedProjection, RegionInput, SignalFreshness, StateError, UnifiedState, UnifiedStateInputs,
-    LEARNED_PROJECTION_SCHEMA_VERSION, MAX_REGION_DIMENSIONS,
+    LearnedProjection, RegionInput, SignalFreshness, StateError, SystemDomain, UnifiedState,
+    UnifiedStateInputs, LEARNED_PROJECTION_SCHEMA_VERSION, MAX_REGION_DIMENSIONS,
+    UNIFIED_STATE_SCHEMA_VERSION,
 };
 use apollo_engine::engine::world_state::{FeatureStore, WorldIdentity, WorldStateSnapshot};
 
@@ -92,6 +93,76 @@ fn nonfinite_region_values_are_rejected_before_they_reach_the_model() {
 }
 
 #[test]
+fn out_of_range_semantic_values_are_rejected_before_they_reach_the_model() {
+    let err = UnifiedState::encode(
+        &snapshot(7),
+        &capabilities(7),
+        UnifiedStateInputs {
+            generation: GenerationId(4),
+            io_network: RegionInput::fresh(vec![1.01]),
+            ..UnifiedStateInputs::default()
+        },
+    )
+    .unwrap_err();
+
+    assert_eq!(err, StateError::OutOfRangeRegion("io_network"));
+}
+
+#[test]
+fn thermal_observation_is_optional_validated_and_independent_of_gpu_activity() {
+    for value in [None, Some(0.0), Some(0.9)] {
+        let state = UnifiedState::encode(
+            &snapshot(7),
+            &capabilities(7),
+            UnifiedStateInputs {
+                thermal_pressure: value,
+                energy_thermal: RegionInput::fresh(vec![0.95]),
+                ..inputs()
+            },
+        )
+        .unwrap();
+        assert_eq!(state.thermal_pressure(), value);
+    }
+    for value in [f32::NAN, f32::INFINITY, -0.1, 1.1] {
+        assert!(UnifiedState::encode(
+            &snapshot(7),
+            &capabilities(7),
+            UnifiedStateInputs {
+                thermal_pressure: Some(value),
+                ..inputs()
+            }
+        )
+        .is_err());
+    }
+}
+
+#[test]
+fn systemic_diagnosis_reads_values_without_turning_missing_regions_into_zeroes() {
+    let state = UnifiedState::encode(
+        &snapshot(7),
+        &capabilities(7),
+        UnifiedStateInputs {
+            generation: GenerationId(4),
+            workload: RegionInput::fresh(vec![0.20, 0.10]),
+            scheduling: RegionInput::fresh(vec![0.40]),
+            visual: RegionInput::fresh(vec![0.70]),
+            memory: RegionInput::unavailable(),
+            self_performance: RegionInput::fresh(vec![0.90]),
+            ..UnifiedStateInputs::default()
+        },
+    )
+    .expect("systemic state");
+
+    let diagnosis = state.systemic_diagnosis();
+    assert_eq!(state.schema_version, UNIFIED_STATE_SCHEMA_VERSION);
+    assert_eq!(diagnosis.dominant, Some(SystemDomain::Visual));
+    assert!((diagnosis.host_demand - 0.70).abs() < 1.0e-6);
+    assert!((diagnosis.self_cost - 0.90).abs() < 1.0e-6);
+    assert_eq!(diagnosis.observed_domains, 3);
+    assert_eq!(state.freshness.memory, SignalFreshness::Unavailable);
+}
+
+#[test]
 fn learned_projection_requires_its_own_schema_and_fixed_bound() {
     let wrong_schema = UnifiedState::encode(
         &snapshot(7),
@@ -128,7 +199,7 @@ fn legacy_projection_can_only_read_the_single_encoded_state() {
         &capabilities(7),
         UnifiedStateInputs {
             generation: GenerationId(4),
-            learned: Some(LearnedProjection::jepa([0.25; 16])),
+            learned: Some(LearnedProjection::jepa([-0.25; 16])),
             legacy: apollo_engine::engine::unified_cognitive_state::LegacyCoreSignals {
                 pressure: Some(0.2),
                 ram_occupancy: Some(0.5),
@@ -143,5 +214,5 @@ fn legacy_projection_can_only_read_the_single_encoded_state() {
     assert_eq!(projected.pressure, 0.2);
     assert_eq!(projected.ram_occupancy, 0.5);
     assert_eq!(projected.compressor, 0.1);
-    assert_eq!(projected.jepa, Some([0.25; 16]));
+    assert_eq!(projected.jepa, Some([-0.25; 16]));
 }

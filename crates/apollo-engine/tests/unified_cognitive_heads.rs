@@ -12,7 +12,7 @@ use apollo_engine::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier
 use apollo_engine::engine::types::RootAction;
 use apollo_engine::engine::unified_cognitive_heads::{
     DecisionRoute, FactorPolarity, HeadFactors, PlanAbstentionReason, PlanOutcome, PlanRejection,
-    TeacherSignal, UnifiedHeads, WithholdReason, MAX_ACTION_NOMINATIONS,
+    PlanningTerminalReason, TeacherSignal, UnifiedHeads, WithholdReason, MAX_ACTION_NOMINATIONS,
 };
 use apollo_engine::engine::unified_cognitive_state::{
     RegionInput, UnifiedState, UnifiedStateInputs,
@@ -20,7 +20,7 @@ use apollo_engine::engine::unified_cognitive_state::{
 use apollo_engine::engine::world_state::{FeatureStore, WorldIdentity, WorldStateSnapshot};
 
 fn state() -> UnifiedState {
-    state_with_scheduling(RegionInput::fresh(vec![0.1]))
+    state_with_scheduling(RegionInput::fresh(vec![0.8]))
 }
 
 fn state_with_scheduling(scheduling: RegionInput) -> UnifiedState {
@@ -46,15 +46,70 @@ fn state_with_scheduling(scheduling: RegionInput) -> UnifiedState {
         &capabilities,
         UnifiedStateInputs {
             generation: GenerationId(9),
-            workload: RegionInput::fresh(vec![0.1]),
-            memory: RegionInput::fresh(vec![0.1]),
+            workload: RegionInput::fresh(vec![0.8]),
+            memory: RegionInput::fresh(vec![0.8]),
             scheduling,
-            visual: RegionInput::fresh(vec![0.1]),
-            io_network: RegionInput::fresh(vec![0.1]),
-            media: RegionInput::fresh(vec![0.1]),
+            visual: RegionInput::fresh(vec![0.8]),
+            io_network: RegionInput::fresh(vec![0.8]),
+            media: RegionInput::fresh(vec![0.8]),
             energy_thermal: RegionInput::fresh(vec![0.1]),
             survival: RegionInput::fresh(vec![0.1]),
             temporal_causal: RegionInput::fresh(vec![0.1]),
+            ..UnifiedStateInputs::default()
+        },
+    )
+    .unwrap()
+}
+
+fn systemic_state(
+    demand: f32,
+    self_cost: f32,
+    emerging_risk: f32,
+    thermal_cost: f32,
+) -> UnifiedState {
+    systemic_state_with_gpu(demand, self_cost, emerging_risk, Some(thermal_cost), None)
+}
+
+fn systemic_state_with_gpu(
+    demand: f32,
+    self_cost: f32,
+    emerging_risk: f32,
+    thermal: Option<f32>,
+    gpu: Option<f32>,
+) -> UnifiedState {
+    let snapshot = WorldStateSnapshot::new(
+        WorldIdentity {
+            daemon_epoch: 1,
+            revision: 2,
+            workload_id: 3,
+            capability_revision: 4,
+            thermal_revision: 5,
+            process_revision: 6,
+            session_revision: 7,
+            kill_switch: false,
+            sleeping: false,
+        },
+        8,
+        FeatureStore::try_new(1, vec![0.2]).unwrap(),
+    )
+    .unwrap();
+    let capabilities = CapabilityGraph::try_new(4, "test", vec![]).unwrap();
+    UnifiedState::encode(
+        &snapshot,
+        &capabilities,
+        UnifiedStateInputs {
+            generation: GenerationId(9),
+            workload: RegionInput::fresh(vec![demand]),
+            memory: RegionInput::fresh(vec![demand]),
+            scheduling: RegionInput::fresh(vec![demand]),
+            visual: RegionInput::fresh(vec![demand]),
+            io_network: RegionInput::fresh(vec![demand]),
+            media: RegionInput::fresh(vec![demand]),
+            energy_thermal: RegionInput::fresh(thermal.into_iter().chain(gpu).collect()),
+            thermal_pressure: thermal,
+            survival: RegionInput::fresh(vec![emerging_risk]),
+            temporal_causal: RegionInput::fresh(vec![emerging_risk]),
+            self_performance: RegionInput::fresh(vec![self_cost]),
             ..UnifiedStateInputs::default()
         },
     )
@@ -215,6 +270,72 @@ fn correlated_teachers_cannot_outvote_one_independent_negative() {
 }
 
 #[test]
+fn decisive_veto_accounts_for_every_nomination_as_a_terminal() {
+    let state = state();
+    let factors = HeadFactors::try_new(vec![TeacherSignal::new(
+        origin(2, ExpertId::Causal),
+        0.95,
+        FactorPolarity::Veto,
+    )
+    .unwrap()])
+    .unwrap();
+    let nominations = vec![boost(&state, 12, "Editor"), boost(&state, 13, "Browser")];
+
+    let plan = UnifiedHeads::new().plan(&state, factors, nominations);
+
+    assert!(plan.terminals_account_for(2));
+    assert_eq!(plan.terminal_records.len(), 2);
+    assert_eq!(plan.terminal_records[0].proposal_id.sequence, 0);
+    assert_eq!(plan.terminal_records[1].proposal_id.sequence, 1);
+    assert!(plan
+        .terminal_records
+        .iter()
+        .all(|terminal| terminal.reason == PlanningTerminalReason::DecisiveVeto));
+}
+
+#[test]
+fn planning_trace_is_bounded_and_excludes_process_details() {
+    let current = state();
+    let private_name = "PrivateWindowName";
+    let nominations = vec![boost(&current, 501, private_name)];
+    let plan = UnifiedHeads::new().plan(&current, HeadFactors::empty(), nominations);
+
+    assert!(plan.terminals_account_for(1));
+    assert_eq!(plan.terminal_records.len(), 1);
+    assert_eq!(
+        plan.terminal_records[0].proposal_id.identity,
+        current.identity
+    );
+
+    let encoded = serde_json::to_string(&plan.terminal_records).unwrap();
+    assert!(!encoded.contains(private_name));
+    assert!(!encoded.contains("\"pid\""));
+    assert!(!encoded.contains("\"path\""));
+}
+
+#[test]
+fn nomination_overflow_accounts_for_each_unprocessed_candidate() {
+    let state = state();
+    let nominations = (0..=MAX_ACTION_NOMINATIONS)
+        .map(|index| boost(&state, (index + 1) as u32, &format!("Process-{index:03}")))
+        .collect::<Vec<_>>();
+    let total = nominations.len();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), nominations);
+
+    assert!(plan.terminals_account_for(total));
+    assert_eq!(plan.terminal_records.len(), MAX_ACTION_NOMINATIONS);
+    assert_eq!(
+        plan.terminal_overflow.as_ref().map(|range| range.count),
+        Some(1)
+    );
+    assert_eq!(
+        plan.terminal_overflow.as_ref().map(|range| range.reason),
+        Some(PlanningTerminalReason::InputCapacity)
+    );
+}
+
+#[test]
 fn no_teacher_evidence_does_not_block_a_safe_native_nomination() {
     let state = state();
     let plan = CognitiveCore::plan_unified(
@@ -244,6 +365,107 @@ fn no_teacher_evidence_does_not_block_a_safe_native_nomination() {
 }
 
 #[test]
+fn low_system_demand_demotes_apply_without_erasing_the_recommendation() {
+    let state = systemic_state(0.10, 0.10, 0.10, 0.10);
+    let plan = CognitiveCore::plan_unified(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 12, "Editor")],
+    );
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 1);
+    assert_eq!(
+        plan.recommendations[0].floor_binding,
+        Some(apollo_engine::engine::unified_cognitive_heads::FloorBinding::SystemicContextCap)
+    );
+    assert_eq!(plan.floor_gap.systemic, 1);
+    assert!(plan.terminal_records.iter().any(|terminal| {
+        terminal.reason == PlanningTerminalReason::RecommendationSystemicFloor
+    }));
+    assert!(plan.recommendations[0].probability.get() >= 0.50);
+    assert!(plan.recommendations[0].probability.get() < 0.60);
+}
+
+#[test]
+fn high_apollo_self_cost_demotes_optional_work_but_not_survival_work() {
+    let state = systemic_state(0.80, 0.90, 0.10, 0.10);
+
+    let optional = CognitiveCore::plan_unified(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 12, "Editor")],
+    );
+    assert!(optional.decisions.is_empty());
+    assert_eq!(optional.recommendations.len(), 1);
+    assert_eq!(optional.floor_gap.systemic, 1);
+
+    let survival = UnifiedHeads::new().plan_with_authority(
+        &state,
+        HeadFactors::empty(),
+        vec![freeze(&state, 13, "Leaker")],
+        BoundedProbability::try_new(0.95).unwrap(),
+    );
+    assert_eq!(survival.decisions.len(), 1);
+    assert_eq!(survival.floor_gap.systemic, 0);
+}
+
+#[test]
+fn emerging_survival_risk_disables_low_demand_demotion() {
+    let state = systemic_state(0.10, 0.10, 0.60, 0.10);
+    let plan = CognitiveCore::plan_unified(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 12, "Editor")],
+    );
+
+    assert_eq!(plan.decisions.len(), 1);
+    assert!(plan.recommendations.is_empty());
+    assert_eq!(plan.floor_gap.systemic, 0);
+}
+
+#[test]
+fn high_thermal_cost_demotes_optional_performance_work() {
+    let state = systemic_state(0.80, 0.10, 0.10, 0.90);
+    let plan = CognitiveCore::plan_unified(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 12, "Editor")],
+    );
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 1);
+    assert_eq!(plan.floor_gap.systemic, 1);
+}
+
+#[test]
+fn busy_gpu_is_not_thermal_stress_or_a_reason_to_demote_responsiveness() {
+    for thermal in [Some(0.0), None] {
+        let state = systemic_state_with_gpu(0.80, 0.10, 0.10, thermal, Some(0.95));
+        let plan = CognitiveCore::plan_unified(
+            &state,
+            HeadFactors::empty(),
+            vec![boost(&state, 12, "Editor")],
+        );
+        assert_eq!(plan.decisions.len(), 1, "thermal={thermal:?}");
+        assert_eq!(plan.floor_gap.systemic, 0);
+    }
+}
+
+#[test]
+fn systemic_context_never_boosts_a_nomination_above_its_estimate() {
+    let state = state();
+    let nomination = boost(&state, 12, "Editor");
+    let original_probability = nomination.probability.get();
+    let original_confidence = nomination.confidence.get();
+    let plan = CognitiveCore::plan_unified(&state, HeadFactors::empty(), vec![nomination]);
+    let decision = plan.decisions.first().expect("apply under real demand");
+
+    assert!(decision.probability.get() <= original_probability);
+    assert!(decision.confidence.get() <= original_confidence);
+}
+
+#[test]
 fn producer_probability_caps_the_planner_instead_of_being_inflated_by_authority() {
     let state = state();
     let mut nomination = boost(&state, 12, "Editor");
@@ -260,6 +482,49 @@ fn producer_probability_caps_the_planner_instead_of_being_inflated_by_authority(
     assert!(plan.decisions.is_empty());
     assert_eq!(plan.recommendations.len(), 1);
     assert_eq!(plan.recommendations[0].probability.get(), 0.55);
+}
+
+#[test]
+fn a_floor_miss_dropped_from_the_recommendation_list_keeps_the_floor_reason() {
+    let state = state();
+    let nominations = (1..=3)
+        .map(|pid| {
+            let mut nomination = boost(&state, pid, &format!("Editor{pid}"));
+            nomination.probability = BoundedProbability::try_new(0.55).unwrap();
+            nomination
+        })
+        .collect();
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), nominations);
+
+    assert!(plan.decisions.is_empty());
+    assert_eq!(plan.recommendations.len(), 2);
+    assert_eq!(
+        plan.terminal_records
+            .iter()
+            .filter(|terminal| {
+                terminal.reason == PlanningTerminalReason::RecommendationCalibrationFloor
+            })
+            .count(),
+        3
+    );
+    assert!(plan.terminal_records.iter().all(|terminal| {
+        terminal.reason != PlanningTerminalReason::RecommendationBelowFloor
+            && terminal.reason != PlanningTerminalReason::RecommendationCapacity
+    }));
+    assert_eq!(plan.floor_gap.calibration, 3);
+    assert_eq!(plan.floor_gap.producer, 0);
+    let floor_stops = plan.floor_gap.producer
+        + plan.floor_gap.uncertainty
+        + plan.floor_gap.authority
+        + plan.floor_gap.calibration;
+    assert_eq!(floor_stops, 3);
+    assert_eq!(
+        CognitiveCore::materialize_unified_report(&plan)
+            .bridge_resolution()
+            .attempted,
+        0
+    );
 }
 
 #[test]
@@ -345,6 +610,19 @@ fn duplicate_intent_winner_is_independent_of_arrival_order() {
     assert_eq!(first.decisions[0].source, second.decisions[0].source);
     assert_eq!(first.decisions[0].intent, second.decisions[0].intent);
     assert_eq!(first.decisions[0].support, second.decisions[0].support);
+    assert_eq!(first.decisions[0].proposal_id.sequence, 1);
+    assert_eq!(second.decisions[0].proposal_id.sequence, 0);
+    assert_eq!(first.terminal_records.len(), 2);
+    assert!(first
+        .terminal_records
+        .iter()
+        .any(|terminal| terminal.proposal_id.sequence == 0
+            && terminal.reason == PlanningTerminalReason::DuplicateIntent));
+    assert!(second
+        .terminal_records
+        .iter()
+        .any(|terminal| terminal.proposal_id.sequence == 1
+            && terminal.reason == PlanningTerminalReason::DuplicateIntent));
 }
 
 #[test]
@@ -390,7 +668,7 @@ fn learned_authority_can_move_a_clear_risky_action_from_recommend_to_apply() {
 }
 
 #[test]
-fn low_confidence_keeps_a_typed_abstention_instead_of_guessing() {
+fn uncertainty_that_drops_a_strong_score_is_not_low_confidence() {
     let state = state();
     let mut nomination = boost(&state, 12, "Editor");
     nomination.uncertainty = BoundedProbability::try_new(0.6).unwrap();
@@ -400,13 +678,41 @@ fn low_confidence_keeps_a_typed_abstention_instead_of_guessing() {
     assert!(plan.decisions.is_empty());
     assert!(plan.recommendations.is_empty());
     assert_eq!(plan.abstentions.len(), 1);
+    assert!(plan.terminals_account_for(1));
+    assert_eq!(
+        plan.terminal_records[0].reason,
+        PlanningTerminalReason::AbstainedUncertain
+    );
     assert!(matches!(
         plan.outcome,
-        PlanOutcome::Abstained(PlanAbstentionReason::LowConfidence)
+        PlanOutcome::Abstained(PlanAbstentionReason::UncertainContext)
     ));
     assert!(matches!(
         plan.abstentions[0].intent,
         UnifiedIntent::ProcessBoost(_)
+    ));
+}
+
+#[test]
+fn low_confidence_keeps_a_typed_abstention_instead_of_guessing() {
+    let state = state();
+    let mut nomination = boost(&state, 12, "Editor");
+    nomination.confidence = BoundedProbability::try_new(0.40).unwrap();
+    nomination.producer_confidence = nomination.confidence;
+
+    let plan = UnifiedHeads::new().plan(&state, HeadFactors::empty(), vec![nomination]);
+
+    assert!(plan.decisions.is_empty());
+    assert!(plan.recommendations.is_empty());
+    assert_eq!(plan.abstentions.len(), 1);
+    assert!(plan.terminals_account_for(1));
+    assert_eq!(
+        plan.terminal_records[0].reason,
+        PlanningTerminalReason::AbstainedLowConfidence
+    );
+    assert!(matches!(
+        plan.outcome,
+        PlanOutcome::Abstained(PlanAbstentionReason::LowConfidence)
     ));
 }
 
@@ -444,6 +750,27 @@ fn planner_uses_stable_top_k_for_soft_actions() {
         })
         .collect();
     assert_eq!(names, vec!["Alpha", "Beta"]);
+}
+
+#[test]
+fn terminal_trace_is_bounded_and_excludes_process_details() {
+    let state = state();
+    let plan = UnifiedHeads::new().plan(
+        &state,
+        HeadFactors::empty(),
+        vec![boost(&state, 30, "PrivateWindowName")],
+    );
+    let trace = serde_json::to_string(&plan.terminal_records).unwrap();
+
+    assert!(plan.terminals_account_for(1));
+    assert_eq!(plan.terminal_records.len(), 1);
+    assert_eq!(
+        plan.terminal_records[0].proposal_id.identity,
+        state.identity
+    );
+    assert!(!trace.contains("PrivateWindowName"));
+    assert!(!trace.contains("pid"));
+    assert!(!trace.contains("path"));
 }
 
 #[test]

@@ -7,17 +7,62 @@
 //! - `call_in_progress`: video/audio call detected via pmset assertion owner
 //! - `audio_active`: audio output currently playing (coreaudiod NoIdleSleepAssertion)
 //!
-//! **Collection cost:** one `ioreg` subprocess (~2ms) + one `pmset` subprocess (~5ms).
-//! The caller should rate-limit `pmset` to every N cycles; `ioreg` is safe every cycle.
+//! Idle time uses native IOKit. The daemon samples assertions on a separate
+//! utility worker with a bounded subprocess and an acquisition-time TTL.
 //!
 //! [Riva & Mantovani 2014] "User context awareness for mobile computing" —
 //! idle time + media state are the two highest-signal contextual cues.
 
+use super::sleep_notifier::{PowerSampler, SleepNotifier};
 use serde::{Deserialize, Serialize};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// Preserve the daemon's ten-cycle sampling cadence, with a wall-time
+/// ceiling when cycles are slow. A miss is not an idle observation.
+pub struct HidIdleClock {
+    reader: PowerSampler<Option<f64>>,
+    recorded: Option<Instant>,
+}
+
+impl HidIdleClock {
+    const PERIOD: Duration = Duration::from_secs(20);
+
+    pub fn start(power: SleepNotifier) -> Self {
+        let reader = PowerSampler::start("apollo-hid-idle", power, Self::PERIOD, |_, _, _| {
+            #[cfg(target_os = "macos")]
+            {
+                collect_idle_secs_inner()
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        });
+        Self {
+            reader,
+            recorded: None,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.reader.invalidate();
+        self.recorded = None;
+    }
+
+    pub fn poll(&mut self, cycle: u64) -> Option<f64> {
+        if cycle.is_multiple_of(10) {
+            self.reader.refresh();
+        }
+        let (at, value) = self.reader.latest(Self::PERIOD)?;
+        let idle = value.filter(|v| v.is_finite() && *v >= 0.0)?;
+        if self.recorded != Some(at) {
+            record_hid_idle_sample(idle, at);
+            self.recorded = Some(at);
+        }
+        Some(idle)
+    }
+}
 
 /// App names that indicate an active video/audio call.
 #[cfg(target_os = "macos")]
@@ -37,7 +82,7 @@ const CALL_APP_NAMES: &[&str] = &[
 // accessor [`hid_events_per_minute`] converts a rolling window of these
 // observations into a normalised events-per-minute estimate.
 //
-// Why 30 samples: the daemon's cognitive tick samples `UserContext::collect()`
+// Why 30 samples: the daemon's cognitive tick samples the HID clock
 // once every ~10 main cycles (≈ 20 s on a healthy daemon). 30 real samples
 // therefore spans ≈ 10 min of wall-clock, long enough to smooth bursty input
 // (a user typing for 8 s in the middle of an otherwise idle minute) without
@@ -158,6 +203,29 @@ pub fn hid_events_per_minute() -> f64 {
         .lock()
         .map(|t| t.events_per_minute())
         .unwrap_or(0.0)
+}
+
+/// Poll the HID idle-reset proxy in the user-session agent itself. Its
+/// process-local tracker is independent of the daemon's. No data and warmup
+/// are represented as unavailable, rather than a measured inactivity zero.
+#[cfg(target_os = "macos")]
+pub fn sample_agent_hid_rate() -> Option<f64> {
+    let idle = collect_idle_secs_inner()?;
+    if !idle.is_finite() || idle < 0.0 {
+        return None;
+    }
+    record_hid_idle_sample(idle, Instant::now());
+    let tracker = HID_RATE_TRACKER.lock().ok()?;
+    let first = tracker.samples.front()?.at;
+    let last = tracker.samples.back()?.at;
+    (tracker.samples.len() >= 2
+        && last.saturating_duration_since(first).as_secs_f64() >= HID_RATE_MIN_SPAN_SECS)
+        .then(|| tracker.events_per_minute())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sample_agent_hid_rate() -> Option<f64> {
+    None
 }
 
 #[cfg(test)]
@@ -284,12 +352,15 @@ impl UserContext {
         &self,
         memory_pressure: f64,
         thrashing_score: f64,
-        p_oom_30s: f64,
+        p_oom_30s: Option<f64>,
     ) -> bool {
         if self.call_in_progress {
             return true;
         }
-        if memory_pressure >= 0.70 || thrashing_score >= 10_000.0 || p_oom_30s >= 0.40 {
+        if memory_pressure >= 0.70
+            || thrashing_score >= 10_000.0
+            || p_oom_30s.is_some_and(|risk| risk >= 0.40)
+        {
             return false;
         }
         self.has_sleep_assertion
@@ -452,14 +523,33 @@ fn collect_pmset_assertions() -> (bool, bool, bool) {
     (sleep, call, audio)
 }
 
+/// A failed query is not a measured lack of sleep/media assertions.
+#[cfg(target_os = "macos")]
+pub fn try_collect_assertions() -> Option<(bool, bool, bool)> {
+    let (sleep, call, audio) = collect_pmset_inner()?;
+    Some((
+        sleep,
+        call,
+        audio || super::coreaudio_active::is_audio_running_somewhere(),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn try_collect_assertions() -> Option<(bool, bool, bool)> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn collect_pmset_inner() -> Option<(bool, bool, bool)> {
-    let output = Command::new("pmset")
-        .args(["-g", "assertions"])
-        .output()
-        .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(parse_pmset_assertions(&stdout))
+    let output = super::foreground::run_command_with_timeout(
+        "/usr/bin/pmset",
+        &["-g", "assertions"],
+        std::time::Duration::from_secs(2),
+    )?;
+    let stdout = std::str::from_utf8(&output.stdout).ok()?;
+    stdout
+        .contains("Listed by owning process:")
+        .then(|| parse_pmset_assertions(stdout))
 }
 
 /// Pure parser for `pmset -g assertions` stdout.
@@ -639,24 +729,25 @@ mod tests {
         let high_p_oom = 0.55_f64; // above 0.40 predictive bypass
 
         // Low pressure + no thrashing + low p_oom: assertion blocks freeze, normal does not.
-        assert!(call.freeze_protected(0.30, no_thrash, low_p_oom));
-        assert!(assertion.freeze_protected(0.30, no_thrash, low_p_oom));
-        assert!(!normal.freeze_protected(0.30, no_thrash, low_p_oom));
+        assert!(call.freeze_protected(0.30, no_thrash, Some(low_p_oom)));
+        assert!(assertion.freeze_protected(0.30, no_thrash, Some(low_p_oom)));
+        assert!(!normal.freeze_protected(0.30, no_thrash, Some(low_p_oom)));
+        assert!(assertion.freeze_protected(0.30, no_thrash, None));
         // High pressure: call still blocks; assertion no longer.
-        assert!(call.freeze_protected(0.85, no_thrash, low_p_oom));
-        assert!(!assertion.freeze_protected(0.85, no_thrash, low_p_oom));
-        assert!(!normal.freeze_protected(0.85, no_thrash, low_p_oom));
+        assert!(call.freeze_protected(0.85, no_thrash, Some(low_p_oom)));
+        assert!(!assertion.freeze_protected(0.85, no_thrash, Some(low_p_oom)));
+        assert!(!normal.freeze_protected(0.85, no_thrash, Some(low_p_oom)));
         // Low pressure BUT thrashing ≥ 10k: assertion no longer blocks.
-        assert!(call.freeze_protected(0.59, thrashing, low_p_oom));
-        assert!(!assertion.freeze_protected(0.59, thrashing, low_p_oom));
-        assert!(!normal.freeze_protected(0.59, thrashing, low_p_oom));
+        assert!(call.freeze_protected(0.59, thrashing, Some(low_p_oom)));
+        assert!(!assertion.freeze_protected(0.59, thrashing, Some(low_p_oom)));
+        assert!(!normal.freeze_protected(0.59, thrashing, Some(low_p_oom)));
         // Low pressure + low thrashing BUT p_oom_30s ≥ 0.40: assertion no longer blocks.
         // This is the root-cause fix — predictive signal catches crises the old
         // 4GB-swap-bytes bypass missed on M1 8GB (prod hit 1.5GB swap + 0.55 p_oom
         // with thrashing only 2549 — all old bypasses silent, freeze blocked for hours).
-        assert!(call.freeze_protected(0.59, no_thrash, high_p_oom));
-        assert!(!assertion.freeze_protected(0.59, no_thrash, high_p_oom));
-        assert!(!normal.freeze_protected(0.59, no_thrash, high_p_oom));
+        assert!(call.freeze_protected(0.59, no_thrash, Some(high_p_oom)));
+        assert!(!assertion.freeze_protected(0.59, no_thrash, Some(high_p_oom)));
+        assert!(!normal.freeze_protected(0.59, no_thrash, Some(high_p_oom)));
     }
 
     #[test]

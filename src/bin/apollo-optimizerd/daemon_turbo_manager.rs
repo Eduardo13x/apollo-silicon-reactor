@@ -37,7 +37,7 @@ use apollo_engine::engine::types::FrozenEntry;
 ///
 /// Sets the dwell sensitivity based on power source, then handles the result of
 /// `DisplayTurbo::tick()`:
-/// - `ActivateTurbo`: freeze all non-essential background processes (SIGSTOP).
+/// - `ActivateTurbo`: respect the freeze veto before any enumeration.
 /// - `DeactivateTurbo`: SIGCONT all previously-turbo-frozen PIDs (A-B-A verified).
 /// - `None`: record absence of jank for StabilityOracle EMA.
 ///
@@ -93,7 +93,15 @@ pub fn run_turbo_tick(
 
     match display_turbo.tick() {
         TurboAction::ActivateTurbo => {
-            // Freeze non-essential background processes.
+            // No target, admission token or disk checkpoint for a prohibited
+            // action. The independent thaw branch must remain reachable.
+            if apollo_engine::engine::mediator::NEW_FREEZE_BLOCKER.is_some() {
+                return output;
+            }
+            let foreground = fg_detector.detect();
+            if !foreground.is_available() {
+                return output;
+            }
             let policy_protected = state
                 .policy
                 .lock_recover()
@@ -117,7 +125,7 @@ pub fn run_turbo_tick(
                     .collect::<Vec<_>>(),
                 &policy_protected,
             );
-            let fg_pid = fg_detector.detect().pid();
+            let fg_pid = foreground.pid();
             let frozen_guard = state.frozen_state.lock_recover();
             let turbo_frozen = 0u32;
             let max_freeze = display_turbo.max_freeze_count();
@@ -203,14 +211,16 @@ pub fn run_turbo_tick(
                     "CognitiveCore is the unique freeze producer",
                 ));
             }
-            write_frozen_state(frozen_state_path, &frozen_guard);
-            drop(frozen_guard);
-            state.metrics.lock_recover().metrics.freezes_applied += turbo_frozen as u64;
+            // Every candidate above is blocked. The frozen map is unchanged.
         }
 
         TurboAction::DeactivateTurbo {
             unfreeze_pids: pids,
         } => {
+            if pids.is_empty() {
+                stability_oracle.record_display_jank(false);
+                return output;
+            }
             // A-B-A defense: verify PID identity before SIGCONT.
             // Lock frozen_guard first so we can read start_sec for each PID
             // before signalling. PIDs recycled between the display-off freeze

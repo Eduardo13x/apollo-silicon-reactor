@@ -34,7 +34,7 @@ use std::collections::{HashMap, HashSet};
 
 use apollo_engine::collector::SystemSnapshot;
 use apollo_engine::engine::energy_pid::{EnergyPidTracker, ProcessEnergyDelta};
-use apollo_engine::engine::ioreport::{IOReportReader, IOReportSnapshot};
+use apollo_engine::engine::ioreport::IOReportSnapshot;
 use apollo_engine::engine::kpc_counters::{KpcReader, KpcSnapshot};
 use apollo_engine::engine::rosetta_monitor::RosettaMonitor;
 use apollo_engine::engine::smc_direct::{SmcDirectReader, SmcSnapshot};
@@ -85,9 +85,8 @@ pub struct SensorTickOutput {
 
 /// Run the per-cycle sensor pass.
 ///
-/// Writes the latest IOReport/SMC snapshots back into the caller-owned
-/// `Option`s so stale telemetry survives transient reader failures. Returns
-/// the derived hint maps + boost factors for downstream consumption.
+/// Reads the latest cached IOReport observation and updates the SMC snapshot.
+/// Returns the derived hint maps and boost factors for downstream consumption.
 ///
 /// **Hot path.** This function must never acquire a `SharedState` lock and
 /// never block. Preserve the error-swallowing (`.ok()`, `.unwrap_or_default()`)
@@ -97,9 +96,7 @@ pub fn run_sensor_tick(
     snapshot: &SystemSnapshot,
     cycle_count: u64,
     cycle_dt_secs: f64,
-    ioreport: &mut IOReportReader,
-    last_ioreport: &mut Option<IOReportSnapshot>,
-    last_ioreport_sample: &mut std::time::Instant,
+    last_ioreport: Option<&IOReportSnapshot>,
     smc_direct: &SmcDirectReader,
     last_smc: &mut Option<SmcSnapshot>,
     kpc_reader: &mut KpcReader,
@@ -107,18 +104,6 @@ pub fn run_sensor_tick(
     energy_pid_tracker: &mut EnergyPidTracker,
     syscall_classifier: &mut SyscallClassifier,
 ) -> SensorTickOutput {
-    // ── IOReport delta sample (throttled to ≥900ms between samples) ──────
-    // end_sample() + begin_sample() gives a rolling inter-cycle window.
-    if ioreport.available && last_ioreport_sample.elapsed() >= std::time::Duration::from_millis(900)
-    {
-        #[cfg(target_os = "macos")]
-        {
-            *last_ioreport = ioreport.end_sample();
-            ioreport.begin_sample();
-        }
-        *last_ioreport_sample = std::time::Instant::now();
-    }
-
     // ── SMC Direct: power, lid, sleep/wake, battery ─────────────
     if smc_direct.available {
         *last_smc = smc_direct.read_snapshot();
@@ -213,7 +198,6 @@ pub fn run_sensor_tick(
     // ── Memory bandwidth pressure boost ─────────────────────────
     // AMC bandwidth > 80% = memory-bound → freeze more aggressively.
     let mem_bw_boost = last_ioreport
-        .as_ref()
         .filter(|ir| ir.memory_bandwidth_saturated())
         .map(|_| 0.10)
         .unwrap_or(0.0);

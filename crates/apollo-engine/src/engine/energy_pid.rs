@@ -25,8 +25,9 @@ use crate::engine::proc_taskinfo;
 use crate::engine::process_baseline::ProcessBaselineMap;
 
 /// Previous `ri_billed_energy` sample: energy_nj, instructions, cycles,
-/// proc_start_abstime, idle_wakeups, interrupt_wakeups, disk_write_bytes.
-type EnergyPrevSample = (u64, u64, u64, u64, u64, u64, u64);
+/// proc_start_abstime, idle_wakeups, interrupt_wakeups, disk_read_bytes,
+/// disk_write_bytes.
+type EnergyPrevSample = (u64, u64, u64, u64, u64, u64, u64, u64);
 
 /// Per-process energy delta for one cycle.
 #[derive(Debug, Clone)]
@@ -65,6 +66,10 @@ pub struct EnergyPidTracker {
     /// Shared ownership: caller can extract for persistence via `take_baseline` /
     /// `restore_baseline`. Keyed by name so baselines survive PID recycling.
     pub baseline: ProcessBaselineMap,
+    /// Aggregate read+write throughput across processes with a valid rusage
+    /// delta in the latest sample. `None` means no comparable sample existed;
+    /// a measured idle window is `Some(0.0)`.
+    last_sampled_io_mbps: Option<f64>,
 }
 
 impl Default for EnergyPidTracker {
@@ -78,6 +83,7 @@ impl EnergyPidTracker {
         Self {
             prev: HashMap::new(),
             baseline: ProcessBaselineMap::new(),
+            last_sampled_io_mbps: None,
         }
     }
 
@@ -97,11 +103,14 @@ impl EnergyPidTracker {
     /// Returns sorted by power_mw descending (top consumers first).
     pub fn sample(&mut self, processes: &[(u32, &str)], dt_secs: f64) -> Vec<ProcessEnergyDelta> {
         if dt_secs <= 0.001 {
+            self.last_sampled_io_mbps = None;
             return Vec::new();
         }
 
         let mut results = Vec::new();
         let mut new_prev = HashMap::with_capacity(processes.len());
+        let mut sampled_io_mbps = 0.0;
+        let mut sampled_io_windows = 0_u32;
 
         for &(pid, name) in processes {
             let rusage = match proc_taskinfo::get_rusage_info(pid) {
@@ -116,6 +125,7 @@ impl EnergyPidTracker {
                 rusage.proc_start_abstime,
                 rusage.idle_wakeups,
                 rusage.interrupt_wakeups,
+                rusage.disk_read_bytes,
                 rusage.disk_write_bytes,
             );
 
@@ -128,6 +138,7 @@ impl EnergyPidTracker {
                 prev_start,
                 prev_idle_wk,
                 prev_intr_wk,
+                prev_disk_r,
                 prev_disk_w,
             )) = self.prev.get(&pid)
             {
@@ -138,7 +149,8 @@ impl EnergyPidTracker {
                     let delta_cycles = current.2.saturating_sub(prev_cycles);
                     let delta_idle_wk = current.4.saturating_sub(prev_idle_wk);
                     let delta_intr_wk = current.5.saturating_sub(prev_intr_wk);
-                    let delta_disk_w = current.6.saturating_sub(prev_disk_w);
+                    let delta_disk_r = current.6.saturating_sub(prev_disk_r);
+                    let delta_disk_w = current.7.saturating_sub(prev_disk_w);
 
                     // Convert nJ to mW: mW = nJ / (dt_s * 1_000_000)
                     let power_mw = delta_nj as f64 / (dt_secs * 1_000_000.0);
@@ -154,6 +166,9 @@ impl EnergyPidTracker {
 
                     // Disk write rate in MB/s.
                     let disk_write_mbps = delta_disk_w as f64 / (dt_secs * 1_048_576.0);
+                    let disk_read_mbps = delta_disk_r as f64 / (dt_secs * 1_048_576.0);
+                    sampled_io_mbps += disk_read_mbps + disk_write_mbps;
+                    sampled_io_windows = sampled_io_windows.saturating_add(1);
 
                     if delta_nj > 0 || wakeup_rate > 10.0 || disk_write_mbps > 1.0 {
                         // Score BEFORE updating baseline so the current sample is
@@ -183,6 +198,7 @@ impl EnergyPidTracker {
         }
 
         self.prev = new_prev;
+        self.last_sampled_io_mbps = (sampled_io_windows > 0).then_some(sampled_io_mbps.max(0.0));
 
         // Sort by power descending.
         results.sort_by(|a, b| {
@@ -191,6 +207,12 @@ impl EnergyPidTracker {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
         results
+    }
+
+    /// Latest aggregate sampled-process storage I/O activity. This is not
+    /// host-wide disk latency/throughput; callers must preserve the distinction.
+    pub fn sampled_io_mbps(&self) -> Option<f64> {
+        self.last_sampled_io_mbps
     }
 
     /// Get the top N energy consumers from last sample.

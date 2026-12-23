@@ -40,7 +40,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::{HashMap, HashSet};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use apollo_engine::collector::{SystemCollector, SystemSnapshot};
 // spotlight_set_indexing import removed 2026-05-08: Apollo no longer
@@ -76,12 +76,26 @@ pub struct LlmInferenceOutcome {
 const LLM_PCORE_OWNER: &str = "llm inference: UserInitiated P-core preference";
 const LLM_PCORE_TTL: Duration = Duration::from_secs(5);
 
+// These side channels do not have the native per-policy/per-thread preimage,
+// fsynced intention, independent readback and exact durable rollback required
+// for new physical XNU mutations. A PID-named EffectLedger entry written
+// AFTER mediate/thread_policy_set cannot close a crash-before-record window.
+// Restore previously recorded effects separately; never create new ones here.
+const LLM_MACH_PREWRITE_WAL_READY: bool = false;
+const FOREGROUND_RT_PER_THREAD_WAL_READY: bool = false;
+
+fn rt_thread_write_authorized() -> bool {
+    FOREGROUND_RT_PER_THREAD_WAL_READY
+}
+
 fn llm_pcore_preference_allowed(
     process_pid: u32,
     foreground_pid: Option<u32>,
     thermal_action: &ThermalAction,
 ) -> bool {
-    Some(process_pid) != foreground_pid && thermal_action.phase < CoolingPhase::Phase3Aggressive
+    LLM_MACH_PREWRITE_WAL_READY
+        && Some(process_pid) != foreground_pid
+        && thermal_action.phase < CoolingPhase::Phase3Aggressive
 }
 
 /// Prefer P-cores for the current inference feeder without pinning threads or
@@ -133,6 +147,15 @@ fn apply_llm_pcore_preference(
     };
     use apollo_engine::engine::process_identity::ProcessIdentity;
 
+    if !LLM_MACH_PREWRITE_WAL_READY {
+        return llm_policy_event(
+            process.pid,
+            &process.name,
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "native Mach preimage/WAL/physical readback absent; no P-core write",
+        );
+    }
     let Some(identity) = ProcessIdentity::from_pid(process.pid) else {
         return llm_policy_event(
             process.pid,
@@ -142,7 +165,7 @@ fn apply_llm_pcore_preference(
             "process identity unavailable",
         );
     };
-    if !identity.matches(Some(&process.name), identity.start_sec, identity.start_usec) {
+    if !identity.matches_exact(Some(&process.name), identity.start_sec, identity.start_usec) {
         return llm_policy_event(
             process.pid,
             &process.name,
@@ -155,7 +178,12 @@ fn apply_llm_pcore_preference(
     let key = AppliedEffect::MachTier { pid: process.pid };
     let current_tier = state.mach_qos.lock_recover().current_tier(process.pid);
     if current_tier == Some(SchedulingTier::Foreground) {
-        refresh_global_if_justification(&key, LLM_PCORE_TTL, identity.start_sec, LLM_PCORE_OWNER);
+        refresh_global_if_justification(
+            &key,
+            LLM_PCORE_TTL,
+            (identity.start_sec, identity.start_usec),
+            LLM_PCORE_OWNER,
+        );
         return llm_policy_event(
             process.pid,
             &process.name,
@@ -188,13 +216,18 @@ fn apply_llm_pcore_preference(
         policy: MachPolicyKind::UserInitiated,
     };
     let precondition = PreCondition {
-        pid_identity: Some((process.pid, identity.start_sec)),
+        pid_identity: Some((process.pid, identity.start_sec, identity.start_usec)),
         ..Default::default()
     };
     let effector = MachPolicyEffector::new(state.mach_qos.clone());
     match mediate(&effect, &precondition, &effector) {
         Ok(receipt) if receipt.applied_count > 0 => {
-            record_global(key, LLM_PCORE_TTL, identity.start_sec, LLM_PCORE_OWNER);
+            record_global(
+                key,
+                LLM_PCORE_TTL,
+                (identity.start_sec, identity.start_usec),
+                LLM_PCORE_OWNER,
+            );
             tracing::debug!(
                 pid = process.pid,
                 process = process.name.as_str(),
@@ -280,6 +313,8 @@ pub fn run_llm_inference_mode_tick(
                 ActuatorDecisionOutcome::Blocked,
                 if Some(process.pid) == foreground_pid {
                     "foreground feeder inherits interactive scheduling"
+                } else if !LLM_MACH_PREWRITE_WAL_READY {
+                    "Mach preimage and durable undo unavailable"
                 } else {
                     "thermal crisis blocks P-core preference"
                 },
@@ -315,83 +350,46 @@ pub fn apply_rt_boost_foreground(
     state: &SharedState,
     thermal_action: &ThermalAction,
     foreground_pid: Option<u32>,
-    rt_boosted_pid: &mut Option<u32>,
+    rt_boosted_process: &mut Option<ProcessIdentity>,
     continuity_guardian: &mut ContinuityGuardian,
 ) {
     if thermal_action.phase >= CoolingPhase::Phase3Aggressive {
         return;
     }
-    if let Some(fg_pid) = foreground_pid {
-        if *rt_boosted_pid != Some(fg_pid) {
-            // Clear RT boost from previous foreground.
-            if let Some(old_pid) = *rt_boosted_pid {
-                let mut qos = state.mach_qos.lock_recover();
-                qos.clear_realtime_boost(old_pid);
-            }
-            // Apply RT boost to new foreground.
-            let permitted = ProcessIdentity::from_pid(fg_pid).is_some_and(|identity| {
-                continuity_guardian
-                    .authorize_direct_effect(
-                        ActionRisk::SoftReversible,
-                        DirectActionTarget {
-                            pid: fg_pid,
-                            start_sec: identity.start_sec,
-                            start_usec: identity.start_usec,
-                        },
-                        AuthorityPurpose::Normal,
-                    )
-                    .is_ok()
-                    && identity.is_still_valid()
-            });
-            let mut qos = state.mach_qos.lock_recover();
-            if permitted && qos.set_realtime_boost(fg_pid) {
-                *rt_boosted_pid = Some(fg_pid);
-            } else {
-                *rt_boosted_pid = None;
-            }
-        }
-    } else if let Some(old_pid) = *rt_boosted_pid {
-        // No foreground — clear boost.
-        let mut qos = state.mach_qos.lock_recover();
-        qos.clear_realtime_boost(old_pid);
-        *rt_boosted_pid = None;
+    if rt_boosted_process
+        .as_ref()
+        .is_some_and(|identity| Some(identity.pid) == foreground_pid && identity.is_still_valid())
+    {
+        return;
     }
-}
-
-/// Feature 4: Post-Wake Suppression tick.
-///
-/// If the last cycle was > 30s ago, the daemon assumes the system slept.
-/// Opens a 60s grace window during which App-Nap is aggressively applied
-/// to non-foreground processes so the foreground app restores state first,
-/// then returns `in_wake_suppression` for downstream consumers (F2+F4).
-///
-/// This is complementary to `daemon_wake_handler::run_wake_tick` which
-/// fires on a > 90s wall-clock jump: that path handles Kalman/outcome
-/// reset + staggered SIGCONT drain. F4 is the lighter per-cycle App-Nap
-/// heuristic and does NOT reset long-lived filter state.
-pub fn apply_post_wake_suppression(
-    state: &SharedState,
-    last_cycle_instant: Instant,
-    wake_suppression_until: &mut Option<Instant>,
-) -> bool {
-    let elapsed_since_last_cycle = last_cycle_instant.elapsed();
-    if elapsed_since_last_cycle > Duration::from_secs(30) {
-        *wake_suppression_until = Some(Instant::now() + Duration::from_secs(60));
-        println!(
-            "[wake] System woke from sleep ({}s gap) — 60s background suppression active",
-            elapsed_since_last_cycle.as_secs()
-        );
-        // Release any App Nap set before sleep; re-evaluate fresh.
-        let mut qos = state.mach_qos.lock_recover();
-        qos.release_all_app_nap();
+    if let Some(previous) = rt_boosted_process.take() {
+        state
+            .mach_qos
+            .lock_recover()
+            .clear_realtime_boost(&previous);
     }
-    // NOTE: the caller must NOT reset last_cycle_instant here — it must
-    // span the full inter-cycle interval so that cycle_dt_secs (computed
-    // later) reflects the real wall-clock gap between cycles, not just
-    // intra-cycle work time.
-    wake_suppression_until
-        .map(|t| Instant::now() < t)
-        .unwrap_or(false)
+    if !rt_thread_write_authorized() {
+        return;
+    }
+    let Some(identity) = foreground_pid.and_then(ProcessIdentity::from_pid) else {
+        return;
+    };
+    if identity.start_sec != 0
+        && continuity_guardian
+            .authorize_direct_effect(
+                ActionRisk::SoftReversible,
+                DirectActionTarget {
+                    pid: identity.pid,
+                    start_sec: identity.start_sec,
+                    start_usec: identity.start_usec,
+                },
+                AuthorityPurpose::Normal,
+            )
+            .is_ok()
+        && state.mach_qos.lock_recover().set_realtime_boost(&identity)
+    {
+        *rt_boosted_process = Some(identity);
+    }
 }
 
 /// Feature 5: Wakeup Budget Enforcer.
@@ -440,10 +438,8 @@ pub fn enforce_wakeup_budget(
 ///
 /// Two modes:
 ///
-/// 1. **llm_active || in_wake_suppression**: iterate every process, App-Nap
-///    every non-protected non-foreground one (Apollo-self is always skipped).
-///    Protected apps already napped get released.
-/// 2. **Neither**: release any LLM/wake App-Nap that isn't also a live
+/// 1. **LLM active**: release App Nap on protected processes.
+/// 2. **Otherwise**: release any tracked App Nap that isn't also a live
 ///    wake-storm offender — the latter is the F5 invariant.
 ///
 /// Protection classification uses `classify_protection` with hard/infra
@@ -455,11 +451,10 @@ pub fn apply_app_nap_scheduling(
     proc_snaps: &[ProcessSnapshot],
     foreground_pid: Option<u32>,
     llm_active: bool,
-    in_wake_suppression: bool,
     storms: &[WakePattern],
     _continuity_guardian: &mut ContinuityGuardian,
 ) {
-    if llm_active || in_wake_suppression {
+    if llm_active {
         let appnap_policy = state
             .policy
             .lock_recover()
@@ -509,8 +504,7 @@ pub fn apply_app_nap_scheduling(
             // decision and must originate from the typed CognitiveRuntime.
         }
     } else {
-        // Neither LLM nor wake: release any LLM/wake App Naps that
-        // aren't also wake-storm offenders.
+        // Release tracked App Naps that aren't also wake-storm offenders.
         let storm_pids: HashSet<u32> = storms.iter().map(|s| s.pid).collect();
         let mut qos = state.mach_qos.lock_recover();
         // Fight-hunt fix (2026-06-10): iterate the nap set itself, not
@@ -554,11 +548,32 @@ mod tests {
             None,
             &thermal(CoolingPhase::Phase3Aggressive)
         ));
-        assert!(llm_pcore_preference_allowed(
-            42,
-            None,
-            &thermal(CoolingPhase::Phase2Moderate)
-        ));
+        assert!(
+            !llm_pcore_preference_allowed(42, None, &thermal(CoolingPhase::Phase2Moderate)),
+            "no native P-core preference without preaction WAL"
+        );
+    }
+
+    #[test]
+    fn pass21_llm_mach_userinitiated_cannot_gain_native_authority_without_prewrite_wal() {
+        // main.rs calls run_llm_inference_mode_tick every real cycle. The
+        // previous nominal/moderate thermal gate reached mediate/TaskPolicy
+        // before any durable Mach-tier preimage, fsynced intention or ACK.
+        assert!(
+            !llm_pcore_preference_allowed(42, None, &thermal(CoolingPhase::Phase2Moderate)),
+            "the observed LLM model may give advisory pressure hints, but no unjournaled Mach write"
+        );
+    }
+
+    #[test]
+    fn pass21_foreground_rt_time_constraint_must_veto_without_per_thread_durable_undo() {
+        // The existing main.rs caller reaches THREAD_TIME_CONSTRAINT_POLICY
+        // through MachQosManager::set_realtime_boost without any thread-port
+        // preimage or per-thread durable WAL. This is NOT a safe NoOp control.
+        assert!(
+            !rt_thread_write_authorized(),
+            "foreground RT cannot execute a thread_policy_set without a durable per-thread rollback"
+        );
     }
 
     #[test]

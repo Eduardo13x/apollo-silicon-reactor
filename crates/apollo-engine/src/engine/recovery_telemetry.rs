@@ -179,7 +179,7 @@ pub fn attribute_ranking_consumer(
     exact_app_id: Option<&str>,
 ) -> Attribution {
     if let Some(id) = exact_app_id {
-        if inventory_app_ids.iter().any(|a| *a == id) {
+        if inventory_app_ids.contains(&id) {
             return Attribution::Application {
                 application_id: id.to_string(),
             };

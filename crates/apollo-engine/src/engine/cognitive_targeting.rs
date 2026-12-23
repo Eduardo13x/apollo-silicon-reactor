@@ -11,7 +11,7 @@ use crate::engine::cognitive_contract::{
     ProcessIntent, SignalFamily, ThreadQosIntent, ThrottleIntent, UnifiedIntent,
 };
 use crate::engine::mach_qos::ThreadPattern;
-use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
+use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier, BOOST_HORIZON_CYCLES};
 use crate::engine::thread_selfcounts::IpcClass;
 use crate::engine::types::{BlockerScore, InteractiveContext, LatencyTarget, OptimizationProfile};
 
@@ -50,7 +50,7 @@ pub struct FreezeTarget {
 pub struct ThreadQosTarget {
     pub pid: u32,
     pub name: String,
-    pub thread_index: u32,
+    pub thread_id: u64,
     pub tier: String,
     pub affinity_tag: Option<u32>,
     pub reason: String,
@@ -86,11 +86,40 @@ pub struct JetsamHint {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreadObservation {
+    pub birth_usec: u64,
     pub pattern: ThreadPattern,
-    pub hot: Vec<u32>,
-    pub cold: Vec<u32>,
+    pub hot: Vec<u64>,
+    pub cold: Vec<u64>,
     pub thread_count: u32,
     pub active_count: u32,
+}
+
+pub(crate) struct ThreadProbeBudget(usize);
+
+impl ThreadProbeBudget {
+    pub(crate) fn new(profile: OptimizationProfile) -> Self {
+        Self(match profile {
+            OptimizationProfile::AggressiveRoot => 20,
+            OptimizationProfile::SafeRoot => 4,
+            OptimizationProfile::BalancedRoot => 10,
+        })
+    }
+
+    pub(crate) fn can_probe(&self, obs: &ProcessObservation) -> bool {
+        self.0 > 0 && !obs.critical && !obs.interactive && obs.cpu >= 15.0
+    }
+
+    pub(crate) fn account(&mut self, observation: Option<&ThreadObservation>) {
+        let Some(t) = observation.filter(|t| t.thread_count >= 2) else {
+            return;
+        };
+        let usable = match t.pattern {
+            ThreadPattern::Runaway => t.hot.len(),
+            ThreadPattern::Saturated | ThreadPattern::IoBound => t.cold.len(),
+            ThreadPattern::Normal => t.hot.len().saturating_add(t.cold.len()),
+        };
+        self.0 = self.0.saturating_sub(usable);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -197,7 +226,7 @@ pub struct AdaptivePerception {
     pub dram_bandwidth_pct: f64,
     pub system_cpu_stalled: bool,
     pub gate_offset: f64,
-    pub p_oom_30s: f64,
+    pub p_oom_30s: Option<f64>,
     pub memory_regime_corroborated: Option<bool>,
     pub survival_mode: bool,
 }
@@ -227,7 +256,7 @@ impl AdaptivePerception {
             dram_bandwidth_pct: 0.0,
             system_cpu_stalled: false,
             gate_offset: 0.0,
-            p_oom_30s: 0.0,
+            p_oom_30s: None,
             memory_regime_corroborated: None,
             survival_mode: false,
         }
@@ -339,7 +368,7 @@ impl TargetingFactors {
                 target.pid,
                 UnifiedIntent::ThreadQos(ThreadQosIntent {
                     process,
-                    thread_index: target.thread_index,
+                    thread_id: target.thread_id,
                     tier: target.tier.clone(),
                     affinity_tag: target.affinity_tag,
                 }),
@@ -379,6 +408,11 @@ fn push_native_nomination(
         .checked_shl(32)
         .unwrap_or(u64::MAX)
         .saturating_add(pid as u64);
+    let horizon_cycles = if matches!(&intent, UnifiedIntent::ProcessBoost(_)) {
+        BOOST_HORIZON_CYCLES
+    } else {
+        2
+    };
     nominations.push(ActionNomination::try_new(
         identity,
         NominationSource::NativeTargeting,
@@ -392,7 +426,7 @@ fn push_native_nomination(
         ExpectedOutcome {
             objective,
             direction: OutcomeDirection::Improve,
-            horizon_cycles: 2,
+            horizon_cycles,
         },
         BoundedProbability::try_new(0.2)?,
         EvidenceTier::Bronze,
@@ -461,6 +495,20 @@ fn hrpo_freeze_admits(obs: &ProcessObservation) -> bool {
 
 /// Produce bounded native targeting factors. No [`RootAction`] is created.
 pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
+    rank_with_veto(perception, &perception.teacher_throttles, |_, _| false)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum WorldVeto {
+    Throttle,
+    Freeze,
+}
+
+pub(crate) fn rank_with_veto(
+    perception: &AdaptivePerception,
+    teacher_throttles: &[TeacherProposal],
+    mut consult: impl FnMut(WorldVeto, &ProcessObservation) -> bool,
+) -> TargetingFactors {
     let mut intent = AdaptiveIntent::default();
     let mut trace = TargetingTrace {
         freeze_gate: "none".to_string(),
@@ -542,7 +590,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     .push(format!("causal-skip:{}", obs.name));
                 continue;
             }
-            if obs.world_throttle_do_nothing {
+            if obs.world_throttle_do_nothing || consult(WorldVeto::Throttle, obs) {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_world_model_dominance_skip();
                 trace
                     .low_value_skipped
@@ -682,30 +730,10 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
         intent.boosts = display_boosts;
     }
 
-    const WS_CPU_BOOST_THRESHOLD: f32 = 20.0;
-    if let Some(ws) = perception
-        .processes
-        .iter()
-        .find(|p| p.window_server && p.cpu > WS_CPU_BOOST_THRESHOLD)
-    {
-        intent.boosts.push(BoostTarget {
-            pid: ws.pid,
-            name: "WindowServer".to_string(),
-            reason: format!(
-                "display compositor high CPU ({:.0}%) — P-core priority",
-                ws.cpu
-            ),
-            decision_reason: DecisionReason::CompositorPriority,
-            start_sec: ws.start_sec,
-            start_usec: 0,
-        });
-    }
+    // Compositor CPU is workload, not proof of a scheduling bottleneck.
+    // A real wait-graph blocker can still nominate it through the path above.
 
-    let max_thread_actions = match perception.profile {
-        OptimizationProfile::AggressiveRoot => 20,
-        OptimizationProfile::SafeRoot => 4,
-        OptimizationProfile::BalancedRoot => 10,
-    };
+    let max_thread_actions = ThreadProbeBudget::new(perception.profile).0;
     let mut thread_actions_emitted = 0usize;
     for obs in &perception.processes {
         if thread_actions_emitted >= max_thread_actions {
@@ -726,7 +754,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     intent.thread_qos.push(ThreadQosTarget {
                         pid: obs.pid,
                         name: obs.name.clone(),
-                        thread_index: idx,
+                        thread_id: idx,
                         tier: "utility".to_string(),
                         affinity_tag: None,
                         reason: format!(
@@ -735,7 +763,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                         ),
                         decision_reason: DecisionReason::AnomalyDetected,
                         start_sec: obs.start_sec,
-                        start_usec: 0,
+                        start_usec: thread.birth_usec,
                     });
                     thread_actions_emitted += 1;
                 }
@@ -748,7 +776,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     intent.thread_qos.push(ThreadQosTarget {
                         pid: obs.pid,
                         name: obs.name.clone(),
-                        thread_index: idx,
+                        thread_id: idx,
                         tier: "background".to_string(),
                         affinity_tag: None,
                         reason: format!(
@@ -757,7 +785,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                         ),
                         decision_reason: DecisionReason::ThreadQoSRouting,
                         start_sec: obs.start_sec,
-                        start_usec: 0,
+                        start_usec: thread.birth_usec,
                     });
                     thread_actions_emitted += 1;
                 }
@@ -770,7 +798,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     intent.thread_qos.push(ThreadQosTarget {
                         pid: obs.pid,
                         name: obs.name.clone(),
-                        thread_index: idx,
+                        thread_id: idx,
                         tier: "background".to_string(),
                         affinity_tag: None,
                         reason: format!(
@@ -782,7 +810,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                         ),
                         decision_reason: DecisionReason::ThreadQoSRouting,
                         start_sec: obs.start_sec,
-                        start_usec: 0,
+                        start_usec: thread.birth_usec,
                     });
                     thread_actions_emitted += 1;
                 }
@@ -795,7 +823,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     intent.thread_qos.push(ThreadQosTarget {
                         pid: obs.pid,
                         name: obs.name.clone(),
-                        thread_index: idx,
+                        thread_id: idx,
                         tier: "interactive".to_string(),
                         affinity_tag: None,
                         reason: format!(
@@ -804,7 +832,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                         ),
                         decision_reason: DecisionReason::ThreadQoSRouting,
                         start_sec: obs.start_sec,
-                        start_usec: 0,
+                        start_usec: thread.birth_usec,
                     });
                     thread_actions_emitted += 1;
                 }
@@ -815,13 +843,13 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                     intent.thread_qos.push(ThreadQosTarget {
                         pid: obs.pid,
                         name: obs.name.clone(),
-                        thread_index: idx,
+                        thread_id: idx,
                         tier: "background".to_string(),
                         affinity_tag: None,
                         reason: format!("cold thread #{} in {} (waiting)", idx, obs.name),
                         decision_reason: DecisionReason::ThreadQoSRouting,
                         start_sec: obs.start_sec,
-                        start_usec: 0,
+                        start_usec: thread.birth_usec,
                     });
                     thread_actions_emitted += 1;
                 }
@@ -854,7 +882,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                 0.0
             };
             let gate_d = swap_ratio_d >= 0.70
-                && perception.p_oom_30s >= 0.35
+                && perception.p_oom_30s.is_some_and(|risk| risk >= 0.35)
                 && perception.memory_pressure >= 0.60;
             let gate_e = gate_e(
                 perception.swap_used_bytes,
@@ -904,7 +932,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
                                     .push(format!("hrpo-freeze-skip:{}", obs.name));
                                 return false;
                             }
-                            if obs.world_freeze_do_nothing {
+                            if obs.world_freeze_do_nothing || consult(WorldVeto::Freeze, obs) {
                                 crate::engine::lse_counters::LSE_COUNTERS
                                     .inc_world_model_dominance_skip();
                                 trace
@@ -981,7 +1009,7 @@ pub fn rank_factors(perception: &AdaptivePerception) -> TargetingFactors {
         InteractiveContext::InteractiveFocus => {}
     }
 
-    for proposal in &perception.teacher_throttles {
+    for proposal in teacher_throttles {
         if intent
             .throttles
             .iter()
@@ -1024,6 +1052,95 @@ mod tests {
     use super::*;
 
     #[test]
+    fn integrity_compositor_load_alone_is_not_a_responsiveness_opportunity() {
+        for cpu in [0.0, 21.0, 80.0, 200.0] {
+            let mut perception = AdaptivePerception::empty();
+            perception.processes.push(ProcessObservation {
+                pid: 42,
+                name: "WindowServer".into(),
+                window_server: true,
+                cpu,
+                start_sec: 1,
+                ..ProcessObservation::default()
+            });
+            assert!(
+                rank(&perception).intent.boosts.is_empty(),
+                "CPU {cpu} is not measured backlog"
+            );
+        }
+    }
+
+    #[test]
+    fn integrity_pressure_display_support_and_foreground_remain_available() {
+        let mut perception = AdaptivePerception::empty();
+        perception.swap_delta_bps = 1024.0 * 1024.0;
+        perception.processes.push(ProcessObservation {
+            pid: 42,
+            name: "Dock".into(),
+            display_pipeline: true,
+            start_sec: 1,
+            ..ProcessObservation::default()
+        });
+        perception.processes.push(ProcessObservation {
+            pid: 43,
+            name: "Editor".into(),
+            interactive: true,
+            start_sec: 1,
+            ..ProcessObservation::default()
+        });
+        let ranked = rank(&perception);
+        assert!(ranked.intent.boosts.iter().any(|target| target.pid == 42));
+        assert!(ranked.intent.boosts.iter().any(|target| target.pid == 43));
+    }
+
+    #[test]
+    fn bounded_thread_probes_preserve_rank_in_every_profile() {
+        for profile in [
+            OptimizationProfile::SafeRoot,
+            OptimizationProfile::BalancedRoot,
+            OptimizationProfile::AggressiveRoot,
+        ] {
+            let mut eager = AdaptivePerception::empty();
+            eager.profile = profile;
+            for pid in 1..=80 {
+                let pattern = [
+                    ThreadPattern::Normal,
+                    ThreadPattern::Saturated,
+                    ThreadPattern::IoBound,
+                    ThreadPattern::Runaway,
+                ][pid as usize % 4];
+                eager.processes.push(ProcessObservation {
+                    pid,
+                    cpu: 20.0,
+                    thread: (pid % 7 != 0).then(|| ThreadObservation {
+                        birth_usec: 0,
+                        pattern,
+                        hot: vec![0],
+                        cold: if pid % 5 == 0 { vec![] } else { vec![1, 2] },
+                        thread_count: if pid == 2 { 1 } else { 3 },
+                        active_count: 1,
+                    }),
+                    ..ProcessObservation::default()
+                });
+            }
+            let expected = rank(&eager).intent.thread_qos;
+            let mut budget = ThreadProbeBudget::new(profile);
+            let mut probes = 0;
+            for row in &mut eager.processes {
+                if budget.can_probe(row) {
+                    probes += 1;
+                    budget.account(row.thread.as_ref());
+                } else {
+                    row.thread = None;
+                }
+            }
+            assert_eq!(expected.last().unwrap().pid, probes);
+            assert!(probes < 80);
+            assert_eq!(rank(&eager).intent.thread_qos, expected);
+        }
+    }
+
+    #[test]
     fn empty_perception_ranks_nothing() {
         let ranked = rank(&AdaptivePerception::empty());
         assert!(ranked.intent.boosts.is_empty());
@@ -1046,6 +1163,131 @@ mod tests {
         assert_eq!(ranked.intent.boosts.len(), 1);
         assert_eq!(ranked.intent.boosts[0].pid, 11);
         assert!(ranked.intent.throttles.is_empty());
+    }
+
+    #[test]
+    fn lazy_veto_matches_eager_trace_in_all_regimes() {
+        for context in [
+            InteractiveContext::InteractiveFocus,
+            InteractiveContext::BackgroundPressure,
+            InteractiveContext::ThermalConstrained,
+        ] {
+            for mode in 0..8 {
+                let mut p = AdaptivePerception::empty();
+                p.context = context;
+                p.effective_context = context;
+                p.memory_pressure = 0.95;
+                p.swap_delta_bps = 4e6;
+                p.memory_regime_corroborated = Some(true);
+                p.survival_mode = mode & 1 != 0;
+                p.macos_handling = mode & 2 != 0;
+                p.freeze_skip_by_user = mode & 4 != 0;
+                for pid in 1..25 {
+                    p.processes.push(ProcessObservation {
+                        pid,
+                        name: format!("helper-{pid}"),
+                        start_sec: 1,
+                        critical: pid % 6 == 0,
+                        interactive: pid % 5 == 0,
+                        background_noise: pid % 3 != 0,
+                        can_freeze: true,
+                        can_hard_throttle: true,
+                        world_throttle_do_nothing: pid % 2 == 0,
+                        world_freeze_do_nothing: pid % 3 == 0,
+                        ..Default::default()
+                    });
+                }
+                let expected = rank(&p);
+                for obs in &mut p.processes {
+                    obs.world_throttle_do_nothing = false;
+                    obs.world_freeze_do_nothing = false;
+                }
+                let mut calls = [0; 2];
+                let actual = rank_with_veto(&p, &p.teacher_throttles, |family, obs| {
+                    assert!(!obs.critical && !obs.interactive);
+                    match family {
+                        WorldVeto::Throttle => {
+                            calls[0] += 1;
+                            obs.pid % 2 == 0
+                        }
+                        WorldVeto::Freeze => {
+                            calls[1] += 1;
+                            obs.pid % 3 == 0
+                        }
+                    }
+                })
+                .selection;
+                assert_eq!(actual, expected);
+                if matches!(context, InteractiveContext::ThermalConstrained) {
+                    assert_eq!(calls[0], 0);
+                } else {
+                    assert!(calls[0] > 0);
+                }
+                if matches!(context, InteractiveContext::InteractiveFocus) || mode != 0 {
+                    assert_eq!(calls[1], 0);
+                } else {
+                    assert!(calls[1] > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual deterministic comparison; no kernel probes or actuation"]
+    fn bench_demand_driven_veto() {
+        use std::{hint::black_box, time::Instant};
+        let wm = crate::engine::world_model::WorldModel::default();
+        let mut p = AdaptivePerception::empty();
+        for pid in 1..=640 {
+            p.processes.push(ProcessObservation {
+                pid,
+                name: format!("app-{pid}"),
+                start_sec: 1,
+                critical: pid % 4 == 0,
+                background_noise: pid % 10 == 1,
+                can_hard_throttle: true,
+                ..Default::default()
+            });
+        }
+        let mut eager_p = p.clone();
+        let query = |family: &str, name: &str| {
+            black_box(&wm)
+                .plan_action_against_no_action(&format!("{family}:{name}"), "coding")
+                .is_some_and(|(s, authority)| authority && s.expected_gain <= 0.0)
+        };
+        let mut times = [vec![], vec![]];
+        for round in 0..11 {
+            for kind in [round % 2, 1 - round % 2] {
+                let start = Instant::now();
+                for _ in 0..16 {
+                    if kind == 0 {
+                        for obs in &mut eager_p.processes {
+                            obs.world_throttle_do_nothing = query("throttle", &obs.name);
+                            obs.world_freeze_do_nothing = query("freeze", &obs.name);
+                        }
+                        black_box(rank(&eager_p));
+                    } else {
+                        let mut calls = 0;
+                        black_box(rank_with_veto(&p, &[], |family, obs| {
+                            calls += 1;
+                            query(
+                                match family {
+                                    WorldVeto::Freeze => "freeze",
+                                    WorldVeto::Throttle => "throttle",
+                                },
+                                &obs.name,
+                            )
+                        }));
+                        assert_eq!(calls, 64);
+                    }
+                }
+                times[kind].push(start.elapsed().as_micros() as f64 / 16.0);
+            }
+        }
+        for samples in &mut times {
+            samples.sort_by(f64::total_cmp);
+        }
+        eprintln!("640 process fixture, cold model, median us/rank eager {:.1} lazy {:.1}; queries 1280 -> 64", times[0][5], times[1][5]);
     }
 
     #[test]
@@ -1110,5 +1352,18 @@ mod tests {
             nominations[0].intent,
             UnifiedIntent::ProcessBoost(_)
         ));
+        let action = crate::engine::types::RootAction::BoostProcess {
+            pid: 11,
+            name: "Editor".into(),
+            reason: String::new(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 1,
+            start_usec: 0,
+        };
+        assert_eq!(
+            Some(u64::from(nominations[0].expected.horizon_cycles)),
+            crate::engine::telemetry_medallion::actuator_horizon_cycles(&action),
+            "native boost and dispatch forecast must share the observation horizon"
+        );
     }
 }

@@ -11,11 +11,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::cognitive_contract::{
     ActionNomination, BoundedProbability, BoundedSupportSet, CognitiveIdentity, EvidenceOrigin,
-    ExpectedOutcome, ExpertId, IntentSemanticKey, NominationSource, OutcomeDirection, SignalFamily,
-    UnifiedIntent, MAX_SUPPORT_ORIGINS,
+    ExpectedOutcome, ExpertId, IntentSemanticKey, NominationSource, OutcomeDirection, ProposalId,
+    SignalFamily, UnifiedIntent, MAX_SUPPORT_ORIGINS,
 };
 use crate::engine::telemetry_medallion::EvidenceTier;
-use crate::engine::unified_cognitive_state::UnifiedState;
+use crate::engine::unified_cognitive_state::{BoundedLatent, UnifiedState};
 
 pub const MAX_TEACHER_SIGNALS: usize = 64;
 pub const MAX_TEACHER_INTENTS: usize = 16;
@@ -38,6 +38,11 @@ pub const SOFT_APPLY_PROBABILITY_FLOOR: f32 = 0.60;
 pub const SOFT_APPLY_CONFIDENCE_FLOOR: f32 = 0.60;
 pub const DISRUPTIVE_APPLY_PROBABILITY_FLOOR: f32 = 0.75;
 pub const DISRUPTIVE_APPLY_CONFIDENCE_FLOOR: f32 = 0.75;
+const SYSTEMIC_LOW_DEMAND_THRESHOLD: f32 = 0.20;
+const SYSTEMIC_EMERGING_RISK_THRESHOLD: f32 = 0.35;
+const SYSTEMIC_SELF_COST_THRESHOLD: f32 = 0.80;
+const SYSTEMIC_THERMAL_COST_THRESHOLD: f32 = 0.80;
+const SYSTEMIC_APPLY_MARGIN: f32 = 0.01;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FactorPolarity {
@@ -125,6 +130,10 @@ impl TeacherIntent {
             self.uncertainty,
             self.tier,
         )
+    }
+
+    pub fn nomination_source(&self) -> NominationSource {
+        nomination_source_for_teacher(self.origin.producer)
     }
 }
 
@@ -623,8 +632,27 @@ impl UnifiedHeads {
     ) -> UnifiedPlan {
         let support = factors.support();
         if factors.has_decisive_veto() {
+            let retained = nominations.len().min(MAX_ACTION_NOMINATIONS);
+            let terminal_records = nominations
+                .iter()
+                .take(retained)
+                .enumerate()
+                .map(|(sequence, nomination)| PlanningTerminal {
+                    proposal_id: ProposalId::new(state.identity, sequence as u32),
+                    source: nomination.source,
+                    reason: PlanningTerminalReason::DecisiveVeto,
+                })
+                .collect();
+            let overflow_count = nominations.len().saturating_sub(retained);
             return UnifiedPlan {
                 identity: state.identity,
+                terminal_records,
+                terminal_overflow: (overflow_count > 0).then_some(PlanningTerminalRange {
+                    identity: state.identity,
+                    first_sequence: retained as u32,
+                    count: overflow_count.min(u32::MAX as usize) as u32,
+                    reason: PlanningTerminalReason::DecisiveVeto,
+                }),
                 decisions: Vec::new(),
                 recommendations: Vec::new(),
                 abstentions: Vec::new(),
@@ -632,6 +660,8 @@ impl UnifiedHeads {
                 rejections: vec![PlanRejection::DecisiveVeto],
                 outcome: PlanOutcome::Abstained(PlanAbstentionReason::DecisiveVeto),
                 stale_targets: 0,
+                decisive_vetoed: nominations.len().min(u32::MAX as usize) as u32,
+                nomination_capacity_dropped: 0,
                 budget_withheld: 0,
                 duplicates_dropped: 0,
                 candidate_capacity_dropped: 0,
@@ -644,6 +674,19 @@ impl UnifiedHeads {
         let mut candidates = Vec::new();
         let mut abstentions = Vec::new();
         let mut stale_targets = 0_u32;
+        let nomination_capacity_dropped = nominations
+            .len()
+            .saturating_sub(MAX_ACTION_NOMINATIONS)
+            .min(u32::MAX as usize) as u32;
+        let mut terminal_records =
+            Vec::with_capacity(nominations.len().min(MAX_ACTION_NOMINATIONS));
+        let overflow_count = nominations.len().saturating_sub(MAX_ACTION_NOMINATIONS);
+        let terminal_overflow = (overflow_count > 0).then_some(PlanningTerminalRange {
+            identity: state.identity,
+            first_sequence: MAX_ACTION_NOMINATIONS as u32,
+            count: overflow_count.min(u32::MAX as usize) as u32,
+            reason: PlanningTerminalReason::InputCapacity,
+        });
         let mut duplicates_dropped = 0_u32;
         let mut candidate_capacity_dropped = 0_u32;
         let mut abstentions_dropped = 0_u32;
@@ -655,12 +698,18 @@ impl UnifiedHeads {
             .take(MAX_ACTION_NOMINATIONS)
             .enumerate()
         {
+            let proposal_id = ProposalId::new(state.identity, index as u32);
             let action_authority = authorities.get(index).copied().unwrap_or_else(|| {
                 BoundedProbability::try_new(0.0).expect("zero authority is bounded")
             });
             if !nomination.identity.is_current_for(state.identity) {
                 push_rejection(&mut rejections, PlanRejection::StaleIdentity);
                 stale_targets = stale_targets.saturating_add(1);
+                terminal_records.push(PlanningTerminal {
+                    proposal_id,
+                    source: nomination.source,
+                    reason: PlanningTerminalReason::StaleIdentity,
+                });
                 continue;
             }
             let semantic = semantic_sort_key(&nomination.intent.semantic_key());
@@ -668,12 +717,28 @@ impl UnifiedHeads {
                 .uncertainty
                 .get()
                 .max(relevant_uncertainty(&nomination.intent, state));
-            let (probability, confidence) =
+            let (mut probability, confidence) =
                 estimate_decision(&nomination, uncertainty, action_authority);
+            let systemic_capped = if matches!(
+                route_decision(&nomination.intent, probability, confidence),
+                Some(DecisionRoute::Apply)
+            ) {
+                systemic_should_demote(&nomination.intent, state)
+            } else {
+                false
+            };
+            if systemic_capped {
+                let (apply_probability_floor, _) = apply_floors(&nomination.intent);
+                probability = probability.min(
+                    (apply_probability_floor - SYSTEMIC_APPLY_MARGIN)
+                        .max(RECOMMEND_PROBABILITY_FLOOR),
+                );
+            }
             if uncertainty >= ABSTAIN_UNCERTAINTY {
                 push_rejection(&mut rejections, PlanRejection::UncertainContext);
                 if !push_abstention(
                     &mut abstentions,
+                    proposal_id,
                     &nomination,
                     probability,
                     confidence,
@@ -681,20 +746,22 @@ impl UnifiedHeads {
                     PlanAbstentionReason::UncertainContext,
                 ) {
                     abstentions_dropped = abstentions_dropped.saturating_add(1);
+                    terminal_records.push(PlanningTerminal {
+                        proposal_id,
+                        source: nomination.source,
+                        reason: PlanningTerminalReason::AbstentionCapacity,
+                    });
                 }
                 continue;
             }
 
             let route = route_decision(&nomination.intent, probability, confidence);
             let Some(mut route) = route else {
-                let reason = if confidence < RECOMMEND_CONFIDENCE_FLOOR {
-                    PlanAbstentionReason::LowConfidence
-                } else {
-                    PlanAbstentionReason::LowProbability
-                };
+                let reason = abstention_reason_below_recommend(&nomination);
                 push_rejection(&mut rejections, rejection_for_abstention(reason));
                 if !push_abstention(
                     &mut abstentions,
+                    proposal_id,
                     &nomination,
                     probability,
                     confidence,
@@ -702,6 +769,11 @@ impl UnifiedHeads {
                     reason,
                 ) {
                     abstentions_dropped = abstentions_dropped.saturating_add(1);
+                    terminal_records.push(PlanningTerminal {
+                        proposal_id,
+                        source: nomination.source,
+                        reason: PlanningTerminalReason::AbstentionCapacity,
+                    });
                 }
                 continue;
             };
@@ -731,6 +803,7 @@ impl UnifiedHeads {
                     confidence,
                     uncertainty,
                     action_authority.get(),
+                    systemic_capped,
                 )
             });
 
@@ -745,16 +818,27 @@ impl UnifiedHeads {
                     route,
                     withhold,
                     floor_binding,
+                    proposal_id,
                     nomination,
                 },
                 &mut rejections,
             );
             match dropped {
-                RankedInsert::Duplicate => {
+                RankedInsert::Duplicate(dropped_id, source) => {
                     duplicates_dropped = duplicates_dropped.saturating_add(1);
+                    terminal_records.push(PlanningTerminal {
+                        proposal_id: dropped_id,
+                        source,
+                        reason: PlanningTerminalReason::DuplicateIntent,
+                    });
                 }
-                RankedInsert::Capacity => {
+                RankedInsert::Capacity(dropped_id, source) => {
                     candidate_capacity_dropped = candidate_capacity_dropped.saturating_add(1);
+                    terminal_records.push(PlanningTerminal {
+                        proposal_id: dropped_id,
+                        source,
+                        reason: PlanningTerminalReason::CandidateCapacity,
+                    });
                 }
                 RankedInsert::Kept => {}
             }
@@ -766,6 +850,7 @@ impl UnifiedHeads {
         let mut budget_dropped = false;
         let mut budget_withheld = 0_u32;
         let mut floor_gap = ApplyFloorGap::default();
+        let mut recommendation_dropped = Vec::new();
         for candidate in candidates {
             let mut decision = candidate.into_decision(&support);
             match decision.route {
@@ -775,7 +860,12 @@ impl UnifiedHeads {
                     } else {
                         budget_dropped = true;
                         demote_for_action_budget(&mut decision);
-                        retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+                        retain_recommendation(
+                            &mut recommendations,
+                            decision,
+                            &mut budget_withheld,
+                            &mut recommendation_dropped,
+                        );
                     }
                 }
                 DecisionRoute::Apply => {
@@ -784,13 +874,22 @@ impl UnifiedHeads {
                     } else {
                         budget_dropped = true;
                         demote_for_action_budget(&mut decision);
-                        retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+                        retain_recommendation(
+                            &mut recommendations,
+                            decision,
+                            &mut budget_withheld,
+                            &mut recommendation_dropped,
+                        );
                     }
                 }
                 DecisionRoute::Recommend => {
                     observe_floor_gap(&mut floor_gap, &decision);
-                    if !retain_recommendation(&mut recommendations, decision, &mut budget_withheld)
-                    {
+                    if !retain_recommendation(
+                        &mut recommendations,
+                        decision,
+                        &mut budget_withheld,
+                        &mut recommendation_dropped,
+                    ) {
                         budget_dropped = true;
                     }
                 }
@@ -802,10 +901,73 @@ impl UnifiedHeads {
             for mut decision in soft {
                 budget_dropped = true;
                 demote_for_action_budget(&mut decision);
-                retain_recommendation(&mut recommendations, decision, &mut budget_withheld);
+                retain_recommendation(
+                    &mut recommendations,
+                    decision,
+                    &mut budget_withheld,
+                    &mut recommendation_dropped,
+                );
             }
             disruptive
         };
+        for decision in decisions.iter().chain(&recommendations) {
+            terminal_records.push(PlanningTerminal {
+                proposal_id: decision.proposal_id,
+                source: decision.source,
+                reason: match (decision.route, decision.withhold) {
+                    (DecisionRoute::Apply, _) => PlanningTerminalReason::Apply,
+                    (_, Some(WithholdReason::NoBridge)) => {
+                        PlanningTerminalReason::RecommendationNoBridge
+                    }
+                    (_, Some(WithholdReason::UnsupportedFamily)) => {
+                        PlanningTerminalReason::RecommendationUnsupportedFamily
+                    }
+                    (_, Some(WithholdReason::ActionBudget)) => PlanningTerminalReason::ActionBudget,
+                    (_, Some(WithholdReason::BelowApplyFloor)) => {
+                        PlanningTerminalReason::from_floor_binding(decision.floor_binding)
+                    }
+                    _ => PlanningTerminalReason::RecommendationBelowFloor,
+                },
+            });
+        }
+        for abstention in &abstentions {
+            terminal_records.push(PlanningTerminal {
+                proposal_id: abstention.proposal_id,
+                source: abstention.source,
+                reason: match abstention.reason {
+                    PlanAbstentionReason::UncertainContext => {
+                        PlanningTerminalReason::AbstainedUncertain
+                    }
+                    PlanAbstentionReason::LowProbability => {
+                        PlanningTerminalReason::AbstainedLowProbability
+                    }
+                    PlanAbstentionReason::LowConfidence => {
+                        PlanningTerminalReason::AbstainedLowConfidence
+                    }
+                    _ => PlanningTerminalReason::AbstainedUncertain,
+                },
+            });
+        }
+        for decision in recommendation_dropped {
+            terminal_records.push(PlanningTerminal {
+                proposal_id: decision.proposal_id,
+                source: decision.source,
+                reason: match decision.withhold {
+                    Some(WithholdReason::ActionBudget) => PlanningTerminalReason::ActionBudget,
+                    Some(WithholdReason::NoBridge) => {
+                        PlanningTerminalReason::RecommendationNoBridge
+                    }
+                    Some(WithholdReason::UnsupportedFamily) => {
+                        PlanningTerminalReason::RecommendationUnsupportedFamily
+                    }
+                    Some(WithholdReason::BelowApplyFloor) => {
+                        PlanningTerminalReason::from_floor_binding(decision.floor_binding)
+                    }
+                    None => PlanningTerminalReason::RecommendationCapacity,
+                },
+            });
+        }
+        terminal_records.sort_by_key(|terminal| terminal.proposal_id.sequence);
         if budget_withheld > 0 {
             budget_dropped = true;
         }
@@ -823,6 +985,8 @@ impl UnifiedHeads {
 
         UnifiedPlan {
             identity: state.identity,
+            terminal_records,
+            terminal_overflow,
             decisions,
             recommendations,
             abstentions,
@@ -830,6 +994,8 @@ impl UnifiedHeads {
             rejections,
             outcome,
             stale_targets,
+            decisive_vetoed: 0,
+            nomination_capacity_dropped,
             budget_withheld,
             duplicates_dropped,
             candidate_capacity_dropped,
@@ -840,6 +1006,7 @@ impl UnifiedHeads {
 }
 
 struct PlannedCandidate {
+    proposal_id: ProposalId,
     sort_key: String,
     score: f32,
     probability: f32,
@@ -859,6 +1026,7 @@ impl PlannedCandidate {
             let _ = decision_support.insert(*origin);
         }
         UnifiedDecision {
+            proposal_id: self.proposal_id,
             intent: self.nomination.intent,
             source: self.nomination.source,
             expected: self.nomination.expected,
@@ -879,6 +1047,44 @@ impl PlannedCandidate {
 pub enum DecisionRoute {
     Apply,
     Recommend,
+}
+
+/// Where the cognitive funnel stopped. A side lane cannot rename this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CognitiveFunnelStop {
+    Idle,
+    BelowApplyFloor,
+    Materialized,
+}
+
+/// Continuity protection and a survival simulation are visible, and neither
+/// one is the reason a recommendation missed the apply floor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionFunnelStops {
+    pub cognitive: CognitiveFunnelStop,
+    pub continuity_side_lane: bool,
+    pub survival_simulation: bool,
+}
+
+pub fn session_funnel_stops(
+    below_apply_floor: u64,
+    applies: u64,
+    materialized: u64,
+    continuity_protected: bool,
+    survival_incident: bool,
+) -> SessionFunnelStops {
+    let cognitive = if applies > 0 || materialized > 0 {
+        CognitiveFunnelStop::Materialized
+    } else if below_apply_floor > 0 {
+        CognitiveFunnelStop::BelowApplyFloor
+    } else {
+        CognitiveFunnelStop::Idle
+    };
+    SessionFunnelStops {
+        cognitive,
+        continuity_side_lane: continuity_protected,
+        survival_simulation: survival_incident,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -912,6 +1118,7 @@ pub enum PlanRejection {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedDecision {
+    pub proposal_id: ProposalId,
     pub intent: UnifiedIntent,
     pub source: crate::engine::cognitive_contract::NominationSource,
     pub expected: crate::engine::cognitive_contract::ExpectedOutcome,
@@ -945,6 +1152,8 @@ pub enum FloorBinding {
     AuthorityCap,
     /// RLCD or predictable-block memory lowered the nomination before routing.
     CalibrationCap,
+    /// Whole-system context showed no matching demand or excessive Apollo cost.
+    SystemicContextCap,
 }
 
 /// Signed distance of emitted below-floor recommendations to their apply floor.
@@ -958,6 +1167,7 @@ pub struct ApplyFloorGap {
     pub uncertainty: u64,
     pub authority: u64,
     pub calibration: u64,
+    pub systemic: u64,
     pub distance_lt_neg_50: u64,
     pub distance_neg_50_to_neg_20: u64,
     pub distance_neg_20_to_neg_10: u64,
@@ -995,6 +1205,7 @@ impl ApplyFloorGap {
             FloorBinding::UncertaintyCap => &mut self.uncertainty,
             FloorBinding::AuthorityCap => &mut self.authority,
             FloorBinding::CalibrationCap => &mut self.calibration,
+            FloorBinding::SystemicContextCap => &mut self.systemic,
         };
         *binding_slot = binding_slot.saturating_add(1);
         let distance_slot = if gap < -0.50 {
@@ -1045,6 +1256,7 @@ impl ApplyFloorGap {
         self.uncertainty = self.uncertainty.saturating_add(other.uncertainty);
         self.authority = self.authority.saturating_add(other.authority);
         self.calibration = self.calibration.saturating_add(other.calibration);
+        self.systemic = self.systemic.saturating_add(other.systemic);
         self.distance_lt_neg_50 = self
             .distance_lt_neg_50
             .saturating_add(other.distance_lt_neg_50);
@@ -1086,6 +1298,7 @@ impl ApplyFloorGap {
             .saturating_add(self.uncertainty)
             .saturating_add(self.authority)
             .saturating_add(self.calibration)
+            .saturating_add(self.systemic)
     }
 
     pub fn distance_total(&self) -> u64 {
@@ -1121,6 +1334,7 @@ pub enum WithholdReason {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedAbstention {
+    pub proposal_id: ProposalId,
     pub intent: UnifiedIntent,
     pub source: crate::engine::cognitive_contract::NominationSource,
     pub probability: BoundedProbability,
@@ -1132,6 +1346,11 @@ pub struct UnifiedAbstention {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedPlan {
     pub identity: crate::engine::cognitive_contract::CognitiveIdentity,
+    /// Bounded one-record-per-planned-candidate terminal history.
+    pub terminal_records: Vec<PlanningTerminal>,
+    /// Compact terminal for input beyond the planner bound. The range remains
+    /// derivable as ProposalIds without allocating proportional to bad input.
+    pub terminal_overflow: Option<PlanningTerminalRange>,
     pub decisions: Vec<UnifiedDecision>,
     pub recommendations: Vec<UnifiedDecision>,
     pub abstentions: Vec<UnifiedAbstention>,
@@ -1139,6 +1358,11 @@ pub struct UnifiedPlan {
     pub rejections: Vec<PlanRejection>,
     pub outcome: PlanOutcome,
     pub stale_targets: u32,
+    /// Nominations terminated by a decisive teacher veto before ranking.
+    pub decisive_vetoed: u32,
+    /// Nominations rejected before evaluation because the ingress bound was
+    /// exceeded. The aggregate rejection enum alone does not preserve count.
+    pub nomination_capacity_dropped: u32,
     pub budget_withheld: u32,
     pub duplicates_dropped: u32,
     pub candidate_capacity_dropped: u32,
@@ -1151,16 +1375,84 @@ pub struct UnifiedPlan {
 impl UnifiedPlan {
     /// Every nomination that entered planning has exactly one terminal slot.
     pub fn terminals_account_for(&self, nominations_considered: usize) -> bool {
-        let accounted = self.decisions.len()
-            + self.recommendations.len()
-            + self.abstentions.len()
-            + self.stale_targets as usize
-            + self.budget_withheld as usize
-            + self.duplicates_dropped as usize
-            + self.candidate_capacity_dropped as usize
-            + self.abstentions_dropped as usize;
+        let accounted = self.terminal_records.len().saturating_add(
+            self.terminal_overflow
+                .as_ref()
+                .map_or(0, |range| range.count as usize),
+        );
         accounted == nominations_considered
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlanningTerminalReason {
+    Apply,
+    RecommendationBelowFloor,
+    RecommendationNoBridge,
+    RecommendationUnsupportedFamily,
+    RecommendationCapacity,
+    ActionBudget,
+    AbstainedUncertain,
+    AbstainedLowProbability,
+    AbstainedLowConfidence,
+    StaleIdentity,
+    DecisiveVeto,
+    DuplicateIntent,
+    CandidateCapacity,
+    AbstentionCapacity,
+    InputCapacity,
+    /// The producer's own score was already under the apply floor.
+    RecommendationProducerFloor,
+    /// Freshness raised uncertainty over the nomination's own uncertainty.
+    RecommendationUncertaintyFloor,
+    /// Authority pulled a cleared producer score under the apply floor.
+    RecommendationAuthorityFloor,
+    /// Calibration pulled a cleared producer score under the apply floor.
+    RecommendationCalibrationFloor,
+    /// Whole-system context demoted an otherwise apply-eligible nomination.
+    RecommendationSystemicFloor,
+}
+
+impl PlanningTerminalReason {
+    /// Every named floor binding, plus a below-floor recommendation whose
+    /// binding was not recorded. These are one population: the WhyR floor total.
+    pub const fn is_apply_floor(self) -> bool {
+        matches!(
+            self,
+            Self::RecommendationBelowFloor
+                | Self::RecommendationProducerFloor
+                | Self::RecommendationUncertaintyFloor
+                | Self::RecommendationAuthorityFloor
+                | Self::RecommendationCalibrationFloor
+                | Self::RecommendationSystemicFloor
+        )
+    }
+
+    pub const fn from_floor_binding(binding: Option<FloorBinding>) -> Self {
+        match binding {
+            Some(FloorBinding::ProducerBelowFloor) => Self::RecommendationProducerFloor,
+            Some(FloorBinding::UncertaintyCap) => Self::RecommendationUncertaintyFloor,
+            Some(FloorBinding::AuthorityCap) => Self::RecommendationAuthorityFloor,
+            Some(FloorBinding::CalibrationCap) => Self::RecommendationCalibrationFloor,
+            Some(FloorBinding::SystemicContextCap) => Self::RecommendationSystemicFloor,
+            None => Self::RecommendationBelowFloor,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningTerminal {
+    pub proposal_id: ProposalId,
+    pub source: NominationSource,
+    pub reason: PlanningTerminalReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningTerminalRange {
+    pub identity: crate::engine::cognitive_contract::CognitiveIdentity,
+    pub first_sequence: u32,
+    pub count: u32,
+    pub reason: PlanningTerminalReason,
 }
 
 fn observe_floor_gap(floor_gap: &mut ApplyFloorGap, decision: &UnifiedDecision) {
@@ -1197,6 +1489,7 @@ fn retain_recommendation(
     recommendations: &mut Vec<UnifiedDecision>,
     decision: UnifiedDecision,
     budget_withheld: &mut u32,
+    dropped: &mut Vec<UnifiedDecision>,
 ) -> bool {
     if recommendations.len() < MAX_RECOMMENDATIONS_PER_CYCLE {
         recommendations.push(decision);
@@ -1207,13 +1500,14 @@ fn retain_recommendation(
             .iter()
             .position(|kept| kept.withhold == Some(WithholdReason::BelowApplyFloor))
         {
-            recommendations.remove(index);
+            dropped.push(recommendations.remove(index));
             *budget_withheld = budget_withheld.saturating_add(1);
             recommendations.push(decision);
             return true;
         }
     }
     *budget_withheld = budget_withheld.saturating_add(1);
+    dropped.push(decision);
     false
 }
 
@@ -1267,6 +1561,7 @@ fn floor_binding(
     confidence: f32,
     uncertainty: f32,
     _authority: f32,
+    systemic_capped: bool,
 ) -> FloorBinding {
     let (probability_floor, confidence_floor) = apply_floors(&nomination.intent);
     let producer_probability = nomination.producer_probability.get();
@@ -1282,8 +1577,97 @@ fn floor_binding(
     if uncertainty > nomination.uncertainty.get() + 1.0e-4 {
         return FloorBinding::UncertaintyCap;
     }
+    if systemic_capped {
+        return FloorBinding::SystemicContextCap;
+    }
     let _ = (probability, confidence);
     FloorBinding::AuthorityCap
+}
+
+fn systemic_should_demote(intent: &UnifiedIntent, state: &UnifiedState) -> bool {
+    if matches!(intent, UnifiedIntent::ProcessUnfreeze(_)) {
+        return false;
+    }
+    let diagnosis = state.systemic_diagnosis();
+    if diagnosis.emerging_risk >= SYSTEMIC_EMERGING_RISK_THRESHOLD {
+        return false;
+    }
+
+    let relevant = match intent {
+        UnifiedIntent::ProcessBoost(_) | UnifiedIntent::ThreadQos(_) => max_region_demand(&[
+            &state.scheduling,
+            &state.visual,
+            &state.workload,
+            &state.media,
+        ]),
+        UnifiedIntent::ProcessThrottle(_) => max_region_demand(&[
+            &state.workload,
+            &state.scheduling,
+            &state.io_network,
+            &state.energy_thermal,
+        ]),
+        UnifiedIntent::ProcessFreeze(_) | UnifiedIntent::MemoryPolicy(_) => {
+            max_region_demand(&[&state.memory, &state.survival])
+        }
+        UnifiedIntent::Prewarm(_) => {
+            max_region_demand(&[&state.temporal_causal, &state.visual, &state.workload])
+        }
+        UnifiedIntent::IoPolicy(_) | UnifiedIntent::NetworkPolicy(_) => {
+            max_region_demand(&[&state.io_network])
+        }
+        UnifiedIntent::EnergyPolicy(_) => max_region_demand(&[&state.energy_thermal]),
+        UnifiedIntent::Coordinated(_) => {
+            (diagnosis.observed_domains > 0).then_some(diagnosis.host_demand)
+        }
+        UnifiedIntent::KernelTuning(_)
+        | UnifiedIntent::Spotlight(_)
+        | UnifiedIntent::Quarantine(_)
+        | UnifiedIntent::ProcessUnfreeze(_) => None,
+    };
+
+    let low_relevance = relevant.is_some_and(|demand| demand <= SYSTEMIC_LOW_DEMAND_THRESHOLD);
+    let optional_work = matches!(
+        intent,
+        UnifiedIntent::ProcessBoost(_)
+            | UnifiedIntent::ThreadQos(_)
+            | UnifiedIntent::Prewarm(_)
+            | UnifiedIntent::IoPolicy(_)
+            | UnifiedIntent::NetworkPolicy(_)
+            | UnifiedIntent::EnergyPolicy(_)
+    );
+    let optional_performance = matches!(
+        intent,
+        UnifiedIntent::ProcessBoost(_) | UnifiedIntent::ThreadQos(_) | UnifiedIntent::Prewarm(_)
+    );
+    let thermal_cost = state
+        .thermal_pressure()
+        .is_some_and(|demand| demand >= SYSTEMIC_THERMAL_COST_THRESHOLD);
+    low_relevance
+        || (optional_work && diagnosis.self_cost >= SYSTEMIC_SELF_COST_THRESHOLD)
+        || (optional_performance && thermal_cost)
+}
+
+fn max_region_demand(regions: &[&BoundedLatent]) -> Option<f32> {
+    regions
+        .iter()
+        .filter(|region| region.available() && !region.values().is_empty())
+        .flat_map(|region| region.values().iter().copied())
+        .reduce(f32::max)
+}
+
+fn abstention_reason_below_recommend(nomination: &ActionNomination) -> PlanAbstentionReason {
+    // The uncertainty penalty has already pulled this nomination under the
+    // recommend floor. If its own scores still clear that floor, the stop is
+    // the uncertainty, not a weak producer score.
+    if nomination.probability.get() >= RECOMMEND_PROBABILITY_FLOOR
+        && nomination.confidence.get() >= RECOMMEND_CONFIDENCE_FLOOR
+    {
+        PlanAbstentionReason::UncertainContext
+    } else if nomination.confidence.get() < RECOMMEND_CONFIDENCE_FLOOR {
+        PlanAbstentionReason::LowConfidence
+    } else {
+        PlanAbstentionReason::LowProbability
+    }
 }
 
 fn route_decision(
@@ -1333,8 +1717,8 @@ fn withhold_for_missing_bridge(intent: &UnifiedIntent) -> WithholdReason {
 
 enum RankedInsert {
     Kept,
-    Duplicate,
-    Capacity,
+    Duplicate(ProposalId, NominationSource),
+    Capacity(ProposalId, NominationSource),
 }
 
 fn insert_ranked_candidate(
@@ -1348,18 +1732,22 @@ fn insert_ranked_candidate(
     {
         push_rejection(rejections, PlanRejection::DuplicateIntent);
         if candidate_order(&candidate, existing) == Ordering::Less {
+            let dropped = (existing.proposal_id, existing.nomination.source);
             *existing = candidate;
             candidates.sort_by(candidate_order);
+            return RankedInsert::Duplicate(dropped.0, dropped.1);
         }
-        return RankedInsert::Duplicate;
+        return RankedInsert::Duplicate(candidate.proposal_id, candidate.nomination.source);
     }
 
     candidates.push(candidate);
     candidates.sort_by(candidate_order);
     if candidates.len() > MAX_RANKED_CANDIDATES {
-        candidates.pop();
+        let dropped = candidates
+            .pop()
+            .expect("candidate capacity overflow has a last candidate");
         push_rejection(rejections, PlanRejection::CandidateCapacity);
-        return RankedInsert::Capacity;
+        return RankedInsert::Capacity(dropped.proposal_id, dropped.nomination.source);
     }
     RankedInsert::Kept
 }
@@ -1505,6 +1893,7 @@ fn expert_rank(expert: ExpertId) -> u8 {
 
 fn push_abstention(
     abstentions: &mut Vec<UnifiedAbstention>,
+    proposal_id: ProposalId,
     nomination: &ActionNomination,
     probability: f32,
     confidence: f32,
@@ -1515,6 +1904,7 @@ fn push_abstention(
         return false;
     }
     abstentions.push(UnifiedAbstention {
+        proposal_id,
         intent: nomination.intent.clone(),
         source: nomination.source,
         probability: bounded_probability(probability),
@@ -1676,5 +2066,28 @@ mod ux_expansion_tests {
         assert!(!evidence.absorption_gate_ready());
         evidence.record_scored_ux(false);
         assert!(evidence.absorption_gate_ready());
+    }
+
+    #[test]
+    fn rsi_expansion_stays_closed_until_every_head_has_a_healthy_ux_streak() {
+        use crate::engine::cognitive_generation::CognitiveGeneration;
+        use crate::engine::cognitive_runtime::{CognitiveRollout, CognitiveRuntime};
+        use crate::engine::rsi::GenerationId;
+
+        let generation = CognitiveGeneration::new(GenerationId(0), None, 1);
+        let mut runtime =
+            CognitiveRuntime::from_generation(CognitiveRollout::Shadow, generation).unwrap();
+        assert!(!runtime.ux_expansion_ready());
+        for _ in 0..LATENCY_MIN_SAMPLES {
+            runtime.record_host_ux(false);
+        }
+        assert!(runtime.ux_expansion_ready());
+        runtime.note_host_ux_unmeasured();
+        assert!(!runtime.ux_expansion_ready());
+        runtime.record_host_ux(false);
+        assert!(runtime.ux_expansion_ready());
+        runtime.record_host_ux(true);
+        assert!(!runtime.ux_expansion_ready());
+        assert_eq!(LATENCY_MIN_SAMPLES, 3);
     }
 }

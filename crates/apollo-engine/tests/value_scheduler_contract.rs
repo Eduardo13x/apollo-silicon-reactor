@@ -7,10 +7,10 @@ use apollo_engine::engine::cycle_snapshot::{
     SourceObservation,
 };
 use apollo_engine::engine::value_scheduler::{
-    CompletionDisposition, JobCompletion, JobCompletionStatus, JobId, SchedulerInputs,
-    SchedulerLevel, SchedulerPhase, ValueScheduler, CONSTRAINED_BUDGET_US, GUARDED_BUDGET_US,
-    MAX_COMPLETIONS_PER_CYCLE, MAX_DEPENDENCIES_PER_JOB, MAX_IN_FLIGHT_OPTIONAL, MAX_JOBS,
-    MAX_JOB_SLICE_US, MAX_SELECTED_PER_CYCLE, MIN_COST_ESTIMATE_US, NOMINAL_BUDGET_US,
+    CognitiveWorkTier, CompletionDisposition, JobCompletion, JobCompletionStatus, JobId,
+    SchedulerInputs, SchedulerLevel, SchedulerPhase, ValueScheduler, CONSTRAINED_BUDGET_US,
+    GUARDED_BUDGET_US, MAX_COMPLETIONS_PER_CYCLE, MAX_DEPENDENCIES_PER_JOB, MAX_IN_FLIGHT_OPTIONAL,
+    MAX_JOBS, MAX_JOB_SLICE_US, MAX_SELECTED_PER_CYCLE, MIN_COST_ESTIMATE_US, NOMINAL_BUDGET_US,
 };
 
 macro_rules! assert_not_impl {
@@ -120,6 +120,122 @@ fn fixed_registry_has_exact_bounds_and_no_duplicate_jobs() {
         assert!(!descriptor.dependencies.contains(&descriptor.id));
         visit(descriptor.id, &mut visiting, &mut visited);
     }
+}
+
+#[test]
+fn optional_jobs_have_an_exhaustive_typed_cognitive_tier() {
+    use CognitiveWorkTier::{Decision, Research};
+
+    assert_eq!(JobId::GpuImagination.descriptor().tier, Research);
+    assert_eq!(
+        JobId::PeriodicLearningMaintenance.descriptor().tier,
+        Research
+    );
+    assert_eq!(JobId::TelemetryFlush.descriptor().tier, Research);
+    assert_eq!(JobId::SurvivalSimulation.descriptor().tier, Research);
+    for job in [
+        JobId::ReflexReasoningRefresh,
+        JobId::WorldModelRefresh,
+        JobId::AisRuntimeRefresh,
+        JobId::HardwarePrediction,
+        JobId::HoltWintersRefresh,
+        JobId::PageReclaimRefresh,
+        JobId::PlannerAdviceRefresh,
+    ] {
+        assert_eq!(job.descriptor().tier, Decision, "{}", job.as_str());
+    }
+    assert_eq!(
+        JobId::ALL.len(),
+        JobId::ALL.into_iter().collect::<HashSet<_>>().len()
+    );
+}
+
+#[test]
+fn tier_actual_cost_and_cancellation_only_count_accepted_completions() {
+    use CognitiveWorkTier::{Decision, Research};
+
+    let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+    let plan = scheduler.plan(
+        &fixture_snapshot(1),
+        SchedulerInputs::with_due_jobs(
+            SchedulerLevel::Nominal,
+            &[JobId::HardwarePrediction, JobId::SurvivalSimulation],
+        ),
+    );
+    for permit in &plan.permits {
+        assert!(scheduler.mark_running(permit));
+        let status = if permit.job == JobId::SurvivalSimulation {
+            JobCompletionStatus::Cancelled
+        } else {
+            JobCompletionStatus::Succeeded
+        };
+        assert_eq!(
+            scheduler.complete(completion_with_status(permit, 700, status)),
+            CompletionDisposition::Accepted
+        );
+    }
+    assert_eq!(
+        scheduler.metrics().completed_actual_us_total_by_tier[Decision.index()],
+        700
+    );
+    assert_eq!(
+        scheduler.metrics().completed_actual_us_total_by_tier[Research.index()],
+        700
+    );
+    assert_eq!(
+        scheduler.metrics().cancelled_total_by_tier[Decision.index()],
+        0
+    );
+    assert_eq!(
+        scheduler.metrics().cancelled_total_by_tier[Research.index()],
+        1
+    );
+
+    let window = scheduler.take_completed_tier_usage_window();
+    assert_eq!(window.actual_us_by_tier[Decision.index()], 700);
+    assert_eq!(window.actual_us_by_tier[Research.index()], 700);
+    assert_eq!(window.cancelled_by_tier[Research.index()], 1);
+    assert_eq!(
+        scheduler.take_completed_tier_usage_window(),
+        Default::default(),
+        "a usage window is consumed once, not replayed on every dashboard tick"
+    );
+}
+
+#[test]
+fn model_revision_change_supersedes_old_work_without_releasing_new_permit() {
+    let job = JobId::WorldModelRefresh;
+    let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+    let mut first_inputs = SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &[job]);
+    first_inputs.set_model_revision(job, 4);
+    let first = scheduler
+        .plan(&fixture_snapshot(1), first_inputs)
+        .permits
+        .into_iter()
+        .next()
+        .expect("first model revision permit");
+    assert!(scheduler.mark_running(&first));
+
+    let mut next_inputs = SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &[job]);
+    next_inputs.set_model_revision(job, 5);
+    let second = scheduler
+        .plan(&fixture_snapshot(2), next_inputs)
+        .permits
+        .into_iter()
+        .next()
+        .expect("new model revision permit");
+
+    assert_eq!(first.model_revision, 4);
+    assert_eq!(second.model_revision, 5);
+    assert!(scheduler.mark_running(&second));
+    assert_eq!(
+        scheduler.complete(completion_for(&first)),
+        CompletionDisposition::Stale
+    );
+    assert_eq!(
+        scheduler.complete(completion_for(&second)),
+        CompletionDisposition::Accepted
+    );
 }
 
 #[test]

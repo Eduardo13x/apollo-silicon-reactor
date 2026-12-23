@@ -38,6 +38,7 @@ use crate::engine::gpu_imagination::{GpuCandidateAdvice, GpuImaginationResult};
 use crate::engine::installation_identity::InstallationId;
 use crate::engine::jepa::JepaWorldForecast;
 use crate::engine::local_consolidation::LocalConsolidationView;
+use crate::engine::model_calibration::{CalibrationRecord, ProducerId};
 use crate::engine::outcome_tracker::OutcomeTracker;
 use crate::engine::telemetry_medallion::{
     gpu_calibration_key, ActionModelStats, ActuatorEpisodeContext, ControlledCounterfactualStats,
@@ -144,6 +145,9 @@ pub struct UtilityAssessment {
     pub upper_bound: f64,
     pub effective_evidence: f64,
     pub quality: f64,
+    /// Measured share of effective observations in the selected utility model.
+    /// Absent when that model has no observations. This is not a new forecast.
+    pub effectiveness_rate: Option<f64>,
     /// Bounded ranking-only support from an exact same-workload control arm.
     /// It never changes the authoritative utility verdict.
     pub counterfactual_support: f64,
@@ -309,6 +313,13 @@ pub struct UtilityReadinessBreakdown {
     pub uncertain_interval: u64,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct UtilityInventory {
+    actions: UtilityReadinessBreakdown,
+    families: usize,
+    ready_families: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum UtilityAssessmentResult {
     Assessed(UtilityAssessment),
@@ -367,11 +378,14 @@ pub struct WorldModel {
     context_local_gold: u64,
     context_quality: f64,
     latest_context: Option<TelemetryContextSummary>,
+    experience_snapshot: Option<crate::engine::experience_dynamics::ExperienceSnapshot>,
+    experience_status: crate::engine::experience_dynamics::ExperienceDynamicsStatus,
     current_installation_id: InstallationId,
     authority_phase: ModelAuthorityPhase,
     /// Action key -> (counterfactual-adjusted utility EMA, data quality,
     /// Gold observations). Populated from the universal actuator medallion.
     utility_predicted: HashMap<String, ActionModelStats>,
+    inventory: UtilityInventory,
     controlled_predicted: HashMap<String, ControlledCounterfactualStats>,
     episodic_evidence: Vec<ResolvedActuatorEvidence>,
     episodic_revision: Option<(usize, u64)>,
@@ -388,6 +402,10 @@ pub struct WorldModel {
     temporal_memory: TemporalMemory,
     causal_dynamics: CausalDynamicsModel,
     causal_dynamics_revision: Option<u64>,
+    /// Bounded copy of exact-once decision-value calibration records. Kept
+    /// separate from transition calibration in `causal_dynamics`.
+    decision_value_calibration: Vec<CalibrationRecord>,
+    decision_value_calibration_attached: bool,
     gpu_advice: HashMap<String, GpuAdviceEntry>,
     gpu_advice_generation: Option<u64>,
     gpu_context_revision: u64,
@@ -410,8 +428,41 @@ pub struct WorldModel {
     distill_prior: DistillPrior,
 }
 
+/// The rank of a remembered episode. A decomposed Apollo lesson wins. An
+/// older record that only stored the objective window keeps that window, so
+/// a missing decomposition does not become a fake tie.
+fn episodic_lesson(evidence: &ResolvedActuatorEvidence) -> Option<f64> {
+    let utility = evidence.utility;
+    let fields = [
+        utility.system_gain,
+        utility.human_gain,
+        utility.intervention_cost,
+        utility.apollo_utility,
+    ];
+    if !fields.iter().copied().all(f64::is_finite) {
+        return None;
+    }
+    if fields.iter().any(|value| *value != 0.0) {
+        Some(utility.apollo_utility)
+    } else if evidence.net_utility_delta.is_finite() {
+        Some(evidence.net_utility_delta)
+    } else {
+        None
+    }
+}
+
 impl WorldModel {
+    pub fn clear_transient_predictions(&mut self) {
+        self.jepa_forecast = None;
+        self.fabric_prediction = None;
+        self.gpu_advice.clear();
+        self.gpu_advice_generation = None;
+    }
+
     pub fn set_runtime_cycle(&mut self, cycle: u64) {
+        if cycle < self.runtime_cycle {
+            self.clear_transient_predictions();
+        }
         self.runtime_cycle = cycle;
         if self.fabric_prediction.as_ref().is_some_and(|entry| {
             cycle.saturating_sub(entry.cycle) > FABRIC_PREDICTION_MAX_AGE_CYCLES
@@ -433,7 +484,8 @@ impl WorldModel {
         p95: f64,
     ) -> bool {
         let values = [load, transition, pressure, p95];
-        if values.iter().any(|value| !value.is_finite()) {
+        if cycle == 0 || workload.is_empty() || values.iter().any(|value| !value.is_finite()) {
+            self.fabric_prediction = None;
             return false;
         }
         self.fabric_prediction = Some(FabricPredictionEntry {
@@ -634,19 +686,58 @@ impl WorldModel {
     }
 
     pub fn attach_jepa_forecast(&mut self, forecast: JepaWorldForecast) {
-        if forecast.cycle == 0 {
-            return;
-        }
-        self.jepa_forecast = Some(forecast);
+        use crate::engine::jepa::{JepaPrediction, PredictionKind, HORIZONS};
+        let baseline = &forecast.observational;
+        let valid = |p: &JepaPrediction| {
+            p.verdict.is_usable()
+                && p.cycle == forecast.cycle
+                && p.horizon == baseline.horizon
+                && p.latent_hash == baseline.latent_hash
+                && (0.0..=1.0).contains(&p.confidence)
+                && (0.0..=1.0).contains(&p.uncertainty)
+                && p.z_hat.iter().all(|v| v.is_finite())
+        };
+        // Validate once at publication, not per action during ranking. Never
+        // leave the previous bundle attached on a malformed replacement.
+        let comparable = forecast.cycle > 0
+            && HORIZONS.contains(&baseline.horizon)
+            && baseline.kind == PredictionKind::Observational
+            && baseline.candidate == "noop"
+            && valid(baseline)
+            && forecast.interventional.len() <= 8
+            && forecast
+                .interventional
+                .iter()
+                .enumerate()
+                .all(|(i, (key, p))| {
+                    p.kind == PredictionKind::Interventional
+                        && key == &p.candidate
+                        && !key.is_empty()
+                        && key != "noop"
+                        && valid(p)
+                        && !forecast.interventional[..i]
+                            .iter()
+                            .any(|(other, _)| other == key)
+                });
+        self.jepa_forecast = comparable.then_some(forecast);
+    }
+
+    pub fn clear_jepa_forecast(&mut self) {
+        self.jepa_forecast = None;
+    }
+
+    fn ready_predictions(&self) -> impl Iterator<Item = &(f64, f32, u32)> {
+        self.predicted.values().filter(|(_, quality, evidence)| {
+            *evidence >= MIN_EVIDENCE && *quality >= MIN_DATA_QUALITY
+        })
     }
 
     pub fn ready_actions(&self) -> usize {
-        self.predicted
-            .values()
-            .filter(|(_, quality, evidence)| {
-                *evidence >= MIN_EVIDENCE && *quality >= MIN_DATA_QUALITY
-            })
-            .count()
+        self.ready_predictions().count()
+    }
+
+    pub fn has_ready_actions(&self) -> bool {
+        self.ready_predictions().next().is_some()
     }
 
     pub fn curated_observations(&self) -> u64 {
@@ -665,17 +756,22 @@ impl WorldModel {
     /// available for future sequence imagination, but never changes the
     /// action-causal prediction map or its safety thresholds.
     pub fn attach_context(&mut self, view: TrustedTelemetryView<'_>) {
+        self.experience_snapshot = view.metrics.experience_snapshot;
+        self.experience_status = view.metrics.experience_dynamics;
         let local_gold_total = view.metrics.local_gold_total;
-        if self.current_installation_id.is_known()
-            && view.installation_id.is_known()
+        if (self.current_installation_id.is_known() || self.utility_revision.is_some())
             && self.current_installation_id != view.installation_id
         {
+            // Revisions are local to an installation, not globally unique.
+            self.utility_revision = None;
+            self.controlled_revision = None;
+            self.clear_transient_predictions();
             self.temporal_memory.clear();
             self.episodic_evidence.clear();
             self.episodic_revision = None;
             self.causal_dynamics_revision = None;
-            self.gpu_advice.clear();
-            self.gpu_advice_generation = None;
+            self.decision_value_calibration.clear();
+            self.decision_value_calibration_attached = false;
             self.gpu_calibration.clear();
             self.gpu_calibration_revision = None;
         }
@@ -692,6 +788,19 @@ impl WorldModel {
         if self.causal_dynamics_revision != Some(view.causal_dynamics_revision) {
             self.causal_dynamics = view.causal_dynamics.clone();
             self.causal_dynamics_revision = Some(view.causal_dynamics_revision);
+        }
+        self.decision_value_calibration.clear();
+        self.decision_value_calibration_attached = view.model_calibration.is_some();
+        if let Some(calibration) = view.model_calibration {
+            self.decision_value_calibration.extend(
+                calibration
+                    .records()
+                    .filter(|record| {
+                        record.key.producer == ProducerId::WorldModel
+                            && record.counterfactual_advantage_count > 0
+                    })
+                    .cloned(),
+            );
         }
         if self.utility_revision == Some(view.action_models_revision) {
             self.utility_cache_hits = self.utility_cache_hits.saturating_add(1);
@@ -745,6 +854,10 @@ impl WorldModel {
             );
             self.gpu_calibration_revision = Some(view.gpu_calibration_revision);
         }
+        // Recompute even on a model cache hit: evidence ages and hardware
+        // may change without an action-model revision. All readers of this
+        // context (arbitration, deliberation and metrics) share one pass.
+        self.inventory = self.utility_inventory();
         self.authority_phase = if self.latest_context.is_none() {
             if local_gold_total == 0 {
                 ModelAuthorityPhase::Protected
@@ -756,6 +869,36 @@ impl WorldModel {
         } else {
             ModelAuthorityPhase::Trusted
         };
+    }
+
+    pub fn experience_snapshot(
+        &self,
+        current: crate::engine::world_state::WorldIdentity,
+        now_ns: u64,
+    ) -> Option<crate::engine::experience_dynamics::ExperienceSnapshot> {
+        self.experience_snapshot
+            .filter(|snapshot| snapshot.valid_for(current, now_ns))
+    }
+
+    /// The Core can inspect one quality-qualified delay anomaly; this is
+    /// descriptive evidence and never changes the existing action policy.
+    pub fn experience_hypothesis(
+        &self,
+        current: crate::engine::world_state::WorldIdentity,
+        now_ns: u64,
+    ) -> Option<crate::engine::experience_dynamics::ExperienceHypothesis> {
+        self.experience_snapshot(current, now_ns)
+            .and_then(|snapshot| {
+                crate::engine::experience_dynamics::interpret_experience_snapshot(
+                    &snapshot, current, now_ns,
+                )
+            })
+    }
+
+    pub fn experience_status(
+        &self,
+    ) -> crate::engine::experience_dynamics::ExperienceDynamicsStatus {
+        self.experience_status
     }
 
     /// Attach one completed GPU batch as short-lived context. Candidates are
@@ -1194,6 +1337,10 @@ impl WorldModel {
         let episodic = self
             .recall_similar_episodes(action_key, workload)
             .unwrap_or_default();
+        let effectiveness_rate = (stats.observations > 0)
+            .then(|| f64::from(stats.effective_observations) / f64::from(stats.observations));
+        let effectiveness_rate =
+            effectiveness_rate.filter(|rate| rate.is_finite() && (0.0..=1.0).contains(rate));
         UtilityAssessmentResult::Assessed(UtilityAssessment {
             verdict,
             scope,
@@ -1202,6 +1349,7 @@ impl WorldModel {
             upper_bound: upper,
             effective_evidence,
             quality: stats.quality_ema,
+            effectiveness_rate,
             counterfactual_support: counterfactual_support * advisory_scale,
             counterfactual_observations,
             episodic_support: episodic.rank_support * advisory_scale,
@@ -1231,7 +1379,7 @@ impl WorldModel {
             if evidence.tier == EvidenceTier::Bronze
                 || evidence.quality < EPISODIC_MIN_QUALITY
                 || evidence.confounder_count > 2
-                || !evidence.net_utility_delta.is_finite()
+                || episodic_lesson(evidence).is_none()
                 || !evidence.context_before.valid
                 || evidence.installation_id != self.current_installation_id
                 || !evidence.hardware_regime.matches_context(current)
@@ -1271,7 +1419,7 @@ impl WorldModel {
             let candidate = (
                 similarity,
                 weight,
-                evidence.net_utility_delta,
+                episodic_lesson(evidence).unwrap_or(0.0),
                 exact,
                 tier_weight,
             );
@@ -1345,7 +1493,19 @@ impl WorldModel {
     /// into a small advisory signal. Callers may tune an action they already
     /// admitted, but must retain their physical, safety, and capability gates.
     pub fn contextual_action_bias(&self, action_key: &str, workload: &str) -> ContextualActionBias {
-        let mut bias = if let Some(assessment) = self.assess_utility(action_key, workload) {
+        let temporal = self.plan_action_against_no_action(action_key, workload);
+        let mut bias = if let Some((score, authoritative)) = temporal {
+            // External owners consume the same explicit do-nothing comparator
+            // as the root planner. This remains a bounded advisory transform:
+            // the specialist still owns admission and actuation.
+            ContextualActionBias {
+                score: ((score.expected_gain / 0.03).clamp(-1.0, 1.0)
+                    * self.deliberation_advisory_scale_for(action_key))
+                .clamp(-1.0, 1.0),
+                authoritative,
+                ..ContextualActionBias::default()
+            }
+        } else if let Some(assessment) = self.assess_utility(action_key, workload) {
             let model_signal = match assessment.verdict {
                 UtilityImagined::ActWins { margin } => (margin / 0.03).clamp(0.0, 1.0),
                 UtilityImagined::DoNothingDominates { predicted_utility } => {
@@ -1409,6 +1569,15 @@ impl WorldModel {
         if let Some(support) = self.jepa_rank_support(action_key) {
             bias.score = (bias.score + support).clamp(-1.0, 1.0);
             bias.jepa_rank_support = support;
+        }
+        // Advisory evidence that has not earned exact action authority may
+        // demote an already-proposed candidate, but it must never amplify one
+        // into a live decision. Positive influence is therefore one-way gated
+        // by the same authoritative flag used by the temporal comparator.
+        // This keeps episodic/GPU/fabric/JEPA imagination useful for caution
+        // while preventing unsupported forecasts from manufacturing Apply.
+        if !bias.authoritative && bias.score > 0.0 {
+            bias.score = 0.0;
         }
         bias
     }
@@ -1518,39 +1687,48 @@ impl WorldModel {
     }
 
     pub fn utility_known_actions(&self) -> usize {
-        self.utility_predicted
-            .keys()
-            .filter(|key| actionable_utility_key(key))
-            .count()
+        self.inventory.actions.known as usize
     }
 
     pub fn utility_ready_actions(&self) -> usize {
-        let Some(now_unix) = self.latest_context.as_ref().map(|ctx| ctx.timestamp_unix) else {
-            return 0;
-        };
-        self.utility_predicted
-            .iter()
-            .filter(|(key, stats)| {
-                actionable_utility_key(key)
-                    && utility_model_ready(
-                        stats,
-                        now_unix,
-                        self.latest_context.as_ref(),
-                        self.current_installation_id,
-                    )
-            })
-            .count()
+        self.inventory.actions.ready as usize
+    }
+
+    pub fn utility_known_families(&self) -> usize {
+        self.inventory.families
+    }
+
+    pub fn utility_ready_families(&self) -> usize {
+        self.inventory.ready_families
     }
 
     pub fn utility_readiness_breakdown(&self) -> UtilityReadinessBreakdown {
+        self.inventory.actions
+    }
+
+    fn utility_inventory(&self) -> UtilityInventory {
         let now_unix = self
             .latest_context
             .as_ref()
             .map(|context| context.timestamp_unix)
             .unwrap_or(0);
-        let mut breakdown = UtilityReadinessBreakdown::default();
+        let mut inventory = UtilityInventory::default();
+        let breakdown = &mut inventory.actions;
         for (key, stats) in &self.utility_predicted {
             if !actionable_utility_key(key) {
+                inventory.families += 1;
+                // Family priors retain their own (non-decisive) interval rule.
+                if utility_model_status(
+                    stats,
+                    now_unix,
+                    self.latest_context.as_ref(),
+                    self.current_installation_id,
+                    false,
+                )
+                .is_ok()
+                {
+                    inventory.ready_families += 1;
+                }
                 continue;
             }
             breakdown.known = breakdown.known.saturating_add(1);
@@ -1590,36 +1768,8 @@ impl WorldModel {
                 Err(UtilityAbstentionReason::UnknownAction) => {}
             }
         }
-        breakdown
+        inventory
     }
-
-    pub fn utility_known_families(&self) -> usize {
-        self.utility_predicted
-            .keys()
-            .filter(|key| key.ends_with(":*"))
-            .count()
-    }
-
-    pub fn utility_ready_families(&self) -> usize {
-        let Some(now_unix) = self.latest_context.as_ref().map(|ctx| ctx.timestamp_unix) else {
-            return 0;
-        };
-        self.utility_predicted
-            .iter()
-            .filter(|(key, stats)| {
-                key.ends_with(":*")
-                    && utility_model_status(
-                        stats,
-                        now_unix,
-                        self.latest_context.as_ref(),
-                        self.current_installation_id,
-                        false,
-                    )
-                    .is_ok()
-            })
-            .count()
-    }
-
     pub fn context_bronze(&self) -> u64 {
         self.context_bronze
     }
@@ -1655,8 +1805,52 @@ impl WorldModel {
             self.authority_phase == ModelAuthorityPhase::Trusted,
             &self.utility_predicted,
             Some(&self.causal_dynamics),
+            self.decision_value_calibration_attached
+                .then_some(self.decision_value_calibration.as_slice()),
             action_keys,
             workload,
+        )
+    }
+
+    /// Compare one already-proposed action against the same explicit no-action
+    /// future used by the root temporal planner. This is read-only advisory
+    /// evidence: it cannot create an action or bypass the caller's gates.
+    pub fn plan_action_against_no_action(
+        &self,
+        action_key: &str,
+        workload: &str,
+    ) -> Option<(
+        crate::engine::world_model_sequence::SequenceActionScore,
+        bool,
+    )> {
+        crate::engine::world_model_sequence::score_single_action(
+            &self.temporal_memory,
+            self.latest_context.as_ref(),
+            self.current_installation_id,
+            self.authority_phase == ModelAuthorityPhase::Trusted,
+            &self.utility_predicted,
+            Some(&self.causal_dynamics),
+            self.decision_value_calibration_attached
+                .then_some(self.decision_value_calibration.as_slice()),
+            action_key,
+            workload,
+        )
+    }
+
+    pub fn forecast_action_measurement(
+        &self,
+        action_key: &str,
+        workload: &str,
+        horizon_cycles: u64,
+    ) -> Option<crate::engine::world_model_sequence::ActionMeasurementForecast> {
+        crate::engine::world_model_sequence::forecast_action_measurement(
+            &self.temporal_memory,
+            self.latest_context.as_ref(),
+            self.current_installation_id,
+            &self.utility_predicted,
+            action_key,
+            workload,
+            horizon_cycles,
         )
     }
 
@@ -1717,15 +1911,6 @@ impl WorldModel {
 
 fn actionable_utility_key(key: &str) -> bool {
     !key.ends_with(":*")
-}
-
-fn utility_model_ready(
-    stats: &ActionModelStats,
-    now_unix: i64,
-    context: Option<&TelemetryContextSummary>,
-    installation_id: InstallationId,
-) -> bool {
-    utility_model_status(stats, now_unix, context, installation_id, true).is_ok()
 }
 
 fn episode_similarity(left: ActuatorEpisodeContext, right: ActuatorEpisodeContext) -> f64 {
@@ -1853,6 +2038,28 @@ pub fn predictive_half_width(confidence_half_width: f64, effective_evidence: f64
     (confidence_half_width * samples.sqrt()).min(1.0)
 }
 
+/// Binary success rate for a forecast. The mean is Apollo utility. A rate
+/// built from the objective window is published only when it does not claim
+/// the opposite. A near-zero mean is a tie and may still carry the event rate.
+pub fn forecast_positive_probability(
+    utility_ema: f64,
+    effectiveness_rate: Option<f64>,
+) -> Option<f64> {
+    const TIE: f64 = 0.005;
+    let rate = effectiveness_rate.filter(|rate| rate.is_finite() && (0.0..=1.0).contains(rate))?;
+    if !utility_ema.is_finite() {
+        return None;
+    }
+    let agrees = if utility_ema.abs() <= TIE {
+        true
+    } else if utility_ema > 0.0 {
+        rate >= 0.5
+    } else {
+        rate <= 0.5
+    };
+    agrees.then_some(rate)
+}
+
 fn utility_model_status(
     stats: &ActionModelStats,
     now_unix: i64,
@@ -1959,6 +2166,7 @@ mod tests {
             state_delta_ema: Default::default(),
             state_variance_ema: Default::default(),
             state_evidence_mass: 0.0,
+            state_horizon_cycles: 0,
             quality_ema: 0.95,
             last_cycle: 100,
             last_observed_unix: now_unix,
@@ -2001,8 +2209,14 @@ mod tests {
             net_utility_delta: utility,
             attribution: Default::default(),
             calibration_provenance: Default::default(),
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
             learning_details: None,
-            utility: Default::default(),
+            utility: crate::engine::telemetry_medallion::UtilityDecomposition {
+                apollo_utility: utility,
+                ..Default::default()
+            },
             perceptual_latency_improvement: 0.0,
             net_state_delta: Default::default(),
             context_before: ActuatorEpisodeContext::from_telemetry(context),
@@ -2044,6 +2258,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: local_gold_total,
                 gold_total: local_gold_total,
@@ -2111,8 +2326,7 @@ mod tests {
         );
 
         let bias = model.contextual_action_bias("markov_prewarm:predicted_app", "build");
-        assert!(bias.score > 0.0);
-        assert!(bias.score <= 0.08);
+        assert_eq!(bias.score, 0.0);
         assert_eq!(bias.gpu_predictions, 1);
         assert_eq!(bias.gpu_calibration_trust, GPU_COLD_START_TRUST);
         assert!(!bias.authoritative);
@@ -2244,6 +2458,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 bronze_total: 1,
                 gold_total: 1,
@@ -2326,6 +2541,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: episodes.len() as u64,
                 ..TelemetryMedallionMetrics::default()
@@ -2354,6 +2570,68 @@ mod tests {
         assert_eq!(io.observations, 2);
         assert!(io.rank_support > 0.0);
         assert!(io.rank_support < qos.rank_support);
+    }
+
+    #[test]
+    fn episodic_recall_follows_apollo_utility_not_the_objective_window() {
+        let context = m4_context(Utc::now().timestamp());
+        let mut episodes = VecDeque::new();
+        for id in 1..=2 {
+            let mut evidence = episode(
+                id,
+                ActuatorFamily::Boost,
+                "boost:Editor",
+                0.20,
+                &context,
+                LOCAL_ID,
+            );
+            evidence.utility.apollo_utility = -0.25;
+            episodes.push_back(evidence);
+        }
+        let mut model = WorldModel::default();
+        model.attach_context(TrustedTelemetryView {
+            current: Some(&context),
+            installation_id: LOCAL_ID,
+            action_models: &BTreeMap::new(),
+            action_models_revision: 1,
+            controlled_models: &BTreeMap::new(),
+            controlled_models_revision: 0,
+            episodic_evidence: &episodes,
+            causal_dynamics: &CausalDynamicsModel::default(),
+            causal_dynamics_revision: 0,
+            gpu_calibration_models: &BTreeMap::new(),
+            gpu_calibration_revision: 0,
+            model_calibration: None,
+            metrics: TelemetryMedallionMetrics {
+                local_gold_total: episodes.len() as u64,
+                ..TelemetryMedallionMetrics::default()
+            },
+        });
+
+        let recall = model
+            .recall_similar_episodes("boost:Editor", "build")
+            .expect("two Apollo harms are enough to recall");
+        assert_eq!(recall.observations, 2);
+        assert!((recall.expected_utility - (-0.25)).abs() < 1e-9);
+        assert!(recall.rank_support < 0.0);
+        assert_eq!(episodes[0].net_utility_delta, 0.20);
+        let bias = model.contextual_action_bias("boost:Editor", "build");
+        assert!(bias.score < 0.0);
+        assert!(bias.is_informative());
+        assert!(!bias.authoritative);
+        assert_eq!(bias.episodic_observations, 2);
+    }
+
+    #[test]
+    fn forecast_binary_abstains_when_it_contradicts_apollo_utility() {
+        assert_eq!(forecast_positive_probability(-0.25, Some(1.0)), None);
+        assert_eq!(forecast_positive_probability(0.20, Some(0.1)), None);
+        assert_eq!(forecast_positive_probability(-0.25, Some(0.2)), Some(0.2));
+        assert_eq!(forecast_positive_probability(0.20, Some(0.8)), Some(0.8));
+        assert_eq!(forecast_positive_probability(-0.004, Some(1.0)), Some(1.0));
+        assert_eq!(forecast_positive_probability(f64::NAN, Some(0.8)), None);
+        assert_eq!(forecast_positive_probability(0.20, Some(1.5)), None);
+        assert_eq!(forecast_positive_probability(0.20, None), None);
     }
 
     #[test]
@@ -2400,6 +2678,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 22,
                 ..TelemetryMedallionMetrics::default()
@@ -2419,7 +2698,7 @@ mod tests {
         assert!(!io.authoritative);
         assert_eq!(io.model_observations, 0);
         assert_eq!(io.episodic_observations, 2);
-        assert!(io.score > 0.0);
+        assert_eq!(io.score, 0.0);
 
         assert_eq!(
             model.contextual_action_bias("predictive_profile:aggressive", "build"),
@@ -2478,6 +2757,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 2,
                 ..TelemetryMedallionMetrics::default()
@@ -2757,6 +3037,7 @@ mod tests {
             outcome_confounded: 0.91,
             target_visible: 0.10,
             who_agrees: 0.10,
+            measurement_loud: false,
             ux_visible: 0.4,
             ux_confidence: 0.70,
             ..crate::engine::gold_distill::GoldDistillFeatures::unused()
@@ -2890,6 +3171,7 @@ mod tests {
                     state_delta_ema: Default::default(),
                     state_variance_ema: Default::default(),
                     state_evidence_mass: 0.0,
+                    state_horizon_cycles: 0,
                     quality_ema: 0.95,
                     last_cycle: 100,
                     last_observed_unix: now_unix,
@@ -2912,6 +3194,7 @@ mod tests {
                     state_delta_ema: Default::default(),
                     state_variance_ema: Default::default(),
                     state_evidence_mass: 0.0,
+                    state_horizon_cycles: 0,
                     quality_ema: 0.93,
                     last_cycle: 101,
                     last_observed_unix: now_unix,
@@ -3092,6 +3375,87 @@ mod tests {
     }
 
     #[test]
+    fn inventory_expires_on_a_new_context_even_when_weights_are_unchanged() {
+        let now = 1_800_000_000;
+        let mut context = m4_context(now);
+        let mut model = WorldModel::default();
+        let models = BTreeMap::from([
+            ("boost:Editor".to_string(), mature_model(now, LOCAL_ID)),
+            ("boost:*".to_string(), mature_model(now, LOCAL_ID)),
+        ]);
+        attach_view(&mut model, Some(&context), &models, 1);
+        assert_eq!(
+            (model.utility_known_actions(), model.utility_ready_actions()),
+            (1, 1)
+        );
+        assert_eq!(
+            (
+                model.utility_known_families(),
+                model.utility_ready_families()
+            ),
+            (1, 1)
+        );
+        context.timestamp_unix += UTILITY_MAX_AGE_SECS + 1;
+        attach_view(&mut model, Some(&context), &models, 1);
+        assert_eq!(model.utility_refreshes, 1);
+        assert_eq!(model.utility_ready_actions(), 0);
+        assert_eq!(model.utility_ready_families(), 0);
+        attach_view(&mut model, None, &models, 1);
+        assert_eq!(model.utility_readiness_breakdown().no_current_gold, 1);
+    }
+
+    #[test]
+    fn installation_change_cannot_reuse_equal_revision_caches() {
+        for next in [InstallationId(2), InstallationId(0)] {
+            let mut model = WorldModel::default();
+            let initial = TelemetryMedallion::new(LOCAL_ID);
+            let models =
+                BTreeMap::from([("boost:Editor".to_string(), mature_model(100, LOCAL_ID))]);
+            let mut view = initial.trusted_view();
+            view.action_models = &models;
+            model.attach_context(view);
+            assert_eq!(model.utility_predicted.len(), 1);
+            let mut replacement = initial.trusted_view();
+            replacement.installation_id = next;
+            model.attach_context(replacement);
+            assert!(model.utility_predicted.is_empty());
+            assert_eq!(model.utility_refreshes, 2);
+        }
+    }
+
+    #[test]
+    fn jepa_support_requires_same_origin_horizon_and_usable_arms() {
+        use crate::engine::jepa::{JepaObservation, JepaRuntime, JepaVerdict, PredictionKind};
+        let mut model = WorldModel::default();
+        let mut jepa = JepaRuntime::new();
+        let mut obs = JepaObservation::default();
+        for cycle in 1..=8 {
+            obs.cycle = cycle;
+            obs.unix_ms = cycle * 1000;
+            jepa.step(obs, "noop", PredictionKind::Observational);
+        }
+        model.set_runtime_cycle(8);
+        let mut forecast = jepa.counterfactuals(obs, &["throttle:idle"]);
+        forecast.interventional[0].1.z_hat[4] = forecast.observational.z_hat[4] - 0.1;
+        model.attach_jepa_forecast(forecast.clone());
+        assert!(model.jepa_rank_support("throttle:idle").is_some());
+        for fault in 0..6 {
+            let mut bad = forecast.clone();
+            let arm = &mut bad.interventional[0].1;
+            match fault {
+                0 => arm.verdict = JepaVerdict::Abstain,
+                1 => arm.latent_hash ^= 1,
+                2 => arm.horizon += 1,
+                3 => arm.cycle -= 1,
+                4 => arm.z_hat[0] = f64::NAN,
+                _ => arm.candidate = "different".into(),
+            }
+            model.attach_jepa_forecast(bad);
+            assert_eq!(model.jepa_rank_support("throttle:idle"), None);
+        }
+    }
+
+    #[test]
     fn incremental_refresh_skips_unchanged_models_and_invalidates_on_gold() {
         let mut graph = crate::engine::causal_graph::CausalGraph::new();
         let tracker = crate::engine::outcome_tracker::OutcomeTracker::new();
@@ -3142,6 +3506,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 1,
                 ..TelemetryMedallionMetrics::default()
@@ -3194,6 +3559,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 1,
                 ..TelemetryMedallionMetrics::default()
@@ -3250,6 +3616,7 @@ mod tests {
             causal_dynamics_revision: 0,
             gpu_calibration_models: &BTreeMap::new(),
             gpu_calibration_revision: 0,
+            model_calibration: None,
             metrics: TelemetryMedallionMetrics {
                 local_gold_total: 1,
                 ..TelemetryMedallionMetrics::default()
@@ -3393,13 +3760,25 @@ mod tests {
     }
 
     #[test]
+    fn invalid_replacement_and_cycle_reset_retire_fabric_advice() {
+        let mut model = WorldModel::default();
+        model.set_runtime_cycle(100);
+        assert!(model.attach_fabric_prediction(100, "build", 0.7, 0.9, 0.2, 0.8));
+        assert!(!model.attach_fabric_prediction(100, "build", f64::NAN, 0.9, 0.2, 0.8));
+        assert!(model.fabric_prediction.is_none());
+        assert!(model.attach_fabric_prediction(100, "build", 0.7, 0.9, 0.2, 0.8));
+        model.set_runtime_cycle(1);
+        assert!(model.fabric_prediction.is_none());
+    }
+
+    #[test]
     fn active_fabric_prediction_only_tunes_existing_actions_and_expires() {
         let mut model = WorldModel::default();
         model.set_runtime_cycle(100);
         assert!(model.attach_fabric_prediction(100, "build", 0.7, 0.9, 0.2, 0.8));
 
         let prewarm = model.contextual_action_bias("markov_prewarm:Editor", "build");
-        assert!(prewarm.score > 0.0);
+        assert_eq!(prewarm.score, 0.0);
         assert_eq!(prewarm.fabric_predictions, 1);
         assert!(!prewarm.authoritative);
         assert_eq!(

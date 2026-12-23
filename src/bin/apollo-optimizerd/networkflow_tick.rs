@@ -35,7 +35,7 @@ impl NetworkFlowRuntime {
     }
 
     pub fn tick(&mut self, input: NetworkFlowCycleInput) -> NetworkFlowOutput {
-        self.controller.tick(NetworkFlowTickInput {
+        let mut output = self.controller.tick(NetworkFlowTickInput {
             now_ms: input.now_ms,
             session_revision: input.session_revision,
             foreground_pid: input.foreground_pid,
@@ -52,21 +52,27 @@ impl NetworkFlowRuntime {
             low_power: input.low_power,
             sleeping: input.sleeping,
             kill_switch: input.kill_switch,
-        })
+        });
+        // Kernel TCP totals and open descriptors do not identify the process
+        // moving bytes. Keep the inference for observation, not for the broker.
+        output.intent = None;
+        output
     }
 }
 
 pub fn bounded_family_candidates(process_tree: &ProcessTree, pid: u32) -> Vec<u32> {
-    let mut candidates = process_tree.cascade_pids(pid);
-    if candidates.is_empty() {
-        candidates.push(pid);
+    let mut candidates = vec![pid];
+    if let Some(group) = process_tree
+        .app_group(pid)
+        .filter(|group| group.root_pid > 1)
+    {
+        candidates.extend(
+            std::iter::once(group.root_pid)
+                .chain(group.child_pids.iter().copied())
+                .filter(|&candidate| candidate != pid)
+                .take(MAX_SOCKET_CANDIDATES - 1),
+        );
     }
-    if let Some(index) = candidates.iter().position(|candidate| *candidate == pid) {
-        candidates.swap(0, index);
-    } else {
-        candidates.insert(0, pid);
-    }
-    candidates.truncate(MAX_SOCKET_CANDIDATES);
     candidates
 }
 
@@ -109,10 +115,14 @@ mod tests {
         assert_eq!(candidates.len(), 16);
         assert!(candidates.contains(&100));
         assert!(!candidates.contains(&900));
+        let child = bounded_family_candidates(&tree(), 124);
+        assert_eq!(&child[..2], &[124, 100]);
+        assert_eq!(child.len(), 16);
+        assert_eq!(bounded_family_candidates(&tree(), 125), vec![125]);
     }
 
     #[test]
-    fn universal_runtime_accepts_a_non_browser_foreground_app() {
+    fn host_tcp_and_a_non_browser_socket_are_observation_only() {
         let mut runtime = NetworkFlowRuntime::new();
         let output = runtime.tick(NetworkFlowCycleInput {
             now_ms: 1_000,
@@ -133,7 +143,12 @@ mod tests {
             sleeping: false,
             kill_switch: false,
         });
-        assert_eq!(output.intent.expect("universal intent").target_pid, 100);
+        assert!(
+            output.intent.is_none(),
+            "host traffic is not app attribution"
+        );
+        assert!(output.observation.active);
+        assert!(output.observation.inferred);
     }
 
     #[test]

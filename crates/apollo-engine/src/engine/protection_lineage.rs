@@ -46,74 +46,79 @@ pub fn freeze_forbidden_pids(
     samples: &[LineageSample],
     policy_protected: &[String],
 ) -> HashSet<u32> {
-    let by_pid: HashMap<u32, &LineageSample> = samples.iter().map(|s| (s.pid, s)).collect();
-
-    // One compiled automaton for the whole table. Passing `None` makes
-    // `classify_protection_canonical` lowercase every pattern for every name:
-    // measured on this host, 732 processes × 104 patterns cost 6.08 ms against
-    // 0.239 ms with the automaton, same 285 denials. `cached_policy_protected_ac`
-    // also survives across cycles, so the build is not paid per call.
+    let parents: HashMap<_, _> = samples.iter().map(|s| (s.pid, s.ppid)).collect();
     let ac = crate::engine::safety::cached_policy_protected_ac(policy_protected);
-    let mut forbidden: HashSet<u32> = samples
-        .iter()
-        .filter(|s| freeze_is_permitted(&s.name, policy_protected, ac.as_deref()).is_err())
-        .map(|s| s.pid)
-        .collect();
-    let base = forbidden.clone();
-
-    // Upward: every ancestor of a protected member, including launchd/kernel
-    // if the walk reaches them. System trees do not fan out from here.
-    let seeds: Vec<u32> = forbidden.iter().copied().collect();
-    for pid in seeds {
-        let mut cur = pid;
-        for _ in 0..MAX_PARENT_DEPTH {
-            let Some(sample) = by_pid.get(&cur) else {
-                break;
-            };
-            let parent = sample.ppid;
-            if parent == cur {
-                break;
-            }
-            forbidden.insert(parent);
-            if parent == LAUNCHD_PID || parent == KERNEL_PID {
-                break;
-            }
-            cur = parent;
-        }
+    let mut table = FamilyProtection::default();
+    for s in samples {
+        table.observe(
+            s.pid,
+            freeze_is_permitted(&s.name, policy_protected, ac.as_deref()).is_err(),
+            s.path.as_deref(),
+        );
     }
-
-    // Downward: only groups that share a user GUI bundle prefix.
-    let mut groups: HashMap<&str, Vec<u32>> = HashMap::new();
-    for sample in samples {
-        if let Some(path) = sample.path.as_deref() {
-            if let Some(prefix) = enclosing_app_bundle_prefix(path) {
-                groups.entry(prefix).or_default().push(sample.pid);
-            }
-        }
-    }
-    for members in groups.into_values() {
-        let user_gui = members.iter().any(|pid| {
-            by_pid
-                .get(pid)
-                .and_then(|s| s.path.as_deref())
-                .is_some_and(is_app_bundle_path)
-        });
-        if !user_gui {
-            continue;
-        }
-        if members.iter().any(|pid| forbidden.contains(pid)) {
-            forbidden.extend(members);
-        }
-    }
-
-    debug_assert!(
-        base.is_subset(&forbidden),
-        "lineage must be monotonic: it may only add freeze protection"
-    );
-    let _ = base;
-    forbidden
+    table.finish(|pid| parents.get(&pid).copied())
 }
 
+/// Cycle-local by design: nothing here survives the current sysinfo snapshot.
+#[derive(Default)]
+pub(crate) struct FamilyProtection {
+    seeds: HashSet<u32>,
+    bundles: HashMap<String, (bool, Vec<u32>)>,
+}
+
+impl FamilyProtection {
+    pub(crate) fn observe(&mut self, pid: u32, protected: bool, path: Option<&str>) {
+        if protected {
+            self.seeds.insert(pid);
+        }
+        if let Some((path, prefix)) =
+            path.and_then(|p| enclosing_app_bundle_prefix(p).map(|prefix| (p, prefix)))
+        {
+            let group = self.bundles.entry(prefix.to_owned()).or_default();
+            group.0 |= is_app_bundle_path(path);
+            group.1.push(pid);
+        }
+    }
+
+    /// Reuses the same per-cycle bundle groups for action attribution.
+    /// Direct PID equality is handled by the caller, even without a path.
+    pub(crate) fn foreground_family_pids(&self, foreground_pid: Option<u32>) -> HashSet<u32> {
+        let Some(foreground_pid) = foreground_pid else {
+            return HashSet::new();
+        };
+        self.bundles
+            .values()
+            .find(|(_, members)| members.contains(&foreground_pid))
+            .map(|(_, members)| members.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn finish(&self, parent_of: impl Fn(u32) -> Option<u32>) -> HashSet<u32> {
+        let mut forbidden = self.seeds.clone();
+        for &seed in &self.seeds {
+            let mut cur = seed;
+            for _ in 0..MAX_PARENT_DEPTH {
+                let Some(parent) = parent_of(cur) else {
+                    break;
+                };
+                if parent == cur {
+                    break;
+                }
+                forbidden.insert(parent);
+                if parent == LAUNCHD_PID || parent == KERNEL_PID {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        for (gui, members) in self.bundles.values() {
+            if *gui && members.iter().any(|pid| forbidden.contains(pid)) {
+                forbidden.extend(members.iter().copied());
+            }
+        }
+        forbidden
+    }
+}
 /// True when `pid` is the foreground process or shares its `.app` bundle.
 pub fn is_foreground_family(
     pid: u32,
@@ -139,4 +144,52 @@ pub fn is_foreground_family(
         .and_then(|s| s.path.as_deref())
         .and_then(enclosing_app_bundle_prefix)
         == Some(fg_prefix)
+}
+
+#[cfg(test)]
+mod indexed_tests {
+    use super::*;
+
+    #[test]
+    fn indexed_inheritance_handles_missing_parent_cycles_and_bundle_siblings() {
+        let mut table = FamilyProtection::default();
+        let gui = "/Applications/Example.app/Contents/MacOS/App";
+        table.observe(14, true, None);
+        table.observe(11, true, None);
+        table.observe(10, false, Some(gui));
+        table.observe(12, false, Some(gui));
+        table.observe(13, false, None);
+        let parents = HashMap::from([(11, 10), (10, 11), (14, 99), (13, 10)]);
+        let protected = table.finish(|pid| parents.get(&pid).copied());
+        assert_eq!(protected, HashSet::from([10, 11, 12, 14, 99]));
+    }
+
+    #[test]
+    fn foreground_family_is_snapshot_scoped_even_when_pid_is_reused() {
+        let gui = "/Applications/Example.app/Contents/MacOS/App";
+        let helper =
+            "/Applications/Example.app/Contents/Frameworks/Helper.app/Contents/MacOS/Helper";
+        let other = "/Applications/Other.app/Contents/MacOS/Other";
+        let mut first_cycle = FamilyProtection::default();
+        first_cycle.observe(10, false, Some(gui));
+        first_cycle.observe(11, true, Some(helper));
+        first_cycle.observe(12, false, Some(other));
+        assert_eq!(
+            first_cycle.foreground_family_pids(Some(10)),
+            HashSet::from([10, 11])
+        );
+        assert!(first_cycle.foreground_family_pids(Some(99)).is_empty());
+        assert!(first_cycle.foreground_family_pids(None).is_empty());
+        let _ = first_cycle.finish(|pid| (pid == 11).then_some(10));
+
+        // Same numeric PID belongs to a different bundle after a wake/restart.
+        let mut next_cycle = FamilyProtection::default();
+        next_cycle.observe(10, false, Some(other));
+        next_cycle.observe(11, false, Some(helper));
+        assert_eq!(
+            next_cycle.foreground_family_pids(Some(10)),
+            HashSet::from([10])
+        );
+        assert!(next_cycle.finish(|_| None).is_empty());
+    }
 }

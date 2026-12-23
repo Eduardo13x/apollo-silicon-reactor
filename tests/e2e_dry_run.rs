@@ -15,7 +15,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -75,17 +74,14 @@ fn spawn_daemon_guard_with_profile(profile: &str) -> DaemonGuard {
         .spawn()
         .expect("failed to spawn daemon");
 
-    // Wait for socket to appear (daemon is ready).
-    let start = Instant::now();
-    while start.elapsed() < BOOT_TIMEOUT {
-        if PathBuf::from(&socket).exists() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // The daemon creates the socket path before it begins accepting requests.
+    // Probe the listener instead of treating path existence as readiness.
     assert!(
-        PathBuf::from(&socket).exists(),
-        "daemon socket not created within {BOOT_TIMEOUT:?} — daemon may have crashed"
+        wait_for_socket_accepting_connections(
+            std::path::Path::new(&socket),
+            BOOT_TIMEOUT
+        ),
+        "daemon socket did not accept connections within {BOOT_TIMEOUT:?} — daemon may have crashed"
     );
 
     DaemonGuard {
@@ -94,6 +90,17 @@ fn spawn_daemon_guard_with_profile(profile: &str) -> DaemonGuard {
         kill_switch,
         _tmpdir: tmpdir,
     }
+}
+
+fn wait_for_socket_accepting_connections(path: &std::path::Path, timeout: Duration) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if UnixStream::connect(path).is_ok() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
 }
 
 /// Send one JSON request, return the raw response line.
@@ -437,11 +444,18 @@ fn e2e_socket_flood_33_rejected_gracefully() {
         .filter_map(|_| UnixStream::connect(&socket).ok())
         .collect();
 
-    // Let daemon's accept() loop drain the OS backlog (32 → active_clients == 32).
-    std::thread::sleep(Duration::from_millis(200));
-
-    // 33rd attempt — must be rejected (stream accepted then immediately dropped by daemon).
-    let rejected = try_send_request(&socket, r#"{"type":"GetStatus"}"#).is_none();
+    // A successful connect only means the OS queued the socket. Keep probing
+    // until the daemon has accepted all held clients and enforces its limit.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let rejected = loop {
+        if try_send_request(&socket, r#"{"type":"GetStatus"}"#).is_none() {
+            break true;
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
 
     // Release held connections so daemon frees the slots.
     drop(held);
@@ -847,4 +861,25 @@ fn e2e_health_report_no_degradation() {
         op_mode, "full",
         "operation mode must be 'full' after clean dry-run cycles"
     );
+}
+
+#[test]
+fn daemon_readiness_waits_for_a_listening_socket() {
+    let tmpdir = tempfile::tempdir().expect("create tempdir");
+    let socket = tmpdir.path().join("apollo.sock");
+    std::fs::write(&socket, b"socket path exists before listener").unwrap();
+
+    let listener_path = socket.clone();
+    let listener = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        std::fs::remove_file(&listener_path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&listener_path).unwrap();
+        let _ = listener.accept().unwrap();
+    });
+
+    assert!(wait_for_socket_accepting_connections(
+        &socket,
+        Duration::from_secs(1)
+    ));
+    listener.join().unwrap();
 }

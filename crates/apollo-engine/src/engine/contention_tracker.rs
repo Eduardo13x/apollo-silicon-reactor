@@ -90,20 +90,10 @@ impl ContentionTracker {
             }
         }
 
-        let ratio = self.prev.get(&pid).and_then(|prev_sample| {
-            // PID recycling guard: if the kernel start-time changed between
-            // samples, this is a DIFFERENT process reusing the same PID.
-            // The rusage deltas would be garbage (new process counters minus
-            // old process counters). Flush the stale entry and treat this
-            // as a first observation.
-            if prev_sample.proc_start_abstime != 0
-                && curr.proc_start_abstime != 0
-                && prev_sample.proc_start_abstime != curr.proc_start_abstime
-            {
-                return None; // recycled — drop prev, treat as fresh
-            }
-            cpu_contention_ratio(prev_sample, &curr)
-        });
+        let ratio = self
+            .prev
+            .get(&pid)
+            .and_then(|prev| cpu_contention_ratio(prev, &curr));
         if let Some(r) = ratio {
             self.last_ratio.insert(pid, r);
         } else {
@@ -193,7 +183,7 @@ mod tests {
             cycles: 0,
             billed_energy: 0,
             runnable_time_ns: runnable,
-            proc_start_abstime: 0,
+            proc_start_abstime: 1,
             qos_time: QoSBreakdown::default(),
         }
     }
@@ -212,7 +202,7 @@ mod tests {
         t.observe(42, mk(0, 0, 0));
         // Wanted 50 ms of CPU, got 25 ms → 50% contention.
         // Above both floors (total 50 ms > 10 ms, on_cpu 25 ms > 100 μs).
-        let ratio = t.observe(42, mk(12_500_000, 12_500_000, 25_000_000));
+        let ratio = t.observe(42, mk(12_500_000, 12_500_000, 50_000_000));
         assert!((ratio.unwrap() - 0.5).abs() < 1e-9);
         assert!((t.latest(42).unwrap() - 0.5).abs() < 1e-9);
     }
@@ -240,7 +230,7 @@ mod tests {
         // Prime 5 pids and drive all of them to ratio ≈0.5 (balanced).
         for pid in 1..=5u32 {
             t.observe(pid, mk(0, 0, 0));
-            t.observe(pid, mk(12_500_000, 12_500_000, 25_000_000));
+            t.observe(pid, mk(12_500_000, 12_500_000, 50_000_000));
         }
         // Only 5 active ratios — below MIN_STALL_SAMPLES=10 → returns 0.
         assert_eq!(t.stall_fraction(0.5), 0.0);
@@ -253,13 +243,13 @@ mod tests {
         for pid in 1..=12u32 {
             t.observe(pid, mk(0, 0, 0));
         }
-        // pids 1-6: heavily starved (ratio ≈ 0.95 — 50 ms runnable, 2.5 ms on-cpu).
+        // pids 1-6: 2.5 ms executing out of 50 ms runnable (~95% off-CPU).
         for pid in 1..=6u32 {
             t.observe(pid, mk(1_250_000, 1_250_000, 50_000_000));
         }
-        // pids 7-12: fast-running (ratio ≈ 0.02 — 50 ms on-cpu, 1 ms runnable).
+        // pids 7-12: 50 ms executing out of 51 ms runnable (~2% off-CPU).
         for pid in 7..=12u32 {
-            t.observe(pid, mk(25_000_000, 25_000_000, 1_000_000));
+            t.observe(pid, mk(25_000_000, 25_000_000, 51_000_000));
         }
         // At threshold 0.85: 6 of 12 cross the bar (the starved ones) → 0.5.
         let f = t.stall_fraction(0.85);
@@ -270,27 +260,25 @@ mod tests {
     }
 
     #[test]
-    fn stall_fraction_threshold_excludes_normal_load_baseline() {
-        // Regression for the production observation: under cpu_mean_busy=0.41
-        // every active process has Darwin runnable_time ratio ≈ 0.7-0.85
-        // (run-queue baseline). The new 0.85 threshold must NOT count those
-        // as stalled, while still flagging genuinely-starved pids at >=0.95.
+    fn stall_fraction_threshold_excludes_moderate_wait() {
+        // The conservative threshold should not flag a task just because
+        // its estimated waiting share exceeds half of its runnable time.
         let mut t = ContentionTracker::new();
         // Prime 15 pids (above MIN_STALL_SAMPLES).
         for pid in 1..=15u32 {
             t.observe(pid, mk(0, 0, 0));
         }
-        // All 15: Darwin baseline contention ≈ 0.75 (15 ms on-cpu, 45 ms runnable).
+        // All 15: 15 ms executing out of 45 ms runnable (two thirds waiting).
         for pid in 1..=15u32 {
             t.observe(pid, mk(7_500_000, 7_500_000, 45_000_000));
         }
-        // None should cross 0.85 — they're all at the normal-load baseline.
+        // None should cross the 0.85 threshold.
         assert_eq!(
             t.stall_fraction(0.85),
             0.0,
-            "Darwin run-queue baseline must NOT be flagged as starved at 0.85"
+            "moderate waiting share must not be flagged as starved at 0.85"
         );
-        // Sanity: at 0.5 (the OLD threshold) all 15 do cross — that was the bug.
+        // A threshold of 0.5 includes these samples.
         assert_eq!(t.stall_fraction(0.5), 1.0);
     }
 
@@ -301,7 +289,7 @@ mod tests {
         r1.proc_start_abstime = 1000;
         t.observe(42, r1);
         // Second observation from the SAME process (same abstime).
-        let mut r2 = mk(12_500_000, 12_500_000, 25_000_000);
+        let mut r2 = mk(12_500_000, 12_500_000, 50_000_000);
         r2.proc_start_abstime = 1000;
         let ratio = t.observe(42, r2);
         assert!(ratio.is_some(), "same process should produce a ratio");
@@ -318,6 +306,21 @@ mod tests {
             t.latest(42).is_none(),
             "stale ratio from old process must be flushed on recycle"
         );
+    }
+
+    #[test]
+    fn pass21_missing_birth_or_unreconciled_accounting_clears_stale_ratio() {
+        let mut t = ContentionTracker::new();
+        t.observe(1, mk(0, 0, 0));
+        assert_eq!(t.observe(1, mk(10_000_000, 0, 20_000_000)), Some(0.5));
+        assert_eq!(t.observe(1, mk(30_000_000, 0, 30_000_000)), None);
+        assert_eq!(t.latest(1), None);
+        assert_eq!(t.observe(1, mk(40_000_000, 0, 50_000_000)), Some(0.5));
+        let mut unknown = mk(50_000_000, 0, 70_000_000);
+        unknown.proc_start_abstime = 0;
+        assert_eq!(t.observe(1, unknown), None);
+        assert_eq!(t.latest(1), None);
+        assert_eq!(t.observe(1, mk(60_000_000, 0, 90_000_000)), None);
     }
 
     #[test]

@@ -9,7 +9,9 @@ use std::collections::{HashMap, HashSet};
 use crate::engine::action_types::RootAction;
 use crate::engine::decision_ledger::CausalDecisionInfluence;
 use crate::engine::gpu_imagination::GpuImaginationResult;
-use crate::engine::telemetry_medallion::{actuator_action_key, DecisionAttribution};
+use crate::engine::telemetry_medallion::{
+    actuator_action_key, DecisionAttribution, WorldStateDelta,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct IntentEvidence {
@@ -27,7 +29,7 @@ pub struct PlanningContext {
     pub utility_evidence: HashMap<String, IntentEvidence>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct PlanReport {
     pub proposed: u64,
     pub admitted: u64,
@@ -61,6 +63,7 @@ pub struct PlanReport {
     pub gpu_imagination_backend: String,
     pub gpu_imagination_device: String,
     pub gpu_imagination_submit_outcome: String,
+    pub gpu_imagination_submit_elapsed_us: u32,
     pub gpu_imagination_completed: bool,
     pub gpu_imagination_error: Option<String>,
     pub gpu_imagination_samples: u64,
@@ -77,13 +80,58 @@ pub struct PlanReport {
     pub temporal_authoritative_best_first: Option<String>,
     pub temporal_authoritative_best_second: Option<String>,
     pub temporal_abstention_reason: Option<String>,
+    /// Decision-time multi-resource forecasts for the root candidates that the
+    /// temporal planner actually scored. Dispatch copies the matching item into
+    /// the decision envelope before any outcome exists, so later calibration
+    /// scores the value that really participated in ranking.
+    pub temporal_action_forecasts: Vec<TemporalActionForecast>,
+    pub temporal_baseline_forecast: WorldStateDelta,
+    pub temporal_selected_action_forecast: WorldStateDelta,
+    pub temporal_action_minus_baseline: WorldStateDelta,
+    pub temporal_no_action_won: bool,
+    pub temporal_no_action_reason: Option<String>,
+    pub temporal_selected_supported_axes: u32,
+    pub temporal_selected_empirical_support: f64,
+    pub temporal_selected_transition_calibration_risk: f64,
+    pub temporal_selected_decision_value_support: f64,
+    pub temporal_selected_decision_value_calibration_risk: f64,
+    pub temporal_selected_decision_value_calibrated: bool,
+    pub temporal_selected_model_influence: f64,
+    pub temporal_selected_out_of_support: bool,
+    pub world_bottleneck_dominant: Option<String>,
+    pub world_bottleneck_coupled: Vec<String>,
+    pub world_bottleneck_available_axes: u32,
+    pub world_bottleneck_baseline_axes: u32,
     pub last_resolution: Option<String>,
+    /// Loser of a same-pid intent conflict. The caller must emit a terminal
+    /// receipt for each one. Dropping the action here makes an admitted
+    /// decision look like it never reached the queue.
+    pub conflict_dropped: Vec<RootAction>,
     /// Per-admitted-action provenance. Execution later filters this list by
     /// confirmed audit traces before the medallion can consume it.
     pub decision_attributions: Vec<DecisionAttribution>,
     /// Ranking-time C8 lineage. Copied onto ledger events before ingest so
     /// C9 can count `learned_edges_used_in_decision` from links, not queries.
     pub causal_influences: Vec<(String, CausalDecisionInfluence)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TemporalActionForecast {
+    pub action_key: String,
+    pub expected_gain: f64,
+    pub uncertainty: f64,
+    pub baseline_forecast: WorldStateDelta,
+    pub action_forecast: WorldStateDelta,
+    pub action_minus_baseline: WorldStateDelta,
+    pub supported_axes: u32,
+    pub empirical_support: f64,
+    pub calibration_risk: f64,
+    pub decision_value_support: f64,
+    pub decision_value_calibration_risk: f64,
+    pub decision_value_calibrated: bool,
+    pub model_influence: f64,
+    pub out_of_support: bool,
+    pub authoritative: bool,
 }
 
 /// A root-planner ranking that was measurably tilted by a fresh GPU forecast.
@@ -173,6 +221,7 @@ pub fn plan_actions(
                     process_intent_name(*dominant_by_pid.get(&pid).expect("winner exists")),
                     process_intent_name(intent)
                 ));
+                report.conflict_dropped.push(action);
                 continue;
             }
         }
@@ -338,6 +387,15 @@ mod tests {
         assert_eq!(planned.len(), 1);
         assert!(matches!(planned[0], RootAction::UnfreezeProcess { .. }));
         assert_eq!(report.conflict_drops, 2);
+        assert_eq!(report.conflict_dropped.len(), 2);
+        assert!(matches!(
+            report.conflict_dropped[0],
+            RootAction::BoostProcess { pid: 42, .. }
+        ));
+        assert!(matches!(
+            report.conflict_dropped[1],
+            RootAction::ThrottleProcess { pid: 42, .. }
+        ));
     }
 
     #[test]

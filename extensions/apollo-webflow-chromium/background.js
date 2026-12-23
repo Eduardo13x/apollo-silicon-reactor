@@ -64,7 +64,7 @@ async function hmacSiteBucket(rawUrl) {
 
 async function emit(record, phase, source, rawUrl, metrics = {}, transport = undefined) {
   if (!record) return;
-  const siteBucket = rawUrl ? await hmacSiteBucket(rawUrl) : undefined;
+  const siteBucket = rawUrl ? await hmacSiteBucket(rawUrl).catch(() => undefined) : undefined;
   postNative(P.buildEvent({
     browserSessionId,
     tabSessionId: record.tabSessionId,
@@ -85,25 +85,33 @@ chrome.webNavigation.onBeforeNavigate.addListener((details) => {
   const started = tracker.start(details.tabId);
   enqueue(details.tabId, async () => {
     if (started.abandoned) await emit(started.abandoned, 'abandoned', 'extension-lifecycle');
-    await emit(started, 'started', 'extension-lifecycle', details.url);
+    await emit(started, 'started', 'extension-lifecycle');
   });
 });
 
+chrome.webNavigation.onCommitted.addListener((details) => {
+  if (details.frameId !== 0 || !details.documentId) return;
+  const record = tracker.commit(details.tabId, details.documentId);
+  enqueue(details.tabId, () => emit(record, 'committed', 'extension-lifecycle', details.url));
+});
+
 for (const [event, phase] of [
-  [chrome.webNavigation.onCommitted, 'committed'],
   [chrome.webNavigation.onDOMContentLoaded, 'dom-ready'],
   [chrome.webNavigation.onCompleted, 'loaded'],
 ]) {
   event.addListener((details) => {
     if (details.frameId !== 0) return;
-    const record = tracker.get(details.tabId);
-    enqueue(details.tabId, () => emit(record, phase, 'extension-lifecycle'));
+    const record = tracker.forDocument(details.tabId, details.documentId);
+    if (record) enqueue(details.tabId, () => emit(record, phase, 'extension-lifecycle'));
   });
 }
 
 chrome.webNavigation.onErrorOccurred.addListener((details) => {
   if (details.frameId !== 0) return;
-  const record = tracker.get(details.tabId);
+  const record = details.documentId
+    ? tracker.forDocument(details.tabId, details.documentId)
+    : tracker.get(details.tabId);
+  if (!record || (!details.documentId && record.documentId)) return;
   enqueue(details.tabId, () => emit(record, 'failed', 'extension-lifecycle', undefined, {
     errorClass: classifyError(details.error),
   }));
@@ -115,8 +123,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 chrome.runtime.onMessage.addListener((message, sender) => {
-  if (message?.type !== 'apollo-webflow-vitals' || !sender.tab) return;
-  const record = tracker.get(sender.tab.id);
+  if (message?.type !== 'apollo-webflow-vitals' || !sender.tab || sender.frameId !== 0) return;
+  if (sender.documentLifecycle && sender.documentLifecycle !== 'active') return;
+  const record = tracker.forDocument(sender.tab.id, sender.documentId);
+  if (!record) return;
   const transport = {
     contentSendStartedAtMs: message.contentSendStartedAtMs,
     serviceWorkerReceivedAtMs: Date.now(),
@@ -125,7 +135,8 @@ chrome.runtime.onMessage.addListener((message, sender) => {
   };
   servedAnEvent = true;
   enqueue(sender.tab.id, () =>
-    emit(record, 'settled', 'extension-vitals', undefined, message.metrics, transport));
+    emit(record, message.navigationComplete === true ? 'settled' : 'vitals',
+      'extension-vitals', undefined, message.metrics, transport));
 });
 
 function classifyError(error) {

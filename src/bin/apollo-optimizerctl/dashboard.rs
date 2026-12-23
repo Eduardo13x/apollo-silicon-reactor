@@ -6,6 +6,7 @@
 use apollo_engine::engine::types::{
     BlockerScore, DaemonStatus, OptimizationProfile, RuntimeMetrics, SafetyPolicy,
 };
+use apollo_engine::engine::unified_cognitive_heads::{session_funnel_stops, CognitiveFunnelStop};
 
 const CW: usize = 66; // content width (visible columns between ║ padding)
 
@@ -571,10 +572,49 @@ fn render_sense_q(status: &DaemonStatus) -> Vec<String> {
         lines.push(format!("UX why {}", m.perceptual_latency_withhold));
     }
     lines.push(format!(
-        "UX probe off{} bad{}",
+        "UX probe off{} skip{}",
         compact_counter(m.perceptual_latency_probe_absent_total),
         compact_counter(m.perceptual_latency_ineligible_total)
     ));
+    if let Some(web) = &m.browser_interaction_distribution {
+        let n = web.observed_interactions;
+        lines.push(if let Some(upper) = web.p95_upper_ms {
+            format!("Web UX p95 ≤{upper}ms n{n}")
+        } else if web.p95_above_2048_ms {
+            format!("Web UX p95 >2048ms n{n}")
+        } else {
+            format!("Web UX insuficiente n{n}")
+        });
+    }
+    if m.kernel_outlook.cpu_passive_observation {
+        lines.push(format!(
+            "CPU 5s pasivo · {} pares",
+            compact_counter(m.kernel_outlook.cpu_context_pairs)
+        ));
+    }
+    let focus = &m.native_focus;
+    if focus.received > 0 {
+        lines.push(format!(
+            "Focus  in{} own{} rest{}",
+            compact_counter(focus.received),
+            compact_counter(focus.eligible),
+            compact_counter(focus.restored)
+        ));
+    }
+    if let Some(us) = focus.last_activation_to_policy_us {
+        lines.push(format!(
+            "Focus policy {us}us n{}",
+            compact_counter(focus.policy_samples)
+        ));
+    }
+    if focus.policy_expired > 0 || focus.policy_superseded > 0 || focus.policy_unmatched > 0 {
+        lines.push(format!(
+            "Fmiss  exp{} supers{} noid{}",
+            compact_counter(focus.policy_expired),
+            compact_counter(focus.policy_superseded),
+            compact_counter(focus.policy_unmatched)
+        ));
+    }
     if m.scheduler_jitter_samples > 0 {
         lines.push(format!(
             "Sched  p95 {:.2}ms n{}",
@@ -597,11 +637,124 @@ fn render_think_q(status: &DaemonStatus) -> Vec<String> {
     let m = &status.metrics;
     let mut lines = vec![bold(&q_header("🧠", "CORE"))];
     lines.extend(render_core_identity(m));
+    let budget = &m.value_scheduler_cognitive_budget;
+    if budget.shadow && budget.total_optional_budget_us > 0 {
+        lines.push(format!(
+            "Bud sh c{} d{}/{} r{}/{}ms",
+            budget.control_p95_us / 1_000,
+            budget.decision.predicted_us / 1_000,
+            budget.decision.quota_us / 1_000,
+            budget.research.predicted_us / 1_000,
+            budget.research.quota_us / 1_000,
+        ));
+        lines.push(format!(
+            "Done d{}s r{}s x{}",
+            budget.decision.actual_us_total / 1_000_000,
+            budget.research.actual_us_total / 1_000_000,
+            budget
+                .decision
+                .cancelled_jobs_total
+                .saturating_add(budget.research.cancelled_jobs_total),
+        ));
+        lines.push(format!(
+            "Prev d{} r{}ms x{}",
+            budget.decision.actual_us_window / 1_000,
+            budget.research.actual_us_window / 1_000,
+            budget
+                .decision
+                .cancelled_jobs_window
+                .saturating_add(budget.research.cancelled_jobs_window),
+        ));
+        if budget.unwired_due_jobs > 0 {
+            use apollo_engine::engine::value_scheduler::CognitiveWorkTier;
+            lines.push(format!(
+                "Unwire d{} r{}",
+                budget.unwired_due_by_tier[CognitiveWorkTier::Decision.index()],
+                budget.unwired_due_by_tier[CognitiveWorkTier::Research.index()],
+            ));
+        }
+    }
+    if !m.cognitive_planning_terminals.is_empty()
+        || m.cognitive_planning_terminal_overflow.is_some()
+        || !m.cognitive_early_terminals.is_empty()
+        || m.cognitive_early_terminal_overflow > 0
+    {
+        use apollo_engine::engine::unified_cognitive_heads::PlanningTerminalReason as Terminal;
+        let terminals = &m.cognitive_planning_terminals;
+        let mut apply = 0_usize;
+        let mut recommend = 0_usize;
+        let mut held = 0_usize;
+        let mut veto = 0_usize;
+        let mut dropped = 0_usize;
+        let mut stale = 0_usize;
+        for terminal in terminals {
+            match terminal.reason {
+                Terminal::Apply => apply = apply.saturating_add(1),
+                Terminal::RecommendationBelowFloor
+                | Terminal::RecommendationProducerFloor
+                | Terminal::RecommendationUncertaintyFloor
+                | Terminal::RecommendationAuthorityFloor
+                | Terminal::RecommendationCalibrationFloor
+                | Terminal::RecommendationSystemicFloor
+                | Terminal::RecommendationNoBridge
+                | Terminal::RecommendationUnsupportedFamily => {
+                    recommend = recommend.saturating_add(1)
+                }
+                Terminal::AbstainedUncertain
+                | Terminal::AbstainedLowProbability
+                | Terminal::AbstainedLowConfidence => held = held.saturating_add(1),
+                Terminal::DecisiveVeto => veto = veto.saturating_add(1),
+                Terminal::DuplicateIntent
+                | Terminal::CandidateCapacity
+                | Terminal::RecommendationCapacity
+                | Terminal::ActionBudget
+                | Terminal::InputCapacity
+                | Terminal::AbstentionCapacity => dropped = dropped.saturating_add(1),
+                Terminal::StaleIdentity => stale = stale.saturating_add(1),
+            }
+        }
+        let overflow = m.cognitive_planning_terminal_overflow;
+        let overflow_veto = overflow
+            .filter(|range| range.reason == Terminal::DecisiveVeto)
+            .map_or(0, |range| range.count as usize);
+        let overflow_dropped = overflow
+            .filter(|range| range.reason != Terminal::DecisiveVeto)
+            .map_or(0, |range| range.count as usize);
+        lines.push(format!(
+            "Trace A{} R{} H{} V{} D{} S{} E{}",
+            apply,
+            recommend,
+            held,
+            veto.saturating_add(overflow_veto),
+            dropped.saturating_add(overflow_dropped),
+            stale,
+            m.cognitive_early_terminals
+                .len()
+                .saturating_add(m.cognitive_early_terminal_overflow as usize),
+        ));
+    }
     lines.push(format!(
         "Cdown {} adm {}",
         compact_counter(m.cognitive_cooldown_dropped_total),
         compact_counter(m.cognitive_admitted_total),
     ));
+    let mechanical = m.cognitive_mechanical_exceptions;
+    let mechanical_total = mechanical
+        .restoration
+        .saturating_add(mechanical.kernel_maintenance)
+        .saturating_add(mechanical.memory_policy)
+        .saturating_add(mechanical.service_recovery)
+        .saturating_add(mechanical.spotlight_policy);
+    if mechanical_total > 0 {
+        lines.push(format!(
+            "Mech rest{} kern{} mem{} svc{} spot{}",
+            compact_counter(mechanical.restoration),
+            compact_counter(mechanical.kernel_maintenance),
+            compact_counter(mechanical.memory_policy),
+            compact_counter(mechanical.service_recovery),
+            compact_counter(mechanical.spotlight_policy),
+        ));
+    }
     if m.ais_score > 0.0 {
         lines.push(format!(
             "AIS    C{:.1} {} L{:.0}%",
@@ -828,7 +981,9 @@ fn teacher_chip_pairs(m: &RuntimeMetrics) -> Vec<(&'static str, String)> {
     } else {
         "ok".to_string()
     };
-    let net = if m.network_flow_active {
+    let net = if m.network_flow_active && m.network_flow_observation_only {
+        "obs".to_string()
+    } else if m.network_flow_active {
         "live".to_string()
     } else {
         "—".to_string()
@@ -856,7 +1011,16 @@ fn teacher_chip_pairs(m: &RuntimeMetrics) -> Vec<(&'static str, String)> {
         ("Lab", teacher_phase(&m.microexperiment_phase)),
         ("Fab", teacher_phase(&m.fabric_phase)),
         ("GPU", gpu),
-        ("Web", teacher_phase(&m.webflow_mode)),
+        (
+            "Web",
+            if m.webflow_effect_owned == Some(false)
+                && !matches!(m.webflow_mode.as_str(), "" | "unavailable")
+            {
+                "obs".to_string()
+            } else {
+                teacher_phase(&m.webflow_mode)
+            },
+        ),
         ("Net", net),
         ("Perc", perc),
         ("Seq", seq),
@@ -936,23 +1100,26 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
     ));
     if m.cognitive_rlcd_mature_records == 0 {
         lines.push(format!(
-            "RLCD insufficient m{} g{}",
+            "RLCD hist{} mature0 G{}",
             compact_counter(m.cognitive_rlcd_records),
             compact_counter(m.cognitive_rlcd_gold_observations),
         ));
     } else {
         lines.push(format!(
-            "RLCD m{}/{} g{} +{} -{}",
-            compact_counter(m.cognitive_rlcd_mature_records),
-            compact_counter(m.cognitive_rlcd_records),
-            compact_counter(m.cognitive_rlcd_gold_observations),
-            compact_counter(m.cognitive_rlcd_useful_total),
-            compact_counter(m.cognitive_rlcd_harmful_total),
+            "RLCD hist{}/{} obs{}",
+            act_counter(m.cognitive_rlcd_mature_records),
+            act_counter(m.cognitive_rlcd_records),
+            act_counter(m.cognitive_rlcd_gold_observations),
         ));
         lines.push(format!(
-            "Cal B{:.2} U{:+.0}% d{}",
+            "RLout +{} -{}",
+            act_counter(m.cognitive_rlcd_useful_total),
+            act_counter(m.cognitive_rlcd_harmful_total),
+        ));
+        lines.push(format!(
+            "Cal B{:.2} U{:+.2} d{}",
             m.cognitive_rlcd_brier,
-            m.cognitive_rlcd_utility * 100.0,
+            m.cognitive_rlcd_utility,
             compact_counter(m.cognitive_rlcd_recalibrated_total),
         ));
     }
@@ -994,6 +1161,12 @@ fn render_decide_q(status: &DaemonStatus) -> Vec<String> {
         let name: String = fg.name.chars().take(20).collect();
         let active = if m.foreground_idle { "💤" } else { "🟢" };
         lines.push(format!("FG     {active} {name}"));
+    } else {
+        lines.push(match m.foreground_detection_state.as_str() {
+            "idle" => "FG     idle".to_string(),
+            "unavailable" => "FG     sensor unavailable".to_string(),
+            _ => "FG     unknown".to_string(),
+        });
     }
 
     // Profile: distinguish the configured baseline from the profile currently
@@ -1047,6 +1220,19 @@ fn render_actuation_rows(m: &RuntimeMetrics) -> Vec<String> {
         ];
     }
 
+    let applied_row = if a.schema_version >= 5 {
+        format!(
+            "Apply {} · Timer restore {}",
+            act_counter(a.applied),
+            act_counter(a.reverted_by_reason.ttl_expired),
+        )
+    } else {
+        format!(
+            "Apply {} · Restored {}",
+            act_counter(a.applied),
+            act_counter(a.reverted),
+        )
+    };
     let mut rows = if a.schema_version >= 2 {
         vec![
             format!(
@@ -1054,11 +1240,7 @@ fn render_actuation_rows(m: &RuntimeMetrics) -> Vec<String> {
                 act_counter(a.mutations),
                 act_counter(a.mutations_this_cycle),
             ),
-            format!(
-                "Result apply{} rev{}",
-                act_counter(a.applied),
-                act_counter(a.reverted),
-            ),
+            applied_row,
             format!(
                 "       noop{} (sat{})",
                 act_counter(a.unchanged),
@@ -1087,11 +1269,7 @@ fn render_actuation_rows(m: &RuntimeMetrics) -> Vec<String> {
                 "Exec   {} receipts v1",
                 act_counter(a.applied.saturating_add(a.reverted)),
             ),
-            format!(
-                "Result apply{} rev{}",
-                act_counter(a.applied),
-                act_counter(a.reverted),
-            ),
+            applied_row,
             format!(
                 "       noop{} (sat{})",
                 act_counter(a.unchanged),
@@ -1106,12 +1284,36 @@ fn render_actuation_rows(m: &RuntimeMetrics) -> Vec<String> {
             format!("Events drop{}", act_counter(a.dropped)),
         ]
     };
+    let reasons = &a.reverted_by_reason;
+    let unknown_reverts = reasons.unknown.saturating_add(
+        a.reverted.saturating_sub(
+            reasons
+                .ttl_expired
+                .saturating_add(reasons.justification_expired)
+                .saturating_add(reasons.unknown),
+        ),
+    );
+    if a.schema_version >= 5 {
+        if reasons.justification_expired > 0 || unknown_reverts > 0 {
+            rows.push(format!(
+                "Reason lost {} · unknown {}",
+                act_counter(reasons.justification_expired),
+                act_counter(unknown_reverts),
+            ));
+        }
+    } else if a.reverted > 0 {
+        rows.push(format!(
+            "Restore cause unknown: {}",
+            act_counter(a.reverted)
+        ));
+    }
     if a.schema_version >= 3 {
         rows.push(format!(
-            "Effect neg{} rec{} · execfail{}",
+            "Effect neg{} rec{} · execfail{} c{}",
             act_counter(m.world_model_actuator_negative_outcomes_total),
             act_counter(m.world_model_actuator_recovery_outcomes_total),
             act_counter(a.failed_execution),
+            act_counter(a.failed_execution_this_cycle),
         ));
         rows.push(format!(
             "Fail   retry{} hard{} unk{}",
@@ -1127,7 +1329,12 @@ fn render_actuation_rows(m: &RuntimeMetrics) -> Vec<String> {
                 other => other,
             };
             rows.push(format!(
-                "LastF {} {} {}",
+                "{} {} {} {}",
+                if a.last_execution_failure.cycle == a.cycle {
+                    "LastF"
+                } else {
+                    "OldF"
+                },
                 a.last_execution_failure.action_family,
                 a.last_execution_failure.reason,
                 retryability,
@@ -1195,7 +1402,7 @@ fn render_act_q(status: &DaemonStatus) -> Vec<String> {
     let pkg_w = m.energy_package_watts.unwrap_or(0.0);
     lines.push(format!("Energy {pkg_w:.2}W"));
     lines.push(format!(
-        "Used   {:.2}Wh {:.2}gCO₂",
+        "Pkg    {:.2}Wh emit {:.2}gCO₂",
         m.energy_package_wh.unwrap_or(0.0),
         m.energy_co2_emitted_g.unwrap_or(0.0)
     ));
@@ -1225,12 +1432,21 @@ fn render_act_q(status: &DaemonStatus) -> Vec<String> {
             family.chars().take(10).collect::<String>(),
             m.last_episode_target.chars().take(11).collect::<String>()
         ));
-        lines.push(format!(
-            "Gain   S{:+.1} H{:+.1} AU{:+.1}%",
-            m.last_episode_system_gain * 100.0,
-            m.last_episode_human_gain * 100.0,
-            m.last_episode_apollo_utility * 100.0,
-        ));
+        // The gain fields are copied from the medallion evidence, then the
+        // learning health pass may replace the episode id and action. Show
+        // the numbers only when both still name the same decision.
+        if m.last_episode_gain_decision_id > 0
+            && m.last_episode_gain_decision_id == m.last_episode_id
+        {
+            lines.push(format!(
+                "Gain   S{:+.1} H{:+.1} AU{:+.1}%",
+                m.last_episode_system_gain * 100.0,
+                m.last_episode_human_gain * 100.0,
+                m.last_episode_apollo_utility * 100.0,
+            ));
+        } else {
+            lines.push("Gain   sin decision".to_string());
+        }
         if !m.last_episode_proposer.is_empty() {
             lines.push(format!(
                 "By     {} p{:+.1}%",
@@ -1243,6 +1459,25 @@ fn render_act_q(status: &DaemonStatus) -> Vec<String> {
     lines
 }
 
+fn session_funnel(
+    status: &DaemonStatus,
+) -> apollo_engine::engine::unified_cognitive_heads::SessionFunnelStops {
+    let metrics = &status.metrics;
+    let continuity = matches!(
+        metrics.continuity_state.as_str(),
+        "protected" | "emergency" | "recovery"
+    );
+    let survival = metrics.survival_evolution.blocker
+        == apollo_engine::engine::survival_evolution::SurvivalBlocker::ActiveIncident;
+    session_funnel_stops(
+        metrics.cognitive_recommend_below_apply_floor_total,
+        metrics.cognitive_apply_selected_total,
+        metrics.cognitive_root_materialized_total,
+        continuity,
+        survival,
+    )
+}
+
 fn render_activity_band(status: &DaemonStatus) -> Vec<String> {
     let a = &status.metrics.actuation;
     let mut lines = vec!["ACTIVIDAD RECIENTE".to_string()];
@@ -1251,13 +1486,84 @@ fn render_activity_band(status: &DaemonStatus) -> Vec<String> {
         return lines;
     }
 
+    let stops = session_funnel(status);
     lines.push(if a.last_change.is_empty() {
         "Cambio  ninguno confirmado en esta sesión".to_string()
     } else {
         fit_visible(&format!("Cambio  {}", a.last_change), CW)
     });
-    if !a.last_skip.is_empty() {
+    if !a.last_skip.is_empty() && stops.cognitive != CognitiveFunnelStop::BelowApplyFloor {
         lines.push(fit_visible(&format!("Estado  {}", a.last_skip), CW));
+    }
+    if stops.cognitive == CognitiveFunnelStop::BelowApplyFloor {
+        lines.push("Estado  piso de apply".to_string());
+        if !a.last_skip.is_empty() {
+            lines.push(fit_visible(&format!("Carril  {}", a.last_skip), CW));
+        }
+    }
+    if let Some(receipt) = status.metrics.optional_admission.filter(|r| {
+        !status.kill_switch && r.daemon_epoch != 0 && r.daemon_epoch == status.metrics.daemon_epoch
+    }) {
+        use apollo_engine::engine::optional_admission::LaneDecision::*;
+        let label = |d| match d {
+            Eligible => "elegible",
+            WaitFreshSample => "espera muestra",
+            WaitPermit => "sin turno",
+            Media => "medios",
+            Fluidity => "riesgo de tirón",
+            PressureStale => "presión obsoleta",
+            ThermalStale => "térmica obsoleta",
+            DispatchCost => "costo propio",
+            NoWorld => "sin snapshot",
+            Budget => "presupuesto",
+            Sleeping => "reposo",
+            Paused => "pausa",
+            Parked => "estacionado",
+            Continuity => "continuidad",
+            MemoryPressure => "presión",
+            MemoryContention => "contención RAM",
+            Thermal => "térmica",
+            GpuBusy => "GPU ocupada",
+            GpuTelemetryUnavailable => "GPU sin muestra",
+            GpuPower => "potencia GPU",
+            AppLaunch => "app abriendo",
+            CpuHeadroom => "margen CPU insuficiente",
+        };
+        lines.push(fit_visible(
+            &format!(
+                "Prep c{} HW: {} | GPU: {}",
+                receipt.cycle,
+                label(receipt.lanes.hardware),
+                label(receipt.lanes.imagination)
+            ),
+            CW,
+        ));
+    } else if matches!(
+        status.metrics.optional_lane_veto.as_str(),
+        "wake:both" | "wake:imagination"
+    ) {
+        let why = match status.metrics.optional_resume_blocker.as_str() {
+            "media-active" => "protección de medios",
+            "fluidity-risk" => "riesgo de tirón",
+            "pressure-stale" => "sin presión fresca",
+            "thermal-stale" => "sin muestra térmica fresca",
+            "context-stale" => "sin contexto fresco",
+            "next-pressure-sample" => "esperando nueva muestra de presión",
+            "" => "motivo no publicado",
+            other => other,
+        };
+        let scope = if status.metrics.optional_lane_veto == "wake:both" {
+            "HW/GPU"
+        } else {
+            "GPU"
+        };
+        lines.push(fit_visible(&format!("Reanudar {scope}: {why}"), CW));
+    } else if stops.continuity_side_lane && !a.last_skip.to_ascii_lowercase().contains("continuity")
+    {
+        lines.push("Carril  continuity protege trabajo opcional".to_string());
+    }
+    if stops.survival_simulation {
+        lines.push("Carril  survival simula, no veta apply".to_string());
     }
     if a.dropped > 0 {
         lines.push(format!("Recibos perdidos {}", act_counter(a.dropped)));
@@ -1301,6 +1607,15 @@ fn render_gates_band(status: &DaemonStatus) -> Vec<String> {
     lines.push(format!(
         "survival {surv} · purge {purge} · freeze 🟢 · wake {post_wake}"
     ));
+    if m.maintenance_purge_policy == "disabled-by-continuity-policy" {
+        lines.push(format!(
+            "purge mantenimiento off · {} ciclos",
+            compact_counter(m.maintenance_purge_disabled_policy_cycles)
+        ));
+    }
+    if m.audio_output_overload_recent {
+        lines.push("audio HAL: plazo de salida excedido".into());
+    }
     if !m.coreaudio_probe_state.is_empty() && m.coreaudio_probe_state != "direct" {
         if m.coreaudio_probe_state == "session-fallback" {
             let guard =
@@ -1454,10 +1769,10 @@ fn coverage_percent(value: Option<f64>) -> String {
     }
 }
 
-fn utility_percent(value: Option<f64>) -> String {
+fn utility_score(value: Option<f64>) -> String {
     value
         .filter(|value| value.is_finite())
-        .map(|value| format!("{:.0}%", value.clamp(-1.0, 1.0) * 100.0))
+        .map(|value| format!("{:+.2}", value.clamp(-1.0, 1.0)))
         .unwrap_or_else(|| "--".to_string())
 }
 
@@ -1465,6 +1780,12 @@ fn bounded_learning_line(line: String) -> String {
     let mut bounded = String::new();
     let mut width = 0;
     for character in line.chars() {
+        // Learning-band labels are telemetry-originated, never terminal markup.
+        // Reject ESC/OSC/CR/C0/C1 from process names before the box renderer
+        // interprets escape sequences or visible-width calculations.
+        if character.is_control() || ('\u{007f}'..='\u{009f}').contains(&character) {
+            continue;
+        }
         let character_width = if is_wide_char(character) { 2 } else { 1 };
         if width + character_width > CW {
             break;
@@ -1497,6 +1818,121 @@ fn match_question_tail(
     tail
 }
 
+/// Source-aware experience observability. Counts are of DIFFERENT units
+/// (whole observation reports, proxy windows and trace episodes), so do not
+/// combine them into an invented count of measured user interactions.
+fn render_machine_understanding_band(status: &DaemonStatus) -> Vec<String> {
+    let m = &status.metrics.machine_understanding;
+    if !m.available {
+        return Vec::new();
+    }
+    let census = match (m.process_observed, m.process_expected) {
+        (Some(observed), Some(expected)) => format!("{observed}/{expected}"),
+        _ => "--/--".into(),
+    };
+    let direct = m
+        .direct_descriptor_coverage
+        .map(|value| format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0))
+        .unwrap_or_else(|| "--".into());
+    let cost = m
+        .own_cycle_us
+        .map(|value| format!("{value}us"))
+        .unwrap_or_else(|| "--".into());
+    let rss = m
+        .own_rss_bytes
+        .map(|value| format!("{:.1}MB", value as f64 / 1_048_576.0))
+        .unwrap_or_else(|| "--".into());
+    let effect = m
+        .action_effect
+        .filter(|value| value.is_finite())
+        .map(|value| format!("{value:.3}"))
+        .unwrap_or_else(|| "unknown".into());
+    let mut lines = vec![
+        bold("🧭 MACHINE UNDERSTANDING"),
+        format!(
+            "Machine entities{} links{} episodes{} process census{}",
+            m.entities, m.relations, m.episodes, census
+        ),
+        format!(
+            "Machine sources verified{} partial{} unavailable{} direct{}",
+            m.sources_verified, m.sources_partial, m.sources_unavailable, direct
+        ),
+        format!(
+            "Machine forecast pending{} resolved{} candidates{} admitted{}",
+            m.forecast_pending, m.forecast_resolved, m.expansion_candidates, m.expansion_admitted
+        ),
+        format!(
+            "Machine own cost{} rss{} causal-effect:{}",
+            cost, rss, effect
+        ),
+    ];
+    let joint = &m.joint_resource_evidence;
+    if joint.cohorts_started > 0 {
+        lines.push(format!(
+            "Joint RSS/P train{}/8 test{}/8 done{} cens{}",
+            joint.training_resolved,
+            joint.heldout_scored,
+            compact_counter(joint.historical_completed),
+            compact_counter(joint.historical_censored),
+        ));
+        if let Some(cause) = joint.last_censor {
+            lines.push(format!("Joint last censor: {}", cause.label()));
+        }
+    }
+    lines
+}
+
+fn render_experience_band(status: &DaemonStatus) -> Vec<String> {
+    let metrics = &status.metrics;
+    let trace = &metrics.experience_dynamics;
+    let mut lines = vec![format!(
+        "Exp   reports measured{} inferred{} proxy{} (different units)",
+        compact_counter(metrics.perceptual_instrumented_total),
+        compact_counter(metrics.perceptual_inferred_total),
+        compact_counter(metrics.perceptual_windows_total),
+    )];
+    lines.push(format!(
+        "Exp   traces{} reject{} replay{} unaligned{} withheld{}",
+        compact_counter(trace.traces),
+        compact_counter(trace.trace_refused),
+        compact_counter(trace.trace_replayed),
+        compact_counter(trace.trace_unaligned),
+        compact_counter(trace.trace_withheld),
+    ));
+    let readiness = &metrics.experience_readiness;
+    lines.push(format!(
+        "Exp   cohort cand{} reg{} corr{} proxy{} self{}",
+        readiness.direct_stage_candidates,
+        readiness.registered_direct_candidates,
+        readiness.correlated_stages,
+        readiness.proxy_or_aggregate_signals,
+        readiness.self_direct_stages,
+    ));
+    lines.push(format!(
+        "Exp   stage {} supported{} clk!{}",
+        readiness.reason.label(),
+        readiness.supported_direct_stages,
+        readiness.clock_untrusted,
+    ));
+    if let Some(hint) = &metrics.experience_advice {
+        lines.push(format!(
+            "Exp   {:?} +{:.1}ms uncertainty {:.1} n{} (noncausal)",
+            hint.suspected_stage, hint.excess_ms, hint.uncertainty_ms, hint.support,
+        ));
+        lines.push(format!(
+            "Exp   prep {:?} {:?}; actuation NOT permitted",
+            hint.preparation_mode, hint.preparation_reason,
+        ));
+    } else {
+        lines.push("Exp   app-stage direct evidence n/a (not zero latency)".into());
+        lines.push("Exp   prep no-action: controlled UX benefit unverified".into());
+    }
+    if metrics.acceleration_exact_native_undo_ready == Some(false) {
+        lines.push("Lease I/O/QoS: sin restauracion durable".into());
+    }
+    lines
+}
+
 fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
     let metrics = &status.metrics;
     let trust = &metrics.trust_inventory;
@@ -1508,12 +1944,12 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
     } else if trust.degraded > 0 {
         if trust.recovery_target_gold > 0 {
             format!(
-                "Learn  relearning {} models; best CalGold {}/{} + quality",
+                "Learn  relearning {} models; best CalGold {}/{}",
                 trust.degraded, trust.recovery_best_gold, trust.recovery_target_gold
             )
         } else {
             format!(
-                "Learn  relearning {} models; CalGold {}",
+                "Learn  relearning {} models; local Gold {}",
                 trust.degraded, gold
             )
         }
@@ -1571,8 +2007,8 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
         format!(
             "Latest {} expected {} measured {} {}/{}",
             latest.action,
-            utility_percent(latest.expected_utility),
-            utility_percent(latest.measured_utility),
+            utility_score(latest.expected_utility),
+            utility_score(latest.measured_utility),
             latest.tier,
             latest.scope,
         )
@@ -1618,11 +2054,49 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
         compact_counter(metrics.world_model_performance_samples_consumed_total),
         compact_counter(metrics.world_model_performance_samples_eligible_total),
     );
+    let boost = &metrics.boost_trial;
+    let check = if boost.sampled > 0 {
+        &boost.verification
+    } else {
+        &metrics.benefit_verification
+    };
+    let (check_line, check_interval, check_context) = super::impact::validated_utility_panel(check);
     vec![
         primary,
+        super::impact::validated_effects_panel(metrics),
+        format!(
+            "Boost A/B {} pair{} cens{}{}",
+            if boost.state.is_empty() {
+                "unavailable"
+            } else {
+                &boost.state
+            },
+            compact_counter(boost.completed),
+            compact_counter(boost.censored),
+            if boost.blocker.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", boost.blocker)
+            }
+        ),
         actuator_gold,
         actuator_gold_evals,
         outcome_learning,
+        if trust.degraded > 0 {
+            format!(
+                "CalWhy recovery-only; localGold{} missingFc{} hist",
+                compact_counter(gold),
+                compact_counter(trust.calibration_missing_forecast_total),
+            )
+        } else {
+            format!(
+                "CalWhy missingFc{} hist; no forecast is not calibration",
+                compact_counter(trust.calibration_missing_forecast_total),
+            )
+        },
+        check_line,
+        check_context,
+        check_interval,
         worst,
         latest,
         ledger_orphans,
@@ -1630,6 +2104,19 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
     .into_iter()
     .map(bounded_learning_line)
     .collect()
+}
+
+fn forecast_source(
+    selection: apollo_engine::engine::model_calibration::paired_forecast::ForecastSelection,
+) -> &'static str {
+    use apollo_engine::engine::model_calibration::paired_forecast::ForecastSelection;
+    match selection {
+        ForecastSelection::Candidate => "model",
+        ForecastSelection::BaselineBudget => "base:budget",
+        ForecastSelection::BaselineWarmup => "base:warm",
+        ForecastSelection::BaselineParked => "base:park",
+        ForecastSelection::Unavailable => "idle",
+    }
 }
 
 fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
@@ -1730,9 +2217,10 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         compact_counter(status.metrics.cognitive_admission_unknown_block_total),
     )));
     lines.push(bounded_learning_line(format!(
-        "AdmCls cd{} sv{} sf{} bd{} au{} cf{} ow{}",
+        "AdmCls cd{} sv{} ct{} sf{} bd{} au{} cf{} ow{}",
         compact_counter(status.metrics.cognitive_admission_blocked_cooldown_total),
         compact_counter(status.metrics.cognitive_admission_blocked_survival_total),
+        compact_counter(status.metrics.cognitive_admission_blocked_continuity_total),
         compact_counter(status.metrics.cognitive_admission_blocked_safety_total),
         compact_counter(status.metrics.cognitive_admission_blocked_budget_total),
         compact_counter(status.metrics.cognitive_admission_blocked_authority_total),
@@ -1766,12 +2254,26 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         compact_counter(status.metrics.cognitive_execution_revoked_dispatch_total),
     )));
     lines.push(bounded_learning_line(format!(
-        "Reconcile mismatch{}",
+        "QueueStop sup{} lost{}",
+        compact_counter(status.metrics.cognitive_execution_revoked_superseded_total),
+        compact_counter(
+            status
+                .metrics
+                .cognitive_execution_revoked_drop_overflow_total
+        ),
+    )));
+    lines.push(bounded_learning_line(format!(
+        "Reconcile mismatch{} plan{}",
         compact_counter(status.metrics.cognitive_funnel_mismatch_total),
+        compact_counter(
+            status
+                .metrics
+                .cognitive_plan_terminal_conservation_mismatch_total
+        ),
     )));
     let receipts = &status.metrics.actuation.cognitive_receipts;
     lines.push(bounded_learning_line(format!(
-        "Core receipts +{} b{} f{} no{} p{} rev{}",
+        "Core receipts +{} b{} f{} no{} p{} restored{}",
         compact_counter(receipts.applied),
         compact_counter(receipts.blocked),
         compact_counter(receipts.failed),
@@ -1802,11 +2304,12 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
     )));
     let floor_gap = &status.metrics.cognitive_apply_floor_gap;
     lines.push(bounded_learning_line(format!(
-        "FloorGap prod{} unc{} auth{} cal{} · <-50 {} -50 {} -20 {} -10 {} +0 {} +10 {} +20 {}",
+        "FloorGap prod{} unc{} auth{} cal{} sys{} · <-50 {} -50 {} -20 {} -10 {} +0 {} +10 {} +20 {}",
         compact_counter(floor_gap.producer),
         compact_counter(floor_gap.uncertainty),
         compact_counter(floor_gap.authority),
         compact_counter(floor_gap.calibration),
+        compact_counter(floor_gap.systemic),
         compact_counter(floor_gap.distance_lt_neg_50),
         compact_counter(floor_gap.distance_neg_50_to_neg_20),
         compact_counter(floor_gap.distance_neg_20_to_neg_10),
@@ -1816,13 +2319,207 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         compact_counter(floor_gap.distance_gt_pos_20),
     )));
     lines.push(bounded_learning_line(format!(
-        "CalSrc gate{} RLCD match{}/mature{} cap p{} c{}",
+        "CalSrc gate{} RLCD nom-match{}/mature-match{} cap p{} c{}",
         compact_counter(status.metrics.cognitive_gate_memory_capped_total),
         compact_counter(status.metrics.cognitive_rlcd_matched_total),
         compact_counter(status.metrics.cognitive_rlcd_mature_matched_total),
         compact_counter(status.metrics.cognitive_rlcd_probability_capped_total),
         compact_counter(status.metrics.cognitive_rlcd_confidence_capped_total),
     )));
+    lines.push(bounded_learning_line(format!(
+        "RLmem retained{} mature{} obs{}",
+        compact_counter(status.metrics.cognitive_rlcd_records),
+        compact_counter(status.metrics.cognitive_rlcd_mature_records),
+        compact_counter(status.metrics.cognitive_rlcd_gold_observations),
+    )));
+    for (seconds, forecast) in [
+        (5, &status.metrics.pressure_forecast_5s),
+        (30, &status.metrics.pressure_forecast_30s),
+    ] {
+        if forecast.issued == 0 {
+            continue;
+        }
+        let source = forecast_source(forecast.selection);
+        let pp = |v: Option<f64>| {
+            v.filter(|x| x.is_finite())
+                .map_or_else(|| "--".to_owned(), |x| format!("{:.2}", x * 100.0))
+        };
+        lines.push(bounded_learning_line(format!(
+            "VM{seconds}s MAE pp model{} base{} pick{} n{}",
+            pp(forecast.model_mae),
+            pp(forecast.persistence_mae),
+            pp(forecast.selected_mae),
+            compact_counter(forecast.resolved),
+        )));
+        lines.push(bounded_learning_line(format!(
+            "VM{seconds}s {source} cut{} gap{} ctx{} act?{} late{}",
+            compact_counter(forecast.censored),
+            compact_counter(forecast.censored_unavailable),
+            compact_counter(forecast.censored_discontinuity),
+            compact_counter(forecast.censored_intervention_or_unknown),
+            compact_counter(forecast.censored_late),
+        )));
+    }
+    let experts = &status.metrics.expert_forecasts;
+    let qualified = apollo_engine::engine::model_calibration::expert_memory::NAMES
+        .iter()
+        .zip(experts.qualified)
+        .filter_map(|(name, ok)| ok.then_some(*name))
+        .collect::<Vec<_>>()
+        .join(",");
+    lines.push(bounded_learning_line(format!(
+        "Ens5s {} n{} aptos:{}",
+        if experts.restored { "local" } else { "nuevo" },
+        compact_counter(experts.labels),
+        if qualified.is_empty() {
+            "--"
+        } else {
+            &qualified
+        }
+    )));
+    let audit = experts.audit;
+    if audit.changed > 0 {
+        lines.push(bounded_learning_line(format!(
+            "EnsMAE previo {:.2} -> {:.2}pp cambios {}",
+            100.0 * audit.changed_baseline_error / audit.changed as f64,
+            100.0 * audit.changed_pick_error / audit.changed as f64,
+            compact_counter(audit.changed)
+        )));
+    }
+    let bank = &status.metrics.resource_experts;
+    if bank
+        .axes
+        .iter()
+        .any(|a| a.prediction.is_some() || a.selector.labels > 0 || a.censored > 0)
+        || bank.accepted_decisions > 0
+    {
+        let [cpu, gpu, ram, watts, flow] = bank
+            .axes
+            .each_ref()
+            .map(|a| compact_counter(a.selector.labels));
+        lines.push(bounded_learning_line(format!(
+            "Pares CPU{cpu} GPU{gpu} RAM{ram} W{watts} Flu{flow}"
+        )));
+        let n = bank
+            .response_audit
+            .iter()
+            .fold(0_u64, |n, a| n.saturating_add(a.pairs));
+        lines.push(bounded_learning_line(format!(
+            "Resp Gold{} ejes{} ult:{}",
+            compact_counter(bank.accepted_decisions),
+            compact_counter(n),
+            bank.last_family.map_or("--", |f| f.as_str())
+        )));
+    }
+    let native = &status.metrics.native_resource_forecast;
+    for (label, axis, scale, units) in [
+        ("Peak5s", &native.busiest_core_fraction, 100.0, "pp"),
+        ("Sys5s", &native.system_cpu_fraction, 100.0, "pp"),
+        (
+            "VMio5s",
+            &native.vm_recovery_bytes_per_sec,
+            1.0 / 1_048_576.0,
+            "MiB/s",
+        ),
+    ] {
+        if axis.selected_5s.is_none() && axis.selected_mae.is_none() {
+            continue;
+        }
+        let error = |value: Option<f64>| {
+            value
+                .map(|v| v * scale)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map_or_else(|| "--".to_owned(), |v| format!("{v:.2}"))
+        };
+        lines.push(bounded_learning_line(format!(
+            "{label} {} ctx{} MAE {units} m{} b{} pick{}",
+            forecast_source(axis.selection),
+            compact_counter(axis.context_pairs),
+            error(axis.candidate_mae),
+            error(axis.persistence_mae),
+            error(axis.selected_mae),
+        )));
+    }
+    let threshold = status.metrics.threshold_credit;
+    if threshold.boundary_crossings > 0 {
+        lines.push(bounded_learning_line(format!(
+            "RLcut n{} cand{} applied{} no-op{} blocked{}",
+            compact_counter(threshold.boundary_crossings),
+            compact_counter(threshold.candidates),
+            compact_counter(threshold.applied),
+            compact_counter(threshold.no_op),
+            compact_counter(threshold.blocked),
+        )));
+        lines.push(bounded_learning_line(format!(
+            "RLend fail{} unresolved{} unknown{}; benefit unverified",
+            compact_counter(threshold.failed),
+            compact_counter(threshold.unresolved),
+            compact_counter(threshold.unattributable),
+        )));
+    }
+    let lookup = &status.metrics.cognitive_rlcd_lookup;
+    if lookup.schema_version == 0 {
+        lines.push("RLwhy no lookup samples available".to_string());
+    } else {
+        lines.push(bounded_learning_line(format!(
+            "RLwhy {} n{} ready{} immature{}",
+            lookup.last.label(),
+            compact_counter(lookup.evaluated),
+            compact_counter(lookup.ready),
+            compact_counter(lookup.immature),
+        )));
+        lines.push(bounded_learning_line(format!(
+            "RLkey none{} fam{} obj{} pres{} hor{}",
+            compact_counter(lookup.no_evidence),
+            compact_counter(lookup.family_mismatch),
+            compact_counter(lookup.objective_mismatch),
+            compact_counter(lookup.pressure_mismatch),
+            compact_counter(lookup.horizon_mismatch),
+        )));
+        lines.push(bounded_learning_line(format!(
+            "RLscope legacy{} boundary{} age{}",
+            compact_counter(lookup.legacy),
+            compact_counter(lookup.scope_mismatch),
+            compact_counter(lookup.stale),
+        )));
+        let scope = &lookup.scope;
+        if scope.schema_version == 0 {
+            lines.push("RLbound no detailed samples".to_string());
+        } else {
+            lines.push(bounded_learning_line(format!(
+                "RLbound boot{} gen{} cap{} ses{}",
+                act_counter(scope.daemon_epoch),
+                act_counter(scope.generation),
+                act_counter(scope.capabilities),
+                act_counter(scope.session),
+            )));
+            lines.push(bounded_learning_line(format!(
+                "RLctx work{} proc{} therm{} pause{} sleep{}",
+                act_counter(scope.workload),
+                act_counter(scope.processes),
+                act_counter(scope.thermal),
+                act_counter(scope.kill_switch),
+                act_counter(scope.sleeping),
+            )));
+            lines.push(bounded_learning_line(format!(
+                "RLlast {} · detail{}/{} unknown{}",
+                scope.last.label(),
+                act_counter(scope.total),
+                act_counter(lookup.scope_mismatch),
+                act_counter(scope.unknown),
+            )));
+        }
+    }
+    let rejected = &status.metrics.cognitive_learning_scope_rejected;
+    lines.push(bounded_learning_line(if rejected.schema_version == 0 {
+        "LearnScope no detailed samples".to_string()
+    } else {
+        format!(
+            "LearnScope rejected{} last:{} · not lookup failures",
+            act_counter(rejected.total),
+            rejected.last.label(),
+        )
+    }));
     lines.push(bounded_learning_line(format!(
         "FloorFam boost{} thr{} frz{} qos{} pre{} oth{} · s50 {} s70 {}",
         compact_counter(floor_gap.family_boost),
@@ -1979,11 +2676,14 @@ pub fn render_dashboard_v2(status: &DaemonStatus) -> String {
 
     // ── Full-width bands ─────────────────────────────────────────────────────
     let bands: Vec<Vec<String>> = vec![
+        super::impact::summary_lines(&status.metrics),
         render_activity_band(status),
         render_teachers_band(status),
         render_gates_band(status),
         render_chromium_band(status),
         render_consumers_band(status),
+        render_experience_band(status),
+        render_machine_understanding_band(status),
         render_learning_band(status),
         render_survival_evolution_band(status),
         render_blockers(&status.last_blockers),
@@ -2008,8 +2708,94 @@ pub fn render_dashboard_v2(status: &DaemonStatus) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn learning_band_removes_terminal_controls_from_untrusted_labels() {
+        let injected = "boost\u{1b}]8;;https://bad.example\u{07}name\u{1b}[31m\rOK".to_string();
+        let visible = super::bounded_learning_line(injected);
+        assert!(!visible.chars().any(char::is_control));
+        assert!(visible.chars().count() <= super::CW);
+    }
+    #[test]
+    fn experience_band_never_calls_self_measurement_user_latency_or_cache_a_gain() {
+        let mut status = dashboard_status();
+        status.metrics.experience_dynamics.traces = 3;
+        status.metrics.experience_dynamics.trace_unaligned = 1;
+        status.metrics.experience_dynamics.latest_chain = Some(
+            apollo_engine::engine::experience_dynamics::ExperienceChainSummary {
+                stages_measured: 1,
+                stages_hypothesized: 0,
+                explicit_links: 0,
+                hypothetical_links: 0,
+                total_duration_ns: 20_000_000,
+                measured_union_ns: 20_000_000,
+                longest_measured_kind: Some(
+                    apollo_engine::engine::experience_dynamics::ExperienceStageKind::CoreObservation,
+                ),
+                longest_measured_ns: Some(20_000_000),
+                aligned_to_host: true,
+                quality: 1.0,
+            },
+        );
+        let lines = render_experience_band(&status);
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("direct evidence n/a")));
+        assert!(lines.iter().any(|line| line.contains("no-action")));
+        assert!(lines.iter().all(|line| !line.contains("20.0ms")));
+        assert!(lines.iter().all(|line| display_width(line) <= CW));
+        assert!(lines.iter().any(|line| line.contains("no-fresh-cohort")));
+        status.metrics.experience_readiness =
+            apollo_engine::engine::experience_dynamics::ExperienceReadinessStatus {
+                reason:
+                    apollo_engine::engine::experience_dynamics::ExperienceReadinessReason::ProxyOnly,
+                proxy_or_aggregate_signals: 1,
+                ..Default::default()
+            };
+        let lines = render_experience_band(&status);
+        assert!(lines.iter().any(|line| line.contains("proxy-only")));
+        assert!(lines.iter().any(|line| line.contains("proxy1")));
+        assert!(lines.iter().all(|line| display_width(line) <= CW));
+    }
+
+    #[test]
+    fn learning_check_is_not_a_causal_or_ux_success_counter() {
+        let mut status = dashboard_status();
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| line == "Check utility unavailable"));
+        status.metrics.benefit_verification.schema_version = 1;
+        status.metrics.benefit_verification.metric = "paired-system-utility".into();
+        status.metrics.benefit_verification.boot_epoch = 7;
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| line == "Check utility pending n0"));
+        status.metrics.benefit_verification.blocker = "censored-experiment".into();
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| line == "Check utility blocked: censored-experiment"));
+    }
+    #[test]
+    fn foreground_row_distinguishes_sensor_unavailable_from_idle_and_legacy_unknown() {
+        let mut status = dashboard_status();
+        status.metrics.foreground_app = None;
+        for (state, expected) in [
+            ("unavailable", "FG     sensor unavailable"),
+            ("idle", "FG     idle"),
+            ("", "FG     unknown"),
+            ("future-state", "FG     unknown"),
+        ] {
+            status.metrics.foreground_detection_state = state.to_string();
+            let lines = render_decide_q(&status);
+            assert!(lines.iter().any(|line| line == expected), "{lines:?}");
+            assert!(lines.iter().all(|line| display_width(line) <= QW));
+        }
+    }
+
     use super::*;
     use apollo_engine::engine::types::{LatencyTarget, OverrideOrigin, RuntimeMetrics};
+    use apollo_engine::engine::unified_cognitive_heads::{
+        PlanningTerminal, PlanningTerminalReason,
+    };
 
     fn dashboard_status() -> DaemonStatus {
         DaemonStatus {
@@ -2036,6 +2822,74 @@ mod tests {
             metrics: RuntimeMetrics::default(),
             frozen_processes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn machine_understanding_band_distinguishes_partial_unknown_and_effect() {
+        let mut status = dashboard_status();
+        assert!(render_machine_understanding_band(&status).is_empty());
+        status.metrics.machine_understanding.available = true;
+        status.metrics.machine_understanding.entities = 14;
+        status.metrics.machine_understanding.process_observed = Some(8);
+        status.metrics.machine_understanding.process_expected = Some(72);
+        status.metrics.machine_understanding.sources_partial = 1;
+        status.metrics.machine_understanding.action_effect = None;
+        let band = render_machine_understanding_band(&status).join("\n");
+        assert!(band.contains("8/72"));
+        assert!(band.contains("partial1"));
+        assert!(band.contains("causal-effect:unknown"));
+        assert!(!band.contains("causal-effect:0.000"));
+        assert!(!band.contains("Joint last censor"));
+        let joint = &mut status.metrics.machine_understanding.joint_resource_evidence;
+        joint.cohorts_started = 47;
+        joint.historical_censored = 47;
+        joint.last_censor = Some(
+            apollo_engine::engine::machine_understanding::JointResourceCensor::MissingFuturePair,
+        );
+        let band = render_machine_understanding_band(&status).join("\n");
+        assert!(band.contains("Joint RSS/P train0/8 test0/8 done0 cens47"));
+        assert!(band.contains("Joint last censor: missing-future-pair"));
+    }
+
+    #[test]
+    fn core_trace_distinguishes_apply_recommendation_veto_drop_and_early_failure() {
+        let mut status = dashboard_status();
+        let identity = apollo_engine::engine::cognitive_contract::CognitiveIdentity {
+            world: Default::default(),
+            generation: apollo_engine::engine::rsi::GenerationId(0),
+        };
+        status.metrics.cognitive_planning_terminals = [
+            PlanningTerminalReason::Apply,
+            PlanningTerminalReason::RecommendationNoBridge,
+            PlanningTerminalReason::DecisiveVeto,
+            PlanningTerminalReason::DuplicateIntent,
+            PlanningTerminalReason::StaleIdentity,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(sequence, reason)| PlanningTerminal {
+            proposal_id: apollo_engine::engine::cognitive_contract::ProposalId::new(
+                identity,
+                sequence as u32,
+            ),
+            source: apollo_engine::engine::cognitive_contract::NominationSource::NativeTargeting,
+            reason,
+        })
+        .collect();
+        status.metrics.cognitive_early_terminal_overflow = 1;
+        status.metrics.cognitive_mechanical_exceptions.restoration = 1;
+        status
+            .metrics
+            .cognitive_mechanical_exceptions
+            .kernel_maintenance = 2;
+
+        let think = render_think_q(&status);
+        assert!(think
+            .iter()
+            .any(|line| line == "Trace A1 R1 H0 V1 D1 S1 E1"));
+        assert!(think
+            .iter()
+            .any(|line| line == "Mech rest1 kern2 mem0 svc0 spot0"));
     }
 
     #[test]
@@ -2105,6 +2959,49 @@ mod tests {
     }
 
     #[test]
+    fn pressure_comparison_does_not_label_missing_history_as_zero_error() {
+        let mut status = dashboard_status();
+        let stats = &mut status.metrics.pressure_forecast_5s;
+        stats.issued = 4;
+        stats.resolved = 3;
+        stats.model_mae = Some(0.0074);
+        stats.persistence_mae = Some(0.0036);
+        stats.censored = 1;
+        stats.censored_late = 1;
+        let lines = render_survival_evolution_band(&status);
+        assert!(lines
+            .iter()
+            .any(|s| s.contains("VM5s MAE pp model0.74 base0.36 pick-- n3")));
+        assert!(lines
+            .iter()
+            .any(|s| s.contains("VM5s idle cut1 gap0 ctx0 act?0 late1")));
+        assert!(!lines.iter().any(|s| s.starts_with("VM30s")));
+    }
+
+    #[test]
+    fn native_selection_shows_frozen_error_in_axis_units_and_ignores_legacy() {
+        use apollo_engine::engine::model_calibration::paired_forecast::ForecastSelection;
+        let mut status = dashboard_status();
+        let axes = &mut status.metrics.native_resource_forecast;
+        axes.system_cpu_fraction.candidate_mae = Some(0.5);
+        let peak = &mut axes.busiest_core_fraction;
+        peak.selection = ForecastSelection::BaselineParked;
+        peak.context_pairs = 8;
+        peak.candidate_mae = Some(0.18);
+        peak.persistence_mae = Some(0.08);
+        peak.selected_mae = Some(0.09);
+        axes.vm_recovery_bytes_per_sec.selected_mae = Some(524288.0);
+        let lines = render_survival_evolution_band(&status);
+        assert!(lines
+            .iter()
+            .any(|s| s.contains("Peak5s base:park ctx8 MAE pp m18.00 b8.00 pick9.00")));
+        assert!(lines
+            .iter()
+            .any(|s| s.contains("VMio5s idle ctx0 MAE MiB/s m-- b-- pick0.50")));
+        assert!(!lines.iter().any(|s| s.starts_with("Sys5s")));
+    }
+
+    #[test]
     fn learning_band_separates_gate_feedback_from_rlcd_calibration() {
         let mut status = dashboard_status();
         status.metrics.cognitive_gate_memory_capped_total = 17;
@@ -2115,9 +3012,62 @@ mod tests {
 
         let lines = render_survival_evolution_band(&status);
 
+        assert!(lines.iter().any(|line| {
+            line.contains("CalSrc gate17 RLCD nom-match40/mature-match12 cap p9 c6")
+        }));
+    }
+
+    #[test]
+    fn rlcd_retained_maturity_is_not_presented_as_current_applicability() {
+        let mut status = dashboard_status();
+        status.metrics.cognitive_rlcd_records = 4;
+        status.metrics.cognitive_rlcd_mature_records = 1;
+        status.metrics.cognitive_rlcd_gold_observations = 30;
+        let lines = render_survival_evolution_band(&status);
         assert!(lines
             .iter()
-            .any(|line| { line.contains("CalSrc gate17 RLCD match40/mature12 cap p9 c6") }));
+            .any(|line| line.contains("RLmem retained4 mature1 obs30")));
+        assert!(lines.iter().any(|line| line.starts_with("RLwhy ")));
+    }
+
+    #[test]
+    fn rlcd_lookup_rows_name_failures_and_keep_large_counts_bounded() {
+        use apollo_engine::engine::unified_cognitive_learning::{
+            RlcdLookupOutcome, RlcdLookupStatus,
+        };
+        let mut status = dashboard_status();
+        let mut lookup = RlcdLookupStatus::default();
+        for outcome in [
+            RlcdLookupOutcome::FamilyMismatch,
+            RlcdLookupOutcome::ObjectiveMismatch,
+            RlcdLookupOutcome::PressureMismatch,
+            RlcdLookupOutcome::HorizonMismatch,
+            RlcdLookupOutcome::Legacy,
+            RlcdLookupOutcome::ScopeMismatch,
+            RlcdLookupOutcome::Stale,
+        ] {
+            lookup.record(outcome);
+        }
+        status.metrics.cognitive_rlcd_lookup = lookup;
+        let lines = render_survival_evolution_band(&status);
+        assert!(lines
+            .iter()
+            .any(|line| line == "RLwhy age n7 ready0 immature0"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "RLkey none0 fam1 obj1 pres1 hor1"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "RLscope legacy1 boundary1 age1"));
+        status.metrics.cognitive_rlcd_lookup.evaluated = u64::MAX;
+        status.metrics.cognitive_rlcd_lookup.ready = u64::MAX;
+        status.metrics.cognitive_rlcd_lookup.immature = u64::MAX;
+        let rows = render_survival_evolution_band(&status);
+        for label in ["RLmem ", "RLwhy ", "RLkey ", "RLscope "] {
+            let selected: Vec<_> = rows.iter().filter(|line| line.starts_with(label)).collect();
+            assert_eq!(selected.len(), 1);
+            assert!(display_width(selected[0]) <= CW);
+        }
     }
 
     #[test]
@@ -2143,10 +3093,69 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Reconcile mismatch0")),
+                .any(|line| line.contains("Reconcile mismatch0 plan0")),
             "a reconciled funnel must say so: {lines:?}"
         );
+        status
+            .metrics
+            .cognitive_plan_terminal_conservation_mismatch_total = 3;
+        let broken = render_survival_evolution_band(&status);
+        assert!(
+            broken
+                .iter()
+                .any(|line| line.contains("Reconcile mismatch0 plan3")),
+            "a nomination without a terminal must stay visible: {broken:?}"
+        );
         assert!(diagnostic.contains("not execution"), "{diagnostic}");
+    }
+
+    #[test]
+    fn rlcd_scope_diagnostics_show_boundary_and_learning_handoff_separately() {
+        let mut status = dashboard_status();
+        status.metrics.cognitive_rlcd_lookup = serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "evaluated": 1, "scope_mismatch": 1,
+            "last": "scope-mismatch",
+            "scope": { "schema_version": 1, "total": 1, "daemon_epoch": 1,
+                "session": 1, "last": { "daemon_epoch": true, "session": true } }
+        }))
+        .unwrap();
+        let rows = render_survival_evolution_band(&status);
+        assert!(rows.iter().any(|row| row == "RLbound boot1 gen0 cap0 ses1"));
+        assert!(rows.iter().any(|row| row.starts_with("LearnScope ")));
+        let scope = &mut status.metrics.cognitive_rlcd_lookup.scope;
+        for counter in [
+            &mut scope.daemon_epoch,
+            &mut scope.generation,
+            &mut scope.capabilities,
+            &mut scope.session,
+            &mut scope.workload,
+            &mut scope.processes,
+            &mut scope.thermal,
+            &mut scope.kill_switch,
+            &mut scope.sleeping,
+            &mut scope.total,
+            &mut scope.unknown,
+        ] {
+            *counter = u64::MAX;
+        }
+        status.metrics.cognitive_rlcd_lookup.scope_mismatch = u64::MAX;
+        status.metrics.cognitive_learning_scope_rejected =
+            status.metrics.cognitive_rlcd_lookup.scope;
+        let rows = render_survival_evolution_band(&status);
+        for label in ["RLbound ", "RLctx ", "RLlast ", "LearnScope "] {
+            let selected: Vec<_> = rows.iter().filter(|row| row.starts_with(label)).collect();
+            assert_eq!(selected.len(), 1);
+            assert!(display_width(selected[0]) <= CW);
+        }
+        assert!(rows
+            .iter()
+            .any(|row| row == "RLbound boot18E gen18E cap18E ses18E"));
+        assert!(rows
+            .iter()
+            .any(|row| row == "RLctx work18E proc18E therm18E pause18E sleep18E"));
+        assert!(rows
+            .iter()
+            .any(|row| row == "RLlast boot · detail18E/18E unknown18E"));
     }
 
     #[test]
@@ -2158,7 +3167,15 @@ mod tests {
         status.metrics.cognitive_admission_unattributed_total = 1;
         status.metrics.actuation.cognitive_receipts.applied = 5;
         status.metrics.actuation.cognitive_receipts.failed = 1;
+        status.metrics.cognitive_execution_revoked_superseded_total = 7;
+        status
+            .metrics
+            .cognitive_execution_revoked_drop_overflow_total = 8;
         let lines = render_survival_evolution_band(&status);
+
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("QueueStop sup7 lost8")));
 
         assert!(lines
             .iter()
@@ -2212,6 +3229,98 @@ mod tests {
             .iter()
             .all(|line| !line.contains("9999") && !line.contains("8888")));
         assert!(lines.iter().all(|line| display_width(line) <= CW));
+    }
+
+    #[test]
+    fn activity_band_reports_optional_wake_scope_and_binding_reason() {
+        let mut status = dashboard_status();
+        status.metrics.actuation.schema_version = 2;
+        for (scope, reason, expected) in [
+            (
+                "wake:both",
+                "media-active",
+                "Reanudar HW/GPU: protección de medios",
+            ),
+            (
+                "wake:both",
+                "fluidity-risk",
+                "Reanudar HW/GPU: riesgo de tirón",
+            ),
+            (
+                "wake:imagination",
+                "next-pressure-sample",
+                "Reanudar GPU: esperando nueva muestra de presión",
+            ),
+            (
+                "wake:both",
+                "thermal-stale",
+                "Reanudar HW/GPU: sin muestra térmica fresca",
+            ),
+            ("wake:both", "", "Reanudar HW/GPU: motivo no publicado"),
+        ] {
+            scope.clone_into(&mut status.metrics.optional_lane_veto);
+            reason.clone_into(&mut status.metrics.optional_resume_blocker);
+            assert!(render_activity_band(&status)
+                .iter()
+                .any(|line| line == expected));
+        }
+        status.metrics.optional_lane_veto = "none".into();
+        assert!(!render_activity_band(&status)
+            .iter()
+            .any(|line| line.starts_with("Reanudar")));
+    }
+
+    #[test]
+    fn activity_band_uses_cycle_receipt_not_legacy_veto_or_execution_count() {
+        use apollo_engine::engine::{
+            optional_admission::{LaneDecision, OptionalAdmissions},
+            world_state::WorldIdentity,
+        };
+        let mut status = dashboard_status();
+        status.metrics.actuation.schema_version = 2;
+        status.metrics.daemon_epoch = 14;
+        let w = WorldIdentity {
+            daemon_epoch: 14,
+            revision: 3,
+            ..Default::default()
+        };
+        status.metrics.optional_admission = Some(
+            OptionalAdmissions {
+                hardware: LaneDecision::Media,
+                imagination: LaneDecision::WaitFreshSample,
+            }
+            .bind(14, 9, Some(w), false, false, false),
+        );
+        assert!(render_activity_band(&status)
+            .iter()
+            .any(|s| s == "Prep c9 HW: medios | GPU: espera muestra"));
+        status.metrics.daemon_epoch = 15;
+        assert!(!render_activity_band(&status)
+            .iter()
+            .any(|s| s.starts_with("Prep c9")));
+    }
+
+    #[test]
+    fn activity_band_keeps_continuity_off_the_apply_floor() {
+        use apollo_engine::engine::survival_evolution::SurvivalBlocker;
+        let mut status = dashboard_status();
+        status.metrics.actuation.schema_version = 2;
+        status.metrics.cognitive_recommend_below_apply_floor_total = 31_000;
+        status.metrics.cognitive_apply_selected_total = 0;
+        status.metrics.cognitive_root_materialized_total = 0;
+        status.metrics.continuity_state = "protected".into();
+        status.metrics.survival_evolution.blocker = SurvivalBlocker::ActiveIncident;
+        status.metrics.actuation.last_skip = "Bloqueo: continuity".into();
+
+        let lines = render_activity_band(&status);
+        assert!(lines.iter().any(|line| line == "Estado  piso de apply"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "Carril  Bloqueo: continuity"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "Carril  survival simula, no veta apply"));
+        assert!(!lines.iter().any(|line| line.starts_with("Estado  Bloqueo")));
     }
 
     #[test]
@@ -2640,14 +3749,27 @@ mod tests {
         status.metrics.trust_inventory.trusted = 4;
         assert_eq!(
             render_learning_band(&status)[0],
-            "Learn  relearning 2 models; CalGold 9"
+            "Learn  relearning 2 models; local Gold 9"
         );
         status.metrics.trust_inventory.recovery_best_gold = 3;
         status.metrics.trust_inventory.recovery_target_gold = 10;
         assert_eq!(
             render_learning_band(&status)[0],
-            "Learn  relearning 2 models; best CalGold 3/10 + quality"
+            "Learn  relearning 2 models; best CalGold 3/10"
         );
+        status.metrics.trust_inventory.recovery_best_gold = 0;
+        status
+            .metrics
+            .trust_inventory
+            .calibration_missing_forecast_total = 25;
+        assert_eq!(
+            render_learning_band(&status)[0],
+            "Learn  relearning 2 models; best CalGold 0/10"
+        );
+        assert_eq!(status.metrics.trust_inventory.recovery_target_gold, 10);
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| { line == "CalWhy recovery-only; localGold9 missingFc25 hist" }));
     }
 
     #[test]
@@ -2680,9 +3802,12 @@ mod tests {
         assert!(lines
             .iter()
             .any(|line| line == "Worst  world-model/boost:action@5s MAE 12% n0 cov 90%"));
-        assert!(lines
-            .iter()
-            .any(|line| line == "Latest boost:action expected 8% measured -2% gold/treatment"));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    == "Latest boost:action expected +0.08 measured -0.02 gold/treatment")
+        );
         assert_eq!(
             lines[0],
             "Learn  trusted 1 active 1 closure -- cal 88% causal 77%"
@@ -2787,6 +3912,28 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_distinguishes_web_measurement_observation_and_native_restore() {
+        let mut status = dashboard_status();
+        status.metrics.browser_interaction_distribution = Some(
+            apollo_engine::engine::webflow_types::BrowserInteractionDistribution {
+                observed_interactions: 25,
+                p95_upper_ms: Some(96),
+                ..Default::default()
+            },
+        );
+        status.metrics.kernel_outlook.cpu_passive_observation = true;
+        status.metrics.kernel_outlook.cpu_context_pairs = 3;
+        status.metrics.native_focus.received = 20;
+        status.metrics.native_focus.eligible = 5;
+        status.metrics.native_focus.restored = 1;
+        let sense = render_sense_q(&status);
+        assert!(sense.iter().any(|line| line == "Web UX p95 ≤96ms n25"));
+        assert!(sense.iter().any(|line| line == "CPU 5s pasivo · 3 pares"));
+        assert!(sense.iter().any(|line| line == "Focus  in20 own5 rest1"));
+        assert!(sense.iter().any(|line| line == "UX-p   unmeasured"));
+    }
+
+    #[test]
     fn dashboard_separates_loop_latency_and_attributed_user_gain() {
         let mut status = dashboard_status();
         status.metrics.p95_cycle_ms = 37.0;
@@ -2795,6 +3942,7 @@ mod tests {
         status.metrics.scheduler_jitter_p95_ms = 0.12;
         status.metrics.scheduler_jitter_samples = 42;
         status.metrics.last_episode_id = 7;
+        status.metrics.last_episode_gain_decision_id = 7;
         status.metrics.last_episode_action = "boost:Editor".to_string();
         status.metrics.last_episode_target = "Editor".to_string();
         status.metrics.last_episode_tier = "gold".to_string();
@@ -2852,9 +4000,9 @@ mod tests {
                 "a score computed from absent inputs must not reach the screen"
             );
             assert!(
-                sense
-                    .iter()
-                    .any(|line| line.starts_with("UX probe off") && !line.contains('%')),
+                sense.iter().any(|line| line.starts_with("UX probe off")
+                    && line.contains(" skip")
+                    && !line.contains('%')),
                 "probe cadence must stay a count, not a score: {sense:?}"
             );
         }
@@ -2862,6 +4010,11 @@ mod tests {
         let act = render_act_q(&status);
         assert!(act.iter().any(|line| line == "Ep#7 gold q94%"));
         assert!(act.iter().any(|line| line == "Gain   S+2.0 H+8.0 AU+5.0%"));
+        status.metrics.last_episode_gain_decision_id = 0;
+        assert!(render_act_q(&status)
+            .iter()
+            .any(|line| line == "Gain   sin decision"));
+        status.metrics.last_episode_gain_decision_id = 7;
         assert!(act.iter().any(|line| line == "By     interact-spec p+4.0%"));
 
         status.metrics.last_episode_id = u64::MAX;
@@ -2990,7 +4143,7 @@ mod tests {
 
         let act = render_act_q(&status);
         assert!(act.iter().any(|line| line == "Exec   12 session · cycle2"));
-        assert!(act.iter().any(|line| line == "Result apply10 rev2"));
+        assert!(act.iter().any(|line| line == "Apply 10 · Restored 2"));
         assert!(act.iter().any(|line| line == "       noop89 (sat80)"));
         assert!(act.iter().any(|line| line == "Types  boost4 qos5"));
         assert!(act.iter().any(|line| line == "       mem3 sys0"));
@@ -3857,6 +5010,45 @@ mod tests {
     }
 
     #[test]
+    fn think_quadrant_labels_cognitive_tier_budget_as_shadow_and_fits() {
+        let mut status = dashboard_status();
+        status.metrics.value_scheduler_cognitive_budget =
+            apollo_engine::engine::value_scheduler::CognitiveBudgetSnapshot {
+                shadow: true,
+                total_optional_budget_us: 100_000,
+                control_p95_us: 35_000,
+                unwired_due_jobs: 7,
+                unwired_due_by_tier: [0, 5, 2],
+                unwired_due_job_ids: Vec::new(),
+                control: apollo_engine::engine::value_scheduler::CognitiveTierBudget {
+                    quota_us: 75_000,
+                    ..Default::default()
+                },
+                decision: apollo_engine::engine::value_scheduler::CognitiveTierBudget {
+                    quota_us: 50_000,
+                    predicted_us: 12_000,
+                    actual_us_window: 4_000,
+                    ..Default::default()
+                },
+                research: apollo_engine::engine::value_scheduler::CognitiveTierBudget {
+                    quota_us: 50_000,
+                    predicted_us: 8_000,
+                    actual_us_window: 2_000,
+                    cancelled_jobs_window: 1,
+                    ..Default::default()
+                },
+                blocker: "tier-budget-shadow".into(),
+            };
+
+        let think = render_think_q(&status);
+        assert!(think.iter().any(|line| line == "Bud sh c35 d12/50 r8/50ms"));
+        assert!(think.iter().any(|line| line == "Done d0s r0s x0"));
+        assert!(think.iter().any(|line| line == "Prev d4 r2ms x1"));
+        assert!(think.iter().any(|line| line == "Unwire d5 r2"));
+        assert!(think.iter().all(|line| display_width(line) <= QW));
+    }
+
+    #[test]
     fn think_quadrant_explains_protected_world_model_without_models() {
         let mut status = dashboard_status();
         status.metrics.world_model_context_authority_phase = "protected".to_string();
@@ -4063,7 +5255,7 @@ mod tests {
 
         for expected in [
             "Exec   12k session · cycle7",
-            "Result apply12k rev5",
+            "Apply 12k · Restored 5",
             "       noop4k (sat4k)",
             "Deny   blk123 rej8 veto9",
             "Other  fail4 exp6 pend10",
@@ -4139,13 +5331,21 @@ mod tests {
 
         assert!(lines
             .iter()
-            .any(|line| line == "Effect neg7 rec3 · execfail4"));
+            .any(|line| line == "Effect neg7 rec3 · execfail4 c0"));
         assert!(lines.iter().any(|line| line == "Fail   retry1 hard2 unk1"));
         assert!(lines
             .iter()
             .any(|line| line == "LastF thread_qos permission hard"));
-        assert!(lines.iter().any(|line| line == "Result apply0 rev2"));
+        assert!(lines.iter().any(|line| line == "Apply 0 · Restored 2"));
         assert!(lines.iter().all(|line| display_width(line) <= QW));
+
+        status.metrics.actuation.cycle = 9;
+        status.metrics.actuation.last_execution_failure.cycle = 2;
+        let aged = render_act_q(&status);
+        assert!(aged
+            .iter()
+            .any(|line| line == "OldF thread_qos permission hard"));
+        assert!(aged.iter().all(|line| display_width(line) <= QW));
     }
 
     #[test]
@@ -4204,7 +5404,83 @@ mod tests {
 
         let lines = render_act_q(&status);
 
-        assert!(lines.iter().any(|line| line == "Used   8.46Wh 3.30gCO₂"));
+        assert!(lines
+            .iter()
+            .any(|line| line == "Pkg    8.46Wh emit 3.30gCO₂"));
         assert!(lines.iter().any(|line| line == "Saved  0.00Wh 0.00gCO₂"));
+    }
+
+    #[test]
+    fn reversion_rows_keep_legacy_unknown_and_never_imply_harm() {
+        let mut status = dashboard_status();
+        status.metrics.actuation.schema_version = 4;
+        status.metrics.actuation.reverted = 8;
+        assert!(render_actuation_rows(&status.metrics)
+            .iter()
+            .any(|line| line == "Restore cause unknown: 8"));
+        status.metrics.actuation.schema_version = 5;
+        assert!(render_actuation_rows(&status.metrics)
+            .iter()
+            .any(|line| line == "Reason lost 0 · unknown 8"));
+        status.metrics.actuation.reverted_by_reason.ttl_expired = 6;
+        status
+            .metrics
+            .actuation
+            .reverted_by_reason
+            .justification_expired = 1;
+        let rows = render_actuation_rows(&status.metrics);
+        assert!(rows.iter().any(|line| line == "Apply 0 · Timer restore 6"));
+        assert!(rows.iter().any(|line| line == "Reason lost 1 · unknown 1"));
+        status.metrics.actuation.reverted_by_reason.ttl_expired = 8;
+        status
+            .metrics
+            .actuation
+            .reverted_by_reason
+            .justification_expired = 0;
+        let rows = render_actuation_rows(&status.metrics);
+        assert!(rows.iter().any(|line| line == "Apply 0 · Timer restore 8"));
+        assert!(!rows.iter().any(|line| line.starts_with("Reason lost ")));
+        status.metrics.actuation.reverted_by_reason.ttl_expired = u64::MAX;
+        status
+            .metrics
+            .actuation
+            .reverted_by_reason
+            .justification_expired = u64::MAX;
+        status.metrics.actuation.reverted_by_reason.unknown = u64::MAX;
+        let rows = render_actuation_rows(&status.metrics);
+        let row = rows
+            .iter()
+            .find(|line| line.starts_with("Reason lost "))
+            .unwrap();
+        assert!(display_width(row) <= QW, "{row}");
+        assert!(!row.contains("harm"));
+    }
+
+    #[test]
+    fn rlcd_inventory_and_utility_are_not_nomination_counts_or_percentages() {
+        let mut status = dashboard_status();
+        let m = &mut status.metrics;
+        m.cognitive_rlcd_mature_records = 1;
+        m.cognitive_rlcd_records = 4;
+        m.cognitive_rlcd_gold_observations = 412;
+        m.cognitive_rlcd_matched_total = 321;
+        m.cognitive_rlcd_utility = 0.08;
+        let rows = render_decide_q(&status);
+        assert!(rows
+            .iter()
+            .any(|row| row.starts_with("RLCD hist1/4 obs412")));
+        assert!(rows.iter().any(|row| row.contains("U+0.08")));
+        assert!(rows.iter().all(|row| !row.contains("U+8%")));
+        status.metrics.cognitive_rlcd_mature_records = u64::MAX;
+        status.metrics.cognitive_rlcd_records = u64::MAX;
+        status.metrics.cognitive_rlcd_gold_observations = u64::MAX;
+        status.metrics.cognitive_rlcd_useful_total = u64::MAX;
+        status.metrics.cognitive_rlcd_harmful_total = u64::MAX;
+        for row in render_decide_q(&status)
+            .iter()
+            .filter(|row| row.starts_with("RLCD ") || row.starts_with("RLout "))
+        {
+            assert!(display_width(row) <= QW, "{row}");
+        }
     }
 }

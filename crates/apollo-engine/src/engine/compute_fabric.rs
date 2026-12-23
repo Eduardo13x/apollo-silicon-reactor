@@ -578,10 +578,12 @@ impl ComputeFabric {
             return Vec::new();
         }
         self.identity = identity;
-        let mut cancelled = Vec::with_capacity(self.pending.len() + self.running.len());
-        cancelled.extend(self.pending.drain(..).map(|job| {
-            ComputeCompletion::new(job.id, Some(job.backend), CompletionStatus::Cancelled, None)
-        }));
+        self.cancel_outstanding()
+    }
+
+    /// Retire outstanding identities even if the sleep event fell between ticks.
+    pub fn cancel_outstanding(&mut self) -> Vec<ComputeCompletion> {
+        let mut cancelled = self.cancel_pending();
         cancelled.extend(self.running.drain(..).map(|running| {
             ComputeCompletion::new(
                 running.job.id,
@@ -591,6 +593,15 @@ impl ComputeFabric {
             )
         }));
         cancelled
+    }
+
+    pub fn cancel_pending(&mut self) -> Vec<ComputeCompletion> {
+        self.pending
+            .drain(..)
+            .map(|job| {
+                ComputeCompletion::new(job.id, Some(job.backend), CompletionStatus::Cancelled, None)
+            })
+            .collect()
     }
 
     pub fn register_job_class(&mut self, class: JobClassId) -> Result<(), FabricError> {

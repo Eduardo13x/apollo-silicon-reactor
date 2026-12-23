@@ -2,7 +2,17 @@
 # Source from Apollo build/deploy scripts. Every Apple Silicon build uses the
 # M1 instruction baseline and contains runtime-selected multicore support.
 
-APOLLO_PROFILE_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# This profile is often sourced from an interactive zsh on macOS, while
+# deployment scripts source it from Bash. zsh does not provide Bash's
+# BASH_SOURCE[0] indexing: using that expression silently selected the caller's
+# cwd as the script directory and moved release outputs outside this repo.
+if [ -n "${ZSH_VERSION:-}" ]; then
+    APOLLO_PROFILE_SOURCE_PATH="${(%):-%x}"
+else
+    APOLLO_PROFILE_SOURCE_PATH="${BASH_SOURCE[0]}"
+fi
+APOLLO_PROFILE_SCRIPT_DIR="$(cd "$(dirname "$APOLLO_PROFILE_SOURCE_PATH")" && pwd)"
+unset APOLLO_PROFILE_SOURCE_PATH
 APOLLO_SOURCE_ROOT="$(cd "$APOLLO_PROFILE_SCRIPT_DIR/.." && pwd)"
 APOLLO_REPO_ROOT="${APOLLO_REPO_ROOT:-$(cd "$APOLLO_PROFILE_SCRIPT_DIR/.." && pwd)}"
 APOLLO_CARGO_FEATURE_ARGS=()

@@ -68,15 +68,17 @@ const MAX_KEY_BYTES: usize = 96;
 /// Canonical key for one catalogued `(family, class, arm)` triple.
 ///
 /// Returns `None` for combinations the lab may reason about but that carry no
-/// stable production key. `Boost`/`BoostOmission` is deliberately absent:
-/// production boost decisions are keyed per process (`boost:Editor`), so they
-/// have no catalog-wide identity an experiment could address.
+/// stable production key. Boost trials additionally bind the exact production
+/// key and process start identity in their scope; this is not a prefix join.
 pub fn canonical_action_key(
     family: ActuatorFamily,
     action_class: ActionClass,
     arm: ExplorationArm,
 ) -> Option<&'static str> {
     match (family, action_class, arm) {
+        (ActuatorFamily::Boost, ActionClass::BoostBackground, ExplorationArm::BoostOmission) => {
+            Some("boost:nice-only")
+        }
         (
             ActuatorFamily::InteractionQos,
             ActionClass::InteractionForeground,
@@ -109,6 +111,9 @@ pub fn canonical_action_key(
 /// utility sample existed.
 pub fn family_horizon_cycles(family: ActuatorFamily) -> Option<u32> {
     match family {
+        ActuatorFamily::Boost => Some(u32::from(
+            crate::engine::telemetry_medallion::BOOST_HORIZON_CYCLES,
+        )),
         ActuatorFamily::InteractionQos => Some(30),
         ActuatorFamily::MarkovPrewarm => Some(120),
         _ => None,
@@ -127,6 +132,7 @@ pub fn catalogued_effect_needs_revert(
 ) -> Option<bool> {
     canonical_action_key(family, action_class, arm)?;
     match family {
+        ActuatorFamily::Boost => Some(true),
         ActuatorFamily::InteractionQos => Some(true),
         ActuatorFamily::MarkovPrewarm => Some(false),
         _ => None,
@@ -156,11 +162,13 @@ pub fn parse_action_key(key: &str) -> Result<CanonicalAction, ActionKeyError> {
         return Err(ActionKeyError::Malformed);
     }
     let family = match family_segment {
+        "boost" => ActuatorFamily::Boost,
         "interaction_qos" => ActuatorFamily::InteractionQos,
         "markov_prewarm" => ActuatorFamily::MarkovPrewarm,
         _ => return Err(ActionKeyError::UnknownFamily),
     };
     let action_class = match (family, class_segment) {
+        (ActuatorFamily::Boost, "nice-only") => ActionClass::BoostBackground,
         (ActuatorFamily::InteractionQos, "foreground") => ActionClass::InteractionForeground,
         (ActuatorFamily::MarkovPrewarm, "predicted_app") => ActionClass::MarkovPredictedApp,
         _ => return Err(ActionKeyError::UnknownClass),
@@ -183,6 +191,9 @@ impl CanonicalAction {
     /// Exploration arm that produces this exact identity, when one exists.
     pub fn arm(self) -> Option<ExplorationArm> {
         match (self.family, self.action_class, self.variant) {
+            (ActuatorFamily::Boost, ActionClass::BoostBackground, ActionVariant::None) => {
+                Some(ExplorationArm::BoostOmission)
+            }
             (
                 ActuatorFamily::InteractionQos,
                 ActionClass::InteractionForeground,
@@ -260,8 +271,8 @@ mod tests {
                 ActionClass::BoostBackground,
                 ExplorationArm::BoostOmission,
             ),
-            None,
-            "uncatalogued triples cannot claim no-revert"
+            Some(true),
+            "boost trials require every actual effect to be restored"
         );
     }
 
@@ -305,7 +316,7 @@ mod tests {
     fn uncatalogued_and_malformed_keys_are_typed_errors() {
         assert_eq!(
             parse_action_key("boost:Editor"),
-            Err(ActionKeyError::UnknownFamily)
+            Err(ActionKeyError::UnknownClass)
         );
         assert_eq!(
             parse_action_key("interaction_qos:background"),
@@ -332,15 +343,15 @@ mod tests {
     }
 
     #[test]
-    fn uncatalogued_families_expose_no_horizon_and_no_canonical_key() {
-        assert_eq!(family_horizon_cycles(ActuatorFamily::Boost), None);
+    fn boost_has_an_exact_trial_key_not_a_process_prefix_wildcard() {
+        assert_eq!(family_horizon_cycles(ActuatorFamily::Boost), Some(3));
         assert_eq!(
             canonical_action_key(
                 ActuatorFamily::Boost,
                 ActionClass::BoostBackground,
                 ExplorationArm::BoostOmission
             ),
-            None
+            Some("boost:nice-only")
         );
     }
 }

@@ -15,10 +15,10 @@
 #   GATE 2 — PRE-SNAPSHOT: capture runtime_metrics.json + cycle count
 #            before swapping the binary. Used for post-deploy diff.
 #
-#   GATE 3 — POST-SNAPSHOT (90s after restart): honest AIS must stay within
-#            3 points of its pre-deploy value and above the safety floor,
-#            failures must stay 0, last_error must be null. Otherwise
-#            the script pauses and prints the exact scoped rollback command.
+#   GATE 3 — POST-SNAPSHOT (starting 90s after restart): verify cycle
+#            progress in the new daemon epoch, with zero failures/errors.
+#            Compare AIS only after maturity; before that, report pass-warming.
+#            On actual failure, print the exact scoped rollback command.
 #            Rollback runs only when --auto-revert was explicitly requested.
 #
 # Usage:
@@ -200,6 +200,32 @@ json.dump(m, sys.stdout)' \
   return 0
 }
 
+# The gate invokes the installed helper; it does not install or update it.
+reviewed_deployer_sha() {
+  local installed_sha reviewed_sha
+  [ -f "$DEPLOYER" ] && [ -x "$DEPLOYER" ] || return 1
+  installed_sha=$(sha256_file "$DEPLOYER") || return 1
+  reviewed_sha=$(sha256_file "$REPO_ROOT/scripts/apollo-deploy") || return 1
+  valid_hex_length "$installed_sha" 64 && [ "$installed_sha" = "$reviewed_sha" ] || return 1
+  printf '%s\n' "$installed_sha"
+}
+
+reject_deployer() {
+  red "[gate-0] installed root helper differs from reviewed repository helper or could not be verified."
+  red "[gate-0] stop: explicitly review/install the scoped helper first (requires authorization)."
+  exit 3
+}
+
+require_pinned_deployer() {
+  local current_sha
+  current_sha=$(reviewed_deployer_sha) || reject_deployer
+  [ "$current_sha" = "$VERIFIED_DEPLOYER_SHA" ] || reject_deployer
+}
+
+if [ "$DRY_RUN" != "1" ]; then
+  VERIFIED_DEPLOYER_SHA=$(reviewed_deployer_sha) || reject_deployer
+fi
+
 # ── Gate 1: test evidence ────────────────────────────────────────────
 if [ "$SKIP_TEST_CHECK" = "1" ]; then
   yellow "[gate-1] --skip-test-check set — bypassing test-diff requirement."
@@ -240,6 +266,11 @@ fi
 # actual full workspace gate before touching the installed daemon.
 "$REPO_ROOT/scripts/pipeline.sh" --skip-deploy
 apollo_verify_build_manifest
+
+# A build can take minutes; do not trust a different helper afterward.
+if [ "$DRY_RUN" != "1" ]; then
+  require_pinned_deployer
+fi
 
 # --risky pins the verified source and release artifacts across the pipeline.
 # Direct legacy invocations may omit this tuple, but a partial tuple fails.
@@ -344,6 +375,7 @@ codesign --force --sign - /private/tmp/apollo-optimizerd-candidate
 codesign --force --sign - /private/tmp/apollo-optimizerctl-candidate
 codesign --force --sign - /private/tmp/apollo-context-agent-candidate
 codesign --force --sign - /private/tmp/apollo-web-bridge-candidate
+require_pinned_deployer
 set +e
 DEPLOY_OUTPUT=$(sudo "$DEPLOYER" deploy \
   "$(sha256_file /private/tmp/apollo-optimizerd-candidate)" \
@@ -386,20 +418,21 @@ fi
 yellow "[gate-3] sleeping 90s for daemon to stabilize before health check..."
 sleep 90
 POST_SNAP="/tmp/apollo_post_snap_$$.json"
-capture_runtime_metrics "$POST_SNAP"
-# B.6 fix v2 (2026-06-10): ais_score serializes as 0.0 default from cycle 1
-# AIS is deliberately not a deploy gate while its post-restart windows are
-# fresh. Wait for basic daemon progress, then classify AIS only after the
-# longer maturity horizon. Crash/failure/error checks remain immediate.
-AIS_READY=$(python3 -c "import json; m=json.load(open('$POST_SNAP')); print(1 if m.get('cycles', 0) >= 800 else 0)")
+FIRST_POST_SNAP="/tmp/apollo_first_post_snap_$$.json"
+capture_runtime_metrics "$FIRST_POST_SNAP" || true
+cp "$FIRST_POST_SNAP" "$POST_SNAP"
+PROGRESS_VERDICT=$(apollo_deploy_progress_verdict "$PRE_SNAP" "$FIRST_POST_SNAP" "$POST_SNAP")
 WAITED=0
-while [ "$AIS_READY" = "0" ] && [ "$WAITED" -lt 720 ]; do
-  yellow "[gate-3] daemon warming (need cycles>=800) — waiting 30s (waited ${WAITED}s)..."
+while [ "$PROGRESS_VERDICT" = "wait-progress" ] && [ "$WAITED" -lt 90 ]; do
+  yellow "[gate-3] verifying same-epoch cycle progress — waiting 30s (waited ${WAITED}s)..."
   sleep 30
   WAITED=$((WAITED + 30))
-  capture_runtime_metrics "$POST_SNAP"
-  AIS_READY=$(python3 -c "import json; m=json.load(open('$POST_SNAP')); print(1 if m.get('cycles', 0) >= 800 else 0)")
+  capture_runtime_metrics "$POST_SNAP" || true
+  PROGRESS_VERDICT=$(apollo_deploy_progress_verdict "$PRE_SNAP" "$FIRST_POST_SNAP" "$POST_SNAP")
 done
+if [ "$PROGRESS_VERDICT" = "wait-progress" ]; then
+  PROGRESS_VERDICT=fail-no-progress
+fi
 POST_AIS=$(python3 -c "import json; print(json.load(open('$POST_SNAP')).get('ais_score', 0))")
 POST_FAILS=$(python3 -c "import json; print(json.load(open('$POST_SNAP')).get('failures', 0))")
 POST_ERR=$(python3 -c "import json; print(json.load(open('$POST_SNAP')).get('last_error', None))")
@@ -415,8 +448,11 @@ export APOLLO_AIS_ABSOLUTE_FLOOR="$AIS_ABSOLUTE_FLOOR"
 export APOLLO_AIS_MAX_REGRESSION="$AIS_MAX_REGRESSION"
 export APOLLO_AIS_BELOW_FLOOR_TOLERANCE="$AIS_BELOW_FLOOR_TOLERANCE"
 export APOLLO_AIS_COMPARISON_EPSILON="$AIS_COMPARISON_EPSILON"
-HEALTH_VERDICT=$(apollo_deploy_health_verdict \
-  "$PRE_AIS" "$POST_AIS" "$POST_CYCLES" "$POST_FAILS" "$POST_ERR" "$AIS_MATURE")
+HEALTH_VERDICT="$PROGRESS_VERDICT"
+if [ "$PROGRESS_VERDICT" = "progress" ]; then
+  HEALTH_VERDICT=$(apollo_deploy_health_verdict \
+    "$PRE_AIS" "$POST_AIS" "$POST_CYCLES" "$POST_FAILS" "$POST_ERR" "$AIS_MATURE")
+fi
 
 if [ "$HEALTH_VERDICT" = "pass" ] || [ "$HEALTH_VERDICT" = "pass-warming" ]; then
   green "[gate-3] PASS — health=$HEALTH_VERDICT failures=0 error=None cycles progressing AIS=$POST_AIS"

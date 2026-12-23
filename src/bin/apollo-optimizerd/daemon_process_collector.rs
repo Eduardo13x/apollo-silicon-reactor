@@ -46,10 +46,8 @@ pub fn build_process_tree(collector: &SystemCollector) -> ProcessTree {
 
 /// Pre-sleep unfreeze — release every SIGSTOP'd PID before the kernel suspends.
 ///
-/// `kIOMessageSystemWillSleep` fires ~30s before kernel suspension. Without
-/// releasing our frozen PIDs here, they remain ineligible for jetsam / compressor
-/// eviction during sleep, which forces macOS to kill more interactive helpers
-/// (widgets, extensions) to reclaim memory.
+/// Best effort if the loop runs before suspension. The IOKit callback does
+/// not hold up sleep for this; remaining entries go through wake recovery.
 ///
 /// A-B-A defense: `unfreeze_pids_verified` re-checks (pid, start_sec, name)
 /// identity before SIGCONT so PIDs recycled during the race window are skipped.
@@ -123,12 +121,19 @@ pub fn run_ghost_pid_reconciliation(
 ) {
     let mut frozen_guard = state.frozen_state.lock_recover();
     let before = frozen_guard.len();
-    let dead_pids: Vec<u32> = frozen_guard
-        .keys()
-        .copied()
-        .filter(|pid| !live_pids.contains(pid))
-        .collect();
-    frozen_guard.retain(|pid, _| live_pids.contains(pid));
+    frozen_guard.retain(|pid, entry| {
+        if live_pids.contains(pid) {
+            return true;
+        }
+        // Discard cached permission on doubt; keep the recovery obligation on doubt.
+        identity_cache.notify_exited(*pid);
+        crate::process_enrichment::invalidate_cached_enrich(*pid);
+        !apollo_engine::engine::daemon_helpers::frozen_birth_definitively_stale(
+            *pid,
+            entry.start_sec,
+            entry.start_usec,
+        )
+    });
     let removed = before - frozen_guard.len();
     if removed > 0 {
         tracing::info!(
@@ -139,10 +144,6 @@ pub fn run_ghost_pid_reconciliation(
         );
         write_frozen_state(frozen_state_path, &frozen_guard);
     }
-    for pid in dead_pids {
-        identity_cache.notify_exited(pid);
-        crate::process_enrichment::invalidate_cached_enrich(pid);
-    }
     display_turbo.gc_dead_pids(live_pids);
     drop(frozen_guard);
 
@@ -152,7 +153,7 @@ pub fn run_ghost_pid_reconciliation(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     use std::collections::HashMap;
@@ -183,7 +184,7 @@ mod tests {
     };
     use apollo_engine::engine::usage_model::UsageModel;
 
-    fn test_state() -> SharedState {
+    pub(crate) fn test_state() -> SharedState {
         SharedState {
             metrics: Arc::new(Mutex::new(MetricsState {
                 metrics: RuntimeMetrics::default(),
@@ -238,6 +239,7 @@ mod tests {
                     vm_consecutive_low: 0,
                     fs_consecutive_high: 0,
                     fs_consecutive_low: 0,
+                    last_proposed_values: Default::default(),
                 },
             })),
             usage: Arc::new(Mutex::new(UsageDomainState {
@@ -285,6 +287,7 @@ mod tests {
                 pressure_at_freeze: 0.8,
                 process_name: Some(id.name.clone()),
                 start_sec: id.start_sec,
+                start_usec: Some(id.start_usec),
                 original_jetsam_priority: None,
             },
         );
@@ -301,6 +304,10 @@ mod tests {
         );
 
         assert_eq!(identity_cache.len(), 0);
+        assert!(
+            state.frozen_state.lock_recover().contains_key(&me),
+            "a partial census must not erase same-birth recovery ownership"
+        );
     }
 
     #[test]
@@ -309,6 +316,7 @@ mod tests {
             applied_pids: vec![1],
             stale_pids: vec![2],
             failed_pids: vec![3],
+            ..apollo_engine::engine::daemon_helpers::UnfreezeOutcome::default()
         };
 
         let events = pre_sleep_unfreeze_events(22, &outcome);

@@ -116,6 +116,7 @@ pub struct WebFlowTickOutput {
 
 #[derive(Debug, Clone)]
 struct ActiveEpisode {
+    browser_session_id: OpaqueId,
     navigation_id: OpaqueId,
     site_bucket: Option<OpaqueBucket>,
     source: WebFlowSource,
@@ -124,6 +125,13 @@ struct ActiveEpisode {
     last_update_ms: u64,
     expires_at_ms: u64,
     hard_deadline_ms: u64,
+}
+
+impl ActiveEpisode {
+    fn matches_navigation(&self, event: &WebFlowEvent) -> bool {
+        self.browser_session_id == event.browser_session_id
+            && self.navigation_id == event.navigation_id
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -182,7 +190,10 @@ impl WebFlowController {
         self.expire(input.now_ms, &mut closed);
 
         let mut accepted_this_tick = 0u16;
-        for received in events {
+        for received in events
+            .into_iter()
+            .filter(|_| !input.sleeping && !input.kill_switch)
+        {
             if received.event.validate().is_err() || received.received_at_ms == 0 {
                 self.counters.invalid = self.counters.invalid.saturating_add(1);
                 continue;
@@ -212,10 +223,7 @@ impl WebFlowController {
         }
 
         if input.sleeping || input.kill_switch {
-            self.close_all(WebFlowClosure::Invalidated, input.now_ms, &mut closed);
-            self.last_phase = None;
-            self.last_source = None;
-            self.last_event_at_ms = None;
+            self.suspend(input.now_ms, &mut closed);
         }
 
         let constrained = !input.foreground_browser
@@ -260,6 +268,13 @@ impl WebFlowController {
         }
     }
 
+    pub fn suspend(&mut self, now_ms: u64, closed: &mut Vec<WebFlowEpisodeOutcome>) {
+        self.close_all(WebFlowClosure::Invalidated, now_ms, closed);
+        self.last_phase = None;
+        self.last_source = None;
+        self.last_event_at_ms = None;
+    }
+
     fn accept_sequence(&mut self, event: &WebFlowEvent, now_ms: u64) -> bool {
         if let Some(previous) = self.browser_sequences.get(&event.browser_session_id) {
             if event.sequence == previous.sequence {
@@ -301,8 +316,19 @@ impl WebFlowController {
         now_ms: u64,
         closed: &mut Vec<WebFlowEpisodeOutcome>,
     ) {
+        // Telemetry is not lifecycle evidence and cannot create/renew a lease.
+        if event.phase == WebFlowPhase::Vitals {
+            return;
+        }
         if event.phase.terminal() {
-            if let Some(episode) = self.active.remove(&event.tab_session_id) {
+            let matches = self
+                .active
+                .get(&event.tab_session_id)
+                .is_some_and(|episode| episode.matches_navigation(&event));
+            if let Some(episode) = matches
+                .then(|| self.active.remove(&event.tab_session_id))
+                .flatten()
+            {
                 let closure = match event.phase {
                     WebFlowPhase::Settled => WebFlowClosure::Settled,
                     WebFlowPhase::Failed => WebFlowClosure::Failed,
@@ -317,8 +343,11 @@ impl WebFlowController {
         if self
             .active
             .get(&event.tab_session_id)
-            .is_some_and(|episode| episode.navigation_id != event.navigation_id)
+            .is_some_and(|episode| !episode.matches_navigation(&event))
         {
+            if event.phase != WebFlowPhase::Started {
+                return;
+            }
             if let Some(previous) = self.active.remove(&event.tab_session_id) {
                 self.push_closed(previous, WebFlowClosure::Abandoned, now_ms, closed);
             }
@@ -344,6 +373,7 @@ impl WebFlowController {
             .active
             .entry(event.tab_session_id)
             .or_insert_with(|| ActiveEpisode {
+                browser_session_id: event.browser_session_id,
                 navigation_id: event.navigation_id,
                 site_bucket: event.site_bucket,
                 source: event.source,

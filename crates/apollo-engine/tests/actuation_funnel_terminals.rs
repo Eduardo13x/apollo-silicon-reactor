@@ -1,8 +1,8 @@
 //! Terminal reasons between a typed nomination and materialization.
 //!
-//! A healthy host must be able to materialize a bridged Apply. A recommendation
-//! that never becomes Apply must say why, and that reason must not be recorded
-//! as a resource block.
+//! A host with relevant demand must be able to materialize a bridged Apply. A
+//! recommendation that never becomes Apply must say why, and that reason must
+//! not be recorded as a resource block.
 
 use apollo_engine::engine::actuation_metrics::ActuationMetrics;
 use apollo_engine::engine::audit_types::DecisionReason;
@@ -24,8 +24,9 @@ use apollo_engine::engine::decision_ledger::{
 use apollo_engine::engine::rsi::GenerationId;
 use apollo_engine::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
 use apollo_engine::engine::unified_cognitive_heads::{
-    DecisionRoute, FloorBinding, HeadFactors, UnifiedHeads, WithholdReason,
-    DISRUPTIVE_APPLY_PROBABILITY_FLOOR,
+    session_funnel_stops, CognitiveFunnelStop, DecisionRoute, FactorPolarity, FloorBinding,
+    HeadFactors, PlanAbstentionReason, TeacherSignal, UnifiedHeads, WithholdReason,
+    DISRUPTIVE_APPLY_PROBABILITY_FLOOR, SOFT_APPLY_PROBABILITY_FLOOR,
 };
 use apollo_engine::engine::unified_cognitive_learning::{
     AttributionQuality, GateOutcome, LearningEpisode, MeasuredEffect, RlcdOutcomeFeedback,
@@ -58,12 +59,12 @@ fn state() -> UnifiedState {
         &capabilities,
         UnifiedStateInputs {
             generation: GenerationId(0),
-            workload: RegionInput::fresh(vec![0.1]),
-            memory: RegionInput::fresh(vec![0.27]),
-            scheduling: RegionInput::fresh(vec![0.1]),
-            visual: RegionInput::fresh(vec![0.1]),
-            io_network: RegionInput::fresh(vec![0.1]),
-            media: RegionInput::fresh(vec![0.1]),
+            workload: RegionInput::fresh(vec![0.8]),
+            memory: RegionInput::fresh(vec![0.8]),
+            scheduling: RegionInput::fresh(vec![0.8]),
+            visual: RegionInput::fresh(vec![0.8]),
+            io_network: RegionInput::fresh(vec![0.8]),
+            media: RegionInput::fresh(vec![0.8]),
             energy_thermal: RegionInput::fresh(vec![0.1]),
             survival: RegionInput::fresh(vec![0.1]),
             temporal_causal: RegionInput::fresh(vec![0.1]),
@@ -141,6 +142,10 @@ fn healthy_bridged_nomination_materializes_without_a_resource_block() {
     assert_eq!(report.materialized_count(), 1);
     assert_eq!(report.root_action_count(), 1);
     assert_eq!(report.count(MaterializationDisposition::Materialized), 1);
+    assert_eq!(
+        report.outcomes[0].proposal_id,
+        planned.decisions[0].proposal_id
+    );
     let bridge = report.bridge_resolution();
     assert_eq!(bridge.attempted, 1);
     assert_eq!(bridge.resolved, 1);
@@ -151,6 +156,205 @@ fn healthy_bridged_nomination_materializes_without_a_resource_block() {
     metrics.record_cycle(1, &CycleDecisionEvents::default());
     assert_eq!(metrics.blocked_by_reason.resource_gate, 0);
     assert_eq!(metrics.blocked, 0);
+}
+
+#[test]
+fn an_eligible_apply_is_materialized_before_admission_can_see_it() {
+    let state = state();
+    let planned = plan(&state, vec![boost(&state, 12, 0.90)]);
+    assert_eq!(planned.decisions.len(), 1);
+    let passed_floor = planned.decisions.len() as u64;
+    let report = CognitiveCore::materialize_unified_report(&planned);
+    let breakdown = report.terminal_breakdown();
+    assert!(breakdown.passed_floor_holds(passed_floor));
+    assert_eq!(breakdown.materialized, 1);
+    assert_eq!(breakdown.terminal_failure(), 0);
+    assert_eq!(
+        report.outcomes[0].proposal_id,
+        planned.decisions[0].proposal_id
+    );
+    assert_eq!(
+        report.outcomes[0].disposition,
+        MaterializationDisposition::Materialized
+    );
+    assert_eq!(report.actions.len(), 1);
+
+    let admitted = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions,
+        &report.actions,
+        &[],
+    );
+    assert_eq!(admitted.input, 1);
+    assert_eq!(admitted.admitted, 1);
+    assert_eq!(admitted.blocked, 0);
+    assert!(admitted.conserves());
+
+    let unknown = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions,
+        &[],
+        &[(report.actions[0].clone(), "not-a-known-gate")],
+    );
+    assert_eq!(unknown.admitted, 0);
+    assert_eq!(unknown.blocked, 1);
+    assert_eq!(unknown.blocked_unknown, 1);
+    assert_eq!(unknown.classes.unknown, 1);
+    assert!(unknown.conserves());
+
+    let expired = CognitiveCore::materialize_unified_report_at(&planned, planned.identity, true);
+    let expired_breakdown = expired.terminal_breakdown();
+    assert!(expired_breakdown.passed_floor_holds(passed_floor));
+    assert_eq!(expired_breakdown.materialized, 0);
+    assert_eq!(expired_breakdown.expired, 1);
+    assert!(expired.actions.is_empty());
+    let not_admission = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &expired.actions,
+        &[],
+        &[],
+    );
+    assert_eq!(not_admission.input, 0);
+    assert_eq!(not_admission.admitted, 0);
+    assert_eq!(not_admission.blocked, 0);
+    assert_eq!(
+        apollo_engine::engine::cognitive_model::materialization_terminal_detail(
+            expired.outcomes[0].terminal_reason
+        ),
+        Some("expired")
+    );
+
+    let decision = &planned.decisions[0];
+    let mut admitted_context =
+        apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
+            planned.identity,
+            decision.intent.clone(),
+            decision.support.clone(),
+            decision.expected.clone(),
+            decision.producer_probability,
+            decision.producer_confidence,
+            Some(decision.proposal_id),
+        )
+        .unwrap();
+    assert!(
+        apollo_engine::engine::cognitive_contract::stamp_materialization_for_proposal(
+            std::slice::from_mut(&mut admitted_context),
+            report.outcomes[0].proposal_id,
+            report.outcomes[0].materialization_id,
+            report.outcomes[0].terminal_reason,
+        )
+    );
+    let mut admitted_contexts = [admitted_context];
+    apollo_engine::engine::cognitive_contract::stamp_matching_admissions(
+        &mut admitted_contexts,
+        &report.actions,
+        &[],
+    );
+    let mut applied = CycleDecisionEvents::default();
+    applied.push(
+        apollo_engine::engine::execute_actions::decision_event_for_root_action(
+            &report.actions[0],
+            ActuatorDecisionOutcome::Applied,
+            "applied".to_string(),
+        ),
+    );
+    assert_eq!(applied.attach_cognitive_contexts(&admitted_contexts), 1);
+    applied.stamp_execution_lineage();
+    let stamped = applied.as_slice()[0]
+        .proposal
+        .cognitive_context
+        .as_ref()
+        .unwrap();
+    assert_eq!(stamped.proposal_id(), Some(decision.proposal_id));
+    assert_eq!(
+        stamped.materialization_id(),
+        Some(report.outcomes[0].materialization_id)
+    );
+    assert_eq!(stamped.admission_reason(), "admitted");
+    assert_eq!(stamped.execution_result(), "applied");
+    let admission_id = stamped.admission_id().unwrap();
+    assert_eq!(
+        stamped.execution_id(),
+        Some(apollo_engine::engine::cognitive_contract::execution_id_for(
+            admission_id,
+            "applied"
+        ))
+    );
+    applied.events_mut()[0].set_cycle(4);
+    let mut ledger = apollo_engine::engine::decision_ledger::DecisionLedger::new();
+    let settled = ledger.ingest_cycle_events(&mut applied);
+    assert_eq!(settled.len(), 1);
+    assert!(settled[0].empirical_intervention_eligible());
+    assert_eq!(
+        settled[0]
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .execution_result(),
+        "applied"
+    );
+    assert!(ledger.learning_ready(4).is_empty());
+
+    let mut blocked_context =
+        apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
+            planned.identity,
+            decision.intent.clone(),
+            decision.support.clone(),
+            decision.expected.clone(),
+            decision.producer_probability,
+            decision.producer_confidence,
+            Some(decision.proposal_id),
+        )
+        .unwrap();
+    blocked_context.stamp_materialization(
+        report.outcomes[0].materialization_id,
+        report.outcomes[0].terminal_reason,
+    );
+    let mut blocked_contexts = [blocked_context];
+    apollo_engine::engine::cognitive_contract::stamp_matching_admissions(
+        &mut blocked_contexts,
+        &[],
+        &[(report.actions[0].clone(), "not-a-known-gate")],
+    );
+    let mut blocked = CycleDecisionEvents::default();
+    blocked.push(
+        apollo_engine::engine::execute_actions::decision_event_for_root_action(
+            &report.actions[0],
+            ActuatorDecisionOutcome::Blocked,
+            "not-a-known-gate".to_string(),
+        ),
+    );
+    assert_eq!(blocked.attach_cognitive_contexts(&blocked_contexts), 1);
+    blocked.stamp_execution_lineage();
+    let refused = blocked.as_slice()[0]
+        .proposal
+        .cognitive_context
+        .as_ref()
+        .unwrap();
+    assert_eq!(refused.admission_reason(), "not-a-known-gate");
+    assert!(refused.execution_id().is_none());
+}
+
+#[test]
+fn runtime_surfaces_veto_terminals_and_keeps_the_plan_conserved() {
+    let state = state();
+    let generation = CognitiveGeneration::new(GenerationId(0), None, 1);
+    let mut runtime = CognitiveRuntime::from_generation(CognitiveRollout::Active, generation)
+        .expect("valid generation");
+    let veto = TeacherSignal::new(
+        EvidenceOrigin::try_new(12, SignalFamily::Causal, ExpertId::Causal, 500).unwrap(),
+        0.95,
+        FactorPolarity::Veto,
+    )
+    .unwrap();
+
+    let output = runtime.decide(CognitiveRequest {
+        state: Some(state.clone()),
+        factors: HeadFactors::try_new(vec![veto]).unwrap(),
+        nominations: vec![boost(&state, 12, 0.90), boost(&state, 13, 0.90)],
+        ..CognitiveRequest::default()
+    });
+
+    assert_eq!(output.status.decisive_vetoed, 2);
+    assert_eq!(output.status.terminal_conservation_mismatches, 0);
 }
 
 #[test]
@@ -254,6 +458,27 @@ fn admission_keeps_an_unknown_block_reason_and_does_not_admit_it() {
         classify_admission_block("process identity changed before prewarm execution"),
         AdmissionBlockClass::Stale
     );
+    assert_eq!(
+        classify_admission_block("continuity-guardian:pressure-stale"),
+        AdmissionBlockClass::Continuity
+    );
+    assert_eq!(
+        classify_admission_block("survival-mode"),
+        AdmissionBlockClass::Survival
+    );
+    let continuity = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions[..1],
+        &[],
+        &[(
+            report.actions[0].clone(),
+            "continuity-guardian:pressure-stale",
+        )],
+    );
+    assert_eq!(continuity.classes.continuity, 1);
+    assert_eq!(continuity.classes.survival, 0);
+    assert_eq!(continuity.classes.stale, 0);
+    assert_eq!(continuity.classes.pressure, 0);
+    assert!(continuity.conserves());
     assert!(admission.conserves());
 }
 
@@ -374,7 +599,7 @@ fn old_umbrella_resource_gate_counter_migrates_without_losing_history() {
 
     assert_eq!(reasons["resource_gate"], 0);
     assert_eq!(reasons["legacy_resource_gate"], 7);
-    assert_eq!(persisted["schema_version"], 4);
+    assert_eq!(persisted["schema_version"], 5);
 }
 
 #[test]
@@ -634,6 +859,50 @@ fn restore_does_not_promote_a_below_floor_recommendation() {
     );
 }
 
+#[test]
+fn continuity_and_survival_do_not_rename_an_apply_floor_stop() {
+    let state = state();
+    let mut weak = boost(&state, 12, 0.55);
+    weak.origin = origin(101);
+    let planned = plan(&state, vec![weak, boost(&state, 15, 0.90)]);
+    assert_eq!(planned.decisions.len(), 1);
+    assert_eq!(planned.recommendations.len(), 1);
+    assert_eq!(
+        planned.recommendations[0].withhold,
+        Some(WithholdReason::BelowApplyFloor)
+    );
+    let report = CognitiveCore::materialize_unified_report(&planned);
+    assert_eq!(report.bridge_resolution().attempted, 1);
+    assert_eq!(report.materialized_count(), 1);
+
+    let stopped = session_funnel_stops(31_000, 0, 0, true, true);
+    assert_eq!(stopped.cognitive, CognitiveFunnelStop::BelowApplyFloor);
+    assert!(stopped.continuity_side_lane);
+    assert!(stopped.survival_simulation);
+
+    let cleared = session_funnel_stops(31_000, 1, 1, true, true);
+    assert_eq!(cleared.cognitive, CognitiveFunnelStop::Materialized);
+    assert!(cleared.continuity_side_lane);
+    assert!(cleared.survival_simulation);
+
+    let mut events = CycleDecisionEvents::default();
+    let mut continuity = ActuatorDecisionEvent::local(
+        "markov_prewarm:cache",
+        "Editor",
+        1,
+        ActuatorDecisionOutcome::Blocked,
+        "markov",
+        "continuity",
+    );
+    continuity.detail = "continuity".into();
+    events.push(continuity);
+    let mut metrics = ActuationMetrics::default();
+    metrics.record_cycle(1, &events);
+    assert_eq!(metrics.blocked_by_reason.continuity, 1);
+    assert_eq!(metrics.cognitive_receipts.applied, 0);
+    assert_eq!(metrics.applied, 0);
+}
+
 fn legacy_prior(state: &UnifiedState, intent: UnifiedIntent, group: u64) -> ActionNomination {
     ActionNomination::try_new(
         state.identity,
@@ -684,12 +953,12 @@ fn state_with_stale_scheduling() -> UnifiedState {
         &capabilities,
         UnifiedStateInputs {
             generation: GenerationId(0),
-            workload: RegionInput::fresh(vec![0.1]),
-            memory: RegionInput::fresh(vec![0.27]),
-            scheduling: RegionInput::stale(vec![0.1]),
-            visual: RegionInput::fresh(vec![0.1]),
-            io_network: RegionInput::fresh(vec![0.1]),
-            media: RegionInput::fresh(vec![0.1]),
+            workload: RegionInput::fresh(vec![0.8]),
+            memory: RegionInput::fresh(vec![0.8]),
+            scheduling: RegionInput::stale(vec![0.8]),
+            visual: RegionInput::fresh(vec![0.8]),
+            io_network: RegionInput::fresh(vec![0.8]),
+            media: RegionInput::fresh(vec![0.8]),
             energy_thermal: RegionInput::fresh(vec![0.1]),
             survival: RegionInput::fresh(vec![0.1]),
             temporal_causal: RegionInput::fresh(vec![0.1]),
@@ -892,6 +1161,7 @@ fn every_materialization_disposition_has_its_own_counter() {
             .into_iter()
             .enumerate()
             .map(|(index, disposition)| MaterializationOutcome {
+                proposal_id: planned.decisions[0].proposal_id,
                 intent: intent.clone(),
                 disposition,
                 decision_index: index as u32,
@@ -1065,9 +1335,9 @@ fn measured_episode(
             utility,
             quality: 0.8,
         }),
-        materialization_id: None,
-        admission_id: None,
-        execution_id: None,
+        materialization_id: Some(id.saturating_add(1)),
+        admission_id: Some(id.saturating_add(2)),
+        execution_id: Some(id.saturating_add(3)),
         execution_result: String::new(),
     }
 }
@@ -1360,12 +1630,12 @@ fn state_at_pressure(pressure: f32) -> UnifiedState {
         &capabilities,
         UnifiedStateInputs {
             generation: GenerationId(0),
-            workload: RegionInput::fresh(vec![0.1]),
-            memory: RegionInput::fresh(vec![0.27]),
-            scheduling: RegionInput::fresh(vec![0.1]),
-            visual: RegionInput::fresh(vec![0.1]),
-            io_network: RegionInput::fresh(vec![0.1]),
-            media: RegionInput::fresh(vec![0.1]),
+            workload: RegionInput::fresh(vec![0.8]),
+            memory: RegionInput::fresh(vec![0.8]),
+            scheduling: RegionInput::fresh(vec![0.8]),
+            visual: RegionInput::fresh(vec![0.8]),
+            io_network: RegionInput::fresh(vec![0.8]),
+            media: RegionInput::fresh(vec![0.8]),
             energy_thermal: RegionInput::fresh(vec![0.1]),
             survival: RegionInput::fresh(vec![0.1]),
             temporal_causal: RegionInput::fresh(vec![0.1]),
@@ -1409,9 +1679,9 @@ fn family_episode(
             utility,
             quality: 0.90,
         }),
-        materialization_id: None,
-        admission_id: None,
-        execution_id: None,
+        materialization_id: Some(id.saturating_add(1)),
+        admission_id: Some(id.saturating_add(2)),
+        execution_id: Some(id.saturating_add(3)),
         execution_result: String::new(),
     }
 }
@@ -1475,6 +1745,252 @@ fn measured_effectiveness_reaches_the_bridge_without_moving_floors() {
     assert_eq!(bridge.bridge_resolution().attempted, 1);
     assert_eq!(bridge.materialized_count(), 1);
     assert!(output.may_materialize);
+}
+
+#[test]
+fn admitted_apply_keeps_one_lineage_and_a_governor_sysctl_does_not_count() {
+    let host = state_at_pressure(0.20);
+    let generation = CognitiveGeneration::new(GenerationId(0), None, 1);
+    let mut runtime =
+        CognitiveRuntime::from_generation(CognitiveRollout::Active, generation).unwrap();
+    let boost_intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+        target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+        rationale: IntentRationale {
+            reason: "interactive".into(),
+            decision_reason: DecisionReason::InteractiveFocus,
+        },
+    });
+    let mut helpful = Vec::new();
+    for id in 1..=8 {
+        helpful.push(family_episode(
+            host.identity,
+            id,
+            boost_intent.clone(),
+            0.40,
+            0.90,
+            ActuatorObjective::Responsiveness,
+        ));
+    }
+    train(&mut runtime, &host, helpful);
+
+    let mut strong = boost(&host, 7, 0.80);
+    strong.uncertainty = BoundedProbability::try_new(0.30).unwrap();
+    strong.expected.objective = ActuatorObjective::Responsiveness;
+    strong.expected.horizon_cycles = 2;
+    let output = runtime.decide(CognitiveRequest {
+        state: Some(host.clone()),
+        nominations: vec![strong],
+        ..CognitiveRequest::default()
+    });
+    let plan = output.plan.expect("plan");
+    let decision = &plan.decisions[0];
+    let report = CognitiveCore::materialize_unified_report(&plan);
+    assert_eq!(report.actions.len(), 1);
+    let governor = apollo_engine::engine::types::RootAction::set_sysctl(
+        "vm.compressor_eval_period_in_msecs",
+        "500",
+        "governor",
+        DecisionReason::PressureContext,
+    );
+    let foreign = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions,
+        &[governor.clone()],
+        &[],
+    );
+    assert!(foreign.conserves());
+    assert_eq!(foreign.admitted, 0);
+    assert_eq!(foreign.unattributed, 1);
+    let missing = apollo_engine::engine::cognitive_model::close_unattributed_admission(
+        &report.actions,
+        &[governor.clone()],
+        &[],
+    );
+    assert_eq!(missing.len(), 1);
+    assert_eq!(missing[0].1, "admission-unattributed");
+    let closed = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions,
+        &[governor],
+        &missing,
+    );
+    assert!(closed.conserves());
+    assert_eq!(closed.admitted, 0);
+    assert_eq!(closed.blocked, 1);
+    assert_eq!(closed.unattributed, 0);
+    assert_eq!(closed.blocked_unknown, 1);
+    assert_eq!(closed.unknown_reason, Some("admission-unattributed"));
+
+    let matched = apollo_engine::engine::cognitive_model::account_unified_admission(
+        &report.actions,
+        &report.actions,
+        &[],
+    );
+    assert!(matched.conserves());
+    assert_eq!(matched.admitted, 1);
+    assert!(
+        apollo_engine::engine::cognitive_model::close_unattributed_admission(
+            &report.actions,
+            &report.actions,
+            &[],
+        )
+        .is_empty()
+    );
+    let outcome = &report.outcomes[0];
+    let mut context = apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
+        plan.identity,
+        decision.intent.clone(),
+        decision.support.clone(),
+        decision.expected.clone(),
+        decision.producer_probability,
+        decision.producer_confidence,
+        Some(decision.proposal_id),
+    )
+    .unwrap();
+    context.stamp_materialization(outcome.materialization_id, outcome.terminal_reason);
+    let mut unexplained = [context.clone()];
+    apollo_engine::engine::cognitive_contract::stamp_matching_admissions(
+        &mut unexplained,
+        &[],
+        &missing,
+    );
+    assert_eq!(unexplained[0].admission_reason(), "admission-unattributed");
+    assert!(unexplained[0].admission_id().is_some_and(|id| id != 0));
+    let mut contexts = [context];
+    apollo_engine::engine::cognitive_contract::stamp_matching_admissions(
+        &mut contexts,
+        &report.actions,
+        &[],
+    );
+    let admission_id = contexts[0].admission_id().expect("admission");
+    let execution_id =
+        apollo_engine::engine::cognitive_contract::execution_id_for(admission_id, "applied");
+    contexts[0].stamp_execution(execution_id, "applied");
+    let before = runtime.learning().rlcd_summary().observations;
+    runtime
+        .observe(LearningEpisode {
+            identity: host.identity,
+            decision_id: DecisionId(9),
+            proposed: decision.intent.clone(),
+            gate: GateOutcome::Admitted,
+            terminal_reason: String::new(),
+            evidence: BoundedSupportSet::new(),
+            tier: EvidenceTier::Gold,
+            attribution: AttributionQuality::Local,
+            effect: Some(MeasuredEffect {
+                utility_delta: 0.40,
+                confidence: 1.0,
+            }),
+            predicted_effectiveness: Some(0.90),
+            rlcd_feedback: Some(RlcdOutcomeFeedback {
+                objective: ActuatorObjective::Responsiveness,
+                horizon_cycles: 2,
+                pressure_before: 0.20,
+                effective: true,
+                utility: 0.40,
+                quality: 0.90,
+            }),
+            materialization_id: contexts[0].materialization_id(),
+            admission_id: contexts[0].admission_id(),
+            execution_id: contexts[0].execution_id(),
+            execution_result: contexts[0].execution_result().to_string(),
+        })
+        .expect("lineage-backed measurement");
+    assert!(runtime.learning().rlcd_summary().observations > before);
+    assert_eq!(runtime.learning().action_authority(), 0.5);
+    assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+}
+
+#[test]
+fn negative_evidence_reduces_the_same_familys_future_eligibility() {
+    let host = state_at_pressure(0.20);
+    let generation = CognitiveGeneration::new(GenerationId(0), None, 1);
+    let mut runtime =
+        CognitiveRuntime::from_generation(CognitiveRollout::Active, generation).unwrap();
+    let boost_intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+        target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+        rationale: IntentRationale {
+            reason: "interactive".into(),
+            decision_reason: DecisionReason::InteractiveFocus,
+        },
+    });
+    let mut helpful = Vec::new();
+    for id in 1..=8 {
+        helpful.push(family_episode(
+            host.identity,
+            id,
+            boost_intent.clone(),
+            0.40,
+            0.90,
+            ActuatorObjective::Responsiveness,
+        ));
+    }
+    train(&mut runtime, &host, helpful);
+    assert_eq!(runtime.learning().action_authority(), 0.5);
+    assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+    assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
+
+    let mut opened = boost(&host, 7, 0.80);
+    opened.uncertainty = BoundedProbability::try_new(0.30).unwrap();
+    opened.expected.objective = ActuatorObjective::Responsiveness;
+    opened.expected.horizon_cycles = 2;
+    let opened_output = runtime.decide(CognitiveRequest {
+        state: Some(host.clone()),
+        nominations: vec![opened],
+        ..CognitiveRequest::default()
+    });
+    let opened_plan = opened_output.plan.expect("plan");
+    assert_eq!(opened_output.status.rlcd_lookup.ready, 1);
+    assert_eq!(opened_output.status.rlcd_lookup.evaluated, 1);
+    assert_eq!(opened_plan.decisions.len(), 1);
+    assert_eq!(
+        CognitiveCore::materialize_unified_report(&opened_plan)
+            .bridge_resolution()
+            .attempted,
+        1
+    );
+
+    let mut harmful = Vec::new();
+    for id in 101..=140 {
+        harmful.push(family_episode(
+            host.identity,
+            id,
+            boost_intent.clone(),
+            -1.0,
+            0.90,
+            ActuatorObjective::Responsiveness,
+        ));
+    }
+    for episode in harmful {
+        runtime.observe(episode).expect("negative boost evidence");
+    }
+    assert!(runtime.learning().action_authority() < 0.5);
+
+    let mut later = boost(&host, 7, 0.80);
+    later.uncertainty = BoundedProbability::try_new(0.30).unwrap();
+    later.expected.objective = ActuatorObjective::Responsiveness;
+    later.expected.horizon_cycles = 2;
+    let later_output = runtime.decide(CognitiveRequest {
+        state: Some(host),
+        nominations: vec![later],
+        ..CognitiveRequest::default()
+    });
+    let later_plan = later_output.plan.expect("plan");
+    assert_eq!(later_output.status.rlcd_lookup.ready, 2);
+    assert_eq!(later_output.status.rlcd_lookup.evaluated, 2);
+    assert!(later_plan.decisions.is_empty());
+    assert!(later_plan.recommendations.is_empty());
+    assert_eq!(later_plan.abstentions.len(), 1);
+    assert_eq!(
+        later_plan.abstentions[0].reason,
+        PlanAbstentionReason::LowProbability
+    );
+    assert!(later_plan.abstentions[0].probability.get() < 0.50);
+    assert_eq!(
+        CognitiveCore::materialize_unified_report(&later_plan)
+            .bridge_resolution()
+            .attempted,
+        0
+    );
+    assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
 }
 
 #[test]

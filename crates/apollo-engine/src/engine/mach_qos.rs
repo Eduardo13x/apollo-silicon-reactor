@@ -21,9 +21,84 @@
 //!
 //! Requirements:
 //!   - The daemon must run as root to call task_for_pid() on other processes.
-//!   - SIP does NOT block task_policy_set for root daemons.
+//!   - Root is not sufficient for every task port; SIP and macOS protections
+//!     remain authoritative. Scheduling hints do not pin physical P/E cores.
 
 use std::collections::{HashMap, HashSet};
+
+#[cfg(any(target_os = "macos", test))]
+fn write_qos_if_changed_with<Read, Write>(
+    requested: (i32, i32),
+    mut read: Read,
+    mut write: Write,
+) -> Result<bool, i32>
+where
+    Read: FnMut() -> Option<(i32, i32)>,
+    Write: FnMut() -> Result<(), i32>,
+{
+    if read() == Some(requested) {
+        return Ok(false);
+    }
+    write().map(|()| true)
+}
+
+#[cfg(target_os = "macos")]
+fn read_task_qos_policy(port: ffi::MachPortT) -> Option<ffi::TaskQosPolicy> {
+    let mut policy = ffi::TaskQosPolicy {
+        task_latency_qos_tier: 0,
+        task_throughput_qos_tier: 0,
+    };
+    let mut count = mach_sys::TASK_QOS_POLICY_COUNT;
+    let mut get_default = 0;
+    // XNU TASK_OVERRIDE_QOS_POLICY returns the requested override, not a
+    // guessed scheduler residency or a potentially stale userspace cache.
+    let kr = unsafe {
+        ffi::task_policy_get(
+            port,
+            mach_sys::TASK_POLICY_QOS,
+            &mut policy as *mut _ as *mut std::ffi::c_void,
+            &mut count,
+            &mut get_default,
+        )
+    };
+    (kr == mach_sys::KERN_SUCCESS && count == mach_sys::TASK_QOS_POLICY_COUNT && get_default == 0)
+        .then_some(policy)
+}
+
+#[cfg(target_os = "macos")]
+fn write_task_qos_policy_if_changed(
+    port: ffi::MachPortT,
+    policy: &ffi::TaskQosPolicy,
+    probe_readback: bool,
+) -> Result<bool, i32> {
+    write_qos_if_changed_with(
+        (
+            policy.task_latency_qos_tier,
+            policy.task_throughput_qos_tier,
+        ),
+        || {
+            probe_readback
+                .then(|| read_task_qos_policy(port))
+                .flatten()
+                .map(|p| (p.task_latency_qos_tier, p.task_throughput_qos_tier))
+        },
+        || {
+            let kr = unsafe {
+                ffi::task_policy_set(
+                    port,
+                    mach_sys::TASK_POLICY_QOS,
+                    policy as *const _ as *const std::ffi::c_void,
+                    mach_sys::TASK_QOS_POLICY_COUNT,
+                )
+            };
+            if kr == mach_sys::KERN_SUCCESS {
+                Ok(())
+            } else {
+                Err(kr)
+            }
+        },
+    )
+}
 
 // ── Low-level FFI ─────────────────────────────────────────────────────────────
 
@@ -57,7 +132,10 @@ pub mod mach_sys {
 
     // Thread policy flavors
     pub const THREAD_LATENCY_QOS_POLICY: i32 = 7;
-    pub const THREAD_THROUGHPUT_QOS_POLICY: i32 = 5;
+    // MacOSX.sdk mach/thread_policy.h: 5 is THREAD_BACKGROUND_POLICY;
+    // THREAD_THROUGHPUT_QOS_POLICY is 8. The old flavor could mutate
+    // background policy instead of throughput if the r18 veto were lifted.
+    pub const THREAD_THROUGHPUT_QOS_POLICY: i32 = 8;
     pub const THREAD_LATENCY_QOS_POLICY_COUNT: u32 = 1;
     pub const THREAD_THROUGHPUT_QOS_POLICY_COUNT: u32 = 1;
 
@@ -229,6 +307,13 @@ mod ffi {
             policy_info: *const c_void,
             count: MachMsgTypeNumberT,
         ) -> KernReturnT;
+        pub fn task_policy_get(
+            task: MachPortT,
+            flavor: TaskPolicyFlavorT,
+            policy_info: *mut c_void,
+            count: *mut MachMsgTypeNumberT,
+            get_default: *mut c_int,
+        ) -> KernReturnT;
         pub fn proc_pidpath(pid: pid_t, buffer: *mut u8, buffersize: u32) -> c_int;
         pub fn mach_port_deallocate(target_task: MachPortT, name: MachPortT) -> KernReturnT;
 
@@ -254,6 +339,13 @@ mod ffi {
             policy_info: *const c_void,
             count: MachMsgTypeNumberT,
         ) -> KernReturnT;
+        pub fn thread_policy_get(
+            thread: MachPortT,
+            flavor: c_int,
+            policy_info: *mut c_void,
+            count: *mut MachMsgTypeNumberT,
+            get_default: *mut c_int,
+        ) -> KernReturnT;
 
         // VM deallocation for thread_list cleanup.
         // On macOS, mach_vm_deallocate uses mach_vm_address_t (u64) and
@@ -261,7 +353,7 @@ mod ffi {
         pub fn vm_deallocate(target_task: MachPortT, address: usize, size: usize) -> KernReturnT;
 
         // Host + processor set enumeration (for batch task enumeration).
-        pub fn mach_host_self() -> MachPortT;
+
         pub fn host_processor_sets(
             host: MachPortT,
             pset_list: *mut *mut MachPortT,
@@ -326,9 +418,9 @@ pub enum ThreadPattern {
 #[derive(Debug, Clone)]
 pub struct ThreadAnalysis {
     /// Indices of hot threads (high CPU delta).
-    pub hot: Vec<u32>,
+    pub hot: Vec<u64>,
     /// Indices of cold threads (waiting, low CPU).
-    pub cold: Vec<u32>,
+    pub cold: Vec<u64>,
     /// Detected pattern.
     pub pattern: ThreadPattern,
     /// Total thread count.
@@ -421,6 +513,9 @@ pub enum MachQoSTerminal {
     ThreadEnumerationFailed,
     ThreadListEmpty,
     ThreadIndexOutOfRange,
+    /// The exact thread exists, but no verified original policies and durable
+    /// per-thread restoration obligation exist before its first Mach write.
+    UndoNotDurable,
     PolicySetCompleted,
     UnsupportedPlatform,
 }
@@ -508,7 +603,124 @@ pub struct ThreadQoSOutcome {
     pub mutated: bool,
     pub partial: bool,
     pub applied_policies: u8,
+    #[serde(default)]
+    pub native_readback_verified: bool,
+    #[serde(default)]
+    pub durable_undo_present: bool,
     pub diagnostics: MachQoSDiagnostics,
+}
+
+/// A native observation, not yet an actuator receipt or recovery authority.
+/// XNU distinguishes an explicit policy from a default result; serializing a
+/// default's current numeric tier cannot authorize restoring it as explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeThreadPolicyValue {
+    pub value: i32,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NativeThreadPolicySnapshot {
+    pub pid: u32,
+    pub start_sec: u64,
+    pub start_usec: u64,
+    /// XNU thread_identifier_info.thread_id, never an enumeration position.
+    pub thread_id: u64,
+    pub latency: NativeThreadPolicyValue,
+    pub throughput: NativeThreadPolicyValue,
+    pub affinity: NativeThreadPolicyValue,
+}
+
+impl NativeThreadPolicySnapshot {
+    pub fn belongs_to(&self, pid: u32, birth: (u64, u64), thread_id: u64) -> bool {
+        pid != 0
+            && self.pid == pid
+            && birth.0 != 0
+            && birth.1 < 1_000_000
+            && (self.start_sec, self.start_usec) == birth
+            && thread_id != 0
+            && self.thread_id == thread_id
+    }
+
+    /// An implicit default cannot be reproduced by treating its current
+    /// numeric policy as an explicit prior value. Remain fail-closed until a
+    /// separately verified default-policy restore procedure exists.
+    pub fn has_exact_explicit_prior(&self) -> bool {
+        self.pid != 0
+            && self.start_sec != 0
+            && self.start_usec < 1_000_000
+            && self.thread_id != 0
+            && !self.latency.is_default
+            && !self.throughput.is_default
+            && !self.affinity.is_default
+    }
+
+    /// A read-only XNU observation MAY verify a requested QoS value. It does
+    /// not prove that Apollo caused it, that the policy survived a horizon,
+    /// that affinity was restored, or that any durable undo was persisted.
+    pub fn matches_requested_qos(
+        &self,
+        pid: u32,
+        birth: (u64, u64),
+        thread_id: u64,
+        tier: ThreadTier,
+    ) -> bool {
+        let (latency, throughput) = thread_qos_tier_values(tier);
+        self.belongs_to(pid, birth, thread_id)
+            && !self.latency.is_default
+            && !self.throughput.is_default
+            && self.latency.value == latency
+            && self.throughput.value == throughput
+    }
+}
+
+fn thread_qos_tier_values(tier: ThreadTier) -> (i32, i32) {
+    use self::mach_sys::*;
+    match tier {
+        ThreadTier::Interactive => (LATENCY_QOS_TIER_0, THROUGHPUT_QOS_TIER_0),
+        ThreadTier::Utility => (LATENCY_QOS_TIER_2, THROUGHPUT_QOS_TIER_2),
+        ThreadTier::Background => (LATENCY_QOS_TIER_5, THROUGHPUT_QOS_TIER_5),
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn native_thread_policy_read(
+    port: ffi::MachPortT,
+    flavor: i32,
+) -> Option<NativeThreadPolicyValue> {
+    let mut policy_value: i32 = 0;
+    let mut count: ffi::MachMsgTypeNumberT = 1;
+    let mut get_default: libc::c_int = 0;
+    let status = ffi::thread_policy_get(
+        port,
+        flavor,
+        (&mut policy_value as *mut i32).cast(),
+        &mut count,
+        &mut get_default,
+    );
+    (status == mach_sys::KERN_SUCCESS && count == 1 && (get_default == 0 || get_default == 1))
+        .then_some(NativeThreadPolicyValue {
+            value: policy_value,
+            is_default: get_default != 0,
+        })
+}
+
+/// The ThreadPolicyEffector's syscall success is not independent XNU readback
+/// and cannot mean a lasting reversible treatment by itself.
+fn thread_qos_policy_write_precondition(
+    original_policies_captured: bool,
+    per_thread_undo_durable: bool,
+) -> bool {
+    original_policies_captured && per_thread_undo_durable
+}
+
+/// THREAD_AFFINITY_POLICY is a *separate* kernel mutation from the latency
+/// and throughput setters and requires its own original state and exact undo.
+fn thread_affinity_write_precondition(
+    original_affinity_captured: bool,
+    affinity_undo_durable: bool,
+) -> bool {
+    original_affinity_captured && affinity_undo_durable
 }
 
 impl ThreadQoSOutcome {
@@ -525,8 +737,21 @@ impl ThreadQoSOutcome {
             mutated: applied_policies > 0,
             partial: applied_policies == 1,
             applied_policies,
+            native_readback_verified: false,
+            durable_undo_present: false,
             diagnostics,
         }
+    }
+
+    /// Only separately verified per-thread XNU readback backed by a durable
+    /// exact-thread undo may grant empirical Applied attribution.
+    pub fn applied_credit_authorized(&self) -> bool {
+        self.mutated
+            && !self.partial
+            && self.applied_policies == 2
+            && self.diagnostics.terminal == MachQoSTerminal::PolicySetCompleted
+            && self.native_readback_verified
+            && self.durable_undo_present
     }
 
     pub fn failure_kind(&self) -> Option<MachQoSFailureKind> {
@@ -558,6 +783,52 @@ fn classify_mach_failure(stage: MachQoSStage, code: i32) -> MachQoSFailureKind {
         }
         _ => MachQoSFailureKind::KernelError,
     }
+}
+
+fn kern_return_code(error: &str) -> Option<i32> {
+    let rest = error.split("kern_return=").nth(1)?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+/// Errno for a Mach receipt. A restriction stays `EPERM`. Any other kern
+/// return stays 0 so it is not relabeled as a permission denial.
+pub fn mach_error_errno(error: &str) -> i32 {
+    let Some(code) = kern_return_code(error) else {
+        return 0;
+    };
+    let stage = if error.contains("task_for_pid") {
+        MachQoSStage::TaskForPid
+    } else {
+        MachQoSStage::ThreadLatencyPolicySet
+    };
+    match classify_mach_failure(stage, code) {
+        MachQoSFailureKind::Restricted => libc::EPERM,
+        MachQoSFailureKind::InvalidRequest
+        | MachQoSFailureKind::ResourceUnavailable
+        | MachQoSFailureKind::KernelError => 0,
+    }
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn find_thread(ports: &[u32], id: u64, identify: impl Fn(u32) -> Option<u64>) -> Option<u32> {
+    if id == 0 {
+        return None;
+    }
+    ports.iter().copied().find(|&p| identify(p) == Some(id))
+}
+
+#[cfg(target_os = "macos")]
+fn kernel_thread_id(port: ffi::MachPortT) -> Option<u64> {
+    // SDK thread_identifier_info_data_t: three uint64_t, count in natural_t units.
+    let mut info = [0u64; 3];
+    let mut count = 6;
+    let kr = unsafe { ffi::thread_info(port, 4, info.as_mut_ptr().cast(), &mut count) };
+    (kr == mach_sys::KERN_SUCCESS && count == 6 && info[0] != 0).then_some(info[0])
 }
 
 #[cfg(target_os = "macos")]
@@ -618,8 +889,8 @@ impl Drop for TaskPolicyLease {
 /// Snapshot of a single thread's state within a process.
 #[derive(Debug, Clone)]
 pub struct ThreadSnapshot {
-    /// Index into the thread list (stable within a single enumeration).
-    pub thread_index: u32,
+    /// Native XNU thread_identifier_info.thread_id (not the enumeration index).
+    pub thread_id: u64,
     /// Accumulated user-mode CPU time in microseconds.
     pub user_time_us: u64,
     /// Accumulated system-mode CPU time in microseconds.
@@ -637,7 +908,9 @@ pub struct ThreadSnapshot {
 /// with external mutations (app self-QoS, runningboard).
 const CURRENT_TIER_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
-type LastThreadQoSOutcome = (u64, u32, u32, ThreadTier, ThreadQoSOutcome);
+type LastThreadQoSOutcome = (u64, u32, u64, ThreadTier, ThreadQoSOutcome);
+
+type ScanStamp = (u64, (u64, u64)); // survey round and kernel process birth
 
 pub struct MachQoSManager {
     /// Current tier per PID — we only issue a syscall when it changes.
@@ -648,22 +921,29 @@ pub struct MachQoSManager {
     /// and needed re-applies were silently skipped. Hits older than
     /// CURRENT_TIER_TTL now fall through to a real re-apply (~50µs, at
     /// most one per pid per TTL window).
-    current_tier: HashMap<u32, (SchedulingTier, std::time::Instant)>,
+    current_tier: HashMap<u32, (SchedulingTier, std::time::Instant, (u64, u64))>,
     /// PIDs permanently skipped (SIP, hardened runtime, or entitlement-protected).
     ///
-    /// A7 fix (round-3): paired with `permanently_blocked_since` so GC can
-    /// expire entries after a TTL, preventing a recycled PID from inheriting
-    /// the "blocked" verdict of a long-dead process.
+    /// Unclassified blocks expire by TTL; proven task-access denials remain
+    /// only while their full process identity still matches.
     permanently_blocked: HashSet<u32>,
     /// Insertion timestamps for `permanently_blocked`, used for TTL-based
     /// expiry alongside the liveness-based `gc_dead_pids`.
     permanently_blocked_since: HashMap<u32, std::time::Instant>,
-    /// Previous thread CPU times for delta tracking: (pid, thread_idx) → total_cpu_us.
-    prev_thread_cpu: HashMap<(u32, u32), u64>,
+    /// Proven task-port denials, bounded and invalidated by process identity.
+    task_access_denied: HashMap<u32, crate::engine::process_identity::ProcessIdentity>,
+    #[cfg(target_os = "macos")]
+    task_access_exec_watch: Option<std::os::fd::OwnedFd>,
+    /// Previous thread CPU times for delta tracking: (pid, thread_id) → total_cpu_us.
+    prev_thread_cpu: HashMap<(u32, u64), (u64, Option<ScanStamp>)>,
+    scan_round: u64,
     /// PIDs currently in App Nap suppression mode.
-    app_napped: HashSet<u32>,
+    app_napped: HashMap<u32, (u64, u64)>,
     /// Cached IO tier per PID — skip task_for_pid when tier unchanged.
-    io_tier_cache: HashMap<u32, i32>,
+    io_tier_cache: HashMap<u32, ((u64, u64), i32)>,
+    /// Performance hint only. A hit requires fresh kernel readback before
+    /// skipping a write, so PID reuse/external policy changes cannot lie.
+    task_qos_hint: HashMap<u32, (i32, i32)>,
     /// Last synchronous per-thread receipt and its request identity. The
     /// identity prevents a concurrent caller from consuming another PID's
     /// diagnostic in the gap after the mediator releases the outer lock.
@@ -677,9 +957,14 @@ impl MachQoSManager {
             current_tier: HashMap::new(),
             permanently_blocked: HashSet::new(),
             permanently_blocked_since: HashMap::new(),
+            task_access_denied: HashMap::new(),
+            #[cfg(target_os = "macos")]
+            task_access_exec_watch: None,
             prev_thread_cpu: HashMap::new(),
-            app_napped: HashSet::new(),
+            scan_round: 0,
+            app_napped: HashMap::new(),
             io_tier_cache: HashMap::new(),
+            task_qos_hint: HashMap::new(),
             last_thread_qos_outcome: std::sync::Mutex::new(None),
             thread_qos_generation: std::sync::atomic::AtomicU64::new(0),
         }
@@ -720,7 +1005,7 @@ impl MachQoSManager {
         throughput: ThroughputTier,
     ) -> QoSOutcome {
         #[cfg(target_os = "macos")]
-        unsafe {
+        {
             let latency_tier = match latency {
                 LatencyTier::Interactive => mach_sys::LATENCY_QOS_TIER_0,
                 LatencyTier::Default => mach_sys::LATENCY_QOS_TIER_UNSPECIFIED,
@@ -735,29 +1020,15 @@ impl MachQoSManager {
                 task_latency_qos_tier: latency_tier,
                 task_throughput_qos_tier: throughput_tier,
             };
-            let kr = ffi::task_policy_set(
-                lease.port,
-                mach_sys::TASK_POLICY_QOS,
-                &policy as *const _ as *const std::ffi::c_void,
-                mach_sys::TASK_QOS_POLICY_COUNT,
-            );
-            if kr == mach_sys::KERN_SUCCESS {
-                return QoSOutcome {
-                    pid: lease.pid,
-                    tier: SchedulingTier::Normal,
-                    success: true,
-                    mutated: true,
-                    error: None,
-                };
-            }
+            let result = self.set_task_qos_on_port(lease.pid, lease.port, &policy);
             QoSOutcome {
                 pid: lease.pid,
                 tier: SchedulingTier::Normal,
-                success: false,
-                mutated: false,
-                error: Some(format!(
-                    "task_policy_set(QOS) via lease failed: kern_return={kr}"
-                )),
+                success: result.is_ok(),
+                mutated: matches!(result, Ok(true)),
+                error: result
+                    .err()
+                    .map(|kr| format!("task_policy_set(QOS) via lease failed: kern_return={kr}")),
             }
         }
 
@@ -771,10 +1042,266 @@ impl MachQoSManager {
         }
     }
 
+    /// Independent native readback of the *same retained task port* used by a
+    /// lease's rollback syscall. An in-memory QoS hint or a successful
+    /// task_policy_set is never a verified restore. Unreadable kernel policy
+    /// remains Unknown rather than inferred Default.
+    pub fn task_qos_default_readback_with_lease(&self, lease: &TaskPolicyLease) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut policy = ffi::TaskQosPolicy {
+                task_latency_qos_tier: 0,
+                task_throughput_qos_tier: 0,
+            };
+            let mut count = mach_sys::TASK_QOS_POLICY_COUNT;
+            let mut get_default = 0;
+            let status = unsafe {
+                ffi::task_policy_get(
+                    lease.port,
+                    mach_sys::TASK_POLICY_QOS,
+                    &mut policy as *mut _ as *mut std::ffi::c_void,
+                    &mut count,
+                    &mut get_default,
+                )
+            };
+            if status != mach_sys::KERN_SUCCESS || count != mach_sys::TASK_QOS_POLICY_COUNT {
+                return None;
+            }
+            Some(
+                get_default != 0
+                    || (policy.task_latency_qos_tier == mach_sys::LATENCY_QOS_TIER_UNSPECIFIED
+                        && policy.task_throughput_qos_tier
+                            == mach_sys::THROUGHPUT_QOS_TIER_UNSPECIFIED),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = lease;
+            None
+        }
+    }
+
+    /// Read XNU's actual task-category policy for the exact PID+birth. A
+    /// successful `task_policy_set`, cache hit, or a different non-normal
+    /// category cannot prove the particular tier Apollo asked the kernel to
+    /// apply. Retain Unknown on task-port/readback/identity failure.
+    pub fn native_tier_matches_for_birth(
+        pid: u32,
+        birth: (u64, u64),
+        expected: SchedulingTier,
+    ) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            if birth.0 == 0 || crate::engine::daemon_helpers::pid_start_time(pid) != birth {
+                return None;
+            }
+            let mut port = mach_sys::MACH_PORT_NULL;
+            if unsafe { ffi::task_for_pid(ffi::mach_task_self(), pid as i32, &mut port) }
+                != mach_sys::KERN_SUCCESS
+                || port == mach_sys::MACH_PORT_NULL
+            {
+                return None;
+            }
+            let mut policy = ffi::TaskCategoryPolicy { role: 0 };
+            let mut count = mach_sys::TASK_CATEGORY_POLICY_COUNT;
+            let mut get_default = 0;
+            let status = unsafe {
+                ffi::task_policy_get(
+                    port,
+                    mach_sys::TASK_CATEGORY_POLICY,
+                    &mut policy as *mut _ as *mut std::ffi::c_void,
+                    &mut count,
+                    &mut get_default,
+                )
+            };
+            unsafe {
+                ffi::mach_port_deallocate(ffi::mach_task_self(), port);
+            }
+            if crate::engine::daemon_helpers::pid_start_time(pid) != birth
+                || status != mach_sys::KERN_SUCCESS
+                || count != mach_sys::TASK_CATEGORY_POLICY_COUNT
+            {
+                return None;
+            }
+            Some(Self::native_category_matches_tier(
+                policy.role,
+                get_default != 0,
+                expected,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, birth, expected);
+            None
+        }
+    }
+
+    /// Backward-compatible readback contract for existing EffectLedger undo.
+    pub fn native_tier_is_normal_for_birth(pid: u32, birth: (u64, u64)) -> Option<bool> {
+        Self::native_tier_matches_for_birth(pid, birth, SchedulingTier::Normal)
+    }
+
+    /// Independent XNU readback of TASK_SUPPRESSION_POLICY for one exact
+    /// PID+nacimiento. An accepted task_policy_set or an App Nap userspace
+    /// cache entry cannot prove that a suppression was applied or removed.
+    pub fn native_app_nap_matches_for_birth(
+        pid: u32,
+        birth: (u64, u64),
+        suppressed: bool,
+    ) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            if birth.0 == 0 || crate::engine::daemon_helpers::pid_start_time(pid) != birth {
+                return None;
+            }
+            let mut port = mach_sys::MACH_PORT_NULL;
+            if unsafe { ffi::task_for_pid(ffi::mach_task_self(), pid as i32, &mut port) }
+                != mach_sys::KERN_SUCCESS
+                || port == mach_sys::MACH_PORT_NULL
+            {
+                return None;
+            }
+            let mut policy: ffi::TaskSuppressionPolicy = unsafe { std::mem::zeroed() };
+            let mut count = mach_sys::TASK_SUPPRESSION_POLICY_COUNT;
+            let mut get_default = 0;
+            let status = unsafe {
+                ffi::task_policy_get(
+                    port,
+                    mach_sys::TASK_SUPPRESSION_POLICY,
+                    &mut policy as *mut _ as *mut std::ffi::c_void,
+                    &mut count,
+                    &mut get_default,
+                )
+            };
+            unsafe { ffi::mach_port_deallocate(ffi::mach_task_self(), port) };
+            if crate::engine::daemon_helpers::pid_start_time(pid) != birth
+                || status != mach_sys::KERN_SUCCESS
+                || count != mach_sys::TASK_SUPPRESSION_POLICY_COUNT
+            {
+                return None;
+            }
+            Some(Self::native_app_nap_policy_matches(
+                &policy,
+                get_default != 0,
+                suppressed,
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, birth, suppressed);
+            None
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn native_app_nap_policy_matches(
+        policy: &ffi::TaskSuppressionPolicy,
+        get_default: bool,
+        suppressed: bool,
+    ) -> bool {
+        if suppressed {
+            !get_default
+                && policy.active == 1
+                && policy.lowpri_cpu == 1
+                && policy.timer_throttle == mach_sys::LATENCY_QOS_TIER_5
+                && policy.disk_throttle == 1
+                && policy.cpu_limit == 0
+                && policy.suspend == 0
+                && policy.throughput_qos == mach_sys::THROUGHPUT_QOS_TIER_5
+                && policy.suppressed_cpu == 1
+                && policy.background_sockets == 1
+        } else {
+            get_default
+                || (policy.active == 0
+                    && policy.lowpri_cpu == 0
+                    && policy.timer_throttle == mach_sys::LATENCY_QOS_TIER_UNSPECIFIED
+                    && policy.disk_throttle == 0
+                    && policy.cpu_limit == 0
+                    && policy.suspend == 0
+                    && policy.throughput_qos == mach_sys::THROUGHPUT_QOS_TIER_UNSPECIFIED
+                    && policy.suppressed_cpu == 0
+                    && policy.background_sockets == 0)
+        }
+    }
+
+    /// Interpret an actual task_policy_get category, never a process-class
+    /// heuristic or a cached tier. A third category (e.g. graphics server)
+    /// must NOT be mistaken for the requested Background category.
+    fn native_category_matches_tier(
+        role: i32,
+        get_default: bool,
+        expected: SchedulingTier,
+    ) -> bool {
+        let actual = if get_default {
+            mach_sys::TASK_UNSPECIFIED
+        } else {
+            role
+        };
+        actual
+            == match expected {
+                SchedulingTier::Foreground => mach_sys::TASK_FOREGROUND_APPLICATION,
+                SchedulingTier::Normal => mach_sys::TASK_UNSPECIFIED,
+                SchedulingTier::Background => mach_sys::TASK_BACKGROUND_APPLICATION,
+            }
+    }
+
+    /// Read actual latency/throughput QoS on a fresh same-birth task handle,
+    /// not a TaskQoS userspace hint. Unreadable native policy is Unknown.
+    pub fn native_task_qos_is_default_for_birth(pid: u32, birth: (u64, u64)) -> Option<bool> {
+        #[cfg(target_os = "macos")]
+        {
+            if birth.0 == 0 || crate::engine::daemon_helpers::pid_start_time(pid) != birth {
+                return None;
+            }
+            let mut port = mach_sys::MACH_PORT_NULL;
+            if unsafe { ffi::task_for_pid(ffi::mach_task_self(), pid as i32, &mut port) }
+                != mach_sys::KERN_SUCCESS
+                || port == mach_sys::MACH_PORT_NULL
+            {
+                return None;
+            }
+            let mut policy = ffi::TaskQosPolicy {
+                task_latency_qos_tier: 0,
+                task_throughput_qos_tier: 0,
+            };
+            let mut count = mach_sys::TASK_QOS_POLICY_COUNT;
+            let mut get_default = 0;
+            let status = unsafe {
+                ffi::task_policy_get(
+                    port,
+                    mach_sys::TASK_POLICY_QOS,
+                    &mut policy as *mut _ as *mut std::ffi::c_void,
+                    &mut count,
+                    &mut get_default,
+                )
+            };
+            unsafe {
+                ffi::mach_port_deallocate(ffi::mach_task_self(), port);
+            }
+            if crate::engine::daemon_helpers::pid_start_time(pid) != birth
+                || status != mach_sys::KERN_SUCCESS
+                || count != mach_sys::TASK_QOS_POLICY_COUNT
+            {
+                return None;
+            }
+            Some(
+                get_default != 0
+                    || (policy.task_latency_qos_tier == mach_sys::LATENCY_QOS_TIER_UNSPECIFIED
+                        && policy.task_throughput_qos_tier
+                            == mach_sys::THROUGHPUT_QOS_TIER_UNSPECIFIED),
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (pid, birth);
+            None
+        }
+    }
+
     /// Record `pid` as permanently blocked, stamping insertion time for
     /// TTL-based GC (A7).
     #[inline]
-    fn mark_blocked(&mut self, pid: u32) {
+    pub(crate) fn mark_blocked(&mut self, pid: u32) {
         if self.permanently_blocked.insert(pid) {
             self.permanently_blocked_since
                 .insert(pid, std::time::Instant::now());
@@ -783,6 +1310,167 @@ impl MachQoSManager {
 
     pub fn is_permanently_blocked(&self, pid: u32) -> bool {
         self.permanently_blocked.contains(&pid)
+    }
+
+    fn remember_task_access_denial(
+        &mut self,
+        identity: crate::engine::process_identity::ProcessIdentity,
+        error: &str,
+    ) {
+        self.drain_task_exec_events();
+        if identity.start_sec != 0
+            && !identity.name.is_empty()
+            && self.task_access_denied.len() < 512
+            && error.contains("task_for_pid")
+            && mach_error_errno(error) == libc::EPERM
+            && self.watch_task_exec(identity.pid)
+        {
+            self.store_task_access_denial(identity, error);
+        }
+    }
+
+    fn store_task_access_denial(
+        &mut self,
+        identity: crate::engine::process_identity::ProcessIdentity,
+        error: &str,
+    ) {
+        if identity.start_sec == 0
+            || identity.name.is_empty()
+            || !error.contains("task_for_pid")
+            || mach_error_errno(error) != libc::EPERM
+            || (self.task_access_denied.len() >= 512
+                && !self.task_access_denied.contains_key(&identity.pid))
+        {
+            return;
+        }
+        // Do not leak an identity-bound restriction into PID-only consumers.
+        self.permanently_blocked.remove(&identity.pid);
+        self.permanently_blocked_since.remove(&identity.pid);
+        self.task_access_denied.insert(identity.pid, identity);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn watch_task_exec(&mut self, pid: u32) -> bool {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        if self.task_access_exec_watch.is_none() {
+            let fd = unsafe { libc::kqueue() };
+            if fd < 0 {
+                return false;
+            }
+            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return false;
+            }
+            self.task_access_exec_watch = Some(fd);
+        }
+        let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+        change.ident = pid as _;
+        change.filter = libc::EVFILT_PROC;
+        change.flags = libc::EV_ADD | libc::EV_ONESHOT;
+        change.fflags = libc::NOTE_EXEC | libc::NOTE_EXIT;
+        // Registration failure falls back to the existing short TTL block.
+        unsafe {
+            libc::kevent(
+                self.task_access_exec_watch.as_ref().unwrap().as_raw_fd(),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            ) == 0
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn watch_task_exec(&mut self, _pid: u32) -> bool {
+        false
+    }
+
+    #[cfg(target_os = "macos")]
+    fn drain_task_exec_events(&mut self) {
+        use std::os::fd::AsRawFd;
+        let Some(watch) = &self.task_access_exec_watch else {
+            return;
+        };
+        let fd = watch.as_raw_fd();
+        let timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // At most 512 watched identities, no thread and no blocking wait.
+        for _ in 0..8 {
+            let mut events: [libc::kevent; 64] = unsafe { std::mem::zeroed() };
+            let count =
+                unsafe { libc::kevent(fd, std::ptr::null(), 0, events.as_mut_ptr(), 64, &timeout) };
+            if count < 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    self.task_access_denied.clear();
+                    self.task_access_exec_watch = None;
+                }
+                break;
+            }
+            for event in &events[..count as usize] {
+                self.restriction_matches(event.ident as u32, None);
+            }
+            if count < 64 {
+                break;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn drain_task_exec_events(&mut self) {}
+
+    fn restriction_matches(
+        &mut self,
+        pid: u32,
+        current: Option<&crate::engine::process_identity::ProcessIdentity>,
+    ) -> bool {
+        let Some(stored) = self.task_access_denied.get(&pid) else {
+            return false;
+        };
+        if current.is_some_and(|current| {
+            current.pid == stored.pid
+                && current.start_sec == stored.start_sec
+                && current.start_usec == stored.start_usec
+                && current.name == stored.name
+        }) {
+            return true;
+        }
+        self.task_access_denied.remove(&pid);
+        #[cfg(target_os = "macos")]
+        if let Some(watch) = &self.task_access_exec_watch {
+            use std::os::fd::AsRawFd;
+            let mut change: libc::kevent = unsafe { std::mem::zeroed() };
+            change.ident = pid as _;
+            change.filter = libc::EVFILT_PROC;
+            change.flags = libc::EV_DELETE;
+            unsafe {
+                libc::kevent(
+                    watch.as_raw_fd(),
+                    &change,
+                    1,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                );
+            }
+        }
+        self.permanently_blocked.remove(&pid);
+        self.permanently_blocked_since.remove(&pid);
+        self.current_tier.remove(&pid);
+        self.io_tier_cache.remove(&pid);
+        self.task_qos_hint.remove(&pid);
+        false
+    }
+
+    pub fn task_access_restricted(&mut self, pid: u32) -> bool {
+        self.drain_task_exec_events();
+        if !self.task_access_denied.contains_key(&pid) {
+            return false;
+        }
+        let current = crate::engine::process_identity::ProcessIdentity::from_pid(pid);
+        self.restriction_matches(pid, current.as_ref())
     }
 
     /// Apply `tier` to `pid`.  Skips the syscall if already at that tier
@@ -816,10 +1504,40 @@ impl MachQoSManager {
         &mut self,
         pid: u32,
         tier: SchedulingTier,
-        mut authorized: impl FnMut() -> bool,
+        authorized: impl FnMut() -> bool,
     ) -> (QoSOutcome, QoSAuditDisposition) {
+        self.set_tier_audited_with_cache_policy(pid, tier, authorized, true)
+    }
+
+    /// Physical undo is not a performance cache hit. The short-lived tier
+    /// cache is not an XNU readback, and an external writer can invalidate it.
+    /// Recovery uses the SAME process-birth and authorization callback but
+    /// must traverse the native task_policy_set path, even if the cached tier
+    /// already says Normal. This grants no new action or credential.
+    pub fn restore_tier_audited_if(
+        &mut self,
+        pid: u32,
+        tier: SchedulingTier,
+        authorized: impl FnMut() -> bool,
+    ) -> (QoSOutcome, QoSAuditDisposition) {
+        self.set_tier_audited_with_cache_policy(pid, tier, authorized, false)
+    }
+
+    fn set_tier_audited_with_cache_policy(
+        &mut self,
+        pid: u32,
+        tier: SchedulingTier,
+        mut authorized: impl FnMut() -> bool,
+        allow_cached_noop: bool,
+    ) -> (QoSOutcome, QoSAuditDisposition) {
+        use crate::engine::daemon_helpers::pid_start_time;
+        let birth = pid_start_time(pid);
+        let mut authorized = || authorized() && pid_start_time(pid) == birth;
         // Permanently blocked PIDs (SIP-protected) — never retry.
-        if self.permanently_blocked.contains(&pid) {
+        if birth.0 == 0
+            || self.task_access_restricted(pid)
+            || self.permanently_blocked.contains(&pid)
+        {
             return (
                 QoSOutcome {
                     pid,
@@ -842,8 +1560,10 @@ impl MachQoSManager {
         //
         // [Hennessy & Patterson 2017] §2.1 — "make the common case fast";
         // the common case during unfreeze is a pid already classified.
-        if let Some(&(cached, stamped_at)) = self.current_tier.get(&pid) {
-            if cached == tier && stamped_at.elapsed() < CURRENT_TIER_TTL {
+        if let Some(&(cached, stamped_at, _)) =
+            self.current_tier.get(&pid).filter(|entry| entry.2 == birth)
+        {
+            if allow_cached_noop && cached == tier && stamped_at.elapsed() < CURRENT_TIER_TTL {
                 return (
                     QoSOutcome {
                         pid,
@@ -859,13 +1579,14 @@ impl MachQoSManager {
             // external writers may have changed the live policy underneath us.
             // Cached with a different tier — skip is_sip_protected (already
             // proven non-SIP) and go straight to apply_task_policy below.
+            let identity = crate::engine::process_identity::ProcessIdentity::from_pid(pid);
             let (result, authority_denied) = self.apply_task_policy_if(pid, tier, &mut authorized);
             if authority_denied {
                 return (result, QoSAuditDisposition::Blocked);
             }
             if result.success {
                 self.current_tier
-                    .insert(pid, (tier, std::time::Instant::now()));
+                    .insert(pid, (tier, std::time::Instant::now(), birth));
                 let disposition = if result.mutated {
                     QoSAuditDisposition::Applied
                 } else {
@@ -874,6 +1595,9 @@ impl MachQoSManager {
                 return (result, disposition);
             } else {
                 self.mark_blocked(pid);
+                if let (Some(identity), Some(error)) = (identity, result.error.as_deref()) {
+                    self.remember_task_access_denial(identity, error);
+                }
                 self.current_tier.remove(&pid);
                 return (result, QoSAuditDisposition::Failed);
             }
@@ -896,6 +1620,7 @@ impl MachQoSManager {
             );
         }
 
+        let identity = crate::engine::process_identity::ProcessIdentity::from_pid(pid);
         let (result, authority_denied) = self.apply_task_policy_if(pid, tier, &mut authorized);
         if authority_denied {
             return (result, QoSAuditDisposition::Blocked);
@@ -903,7 +1628,7 @@ impl MachQoSManager {
 
         if result.success {
             self.current_tier
-                .insert(pid, (tier, std::time::Instant::now()));
+                .insert(pid, (tier, std::time::Instant::now(), birth));
             let disposition = if result.mutated {
                 QoSAuditDisposition::Applied
             } else {
@@ -914,6 +1639,9 @@ impl MachQoSManager {
             // task_for_pid failed — block permanently, but retain the exact
             // failure for audited direct-actuator callers.
             self.mark_blocked(pid);
+            if let (Some(identity), Some(error)) = (identity, result.error.as_deref()) {
+                self.remember_task_access_denial(identity, error);
+            }
             self.current_tier.remove(&pid);
             (result, QoSAuditDisposition::Failed)
         }
@@ -923,14 +1651,18 @@ impl MachQoSManager {
     /// Call periodically (e.g. every 30 cycles) to prevent unbounded growth
     /// and to handle PID recycling — a recycled PID must be re-evaluated.
     ///
-    /// A7 fix (round-3): also TTL-expire `permanently_blocked` entries after
-    /// 60s.  `kill(pid, 0) == 0` alone cannot distinguish "original blocked
-    /// process still running" from "PID was recycled to a fresh process that
-    /// we should actually evaluate".  The TTL forces re-evaluation so a new
-    /// occupant isn't inheriting a zombie decision.
+    /// Keep proven task-access denials only for the same live identity.
+    /// Generic blocks still expire after 60 seconds so transient failures
+    /// do not become permanent capability verdicts.
     pub fn gc_dead_pids(&mut self) {
         const PERM_BLOCK_TTL: std::time::Duration = std::time::Duration::from_secs(60);
         let now = std::time::Instant::now();
+        let denied: Vec<_> = self.task_access_denied.keys().copied().collect();
+        self.drain_task_exec_events();
+        for pid in denied {
+            let current = crate::engine::process_identity::ProcessIdentity::from_pid(pid);
+            self.restriction_matches(pid, current.as_ref());
+        }
         let blocked_since = &self.permanently_blocked_since;
         self.permanently_blocked.retain(|&pid| {
             let alive = (unsafe { libc::kill(pid as i32, 0) }) == 0;
@@ -950,13 +1682,14 @@ impl MachQoSManager {
         self.permanently_blocked_since
             .retain(|&pid, _| self.permanently_blocked.contains(&pid));
         self.current_tier
-            .retain(|&pid, _| (unsafe { libc::kill(pid as i32, 0) }) == 0);
+            .retain(|&pid, entry| crate::engine::daemon_helpers::pid_start_time(pid) == entry.2);
         self.prev_thread_cpu
             .retain(|&(pid, _), _| (unsafe { libc::kill(pid as i32, 0) }) == 0);
         self.app_napped
-            .retain(|&pid| (unsafe { libc::kill(pid as i32, 0) }) == 0);
-        self.io_tier_cache
-            .retain(|&pid, _| (unsafe { libc::kill(pid as i32, 0) }) == 0);
+            .retain(|&pid, birth| crate::engine::daemon_helpers::pid_start_time(pid) == *birth);
+        self.io_tier_cache.retain(|&pid, (birth, _)| {
+            crate::engine::daemon_helpers::pid_start_time(pid) == *birth
+        });
     }
 
     /// Apply QoS changes to many processes in one pass.
@@ -972,16 +1705,42 @@ impl MachQoSManager {
         self.current_tier.remove(&pid);
     }
 
+    /// Forget a completed lease's tier cache only for its original process
+    /// incarnation. A recycled numeric PID may already be owned by another
+    /// producer; deleting its new cached tier would erase that producer's
+    /// reconciliation visibility. This cache check never certifies kernel
+    /// rollback (the durable EffectLedger has a separate birth-aware fence).
+    pub fn remove_if_birth(&mut self, pid: u32, birth: (u64, u64)) -> bool {
+        if birth.0 == 0 || birth.1 >= 1_000_000 {
+            return false;
+        }
+        if self
+            .current_tier
+            .get(&pid)
+            .is_some_and(|(_, _, cached_birth)| *cached_birth == birth)
+        {
+            self.current_tier.remove(&pid);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Current tier for a PID, or None if not tracked.
     pub fn current_tier(&self, pid: u32) -> Option<SchedulingTier> {
-        self.current_tier.get(&pid).map(|(t, _)| *t)
+        self.current_tier.get(&pid).and_then(|(tier, _, birth)| {
+            (crate::engine::daemon_helpers::pid_start_time(pid) == *birth).then_some(*tier)
+        })
     }
 
     /// Return all currently tracked (pid, tier) pairs.
     pub fn current_tier_keys(&self) -> Vec<(u32, SchedulingTier)> {
         self.current_tier
             .iter()
-            .map(|(k, (t, _))| (*k, *t))
+            .filter_map(|(&pid, (tier, _, birth))| {
+                (crate::engine::daemon_helpers::pid_start_time(pid) == *birth)
+                    .then_some((pid, *tier))
+            })
             .collect()
     }
 
@@ -991,14 +1750,14 @@ impl MachQoSManager {
     /// is an independent set; a napped pid with no tier entry was
     /// invisible to the sweep and stayed throttled forever.
     pub fn app_napped_pids(&self) -> Vec<u32> {
-        self.app_napped.iter().copied().collect()
+        self.app_napped.keys().copied().collect()
     }
 
     /// Count of processes currently pushed to E-Cores.
     pub fn background_count(&self) -> usize {
         self.current_tier
             .values()
-            .filter(|(t, _)| *t == SchedulingTier::Background)
+            .filter(|(t, _, _)| *t == SchedulingTier::Background)
             .count()
     }
 
@@ -1006,12 +1765,24 @@ impl MachQoSManager {
 
     /// Enumerate all threads in a process and return their CPU/state snapshots.
     /// Returns `None` if the process is SIP-protected or task_for_pid fails.
-    #[cfg(target_os = "macos")]
     pub fn enumerate_threads(&self, pid: u32) -> Option<Vec<ThreadSnapshot>> {
-        if self.permanently_blocked.contains(&pid) {
+        if !self.thread_probe_permitted(pid) {
             return None;
         }
+        Self::enumerate_threads_unlocked(pid)
+    }
 
+    /// The caller must check this under the shared manager lock both before
+    /// and after an unlocked Mach probe. This is a guard, not authorization
+    /// to mutate a process's scheduling policy.
+    pub(crate) fn thread_probe_permitted(&self, pid: u32) -> bool {
+        !self.permanently_blocked.contains(&pid)
+    }
+
+    /// Kernel-only thread snapshot. The decision stage uses this outside the
+    /// shared QoS mutex, then rechecks the guard before mutating CPU history.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn enumerate_threads_unlocked(pid: u32) -> Option<Vec<ThreadSnapshot>> {
         unsafe {
             use self::ffi::*;
             use self::mach_sys::*;
@@ -1047,14 +1818,17 @@ impl MachQoSManager {
                     &mut count,
                 );
 
-                if kr == KERN_SUCCESS {
+                if let Some(thread_id) = (kr == KERN_SUCCESS)
+                    .then(|| kernel_thread_id(thread_port))
+                    .flatten()
+                {
                     let user_us = info.user_time_seconds as u64 * 1_000_000
                         + info.user_time_microseconds as u64;
                     let sys_us = info.system_time_seconds as u64 * 1_000_000
                         + info.system_time_microseconds as u64;
 
                     snapshots.push(ThreadSnapshot {
-                        thread_index: i,
+                        thread_id,
                         user_time_us: user_us,
                         system_time_us: sys_us,
                         cpu_usage_raw: info.cpu_usage,
@@ -1075,7 +1849,7 @@ impl MachQoSManager {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn enumerate_threads(&self, _pid: u32) -> Option<Vec<ThreadSnapshot>> {
+    pub(crate) fn enumerate_threads_unlocked(_pid: u32) -> Option<Vec<ThreadSnapshot>> {
         None
     }
 
@@ -1090,7 +1864,7 @@ impl MachQoSManager {
         &mut self,
         pid: u32,
         threads: &[ThreadSnapshot],
-    ) -> (Vec<u32>, Vec<u32>) {
+    ) -> (Vec<u64>, Vec<u64>) {
         let analysis = self.analyze_threads(pid, threads);
         (analysis.hot, analysis.cold)
     }
@@ -1103,12 +1877,37 @@ impl MachQoSManager {
     /// - IoBound: >80% of threads are cold/waiting
     /// - Normal: mixed or insufficient data
     pub fn analyze_threads(&mut self, pid: u32, threads: &[ThreadSnapshot]) -> ThreadAnalysis {
+        self.analyze_scoped_threads(pid, threads, None)
+    }
+
+    pub(crate) fn begin_thread_scan(&mut self) -> u64 {
+        self.scan_round = self.scan_round.checked_add(1).unwrap_or_else(|| {
+            self.prev_thread_cpu.clear();
+            1
+        });
+        // Stable kernel IDs, unlike array offsets, do not recycle at each sample.
+        // Drop churn from long-lived processes in a single amortized sweep.
+        if self.scan_round % 16 == 0 {
+            let previous = self.scan_round - 1;
+            self.prev_thread_cpu
+                .retain(|_, (_, stamp)| stamp.is_some_and(|(r, _)| r >= previous));
+        }
+        self.scan_round
+    }
+
+    pub(crate) fn analyze_scoped_threads(
+        &mut self,
+        pid: u32,
+        threads: &[ThreadSnapshot],
+        stamp: Option<ScanStamp>,
+    ) -> ThreadAnalysis {
+        let previous_stamp = stamp.map(|(round, birth)| (round.saturating_sub(1), birth));
         let mut hot = Vec::new();
         let mut cold = Vec::new();
         let mut active_count = 0usize;
 
         for t in threads {
-            let key = (pid, t.thread_index);
+            let key = (pid, t.thread_id);
             let total_cpu = t.user_time_us + t.system_time_us;
 
             let is_waiting = t.run_state == mach_sys::TH_STATE_WAITING;
@@ -1116,17 +1915,19 @@ impl MachQoSManager {
                 active_count += 1;
             }
 
-            if let Some(&prev_cpu) = self.prev_thread_cpu.get(&key) {
+            if let Some((prev_cpu, _)) = self
+                .prev_thread_cpu
+                .insert(key, (total_cpu, stamp))
+                .filter(|(_, previous)| *previous == previous_stamp)
+            {
                 let delta = total_cpu.saturating_sub(prev_cpu);
                 // Hot: >50ms of CPU in the last cycle (roughly 5% of a 1s cycle).
                 if delta > 50_000 || t.cpu_usage_raw > 50 {
-                    hot.push(t.thread_index);
+                    hot.push(t.thread_id);
                 } else if is_waiting && t.cpu_usage_raw < 5 {
-                    cold.push(t.thread_index);
+                    cold.push(t.thread_id);
                 }
             }
-
-            self.prev_thread_cpu.insert(key, total_cpu);
         }
 
         let n = threads.len();
@@ -1165,8 +1966,8 @@ impl MachQoSManager {
 
     /// Apply a per-thread QoS tier while preserving the historical boolean
     /// contract used by `ThreadPolicyEffector`.
-    pub fn set_thread_qos(&self, pid: u32, thread_idx: u32, tier: ThreadTier) -> bool {
-        self.set_thread_qos_audited(pid, thread_idx, tier)
+    pub fn set_thread_qos(&self, pid: u32, thread_id: u64, tier: ThreadTier) -> bool {
+        self.set_thread_qos_audited(pid, thread_id, tier)
             .legacy_success()
     }
 
@@ -1179,10 +1980,34 @@ impl MachQoSManager {
     pub fn set_thread_qos_audited(
         &self,
         pid: u32,
-        thread_idx: u32,
+        thread_id: u64,
         tier: ThreadTier,
     ) -> ThreadQoSOutcome {
-        let outcome = self.apply_thread_qos_audited(pid, thread_idx, tier);
+        self.set_thread_qos_for_birth(
+            pid,
+            thread_id,
+            tier,
+            crate::engine::daemon_helpers::pid_start_time(pid),
+        )
+    }
+
+    pub(crate) fn set_thread_qos_for_birth(
+        &self,
+        pid: u32,
+        thread_id: u64,
+        tier: ThreadTier,
+        birth: (u64, u64),
+    ) -> ThreadQoSOutcome {
+        let mut outcome = self.apply_thread_qos_audited(pid, thread_id, tier, birth);
+        if outcome.mutated && !outcome.partial {
+            // Must be a SECOND native task/threads enumeration after the
+            // syscall, not the return code or cached policy diagnosis.
+            // It grants only readback, never durable undo or causal credit.
+            outcome.native_readback_verified = Self::native_thread_policy_snapshot_for_birth(
+                pid, thread_id, birth,
+            )
+            .is_some_and(|observed| observed.matches_requested_qos(pid, birth, thread_id, tier));
+        }
         let generation = self
             .thread_qos_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1191,7 +2016,7 @@ impl MachQoSManager {
             .last_thread_qos_outcome
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-            Some((generation, pid, thread_idx, tier, outcome.clone()));
+            Some((generation, pid, thread_id, tier, outcome.clone()));
         outcome
     }
 
@@ -1206,7 +2031,7 @@ impl MachQoSManager {
         &self,
         generation: u64,
         pid: u32,
-        thread_idx: u32,
+        thread_id: u64,
         tier: ThreadTier,
     ) -> Option<ThreadQoSOutcome> {
         self.last_thread_qos_outcome
@@ -1217,19 +2042,96 @@ impl MachQoSManager {
                 |(stored_generation, stored_pid, stored_idx, stored_tier, _)| {
                     *stored_generation == generation
                         && *stored_pid == pid
-                        && *stored_idx == thread_idx
+                        && *stored_idx == thread_id
                         && *stored_tier == tier
                 },
             )
             .map(|(_, _, _, _, outcome)| outcome.clone())
     }
 
+    /// Read-only XNU observation of all three policies belonging to ONE
+    /// kernel thread identity of ONE process incarnation. A native snapshot
+    /// is NOT itself a durable pre-mutation receipt. The r18 prewrite veto
+    /// remains mandatory until an exact thread-keyed write-ahead undo journal,
+    /// reboot-safe reconciliation and independently verified restoration exist.
+    #[cfg(target_os = "macos")]
+    pub fn native_thread_policy_snapshot_for_birth(
+        pid: u32,
+        thread_id: u64,
+        birth: (u64, u64),
+    ) -> Option<NativeThreadPolicySnapshot> {
+        use self::ffi::*;
+        use self::mach_sys::*;
+
+        if pid == 0
+            || thread_id == 0
+            || birth.0 == 0
+            || birth.1 >= 1_000_000
+            || crate::engine::daemon_helpers::pid_start_time(pid) != birth
+        {
+            return None;
+        }
+        unsafe {
+            let mut task_port: MachPortT = MACH_PORT_NULL;
+            let kr = task_for_pid(mach_task_self(), pid as i32, &mut task_port);
+            if kr != KERN_SUCCESS || task_port == MACH_PORT_NULL {
+                if task_port != MACH_PORT_NULL {
+                    mach_port_deallocate(mach_task_self(), task_port);
+                }
+                return None;
+            }
+            let mut thread_list: *mut MachPortT = std::ptr::null_mut();
+            let mut thread_count: MachMsgTypeNumberT = 0;
+            let enumerate_kr = task_threads(task_port, &mut thread_list, &mut thread_count);
+            mach_port_deallocate(mach_task_self(), task_port);
+            if enumerate_kr != KERN_SUCCESS || thread_list.is_null() || thread_count == 0 {
+                release_thread_list(thread_list, thread_count);
+                return None;
+            }
+            let ports = std::slice::from_raw_parts(thread_list, thread_count as usize);
+            let snapshot = find_thread(ports, thread_id, kernel_thread_id).and_then(|port| {
+                if kernel_thread_id(port) != Some(thread_id) {
+                    return None;
+                }
+                let latency = native_thread_policy_read(port, THREAD_LATENCY_QOS_POLICY)?;
+                let throughput = native_thread_policy_read(port, THREAD_THROUGHPUT_QOS_POLICY)?;
+                let affinity = native_thread_policy_read(port, THREAD_AFFINITY_POLICY)?;
+                (kernel_thread_id(port) == Some(thread_id)).then_some(NativeThreadPolicySnapshot {
+                    pid,
+                    start_sec: birth.0,
+                    start_usec: birth.1,
+                    thread_id,
+                    latency,
+                    throughput,
+                    affinity,
+                })
+            });
+            release_thread_list(thread_list, thread_count);
+            // Prevent a sampled policy from migrating to a recycled PID in
+            // the gap after releasing Mach send rights. This remains a read,
+            // not an atomic authorization for future PID-only operations.
+            (crate::engine::daemon_helpers::pid_start_time(pid) == birth)
+                .then_some(snapshot)
+                .flatten()
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub fn native_thread_policy_snapshot_for_birth(
+        _pid: u32,
+        _thread_id: u64,
+        _birth: (u64, u64),
+    ) -> Option<NativeThreadPolicySnapshot> {
+        None
+    }
+
     #[cfg(target_os = "macos")]
     fn apply_thread_qos_audited(
         &self,
         pid: u32,
-        thread_idx: u32,
+        thread_id: u64,
         tier: ThreadTier,
+        birth: (u64, u64),
     ) -> ThreadQoSOutcome {
         use self::ffi::*;
         use self::mach_sys::*;
@@ -1239,6 +2141,18 @@ impl MachQoSManager {
                 terminal: MachQoSTerminal::PermanentlyBlocked,
                 ..MachQoSDiagnostics::default()
             });
+        }
+
+        let still_current =
+            || birth.0 != 0 && crate::engine::daemon_helpers::pid_start_time(pid) == birth;
+        let stale = || {
+            ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+                terminal: MachQoSTerminal::TaskAccessFailed,
+                ..MachQoSDiagnostics::default()
+            })
+        };
+        if !still_current() {
+            return stale();
         }
 
         unsafe {
@@ -1253,6 +2167,10 @@ impl MachQoSManager {
                     terminal: MachQoSTerminal::TaskAccessFailed,
                     ..MachQoSDiagnostics::default()
                 });
+            }
+            if !still_current() {
+                mach_port_deallocate(mach_task_self(), task_port);
+                return stale();
             }
 
             let mut thread_list: *mut MachPortT = std::ptr::null_mut();
@@ -1278,7 +2196,35 @@ impl MachQoSManager {
                     ..MachQoSDiagnostics::default()
                 });
             }
-            if thread_idx >= thread_count {
+            let ports = std::slice::from_raw_parts(thread_list, thread_count as usize);
+            let Some(target_thread) = find_thread(ports, thread_id, kernel_thread_id) else {
+                release_thread_list(thread_list, thread_count);
+                return ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+                    task_for_pid: Some(task_kr),
+                    thread_enumeration: Some(threads_kr),
+                    terminal: MachQoSTerminal::ThreadIndexOutOfRange,
+                    ..MachQoSDiagnostics::default()
+                });
+            };
+
+            // Per-thread Mach changes are *two* independent policy writes.
+            // Presently EffectLedger has process-wide undo slots only: no
+            // original per-thread latency/throughput pair, kernel thread-ID
+            // binding, durable checkpoint, or independent restore ACK exists.
+            // Never issue the first write and then try to censor a potentially
+            // partial irreversible mutation in DecisionLedger. Continue to
+            // permit the separately reversible NICE fallback when task_for_pid
+            // is denied, which exits above before this guard.
+            //
+            // Future direct support requires BOTH an independently sampled
+            // exact-thread prior and an already durable per-thread undo. The
+            // paired proof is deliberately unavailable in this candidate;
+            // neither a cached tier nor a KERN_SUCCESS can manufacture it.
+            if !still_current() {
+                release_thread_list(thread_list, thread_count);
+                return stale();
+            }
+            if kernel_thread_id(target_thread) != Some(thread_id) {
                 release_thread_list(thread_list, thread_count);
                 return ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
                     task_for_pid: Some(task_kr),
@@ -1287,13 +2233,22 @@ impl MachQoSManager {
                     ..MachQoSDiagnostics::default()
                 });
             }
+            let original_policies_captured = false;
+            let per_thread_undo_durable = false;
+            if !thread_qos_policy_write_precondition(
+                original_policies_captured,
+                per_thread_undo_durable,
+            ) {
+                release_thread_list(thread_list, thread_count);
+                return ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+                    task_for_pid: Some(task_kr),
+                    thread_enumeration: Some(threads_kr),
+                    terminal: MachQoSTerminal::UndoNotDurable,
+                    ..MachQoSDiagnostics::default()
+                });
+            }
 
-            let target_thread = *thread_list.add(thread_idx as usize);
-            let latency_tier = match tier {
-                ThreadTier::Interactive => LATENCY_QOS_TIER_0,
-                ThreadTier::Utility => LATENCY_QOS_TIER_2,
-                ThreadTier::Background => LATENCY_QOS_TIER_5,
-            };
+            let (latency_tier, throughput_tier) = thread_qos_tier_values(tier);
             let latency_policy = ThreadLatencyQosPolicy {
                 thread_latency_qos_tier: latency_tier,
             };
@@ -1304,11 +2259,6 @@ impl MachQoSManager {
                 THREAD_LATENCY_QOS_POLICY_COUNT,
             );
 
-            let throughput_tier = match tier {
-                ThreadTier::Interactive => THROUGHPUT_QOS_TIER_0,
-                ThreadTier::Utility => THROUGHPUT_QOS_TIER_2,
-                ThreadTier::Background => THROUGHPUT_QOS_TIER_5,
-            };
             let throughput_policy = ThreadThroughputQosPolicy {
                 thread_throughput_qos_tier: throughput_tier,
             };
@@ -1334,8 +2284,9 @@ impl MachQoSManager {
     fn apply_thread_qos_audited(
         &self,
         _pid: u32,
-        _thread_idx: u32,
+        _thread_id: u64,
         _tier: ThreadTier,
+        _birth: (u64, u64),
     ) -> ThreadQoSOutcome {
         ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
             terminal: MachQoSTerminal::UnsupportedPlatform,
@@ -1357,9 +2308,33 @@ impl MachQoSManager {
     /// only when they can prove that a set of cooperating threads should share
     /// cache locality.
     #[cfg(target_os = "macos")]
-    pub fn set_thread_affinity_tag(&self, pid: u32, thread_idx: u32, tag: u32) -> bool {
+    pub fn set_thread_affinity_tag(&self, pid: u32, thread_id: u64, tag: u32) -> bool {
+        self.set_thread_affinity_for_birth(
+            pid,
+            thread_id,
+            tag,
+            crate::engine::daemon_helpers::pid_start_time(pid),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_thread_affinity_for_birth(
+        &self,
+        pid: u32,
+        thread_id: u64,
+        tag: u32,
+        birth: (u64, u64),
+    ) -> bool {
         if self.permanently_blocked.contains(&pid) {
-            return true; // silently skip
+            // No task port or thread_policy_set can run for a protected PID.
+            // The old true-valued 'silent success' was not a physical ACK;
+            // an affinity caller may only report true after an actual write.
+            return false;
+        }
+        let still_current =
+            || birth.0 != 0 && crate::engine::daemon_helpers::pid_start_time(pid) == birth;
+        if !still_current() {
+            return false;
         }
 
         unsafe {
@@ -1371,13 +2346,17 @@ impl MachQoSManager {
             if kr != KERN_SUCCESS {
                 return false;
             }
+            if !still_current() {
+                mach_port_deallocate(mach_task_self(), task_port);
+                return false;
+            }
 
             let mut thread_list: *mut MachPortT = std::ptr::null_mut();
             let mut thread_count: MachMsgTypeNumberT = 0;
             let kr = task_threads(task_port, &mut thread_list, &mut thread_count);
             mach_port_deallocate(mach_task_self(), task_port);
 
-            if kr != KERN_SUCCESS || thread_list.is_null() || thread_idx >= thread_count {
+            if kr != KERN_SUCCESS || thread_list.is_null() || thread_count == 0 {
                 if !thread_list.is_null() && thread_count > 0 {
                     for i in 0..thread_count {
                         mach_port_deallocate(mach_task_self(), *thread_list.add(i as usize));
@@ -1389,7 +2368,30 @@ impl MachQoSManager {
                 return false;
             }
 
-            let target_thread = *thread_list.add(thread_idx as usize);
+            let ports = std::slice::from_raw_parts(thread_list, thread_count as usize);
+            let Some(target_thread) = find_thread(ports, thread_id, kernel_thread_id) else {
+                release_thread_list(thread_list, thread_count);
+                return false;
+            };
+            // A thread affinity hint is an independent kernel write, not a
+            // side effect of an already verified QoS treatment. The current
+            // process-wide EffectLedger cannot store the original affinity
+            // policy keyed by native thread_id nor restore it after restart.
+            // Veto before thread_policy_set; no syscall success or a QoS
+            // receipt can synthesize the missing per-thread durable undo.
+            if !still_current() || kernel_thread_id(target_thread) != Some(thread_id) {
+                release_thread_list(thread_list, thread_count);
+                return false;
+            }
+            let original_affinity_captured = false;
+            let affinity_undo_durable = false;
+            if !thread_affinity_write_precondition(
+                original_affinity_captured,
+                affinity_undo_durable,
+            ) {
+                release_thread_list(thread_list, thread_count);
+                return false;
+            }
             let affinity_policy = ThreadAffinityPolicy { affinity_tag: tag };
             let kr_aff = thread_policy_set(
                 target_thread,
@@ -1409,7 +2411,18 @@ impl MachQoSManager {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn set_thread_affinity_tag(&self, _pid: u32, _thread_idx: u32, _tag: u32) -> bool {
+    pub fn set_thread_affinity_tag(&self, _pid: u32, _thread_id: u64, _tag: u32) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn set_thread_affinity_for_birth(
+        &self,
+        _pid: u32,
+        _thread_id: u64,
+        _tag: u32,
+        _birth: (u64, u64),
+    ) -> bool {
         false
     }
 
@@ -1418,12 +2431,12 @@ impl MachQoSManager {
     /// Set task-level latency QoS directly via task_policy_set (replaces `taskpolicy -l`).
     /// ~50µs vs ~5ms for fork/exec.
     pub fn set_latency_qos(&mut self, pid: u32, tier: LatencyTier) -> QoSOutcome {
-        self.apply_qos_tier(pid, tier, ThroughputTier::Default)
+        self.set_latency_and_throughput(pid, tier, ThroughputTier::Default)
     }
 
     /// Set task-level throughput QoS directly via task_policy_set (replaces `taskpolicy -t`).
     pub fn set_throughput_qos(&mut self, pid: u32, tier: ThroughputTier) -> QoSOutcome {
-        self.apply_qos_tier(pid, LatencyTier::Default, tier)
+        self.set_latency_and_throughput(pid, LatencyTier::Default, tier)
     }
 
     /// Set both latency and throughput QoS in a single task_for_pid call.
@@ -1433,24 +2446,67 @@ impl MachQoSManager {
         latency: LatencyTier,
         throughput: ThroughputTier,
     ) -> QoSOutcome {
-        self.apply_qos_tier(pid, latency, throughput)
+        self.set_latency_and_throughput_for_birth(
+            pid,
+            latency,
+            throughput,
+            crate::engine::daemon_helpers::pid_start_time(pid),
+        )
     }
 
     #[cfg(target_os = "macos")]
-    fn apply_qos_tier(
+    fn set_task_qos_on_port(
+        &mut self,
+        pid: u32,
+        port: ffi::MachPortT,
+        policy: &ffi::TaskQosPolicy,
+    ) -> Result<bool, i32> {
+        let requested = (
+            policy.task_latency_qos_tier,
+            policy.task_throughput_qos_tier,
+        );
+        // New/different requests keep the old single-write path. Only exact
+        // repeat hints pay for readback; the hint alone never authorizes skip.
+        let probe = self.task_qos_hint.get(&pid) == Some(&requested);
+        let result = write_task_qos_policy_if_changed(port, policy, probe);
+        if result.is_ok() {
+            if self.task_qos_hint.len() >= 4096 && !self.task_qos_hint.contains_key(&pid) {
+                self.task_qos_hint.clear();
+            }
+            self.task_qos_hint.insert(pid, requested);
+        } else {
+            self.task_qos_hint.remove(&pid);
+        }
+        result
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn set_latency_and_throughput_for_birth(
         &mut self,
         pid: u32,
         latency: LatencyTier,
         throughput: ThroughputTier,
+        birth: (u64, u64),
     ) -> QoSOutcome {
+        use crate::engine::daemon_helpers::pid_start_time;
+        let stale = || QoSOutcome {
+            pid,
+            tier: SchedulingTier::Normal,
+            success: false,
+            mutated: false,
+            error: Some("process identity changed before task QoS".into()),
+        };
+        if birth.0 == 0 || pid_start_time(pid) != birth {
+            return stale();
+        }
         if self.permanently_blocked.contains(&pid) || Self::is_sip_protected(pid) {
             self.mark_blocked(pid);
             return QoSOutcome {
                 pid,
                 tier: SchedulingTier::Normal,
-                success: true,
+                success: false,
                 mutated: false,
-                error: None,
+                error: Some("protected process".into()),
             };
         }
 
@@ -1466,9 +2522,9 @@ impl MachQoSManager {
                 return QoSOutcome {
                     pid,
                     tier: SchedulingTier::Normal,
-                    success: true,
+                    success: false,
                     mutated: false,
-                    error: None,
+                    error: Some(format!("task_for_pid failed: kern_return={kr}")),
                 };
             }
 
@@ -1488,46 +2544,37 @@ impl MachQoSManager {
                 task_throughput_qos_tier: thr_tier,
             };
 
-            let kr2 = task_policy_set(
-                task_port,
-                TASK_POLICY_QOS,
-                &policy as *const _ as *const std::ffi::c_void,
-                TASK_QOS_POLICY_COUNT,
-            );
-
-            mach_port_deallocate(mach_task_self(), task_port);
-
-            if kr2 != KERN_SUCCESS {
-                return QoSOutcome {
-                    pid,
-                    tier: SchedulingTier::Normal,
-                    success: false,
-                    mutated: false,
-                    error: Some(format!("task_policy_set(QOS) failed: kern_return={kr2}")),
-                };
+            if pid_start_time(pid) != birth {
+                mach_port_deallocate(mach_task_self(), task_port);
+                return stale();
             }
-        }
-
-        QoSOutcome {
-            pid,
-            tier: SchedulingTier::Normal,
-            success: true,
-            mutated: true,
-            error: None,
+            let result = self.set_task_qos_on_port(pid, task_port, &policy);
+            mach_port_deallocate(mach_task_self(), task_port);
+            QoSOutcome {
+                pid,
+                tier: SchedulingTier::Normal,
+                success: result.is_ok(),
+                mutated: matches!(result, Ok(true)),
+                error: result
+                    .err()
+                    .map(|kr| format!("task_policy_set(QOS) failed: kern_return={kr}")),
+            }
         }
     }
 
     #[cfg(not(target_os = "macos"))]
-    fn apply_qos_tier(
+    pub fn set_latency_and_throughput_for_birth(
         &mut self,
         pid: u32,
         _latency: LatencyTier,
         _throughput: ThroughputTier,
+        _birth: (u64, u64),
     ) -> QoSOutcome {
         QoSOutcome {
             pid,
             tier: SchedulingTier::Normal,
             success: false,
+            mutated: false,
             error: Some("QoS tiers only available on macOS".into()),
         }
     }
@@ -1536,6 +2583,24 @@ impl MachQoSManager {
     /// Falls back to CLI when task_for_pid fails.
     #[cfg(target_os = "macos")]
     pub fn set_io_tier(&mut self, pid: u32, io_tier: i32) -> bool {
+        self.set_io_tier_for_birth(
+            pid,
+            io_tier,
+            crate::engine::daemon_helpers::pid_start_time(pid),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_io_tier_for_birth(
+        &mut self,
+        pid: u32,
+        io_tier: i32,
+        birth: (u64, u64),
+    ) -> bool {
+        use crate::engine::daemon_helpers::pid_start_time;
+        if birth.0 == 0 || pid_start_time(pid) != birth {
+            return false;
+        }
         if self.permanently_blocked.contains(&pid) || Self::is_sip_protected(pid) {
             self.mark_blocked(pid);
             return false;
@@ -1544,7 +2609,7 @@ impl MachQoSManager {
         // current_tier cache for QoS tier. Eliminates the dominant source of
         // unnecessary Mach port lookups when process count exceeds IoShaper's
         // MAX_TRACKED_PIDS cache.
-        if self.io_tier_cache.get(&pid) == Some(&io_tier) {
+        if self.io_tier_cache.get(&pid) == Some(&(birth, io_tier)) {
             return true;
         }
 
@@ -1557,6 +2622,11 @@ impl MachQoSManager {
 
             if kr != KERN_SUCCESS {
                 self.mark_blocked(pid);
+                return false;
+            }
+
+            if pid_start_time(pid) != birth {
+                mach_port_deallocate(mach_task_self(), task_port);
                 return false;
             }
 
@@ -1582,7 +2652,7 @@ impl MachQoSManager {
             mach_port_deallocate(mach_task_self(), task_port);
             let ok = kr2 == KERN_SUCCESS;
             if ok {
-                self.io_tier_cache.insert(pid, io_tier);
+                self.io_tier_cache.insert(pid, (birth, io_tier));
             }
             ok
         }
@@ -1590,6 +2660,16 @@ impl MachQoSManager {
 
     #[cfg(not(target_os = "macos"))]
     pub fn set_io_tier(&mut self, _pid: u32, _io_tier: i32) -> bool {
+        false
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    pub(crate) fn set_io_tier_for_birth(
+        &mut self,
+        _pid: u32,
+        _tier: i32,
+        _birth: (u64, u64),
+    ) -> bool {
         false
     }
 
@@ -1601,15 +2681,42 @@ impl MachQoSManager {
     /// low CPU, throttled timers, throttled disk I/O — identical to macOS App Nap.
     /// Unlike SIGSTOP, the process continues running; transitions are invisible.
     ///
-    /// Returns true if the syscall succeeded.
+    /// Returns true if the syscall succeeded, or if a repeated suppression was
+    /// already cached. A release with an empty cache is not success: restart
+    /// restores the effect ledger into a new manager, and reconcile must try
+    /// the syscall instead of reporting the undo.
     #[cfg(target_os = "macos")]
     pub fn set_app_nap(&mut self, pid: u32, suppressed: bool) -> bool {
+        let birth = if suppressed {
+            crate::engine::daemon_helpers::pid_start_time(pid)
+        } else {
+            let Some(&birth) = self.app_napped.get(&pid) else {
+                return false;
+            };
+            birth
+        };
+        self.set_app_nap_for_birth(pid, suppressed, birth)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn set_app_nap_for_birth(
+        &mut self,
+        pid: u32,
+        suppressed: bool,
+        birth: (u64, u64),
+    ) -> bool {
+        use crate::engine::daemon_helpers::pid_start_time;
+        if birth.0 == 0 || pid_start_time(pid) != birth {
+            return false;
+        }
         if self.permanently_blocked.contains(&pid) || Self::is_sip_protected(pid) {
             self.mark_blocked(pid);
             return false;
         }
-        // Skip if already in the target state.
-        if suppressed == self.app_napped.contains(&pid) {
+        // Skip a repeated suppression. A release is not confirmed by an empty
+        // cache: restart restores the effect ledger into a new manager, and
+        // reconcile must attempt the syscall instead of reporting the undo.
+        if app_nap_repeat_is_cached(suppressed, self.app_napped.get(&pid) == Some(&birth)) {
             return true;
         }
 
@@ -1621,6 +2728,10 @@ impl MachQoSManager {
             let kr = task_for_pid(mach_task_self(), pid as i32, &mut task_port);
             if kr != KERN_SUCCESS {
                 self.mark_blocked(pid);
+                return false;
+            }
+            if pid_start_time(pid) != birth {
+                mach_port_deallocate(mach_task_self(), task_port);
                 return false;
             }
 
@@ -1666,20 +2777,32 @@ impl MachQoSManager {
                 // (e.g. the daemon restarted while a pid stayed napped), and
                 // forget_global on release keeps the two paths from racing.
                 let effect = crate::engine::effect_ledger::AppliedEffect::AppNap { pid };
+                // This is a SECOND native task_policy_get on an exact-birth
+                // task port, not the setter's return or our cached state.
+                // A possible suppression without readable ACK still needs
+                // a durable rollback; a possible release without ACK cannot
+                // delete one.
+                let native_ack = Self::native_app_nap_matches_for_birth(pid, birth, suppressed);
                 if suppressed {
-                    self.app_napped.insert(pid);
-                    let (start_sec, _) = crate::engine::daemon_helpers::pid_start_time(pid);
+                    self.app_napped.insert(pid, birth);
                     crate::engine::effect_ledger::record_global(
                         effect,
                         crate::engine::effect_ledger::DEFAULT_TTL,
-                        start_sec,
+                        birth,
                         "wake-storm/llm: app-nap suppression",
                     );
                 } else {
+                    if native_ack != Some(true) {
+                        return false;
+                    }
                     self.app_napped.remove(&pid);
-                    crate::engine::effect_ledger::forget_global(&effect);
+                    crate::engine::effect_ledger::forget_global_if_justification_and_birth(
+                        &effect,
+                        "wake-storm/llm: app-nap suppression",
+                        birth,
+                    );
                 }
-                true
+                native_ack == Some(true)
             } else {
                 false
             }
@@ -1693,12 +2816,32 @@ impl MachQoSManager {
 
     /// Whether a PID is currently App-Napped.
     pub fn is_app_napped(&self, pid: u32) -> bool {
-        self.app_napped.contains(&pid)
+        self.app_napped
+            .get(&pid)
+            .is_some_and(|birth| crate::engine::daemon_helpers::pid_start_time(pid) == *birth)
+    }
+
+    /// Last I/O tier this manager installed for `pid`.
+    ///
+    /// Snapshot this before `set_io_tier`. That call returns true for a cache
+    /// hit without a syscall, which is the right answer for a shaper that only
+    /// needs the tier held, and the wrong answer for a boost or throttle that
+    /// would otherwise report the hit as a new mutation.
+    pub fn cached_io_tier(&self, pid: u32) -> Option<i32> {
+        self.io_tier_cache.get(&pid).and_then(|(birth, tier)| {
+            (crate::engine::daemon_helpers::pid_start_time(pid) == *birth).then_some(*tier)
+        })
+    }
+
+    /// App Nap release is refused before the suppression syscall when the
+    /// process is already blocked or its executable is SIP-protected.
+    pub fn app_nap_release_is_protected(&self, pid: u32) -> bool {
+        self.permanently_blocked.contains(&pid) || Self::is_sip_protected(pid)
     }
 
     /// Release App Nap from all tracked PIDs (e.g. on wake from sleep).
     pub fn release_all_app_nap(&mut self) {
-        let pids: Vec<u32> = self.app_napped.iter().copied().collect();
+        let pids = self.app_napped_pids();
         for pid in pids {
             self.set_app_nap(pid, false);
         }
@@ -1716,8 +2859,15 @@ impl MachQoSManager {
     ///
     /// Returns true if applied successfully.
     #[cfg(target_os = "macos")]
-    pub fn set_realtime_boost(&mut self, pid: u32) -> bool {
-        if self.permanently_blocked.contains(&pid) || Self::is_sip_protected(pid) {
+    pub fn set_realtime_boost(
+        &mut self,
+        identity: &crate::engine::process_identity::ProcessIdentity,
+    ) -> bool {
+        let pid = identity.pid;
+        if !identity.is_still_valid()
+            || self.permanently_blocked.contains(&pid)
+            || Self::is_sip_protected(pid)
+        {
             return false;
         }
 
@@ -1729,6 +2879,10 @@ impl MachQoSManager {
             let kr = task_for_pid(mach_task_self(), pid as i32, &mut task_port);
             if kr != KERN_SUCCESS {
                 self.mark_blocked(pid);
+                return false;
+            }
+            if !identity.is_still_valid() {
+                mach_port_deallocate(mach_task_self(), task_port);
                 return false;
             }
 
@@ -1768,14 +2922,21 @@ impl MachQoSManager {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn set_realtime_boost(&mut self, _pid: u32) -> bool {
+    pub fn set_realtime_boost(
+        &mut self,
+        _identity: &crate::engine::process_identity::ProcessIdentity,
+    ) -> bool {
         false
     }
 
     /// Remove RT constraint from a process's main thread (restore default scheduling).
     #[cfg(target_os = "macos")]
-    pub fn clear_realtime_boost(&mut self, pid: u32) -> bool {
-        if self.permanently_blocked.contains(&pid) {
+    pub fn clear_realtime_boost(
+        &mut self,
+        identity: &crate::engine::process_identity::ProcessIdentity,
+    ) -> bool {
+        let pid = identity.pid;
+        if !identity.is_still_valid() || self.permanently_blocked.contains(&pid) {
             return false;
         }
 
@@ -1786,6 +2947,10 @@ impl MachQoSManager {
             let mut task_port: MachPortT = MACH_PORT_NULL;
             let kr = task_for_pid(mach_task_self(), pid as i32, &mut task_port);
             if kr != KERN_SUCCESS {
+                return false;
+            }
+            if !identity.is_still_valid() {
+                mach_port_deallocate(mach_task_self(), task_port);
                 return false;
             }
 
@@ -1825,8 +2990,17 @@ impl MachQoSManager {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub fn clear_realtime_boost(&mut self, _pid: u32) -> bool {
+    pub fn clear_realtime_boost(
+        &mut self,
+        _identity: &crate::engine::process_identity::ProcessIdentity,
+    ) -> bool {
         false
+    }
+
+    /// Preview the existing SIP refusal, without granting mutation authority
+    /// or claiming that the remaining nice adjustment will succeed.
+    pub fn boost_task_policy_will_be_skipped(pid: u32) -> bool {
+        Self::is_sip_protected(pid)
     }
 
     // ── Private ───────────────────────────────────────────────────────────
@@ -2066,12 +3240,12 @@ pub fn enumerate_all_tasks() -> Vec<(u32, i32)> {
     use self::mach_sys::*;
 
     unsafe {
-        let host = mach_host_self();
+        let host = super::host_port::HostPort::acquire();
 
         // Step 1: Get processor set name(s).
         let mut pset_list: *mut MachPortT = std::ptr::null_mut();
         let mut pset_count: MachMsgTypeNumberT = 0;
-        let kr = host_processor_sets(host, &mut pset_list, &mut pset_count);
+        let kr = host_processor_sets(host.raw(), &mut pset_list, &mut pset_count);
         if kr != KERN_SUCCESS || pset_list.is_null() || pset_count == 0 {
             return Vec::new();
         }
@@ -2079,7 +3253,7 @@ pub fn enumerate_all_tasks() -> Vec<(u32, i32)> {
         // Step 2: Get privileged port for first (and usually only) pset.
         let pset_name = *pset_list;
         let mut pset_priv: MachPortT = MACH_PORT_NULL;
-        let kr = host_processor_set_priv(host, pset_name, &mut pset_priv);
+        let kr = host_processor_set_priv(host.raw(), pset_name, &mut pset_priv);
 
         // Deallocate pset_list array.
         vm_deallocate(
@@ -2219,8 +3393,350 @@ pub fn batch_mach_port_counts() -> Vec<(i32, u32)> {
     Vec::new()
 }
 
+/// A repeated suppression can skip the syscall. A release cannot: an empty
+/// cache after restart is not proof the kernel suppression is gone.
+fn app_nap_repeat_is_cached(suppressed: bool, cached: bool) -> bool {
+    suppressed && cached
+}
+
+/// A cache hit is the previous install, not a mutation in this call.
+pub(crate) fn io_tier_counts_as_mutation(
+    before: Option<i32>,
+    requested: i32,
+    accepted: bool,
+) -> bool {
+    accepted && before != Some(requested)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn app_nap_exact_task_suppression_readback_rejects_partial_restore() {
+        use super::{ffi::TaskSuppressionPolicy, mach_sys, MachQoSManager};
+        let native = MachQoSManager::native_app_nap_policy_matches;
+        let off = TaskSuppressionPolicy {
+            active: 0,
+            lowpri_cpu: 0,
+            timer_throttle: mach_sys::LATENCY_QOS_TIER_UNSPECIFIED,
+            disk_throttle: 0,
+            cpu_limit: 0,
+            suspend: 0,
+            throughput_qos: mach_sys::THROUGHPUT_QOS_TIER_UNSPECIFIED,
+            suppressed_cpu: 0,
+            background_sockets: 0,
+        };
+        assert!(native(&off, false, false));
+        assert!(!native(&off, false, true));
+        let on = TaskSuppressionPolicy {
+            active: 1,
+            lowpri_cpu: 1,
+            timer_throttle: mach_sys::LATENCY_QOS_TIER_5,
+            disk_throttle: 1,
+            cpu_limit: 0,
+            suspend: 0,
+            throughput_qos: mach_sys::THROUGHPUT_QOS_TIER_5,
+            suppressed_cpu: 1,
+            background_sockets: 1,
+        };
+        assert!(native(&on, false, true));
+        assert!(!native(&on, false, false));
+        assert!(
+            native(&on, true, false),
+            "kernel default overrides returned policy"
+        );
+        assert!(!native(&on, true, true));
+        let partial = TaskSuppressionPolicy {
+            active: 0,
+            suppressed_cpu: 0,
+            ..on
+        };
+        assert!(
+            !native(&partial, false, false),
+            "residual throttles are not full undo"
+        );
+        assert!(
+            !native(&partial, false, true),
+            "inactive is not an applied nap"
+        );
+        assert_eq!(
+            mach_sys::TASK_SUPPRESSION_POLICY_COUNT as usize,
+            std::mem::size_of::<TaskSuppressionPolicy>() / std::mem::size_of::<i32>(),
+            "kernel flavor count must describe all fields read back"
+        );
+    }
+
+    #[test]
+    fn native_task_category_requires_exact_role_not_merely_non_normal_or_cached_qos() {
+        use super::{mach_sys, MachQoSManager, SchedulingTier};
+        let verified = MachQoSManager::native_category_matches_tier;
+        assert!(verified(
+            mach_sys::TASK_BACKGROUND_APPLICATION,
+            false,
+            SchedulingTier::Background,
+        ));
+        assert!(!verified(
+            mach_sys::TASK_FOREGROUND_APPLICATION,
+            false,
+            SchedulingTier::Background,
+        ));
+        assert!(!verified(
+            mach_sys::TASK_CONTROL_APPLICATION,
+            false,
+            SchedulingTier::Background,
+        ));
+        assert!(!verified(
+            mach_sys::TASK_BACKGROUND_APPLICATION,
+            true,
+            SchedulingTier::Background,
+        ));
+        assert!(verified(
+            mach_sys::TASK_BACKGROUND_APPLICATION,
+            true,
+            SchedulingTier::Normal,
+        ));
+        assert!(verified(
+            mach_sys::TASK_UNSPECIFIED,
+            false,
+            SchedulingTier::Normal,
+        ));
+        assert!(!verified(
+            mach_sys::TASK_BACKGROUND_APPLICATION,
+            false,
+            SchedulingTier::Normal,
+        ));
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_kernel_qos_readback_skips_unchanged_self_policy() {
+        let port = unsafe { super::ffi::mach_task_self() };
+        let policy =
+            super::read_task_qos_policy(port).expect("self task override must be readable");
+        assert_eq!(
+            super::write_task_qos_policy_if_changed(port, &policy, true),
+            Ok(false)
+        );
+        let after = super::read_task_qos_policy(port).unwrap();
+        assert_eq!(
+            (after.task_latency_qos_tier, after.task_throughput_qos_tier),
+            (
+                policy.task_latency_qos_tier,
+                policy.task_throughput_qos_tier
+            )
+        );
+    }
+    #[test]
+    fn kernel_qos_equal_readback_skips_writes_but_unknown_readback_does_not() {
+        use std::cell::Cell;
+        let writes = Cell::new(0);
+        let requested = (0xff0001, 0xfe0001);
+        let result = super::write_qos_if_changed_with(
+            requested,
+            || Some(requested),
+            || {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Ok(false));
+        assert_eq!(writes.get(), 0);
+        assert_eq!(
+            super::write_qos_if_changed_with(
+                requested,
+                || None,
+                || {
+                    writes.set(writes.get() + 1);
+                    Ok(())
+                }
+            ),
+            Ok(true)
+        );
+        assert_eq!(writes.get(), 1);
+        assert_eq!(
+            super::write_qos_if_changed_with(requested, || Some((0, 0)), || Err(5)),
+            Err(5)
+        );
+    }
+    #[test]
+    fn task_access_denial_is_identity_bound_and_not_a_policy_failure() {
+        use crate::engine::process_identity::ProcessIdentity;
+        let identity = ProcessIdentity {
+            pid: 42,
+            start_sec: 10,
+            start_usec: 2,
+            name: "renderer".into(),
+        };
+        let mut manager = super::MachQoSManager::new();
+        manager.store_task_access_denial(identity.clone(), "task_policy_set failed: kern_return=5");
+        assert!(manager.task_access_denied.is_empty());
+        manager.store_task_access_denial(identity.clone(), "task_for_pid failed: kern_return=5");
+        assert!(manager.restriction_matches(42, Some(&identity)));
+        assert!(
+            !manager.is_permanently_blocked(42),
+            "identity-bound denial must not leak into PID-only APIs"
+        );
+        let mut recycled = identity.clone();
+        recycled.start_usec += 1;
+        assert!(!manager.restriction_matches(42, Some(&recycled)));
+        assert!(!manager.is_permanently_blocked(42));
+        manager.store_task_access_denial(identity.clone(), "task_for_pid failed: kern_return=5");
+        let mut exec = identity.clone();
+        exec.name = "different".into();
+        assert!(!manager.restriction_matches(42, Some(&exec)));
+        manager.store_task_access_denial(identity, "task_for_pid failed: kern_return=5");
+        assert!(!manager.restriction_matches(42, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn task_access_denial_is_invalidated_by_same_name_exec() {
+        use crate::engine::process_identity::ProcessIdentity;
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf 'ready\\n'; read first; exec /bin/sh -c \"printf 'ready\\n'; read second\"",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut ready = String::new();
+        output.read_line(&mut ready).unwrap();
+        let pid = child.id();
+        let identity = ProcessIdentity::from_pid(pid).unwrap();
+        let mut manager = super::MachQoSManager::new();
+        manager.remember_task_access_denial(identity.clone(), "task_for_pid failed: kern_return=5");
+        let initially_restricted = manager.task_access_restricted(pid);
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(b"\n").unwrap();
+        output.read_line(&mut ready).unwrap();
+        let mut invalidated = false;
+        for _ in 0..100 {
+            if !manager.task_access_restricted(pid) {
+                invalidated = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let current = ProcessIdentity::from_pid(pid);
+        drop(input);
+        child.wait().unwrap();
+        assert!(initially_restricted);
+        assert!(
+            invalidated,
+            "NOTE_EXEC must invalidate even without a name or birth-time change"
+        );
+        let current = current.unwrap();
+        assert_eq!(
+            (
+                identity.pid,
+                identity.start_sec,
+                identity.start_usec,
+                identity.name
+            ),
+            (
+                current.pid,
+                current.start_sec,
+                current.start_usec,
+                current.name
+            )
+        );
+    }
+
+    #[test]
+    fn task_access_denials_are_bounded_and_survive_generic_ttl_gc() {
+        use crate::engine::process_identity::ProcessIdentity;
+        let mut manager = super::MachQoSManager::new();
+        for pid in 1..=600 {
+            manager.store_task_access_denial(
+                ProcessIdentity {
+                    pid,
+                    start_sec: 10,
+                    start_usec: 0,
+                    name: "renderer".into(),
+                },
+                "task_for_pid failed: kern_return=5",
+            );
+        }
+        assert_eq!(manager.task_access_denied.len(), 512);
+        #[cfg(target_os = "macos")]
+        {
+            let mut manager = super::MachQoSManager::new();
+            let pid = std::process::id();
+            let identity = ProcessIdentity::from_pid(pid).unwrap();
+            manager.remember_task_access_denial(identity, "task_for_pid failed: kern_return=5");
+            manager.permanently_blocked_since.insert(
+                pid,
+                std::time::Instant::now() - std::time::Duration::from_secs(120),
+            );
+            manager.gc_dead_pids();
+            assert!(manager.task_access_restricted(pid));
+        }
+    }
+
+    #[test]
+    fn app_nap_release_without_a_cache_is_not_a_confirmed_undo() {
+        assert!(!super::app_nap_repeat_is_cached(false, false));
+        assert!(super::app_nap_repeat_is_cached(true, true));
+        assert!(!super::app_nap_repeat_is_cached(false, true));
+    }
+
+    #[test]
+    fn a_cached_io_tier_is_not_a_new_mutation() {
+        assert!(!super::io_tier_counts_as_mutation(Some(3), 3, true));
+        assert!(super::io_tier_counts_as_mutation(None, 3, true));
+        assert!(super::io_tier_counts_as_mutation(Some(0), 3, true));
+        assert!(!super::io_tier_counts_as_mutation(None, 3, false));
+        assert!(!super::io_tier_counts_as_mutation(Some(0), 3, false));
+    }
+
+    #[test]
+    fn a_blocked_pid_keeps_a_cached_normal_tier_without_a_syscall() {
+        let mut mgr = super::MachQoSManager::new();
+        let pid = u32::MAX;
+        mgr.current_tier.insert(
+            pid,
+            (
+                super::SchedulingTier::Normal,
+                std::time::Instant::now(),
+                (9, 0),
+            ),
+        );
+        mgr.mark_blocked(pid);
+        let (outcome, disposition) = mgr.set_tier_audited(pid, super::SchedulingTier::Normal);
+        assert_eq!(disposition, super::QoSAuditDisposition::Blocked);
+        assert!(!outcome.mutated);
+        assert_eq!(mgr.current_tier(pid), None);
+        assert!(mgr.current_tier.contains_key(&pid));
+    }
+
+    #[test]
+    fn old_markov_lease_cannot_erase_new_pid_birth_qos_cache() {
+        let mut mgr = super::MachQoSManager::new();
+        let pid = u32::MAX;
+        let old = (60, 200);
+        let new = (61, 300);
+        mgr.current_tier.insert(
+            pid,
+            (
+                super::SchedulingTier::Foreground,
+                std::time::Instant::now(),
+                new,
+            ),
+        );
+        assert!(!mgr.remove_if_birth(pid, old));
+        assert_eq!(mgr.current_tier.get(&pid).map(|v| v.2), Some(new));
+        assert!(!mgr.remove_if_birth(pid, (0, 0)));
+        assert_eq!(mgr.current_tier.get(&pid).map(|v| v.2), Some(new));
+        assert!(mgr.remove_if_birth(pid, new));
+        assert!(!mgr.current_tier.contains_key(&pid));
+        assert!(!mgr.remove_if_birth(pid, new));
+    }
+
     #[test]
     fn extended_policy_abi_contract() {
         // Fight-hunt fix (2026-06-10): clear_realtime_boost reverts via
@@ -2281,7 +3797,7 @@ mod tests {
         // entry must still be visible to the release sweep.
         let mut mgr = MachQoSManager::new();
         let pid = std::process::id();
-        mgr.app_napped.insert(pid);
+        mgr.app_napped.insert(pid, (1, 0));
         assert!(!mgr.current_tier.contains_key(&pid));
         assert!(
             mgr.app_napped_pids().contains(&pid),
@@ -2301,8 +3817,14 @@ mod tests {
         let pid = std::process::id(); // self — alive, but task_for_pid fails unprivileged
 
         // Fresh entry → same-tier call is a pure cache skip.
-        mgr.current_tier
-            .insert(pid, (SchedulingTier::Normal, std::time::Instant::now()));
+        mgr.current_tier.insert(
+            pid,
+            (
+                SchedulingTier::Normal,
+                std::time::Instant::now(),
+                crate::engine::daemon_helpers::pid_start_time(pid),
+            ),
+        );
         let out = mgr.set_tier(pid, SchedulingTier::Normal);
         assert!(!out.mutated, "fresh same-tier hit must not claim mutation");
         assert!(
@@ -2316,6 +3838,7 @@ mod tests {
             (
                 SchedulingTier::Normal,
                 std::time::Instant::now() - CURRENT_TIER_TTL - std::time::Duration::from_secs(1),
+                crate::engine::daemon_helpers::pid_start_time(pid),
             ),
         );
         let _ = mgr.set_tier(pid, SchedulingTier::Normal);
@@ -2326,12 +3849,38 @@ mod tests {
     }
 
     #[test]
+    fn physical_recovery_must_not_ack_fresh_cached_normal_without_kernel_path() {
+        let pid = std::process::id();
+        let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+        assert!(birth.0 > 0, "native current process birth required");
+        let mut mgr = MachQoSManager::new();
+        mgr.current_tier.insert(
+            pid,
+            (SchedulingTier::Normal, std::time::Instant::now(), birth),
+        );
+        // Ordinary hot-loop tier work is free to use its recent cache.
+        let (_, ordinary) = mgr.set_tier_audited_if(pid, SchedulingTier::Normal, || false);
+        assert_eq!(ordinary, QoSAuditDisposition::NoOp);
+        // Undo is not. A denied policy callback or a native access failure
+        // cannot be silently promoted into a verified restoration. The
+        // callback refuses all writes, so this test changes no kernel policy.
+        let (_, recovery) = mgr.restore_tier_audited_if(pid, SchedulingTier::Normal, || false);
+        assert_ne!(recovery, QoSAuditDisposition::NoOp);
+        assert_ne!(recovery, QoSAuditDisposition::Applied);
+    }
+
+    #[test]
     fn audited_set_tier_distinguishes_noop_from_policy_block() {
         let pid = std::process::id();
         let mut cached = MachQoSManager::new();
-        cached
-            .current_tier
-            .insert(pid, (SchedulingTier::Background, std::time::Instant::now()));
+        cached.current_tier.insert(
+            pid,
+            (
+                SchedulingTier::Background,
+                std::time::Instant::now(),
+                crate::engine::daemon_helpers::pid_start_time(pid),
+            ),
+        );
         let (_, cached_disposition) = cached.set_tier_audited(pid, SchedulingTier::Background);
         assert_eq!(cached_disposition, QoSAuditDisposition::NoOp);
 
@@ -2339,6 +3888,18 @@ mod tests {
         blocked.mark_blocked(pid);
         let (_, blocked_disposition) = blocked.set_tier_audited(pid, SchedulingTier::Background);
         assert_eq!(blocked_disposition, QoSAuditDisposition::Blocked);
+    }
+
+    #[test]
+    fn blocked_task_qos_is_not_a_successful_noop() {
+        let mut manager = MachQoSManager::new();
+        let pid = std::process::id();
+        manager.mark_blocked(pid);
+        let outcome =
+            manager.set_latency_and_throughput(pid, LatencyTier::Interactive, ThroughputTier::High);
+        assert!(!outcome.success);
+        assert!(!outcome.mutated);
+        assert_eq!(outcome.error.as_deref(), Some("protected process"));
     }
 
     #[test]
@@ -2393,6 +3954,43 @@ mod tests {
     }
 
     #[test]
+    fn a_mach_restriction_keeps_a_permission_errno() {
+        assert_eq!(
+            super::mach_error_errno(&format!(
+                "task_for_pid failed: kern_return={}",
+                mach_sys::KERN_PROTECTION_FAILURE
+            )),
+            libc::EPERM
+        );
+        assert_eq!(
+            super::mach_error_errno(&format!(
+                "task_for_pid failed: kern_return={}",
+                mach_sys::KERN_FAILURE
+            )),
+            libc::EPERM
+        );
+        assert_eq!(
+            super::mach_error_errno(&format!(
+                "task_policy_set failed: kern_return={}",
+                mach_sys::KERN_NO_ACCESS
+            )),
+            libc::EPERM
+        );
+        assert_eq!(
+            super::mach_error_errno(&format!(
+                "task_policy_set failed: kern_return={}",
+                mach_sys::KERN_FAILURE
+            )),
+            0
+        );
+        assert_eq!(
+            super::mach_error_errno("task_policy_set failed: kern_return=10"),
+            0
+        );
+        assert_eq!(super::mach_error_errno("Mach tier apply failed"), 0);
+    }
+
+    #[test]
     fn denied_task_port_never_claims_thread_stages_or_mutation() {
         let outcome = ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
             task_for_pid: Some(mach_sys::KERN_NO_ACCESS),
@@ -2425,6 +4023,235 @@ mod tests {
         assert!(outcome.partial);
         assert_eq!(outcome.applied_policies, 1);
         assert_eq!(outcome.failure_kind(), Some(MachQoSFailureKind::Restricted));
+    }
+
+    #[test]
+    fn r18_thread_policy_must_not_write_without_exact_durable_undo() {
+        assert!(!thread_qos_policy_write_precondition(false, false));
+        assert!(!thread_qos_policy_write_precondition(true, false));
+        assert!(!thread_qos_policy_write_precondition(false, true));
+        assert!(thread_qos_policy_write_precondition(true, true));
+    }
+
+    #[test]
+    fn r19_xnu_native_thread_qos_flavors_must_not_alias_background_policy() {
+        // Verified against the installed MacOSX.sdk mach/thread_policy.h:
+        // 4=affinity, 5=background, 7=latency QoS, 8=throughput QoS.
+        // A misplaced throughput flavor would call THREAD_BACKGROUND_POLICY
+        // with a throughput tier and could mutate an unrelated XNU policy.
+        assert_eq!(mach_sys::THREAD_AFFINITY_POLICY, 4);
+        assert_eq!(mach_sys::THREAD_LATENCY_QOS_POLICY, 7);
+        assert_eq!(mach_sys::THREAD_THROUGHPUT_QOS_POLICY, 8);
+        assert_ne!(mach_sys::THREAD_THROUGHPUT_QOS_POLICY, 5);
+        assert_eq!(mach_sys::THREAD_LATENCY_QOS_POLICY_COUNT, 1);
+        assert_eq!(mach_sys::THREAD_THROUGHPUT_QOS_POLICY_COUNT, 1);
+    }
+
+    #[test]
+    fn r19_physical_thread_policy_snapshot_never_confers_unrelated_owner_or_default_undo() {
+        let mut receipt = NativeThreadPolicySnapshot {
+            pid: 411,
+            start_sec: 900,
+            start_usec: 52,
+            thread_id: 71,
+            latency: NativeThreadPolicyValue {
+                value: 11,
+                is_default: false,
+            },
+            throughput: NativeThreadPolicyValue {
+                value: 22,
+                is_default: false,
+            },
+            affinity: NativeThreadPolicyValue {
+                value: 33,
+                is_default: false,
+            },
+        };
+        assert!(receipt.belongs_to(411, (900, 52), 71));
+        assert!(
+            receipt.has_exact_explicit_prior(),
+            "a strictly explicit baseline is representable without granting write authority"
+        );
+        assert!(!receipt.belongs_to(412, (900, 52), 71), "foreign PID");
+        assert!(
+            !receipt.belongs_to(411, (901, 52), 71),
+            "recycled PID birth"
+        );
+        assert!(
+            !receipt.belongs_to(411, (900, 52), 72),
+            "different native thread"
+        );
+        assert!(
+            !receipt.belongs_to(411, (0, 0), 71),
+            "missing native process birth"
+        );
+        receipt.latency.is_default = true;
+        assert!(
+            !receipt.has_exact_explicit_prior(),
+            "XNU default numeric tier is not an exact undo baseline"
+        );
+        let snapshot = serde_json::to_string(&receipt).expect("serialize read-only source state");
+        let replay: NativeThreadPolicySnapshot =
+            serde_json::from_str(&snapshot).expect("replay source state");
+        assert!(replay.belongs_to(411, (900, 52), 71));
+        assert!(
+            !replay.has_exact_explicit_prior(),
+            "restart cannot promote default policy to explicit prior"
+        );
+    }
+
+    #[test]
+    fn r19_independent_thread_qos_readback_requires_both_native_policy_values() {
+        let (latency, throughput) = thread_qos_tier_values(ThreadTier::Utility);
+        let mut observed = NativeThreadPolicySnapshot {
+            pid: 433,
+            start_sec: 988,
+            start_usec: 27,
+            thread_id: 991,
+            latency: NativeThreadPolicyValue {
+                value: latency,
+                is_default: false,
+            },
+            throughput: NativeThreadPolicyValue {
+                value: throughput,
+                is_default: false,
+            },
+            affinity: NativeThreadPolicyValue {
+                value: 0,
+                is_default: true,
+            },
+        };
+        assert!(observed.matches_requested_qos(433, (988, 27), 991, ThreadTier::Utility));
+        assert!(!observed.matches_requested_qos(433, (988, 28), 991, ThreadTier::Utility));
+        assert!(!observed.matches_requested_qos(433, (988, 27), 992, ThreadTier::Utility));
+        observed.throughput.value = 5; // XNU THREAD_BACKGROUND_POLICY is not throughput.
+        assert!(!observed.matches_requested_qos(433, (988, 27), 991, ThreadTier::Utility));
+        observed.throughput.value = throughput;
+        observed.latency.is_default = true;
+        assert!(!observed.matches_requested_qos(433, (988, 27), 991, ThreadTier::Utility));
+        for requested in [
+            ThreadTier::Interactive,
+            ThreadTier::Utility,
+            ThreadTier::Background,
+        ] {
+            let (l, t) = thread_qos_tier_values(requested);
+            observed.latency = NativeThreadPolicyValue {
+                value: l,
+                is_default: false,
+            };
+            observed.throughput = NativeThreadPolicyValue {
+                value: t,
+                is_default: false,
+            };
+            assert!(observed.matches_requested_qos(433, (988, 27), 991, requested));
+        }
+    }
+
+    #[test]
+    fn r19_blocked_thread_affinity_is_not_reported_as_successful_physical_write() {
+        let mut manager = MachQoSManager::new();
+        let pid = 9_000_071;
+        manager.mark_blocked(pid);
+        assert!(
+            !manager.set_thread_affinity_for_birth(pid, 42, 1, (900, 19)),
+            "blocked task port has no thread_policy_set and cannot report a physical affinity mutation"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r19_live_thread_native_readback_never_mutates_and_requires_same_kernel_id() {
+        let pid = std::process::id();
+        let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+        assert!(birth.0 != 0);
+        let threads = MachQoSManager::enumerate_threads_unlocked(pid);
+        assert!(MachQoSManager::native_thread_policy_snapshot_for_birth(pid, 0, birth).is_none());
+        let Some(native_thread_id) =
+            threads.and_then(|threads| threads.first().map(|thread| thread.thread_id))
+        else {
+            // task_for_pid may legitimately be denied on a hardened host.
+            return;
+        };
+        assert!(MachQoSManager::native_thread_policy_snapshot_for_birth(
+            pid,
+            native_thread_id,
+            (birth.0 + 1, birth.1)
+        )
+        .is_none());
+        if let Some(readback) =
+            MachQoSManager::native_thread_policy_snapshot_for_birth(pid, native_thread_id, birth)
+        {
+            assert!(readback.belongs_to(pid, birth, native_thread_id));
+            assert!(!readback.belongs_to(pid, birth, native_thread_id.wrapping_add(1)));
+            // A physical READ is not a durable WAL. The r18 actuator gate
+            // remains false and no thread_policy_set is invoked by this test.
+            assert!(!thread_qos_policy_write_precondition(true, false));
+        }
+    }
+
+    #[test]
+    fn r18_affinity_also_needs_its_own_durable_undo_even_when_qos_is_blocked() {
+        assert!(!thread_affinity_write_precondition(false, false));
+        assert!(!thread_affinity_write_precondition(true, false));
+        assert!(!thread_affinity_write_precondition(false, true));
+        assert!(thread_affinity_write_precondition(true, true));
+    }
+
+    #[test]
+    fn r18_replayed_legacy_thread_syscall_receipt_never_acquires_new_ack_or_undo() {
+        let old = ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+            task_for_pid: Some(mach_sys::KERN_SUCCESS),
+            thread_enumeration: Some(mach_sys::KERN_SUCCESS),
+            thread_latency_policy_set: Some(mach_sys::KERN_SUCCESS),
+            thread_throughput_policy_set: Some(mach_sys::KERN_SUCCESS),
+            terminal: MachQoSTerminal::PolicySetCompleted,
+        });
+        let mut saved = serde_json::to_value(&old).expect("serialize old receipt");
+        let saved = saved.as_object_mut().expect("receipt map");
+        saved.remove("native_readback_verified");
+        saved.remove("durable_undo_present");
+        let restored: ThreadQoSOutcome =
+            serde_json::from_value(serde_json::Value::Object(saved.clone()))
+                .expect("backward-compatible historical receipt");
+        assert!(
+            restored.mutated,
+            "historical syscall was reported as accepted"
+        );
+        assert!(!restored.applied_credit_authorized(), "replay cannot upgrade old syscall success into independent native ACK and durable undo");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn r18_live_self_thread_identity_never_enters_unbacked_mach_policy_set() {
+        let pid = std::process::id();
+        let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+        assert!(birth.0 > 0, "test process has native identity");
+        let manager = MachQoSManager::new();
+        let Some(thread_id) = manager
+            .enumerate_threads(pid)
+            .and_then(|threads| threads.first().map(|thread| thread.thread_id))
+        else {
+            // Entitlements can legitimately deny even a read-only task-port
+            // probe. No Mach policy write occurs in this branch.
+            return;
+        };
+        let outcome = manager.set_thread_qos_for_birth(pid, thread_id, ThreadTier::Utility, birth);
+        assert_eq!(
+            outcome.diagnostics.terminal,
+            MachQoSTerminal::UndoNotDurable
+        );
+        assert!(!outcome.mutated);
+        assert!(!outcome.applied_credit_authorized());
+        assert_eq!(outcome.diagnostics.thread_latency_policy_set, None);
+        assert_eq!(outcome.diagnostics.thread_throughput_policy_set, None);
+        let stale = manager.set_thread_qos_for_birth(
+            pid,
+            thread_id,
+            ThreadTier::Utility,
+            (birth.0.saturating_add(1), birth.1),
+        );
+        assert!(!stale.mutated);
+        assert!(!stale.applied_credit_authorized());
     }
 
     #[test]
@@ -2496,14 +4323,16 @@ mod tests {
     #[test]
     fn affinity_helper_blocks_known_pids() {
         // permanently_blocked PIDs (e.g., system processes that reject task_for_pid)
-        // should silently succeed (return true) without attempting the FFI call.
+        // must refuse the FFI call AND refuse to manufacture an Applied ACK.
+        // The historical "silent success" returned true for no mutation;
+        // r19 intentionally changes this public bool to truthful fail-closed.
         let mut mgr = MachQoSManager::new();
         mgr.permanently_blocked.insert(0); // PID 0 is kernel_task — always blocked
         assert!(mgr.is_permanently_blocked(0));
         assert!(!mgr.is_permanently_blocked(1));
         assert!(
-            mgr.set_thread_affinity_tag(0, 0, mach_sys::AFFINITY_TAG_P_CLUSTER),
-            "blocked PIDs return true to silence callers"
+            !mgr.set_thread_affinity_tag(0, 0, mach_sys::AFFINITY_TAG_P_CLUSTER),
+            "blocked PID may not report an XNU affinity mutation that never ran"
         );
     }
 
@@ -2558,6 +4387,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn short_lived_threads_do_not_accumulate_in_a_live_process() {
+        let mut mgr = MachQoSManager::new();
+        for n in 1..=1024 {
+            let round = mgr.begin_thread_scan();
+            mgr.analyze_scoped_threads(77, &[mk_thread(n, 1, 0, false)], Some((round, (1, 1))));
+            assert!(mgr.prev_thread_cpu.len() <= 17);
+        }
+    }
+
+    #[test]
+    fn stable_thread_lookup_survives_reordering_and_refuses_departure() {
+        let ports = [17, 19, 23];
+        let identity = |port| match port {
+            17 => Some(9000000001),
+            19 => None,
+            _ => Some(9000000002),
+        };
+        assert_eq!(find_thread(&ports, 9000000002, identity), Some(23));
+        assert_eq!(find_thread(&[23, 17], 9000000002, identity), Some(23));
+        assert_eq!(find_thread(&[19, 17], 9000000002, identity), None);
+        assert_eq!(find_thread(&ports, 0, identity), None);
+    }
+
     /// Verify THREAD_BASIC_INFO_COUNT is exactly 10 (natural_t units).
     #[test]
     fn thread_basic_info_count_is_10() {
@@ -2571,12 +4424,12 @@ mod tests {
     // ── analyze_threads: ThreadPattern classification ─────────────────
     // These tests exercise the pure classification logic without FFI.
     // analyze_threads populates hot/cold vecs only when prev_thread_cpu
-    // has a prior entry for the (pid, thread_idx) key — so "Saturated"
+    // has a prior entry for the (pid, thread_id) key — so "Saturated"
     // and "IoBound" cases need two calls (first seeds deltas).
 
     fn mk_thread(idx: u32, cpu_us: u64, cpu_raw: i32, running: bool) -> ThreadSnapshot {
         ThreadSnapshot {
-            thread_index: idx,
+            thread_id: idx.into(),
             user_time_us: cpu_us,
             system_time_us: 0,
             cpu_usage_raw: cpu_raw,

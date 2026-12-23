@@ -191,9 +191,11 @@ fn compute_charging_stress_boost(
     last_ioreport: Option<&IOReportSnapshot>,
     cycle_hw_snap: Option<&HardwareSnapshot>,
 ) -> f64 {
-    let system_watts = last_smc
-        .and_then(|s| s.system_power_watts)
-        .or_else(|| last_ioreport.map(|ir| ir.total_watts()));
+    let system_watts = last_smc.and_then(|s| s.system_power_watts).or_else(|| {
+        last_ioreport
+            .map(IOReportSnapshot::total_watts)
+            .filter(|watts| *watts > 0.0)
+    });
 
     if let Some(watts) = system_watts {
         let is_charging = last_smc

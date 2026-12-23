@@ -14,9 +14,8 @@
 //!
 //! ## Three blocks
 //!
-//! 1. **Specialist voting + accuracy feedback** (Super Learner ensemble).
-//!    Grades the previous cycle's specialist firing signals against the
-//!    observed pressure delta, then assembles the current cycle's
+//! 1. **Specialist voting** with prospective pressure calibration.
+//!    Assembles the current cycle's
 //!    [`SpecialistVote`] bundle (LinUCB + Hazard + Monopoly + Kalman +
 //!    Proactive-30s) and tallies the winning [`Intervention`].
 //!
@@ -26,8 +25,7 @@
 //!    skipped in `decide_actions`.  Dishabituation on any bucket change.
 //!
 //! 3. **User context "telepathy"** [Riva & Mantovani 2014].  Merges
-//!    `IOHIDSystem` idle time, `pmset` sleep/call/audio assertions (polled
-//!    every 3 cycles; carried forward between polls to avoid flicker), and
+//!    background `IOHIDSystem` idle time, `pmset` sleep/call/audio assertions and
 //!    SMC P-cluster temperature into a single [`UserContext`] value.
 //!
 //! ## Ordering invariants (preserved from original inline code)
@@ -46,12 +44,9 @@
 //!
 //! All cross-cycle state is owned by the caller and passed in by `&mut`:
 //!
-//! - [`SpecialistFeedbackState`] — last cycle's firing signals + previous
-//!   pressure for the accuracy tracker.
+//! - Forecast discounts from independent, delayed physical observations.
 //! - `habituation_map: HashMap<u32, (u8, u8, u32)>` — per-pid bucket state.
-//! - `last_user_assertions: (bool, bool, bool)` — cached pmset tuple.
-//! - `last_specialist_votes` — disagreement outcome-feedback record.
-
+//! - Bounded assertion snapshots from the daemon utility lane.
 use std::collections::{HashMap, HashSet};
 
 use sysinfo::System;
@@ -129,30 +124,9 @@ pub struct PresenceInputs {
     pub memory_pressure: f64,
 }
 
-/// Cross-cycle state needed by the Super Learner accuracy feedback loop.
-///
-/// At the end of each cycle the daemon updates this with the *actual* firing
-/// signals (`p_oom_30s > 0.30` etc.) so the next cycle can grade them
-/// against the observed pressure spike.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SpecialistFeedbackState {
-    pub prev_pressure_smooth: f64,
-    pub prev_hazard_fired: bool,
-    pub prev_monopoly_fired: bool,
-    pub prev_kalman_fired: bool,
-    pub prev_linucb_intervened: bool,
-}
-
-/// Output of [`apply_specialist_voting`] — the winning intervention plus the
-/// raw disagreement record for next-cycle outcome feedback.
+/// Voting suggests an intervention but never certifies execution.
 pub struct SpecialistVotingOutput {
-    /// Intervention selected by the weighted ensemble (Observe on low-score
-    /// disagreement).
     pub intervention: Intervention,
-    /// If specialists disagreed this cycle, carries the `(votes, intervention)`
-    /// tuple for the daemon to store in `last_specialist_votes` so Loop 3 can
-    /// issue outcome feedback next cycle.  `None` when consensus.
-    pub disagreement_record: Option<(Vec<SpecialistVote>, Intervention)>,
     /// Specialist voting is a teacher/oracle lane. It never mutates policy,
     /// therefore it cannot claim a directly applied intervention.
     pub applied_intervention: Option<Intervention>,
@@ -228,6 +202,9 @@ fn intervention_action_key(intervention: Intervention) -> Option<&'static str> {
 
 #[inline]
 fn contextual_vote_factor(bias: ContextualActionBias) -> f64 {
+    if bias.score > 0.0 && !bias.authoritative {
+        return 1.0;
+    }
     (1.0 + bias.score.clamp(-1.0, 1.0) * 0.15).clamp(0.85, 1.15)
 }
 
@@ -285,22 +262,43 @@ fn apply_contextual_world_model_bias(
     (modulated, gpu_modulated, strongest, strongest_gpu)
 }
 
-/// Super Learner specialist voting + accuracy feedback.
-///
-/// Runs once per cycle, **after** `PredictiveAgent::select_action_with_confidence`
-/// has produced `(linucb_choice, linucb_confidence)` and **before**
-/// `decision_stage::run`.  Mutates `feedback` in-place so the next cycle can
-/// read back the actual firing signals.
-///
-/// Side effects are observational only: disagreement telemetry, specialist
-/// accuracy, and confidence counters. The result is teacher/oracle evidence;
-/// production policy is owned by `CognitiveRuntime`.
+/// Only an existing pressure vote can be discounted. If that changes
+/// the winner, abstain rather than promote a different physical action.
+fn calibrated_vote(
+    votes: &mut [SpecialistVote],
+    discounts: [f64; 2],
+    critical: bool,
+) -> apollo_engine::engine::predictive_agent::VotingResult {
+    let original = tally_votes(votes);
+    if critical || original.intervention != Intervention::TightenThresholds || discounts == [0.0; 2]
+    {
+        return original;
+    }
+    for vote in votes.iter_mut() {
+        let discount = match vote.name {
+            "kalman" => discounts[0],
+            "proactive-30s" => discounts[1],
+            _ => continue,
+        };
+        if (0.0..=0.15).contains(&discount) {
+            vote.confidence *= 1.0 - discount;
+        }
+    }
+    let mut result = tally_votes(votes);
+    if result.intervention != original.intervention {
+        result.intervention = Intervention::Observe;
+        result.winning_score = 0.0;
+    }
+    result
+}
+
+/// Assemble teacher evidence. The cognitive runtime, not this vote, owns policy.
 #[allow(clippy::too_many_arguments)]
 pub fn apply_specialist_voting(
     state: &SharedState,
     lctx: &mut LearningContext<'_>,
     signal_digest: &SignalDigest,
-    feedback: &mut SpecialistFeedbackState,
+    forecast_discounts: [f64; 2],
     overflow_thresholds: OverflowThresholds,
     linucb_choice: Intervention,
     linucb_confidence: f64,
@@ -320,65 +318,15 @@ pub fn apply_specialist_voting(
     // user-presence multiplier ∈ [0.7, 1.0]. See [`PresenceInputs`].
     presence_inputs: PresenceInputs,
     world_model: &WorldModel,
-    // Phase 4.3.1 — Specialist accuracy purge inhibition (Sprint 8, 2026-05-16).
-    // SharedState has no `maintenance` field; the daemon main loop owns the
-    // `MaintenanceState` value and threads it down (mirrors learning_tick.rs
-    // signature). When `is_purge_recent(30)` is true the EMA accuracy update
-    // block is skipped — see body for full rationale.
     maintenance_state: &MaintenanceState,
 ) -> SpecialistVotingOutput {
-    // ── Specialist accuracy feedback (Super Learner) ─────────────────
-    // Compare prev cycle's ACTUAL specialist signals against observed outcome.
-    // Using real firing conditions (not pressure proxies) ensures the tracker
-    // measures what the specialist actually predicted, not a heuristic stand-in.
-    // A spike is a pressure rise of ≥0.08 over the previous cycle.
-    //
-    // Phase 4.3.1 — purge-inhibition for specialist accuracy (2026-05-16).
-    // A maintenance purge causes pressure to drop. Without this guard,
-    // hazard/monopoly/kalman specialists who predicted a spike get marked
-    // "wrong" because the pressure dropped (due to purge, not their prediction
-    // being incorrect). Their EMA weights would depress; next real crisis they
-    // react weaker. Mirrors the inhibition pattern Phase 2 added for
-    // outcome_tracker + causal_graph post-purge.
-    // [Rubin 1974] intervention vs confounder.
-    if !maintenance_state.is_purge_recent(30) {
-        let pressure_spiked = signal_digest.pressure_smooth >= feedback.prev_pressure_smooth + 0.08;
-        // Hazard: did prev cycle's hazard specialist fire (p_oom_30s > 0.30)?
-        let hazard_correct = (feedback.prev_hazard_fired && pressure_spiked)
-            || (!feedback.prev_hazard_fired && !pressure_spiked);
-        lctx.specialist_accuracy
-            .update(specialist::HAZARD, hazard_correct);
-
-        // Monopoly: did prev cycle's monopoly specialist fire (monopoly_risk > 0.5)?
-        let monopoly_correct = (feedback.prev_monopoly_fired && pressure_spiked)
-            || (!feedback.prev_monopoly_fired && !pressure_spiked);
-        lctx.specialist_accuracy
-            .update(specialist::MONOPOLY, monopoly_correct);
-
-        // Kalman: did prev cycle's Kalman predict spike (pressure_predicted_5s > 0.85)?
-        let kalman_correct = (feedback.prev_kalman_fired && pressure_spiked)
-            || (!feedback.prev_kalman_fired && !pressure_spiked);
-        lctx.specialist_accuracy
-            .update(specialist::KALMAN, kalman_correct);
-
-        // LinUCB: voted for non-Observe intervention. Correct if pressure spiked.
-        let linucb_correct = (feedback.prev_linucb_intervened && pressure_spiked)
-            || (!feedback.prev_linucb_intervened && !pressure_spiked);
-        lctx.specialist_accuracy
-            .update(specialist::LINUCB, linucb_correct);
-    } else {
-        // Surface the inhibition in runtime_metrics.json so we can verify the
-        // guard is firing in prod (mirrors Phase 3.1 `skill_aware_modulations_total`).
+    // A skipped model is not a correct negative, and neither an OOM
+    // forecast nor a process recommendation predicts a one-tick delta.
+    let recent_purge = maintenance_state.is_purge_recent(30);
+    if recent_purge {
         apollo_engine::engine::lse_counters::LSE_COUNTERS
             .inc_specialist_accuracy_purge_inhibitions();
     }
-    // Save current cycle's actual specialist firing signals for next cycle's feedback.
-    feedback.prev_pressure_smooth = signal_digest.pressure_smooth;
-    feedback.prev_hazard_fired = signal_digest.p_oom_30s > 0.30;
-    feedback.prev_monopoly_fired = signal_digest.monopoly_risk > 0.5;
-    feedback.prev_kalman_fired = signal_digest.pressure_predicted_5s > 0.85;
-    feedback.prev_linucb_intervened = linucb_choice != Intervention::Observe;
-
     // ── Specialist voting: weighted ensemble replaces override chain ──
     // Confidences are modulated by learned accuracy weights (Super Learner).
     // SpecialistAccuracyTracker EMA-tracks per-specialist correctness;
@@ -584,16 +532,12 @@ pub fn apply_specialist_voting(
         }
     }
 
-    let vote_result = tally_votes(&votes);
+    let critical = recent_purge
+        || signal_digest.pressure_smooth >= 0.80
+        || signal_digest.p_oom_30s > 0.30
+        || ode_t_sat_urgency > 0.5;
+    let vote_result = calibrated_vote(&mut votes, forecast_discounts, critical);
     let intervention = vote_result.intervention;
-
-    // Loop 3: store votes for disagreement outcome feedback next cycle.
-    let disagreement_record = if vote_result.had_disagreement {
-        Some((votes.clone(), intervention))
-    } else {
-        None
-    };
-
     // Cable: had_disagreement → conservative safety route.
     // When specialists disagree AND the winning score is weak (<0.4),
     // the signal is ambiguous. Fall back to Observe instead of risking
@@ -619,7 +563,6 @@ pub fn apply_specialist_voting(
 
     SpecialistVotingOutput {
         intervention,
-        disagreement_record,
         applied_intervention: None,
     }
 }
@@ -690,67 +633,24 @@ pub fn update_habituation_state(
 
 /// User context "telepathy" — infer what the user is doing right now.
 ///
-/// - `idle_secs` from `IOHIDSystem HIDIdleTime` — fast ioreg call, safe every
-///   cycle.
-/// - Sleep assertions + call + audio from `pmset` — amortised: polled every
-///   3 cycles (`cycle_count % 3 == 0`).  On non-poll cycles the last known
-///   tuple is carried forward via `last_user_assertions` to prevent
-///   `freeze_gate` flicker [Cook et al. 2019].
-/// - P-cluster temperature from the latest SMC snapshot: > 75 °C and not
-///   long-idle ⇒ clamp `idle_secs ≤ 10.0` so thermal headroom is preserved
-///   for the user's workload.
-///
-/// [Riva & Mantovani 2014] idle time + media state = highest-signal context
-/// cues for user presence.
+/// The control loop reads only cached samples. A missing assertion
+/// sample separately vetoes permissive continuity at both preflight points.
+/// Never turn missing evidence into a measured phone call or audio stream.
 pub fn compute_user_context(
-    cycle_count: u64,
-    last_user_assertions: &mut (bool, bool, bool),
-    last_idle_sample: &mut Option<(f64, std::time::Instant)>,
+    idle_secs: Option<f64>,
+    assertions: Option<(bool, bool, bool)>,
     cycle_hw_snap: Option<&HardwareSnapshot>,
 ) -> UserContext {
-    // Phase 0c performance fix (Profile evidence 2026-05-10):
-    // user_context was 44ms avg = 51% of REASON stage. Root cause: ioreg
-    // subprocess (25ms) fired every cycle, pmset (13ms) every 3rd. The
-    // user can't perceive a 50s idle-time error, so cadence is throttled
-    // and intermediate samples are interpolated.
-    //
-    //   ioreg  (idle time)       : every 10 cycles → was every cycle
-    //   pmset  (sleep assertions): every 15 cycles → was every 3
-    //   Between samples:
-    //     idle_secs += elapsed since last sample (continuous)
-    //     assertions: carry-forward
-    //
-    // Acceptable error: idle_secs ±5 s, assertions ±15 s detection lag.
-    // Both well under the 15 s recently_active / 120 s idle_long thresholds.
-    let sample_idle = cycle_count.is_multiple_of(10);
-    let collect_assertions = cycle_count.is_multiple_of(15);
-    // UserContext::collect always runs ioreg internally; on non-sample
-    // cycles we still call it (cheap path elides ioreg via collect_idle_secs
-    // fallback default 30.0) — better to use a cached value + interpolate.
-    let mut ctx = if sample_idle || collect_assertions {
-        UserContext::collect(collect_assertions)
-    } else {
-        // Skip both subprocesses entirely; fill in below.
-        UserContext::default()
+    let mut ctx = UserContext {
+        idle_secs: idle_secs
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_default(),
+        ..UserContext::default()
     };
-    if sample_idle {
-        *last_idle_sample = Some((ctx.idle_secs, std::time::Instant::now()));
-    } else if let Some((cached, sampled_at)) = last_idle_sample.as_ref() {
-        // Interpolate: idle has grown by elapsed wall-clock seconds since
-        // we last sampled (assumes no keyboard/mouse since — if user is
-        // typing the next sample will reset it).
-        ctx.idle_secs = cached + sampled_at.elapsed().as_secs_f64();
-    }
-    if collect_assertions {
-        *last_user_assertions = (
-            ctx.has_sleep_assertion,
-            ctx.call_in_progress,
-            ctx.audio_active,
-        );
-    } else {
-        ctx.has_sleep_assertion = last_user_assertions.0;
-        ctx.call_in_progress = last_user_assertions.1;
-        ctx.audio_active = last_user_assertions.2;
+    if let Some((sleep, call, audio)) = assertions {
+        ctx.has_sleep_assertion = sleep;
+        ctx.call_in_progress = call;
+        ctx.audio_active = audio;
     }
     // Merge cpu_temp from hw_snapshot (already in RuntimeMetrics).
     // If P-cluster temp > 75°C, treat as if more active (raise pressure gate)
@@ -807,9 +707,15 @@ mod tests {
 
     #[test]
     fn contextual_vote_tilt_is_narrow_and_never_maps_observe_to_an_action() {
-        let positive = ContextualActionBias {
+        let speculative_positive = ContextualActionBias {
             score: 1.0,
             model_observations: 20,
+            ..ContextualActionBias::default()
+        };
+        let authoritative_positive = ContextualActionBias {
+            score: 1.0,
+            model_observations: 20,
+            authoritative: true,
             ..ContextualActionBias::default()
         };
         let negative = ContextualActionBias {
@@ -817,7 +723,8 @@ mod tests {
             episodic_observations: 8,
             ..ContextualActionBias::default()
         };
-        assert_eq!(contextual_vote_factor(positive), 1.15);
+        assert_eq!(contextual_vote_factor(speculative_positive), 1.0);
+        assert_eq!(contextual_vote_factor(authoritative_positive), 1.15);
         assert_eq!(contextual_vote_factor(negative), 0.85);
         assert_eq!(contextual_vote_factor(ContextualActionBias::default()), 1.0);
         assert_eq!(intervention_action_key(Intervention::Observe), None);
@@ -1000,15 +907,32 @@ mod tests {
     }
 
     #[test]
-    fn specialist_feedback_defaults_are_neutral() {
-        let fb = SpecialistFeedbackState::default();
-        assert_eq!(fb.prev_pressure_smooth, 0.0);
-        assert!(!fb.prev_hazard_fired);
-        assert!(!fb.prev_monopoly_fired);
-        assert!(!fb.prev_kalman_fired);
-        assert!(!fb.prev_linucb_intervened);
+    fn forecast_discount_cannot_promote_a_competing_action_or_suppress_emergency() {
+        let mut votes = [
+            SpecialistVote {
+                name: "kalman",
+                intervention: Intervention::TightenThresholds,
+                confidence: 0.8,
+            },
+            SpecialistVote {
+                name: "monopoly",
+                intervention: Intervention::PreThrottleNoise,
+                confidence: 0.75,
+            },
+        ];
+        assert_eq!(
+            calibrated_vote(&mut votes, [0.15, 0.0], true).intervention,
+            Intervention::TightenThresholds
+        );
+        assert_eq!(
+            calibrated_vote(&mut votes, [0.0, 0.15], false).intervention,
+            Intervention::TightenThresholds
+        );
+        assert_eq!(
+            calibrated_vote(&mut votes, [0.15, 0.0], false).intervention,
+            Intervention::Observe
+        );
     }
-
     // ── Phase 4.3.1 — Specialist accuracy purge inhibition ───────────────────
 
     /// When a maintenance purge fired in the previous 30 s, the
@@ -1098,16 +1022,21 @@ mod tests {
 
     #[test]
     fn user_context_carry_forward_preserves_assertions() {
-        // cycle 1: not a sample cycle (10%) and not assertion cycle (15%).
-        // Expect both carry-forwards: assertions from last_user, idle from cache.
-        let mut last = (true, true, false);
-        let mut last_idle: Option<(f64, std::time::Instant)> =
-            Some((50.0, std::time::Instant::now()));
-        let ctx = compute_user_context(1, &mut last, &mut last_idle, None);
+        let last = (true, true, false);
+        let ctx = compute_user_context(Some(50.0), Some(last), None);
         assert!(ctx.has_sleep_assertion);
         assert!(ctx.call_in_progress);
         assert!(!ctx.audio_active);
-        // idle_secs = cached 50 + ~0 elapsed ≈ 50.
-        assert!(ctx.idle_secs >= 50.0 && ctx.idle_secs < 51.0);
+        assert_eq!(ctx.idle_secs, 50.0);
+    }
+
+    #[test]
+    fn missing_hid_never_implies_idle_or_drops_media() {
+        for idle in [None, Some(f64::NAN), Some(-1.0), Some(f64::INFINITY)] {
+            let ctx = compute_user_context(idle, Some((true, false, true)), None);
+            assert!(ctx.is_recently_active());
+            assert!(!ctx.is_idle_long());
+            assert!(ctx.audio_active);
+        }
     }
 }

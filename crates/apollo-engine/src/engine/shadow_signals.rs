@@ -13,8 +13,8 @@
 //! Writers: main-loop tick (after fluidity/signal-intelligence and thermal eval).
 //! Readers: `decide_actions` when building the shadow `ActionContext`.
 //!
-//! All atomics are `Relaxed` — these are best-effort observability inputs,
-//! not synchronization primitives.
+//! Independent scalars are best-effort inputs. A JEPA vector, by contrast,
+//! must be published as a single observation or not consumed at all.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -330,7 +330,7 @@ static QOS_PID: AtomicU32 = AtomicU32::new(0);
 static PREWARM_TEACHER: AtomicBool = AtomicBool::new(false);
 static PREWARM_PID: AtomicU32 = AtomicU32::new(0);
 static PREWARM_APP: OnceLock<Mutex<String>> = OnceLock::new();
-static JEPA_USABLE: AtomicBool = AtomicBool::new(false);
+static JEPA: LatentSlot = LatentSlot::new();
 
 fn store_unit(slot: &AtomicU64, value: f64, max: f64) {
     let clamped = if value.is_finite() {
@@ -514,21 +514,38 @@ pub fn get_prewarm_app() -> Option<String> {
     }
 }
 
-fn jepa_slots() -> &'static [AtomicU64; 16] {
-    static SLOTS: std::sync::OnceLock<[AtomicU64; 16]> = std::sync::OnceLock::new();
-    SLOTS.get_or_init(|| std::array::from_fn(|_| AtomicU64::new(0)))
+struct LatentSlot {
+    revision: AtomicU64,
+    value: Mutex<Option<(u64, [f64; 16])>>,
+}
+
+impl LatentSlot {
+    const fn new() -> Self {
+        Self {
+            revision: AtomicU64::new(0),
+            value: Mutex::new(None),
+        }
+    }
+
+    fn publish(&self, z: Option<[f64; 16]>) {
+        // Invalidate even on contention: a missed None at wake must never
+        // make the previous vector visible on a later read.
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        if let Ok(mut slot) = self.value.try_lock() {
+            *slot = z
+                .filter(|v| v.iter().all(|x| x.is_finite()))
+                .map(|v| (revision, v));
+        }
+    }
+
+    fn read(&self) -> Option<[f64; 16]> {
+        let (revision, z) = (*self.value.try_lock().ok()?)?;
+        (self.revision.load(Ordering::Acquire) == revision).then_some(z)
+    }
 }
 
 pub fn set_jepa_latent(z: Option<[f64; 16]>) {
-    match z {
-        Some(values) if values.iter().all(|c| c.is_finite()) => {
-            for (i, value) in values.iter().enumerate() {
-                jepa_slots()[i].store(value.to_bits(), Ordering::Relaxed);
-            }
-            JEPA_USABLE.store(true, Ordering::Relaxed);
-        }
-        _ => JEPA_USABLE.store(false, Ordering::Relaxed),
-    }
+    JEPA.publish(z);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,23 +576,28 @@ pub fn take_throttle_nominations() -> Vec<ThrottleNomination> {
 }
 
 pub fn get_jepa_latent() -> Option<[f64; 16]> {
-    if !JEPA_USABLE.load(Ordering::Relaxed) {
-        return None;
-    }
-    let mut out = [0.0f64; 16];
-    for (i, slot) in jepa_slots().iter().enumerate() {
-        let raw = f64::from_bits(slot.load(Ordering::Relaxed));
-        if !raw.is_finite() {
-            return None;
-        }
-        out[i] = raw;
-    }
-    Some(out)
+    JEPA.read()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contended_wake_clear_cannot_leave_stale_jepa_available() {
+        let slot = LatentSlot::new();
+        slot.publish(Some([0.5; 16]));
+        assert_eq!(slot.read(), Some([0.5; 16]));
+        let reader = slot.value.lock().unwrap();
+        slot.publish(None);
+        assert!(slot.read().is_none());
+        drop(reader);
+        assert!(slot.read().is_none());
+        slot.publish(Some([0.2; 16]));
+        assert_eq!(slot.read(), Some([0.2; 16]));
+        slot.publish(Some([f64::NAN; 16]));
+        assert!(slot.read().is_none());
+    }
 
     #[test]
     fn p_oom_none_before_set() {

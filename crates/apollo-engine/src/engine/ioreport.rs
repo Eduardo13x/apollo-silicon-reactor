@@ -10,22 +10,14 @@
 //! |----------------|---------------------------------------------|
 //! | CPU Stats      | P-cluster & E-cluster frequency state dist  |
 //! | GPU Stats      | GPU performance state duty cycles           |
-//! | Energy Model   | Per-component power in milliwatts           |
-//! | AMC Stats      | Memory controller bandwidth utilization     |
 //!
-//! From these, Apollo derives:
-//!   - `p_cluster_pct` — fraction of time P-cores were active
-//!   - `e_cluster_pct` — fraction of time E-cores were active
-//!   - `gpu_pct`       — GPU utilization
-//!   - `ane_busy`      — whether the Neural Engine is active
-//!   - `cpu_mw`        — CPU package power in milliwatts (real, not estimated)
-//!   - `gpu_mw`        — GPU power in milliwatts
-//!   - `dram_mw`       — DRAM power in milliwatts
+//! Energy, ANE and memory bandwidth need independently validated adapters:
+//! a visible channel can still be frozen or have a different unit.
 //!
 //! # Architecture
 //!
 //! The Objective-C block callback required by `IOReportIterate` is handled
-//! in `src/engine_c/ioreport_bridge.c` (compiled via build.rs).  Rust calls
+//! in `native/ioreport_bridge.c` (compiled via build.rs). Rust calls
 //! the plain-C bridge functions which internally wrap the block.
 //!
 //! # Safety
@@ -42,7 +34,41 @@
 
 use std::ffi::c_void;
 use std::os::raw::c_char;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuResidencySource {
+    IoReport,
+    Powermetrics,
+}
+
+/// Measured hardware-active residency; not power or estimated GPU load.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct GpuActiveResidency {
+    fraction: f64,
+    pub source: GpuResidencySource,
+    pub age_ms: u64,
+}
+
+impl GpuActiveResidency {
+    pub fn from_sample(fraction: f64, source: GpuResidencySource, age: Duration) -> Option<Self> {
+        let sample = Self {
+            fraction,
+            source,
+            age_ms: u64::try_from(age.as_millis()).ok()?,
+        };
+        sample.fraction().map(|_| sample)
+    }
+
+    pub fn fraction(self) -> Option<f64> {
+        let max_age_ms = match self.source {
+            GpuResidencySource::IoReport => 3_000,
+            GpuResidencySource::Powermetrics => 12_000,
+        };
+        (self.age_ms <= max_age_ms && (0.0..=1.0).contains(&self.fraction)).then_some(self.fraction)
+    }
+}
 
 // ── C bridge FFI ─────────────────────────────────────────────────────────────
 
@@ -50,9 +76,8 @@ use std::time::Instant;
 #[repr(C)]
 #[derive(Clone)]
 pub struct RawChannel {
-    pub driver: [c_char; 128],
+    pub subgroup: [c_char; 128],
     pub channel: [c_char; 256],
-    pub value: i64,
     pub state_count: i32,
     pub duty_cycles: [f64; 32],
     pub state_names: [[c_char; 64]; 32],
@@ -84,12 +109,7 @@ extern "C" {
 
 // ── Channel group names ───────────────────────────────────────────────────────
 
-const GROUPS: &[&str] = &[
-    "CPU Stats",    // P/E cluster performance state distribution
-    "GPU Stats",    // GPU performance states
-    "Energy Model", // Per-component power (mW)
-    "AMC Stats",    // Memory controller (bandwidth proxy)
-];
+const GROUPS: &[&str] = &["CPU Stats", "GPU Stats"];
 
 // ── Parsed output ─────────────────────────────────────────────────────────────
 
@@ -100,8 +120,13 @@ pub struct IOReportSnapshot {
     pub p_cluster_pct: f64,
     /// E-core cluster active fraction (0.0–1.0).
     pub e_cluster_pct: f64,
+    /// Number of distinct CPUs represented by each measured fraction.
+    pub p_cluster_cores: u8,
+    pub e_cluster_cores: u8,
     /// GPU active fraction (0.0–1.0).
     pub gpu_pct: f64,
+    /// False for snapshots with no usable GPU performance-state channel.
+    pub gpu_residency_valid: bool,
     /// ANE (Neural Engine) detected as active.
     ///
     /// Only meaningful together with `ane_channel_present`: this field is
@@ -130,13 +155,18 @@ pub struct IOReportSnapshot {
     pub amc_bandwidth_pct: f64,
 }
 
-/// Published when no snapshot exists at all — IOReport is deprecated on macOS
-/// 26+, where the subscription needs Apple-private entitlements a third-party
-/// binary cannot hold, so every utilization field is a placeholder zero rather
-/// than a measurement.
+/// Published when the currently subscribed channels do not prove a measurement.
 pub const IOREPORT_UNAVAILABLE: &str = "unavailable";
 
 impl IOReportSnapshot {
+    pub fn gpu_residency(&self, age: Duration) -> Option<GpuActiveResidency> {
+        self.gpu_residency_valid
+            .then(|| {
+                GpuActiveResidency::from_sample(self.gpu_pct, GpuResidencySource::IoReport, age)
+            })
+            .flatten()
+    }
+
     /// This snapshot's Neural Engine evidence as an explicit status.
     ///
     /// Free-standing so the caller cannot publish the ANE fields without also
@@ -171,12 +201,17 @@ impl IOReportSnapshot {
 
     /// Whether the P-cores are under significant load.
     pub fn p_cores_loaded(&self) -> bool {
-        self.p_cluster_pct > 0.25
+        self.p_cluster_cores > 0 && self.p_cluster_pct > 0.25
     }
 
     /// Whether the system is mostly idle (all clusters low).
     pub fn is_system_idle(&self) -> bool {
-        self.p_cluster_pct < 0.05 && self.e_cluster_pct < 0.10 && self.gpu_pct < 0.05
+        self.p_cluster_cores > 0
+            && self.e_cluster_cores > 0
+            && self.gpu_residency_valid
+            && self.p_cluster_pct < 0.05
+            && self.e_cluster_pct < 0.10
+            && self.gpu_pct < 0.05
     }
 
     /// Whether memory bandwidth is saturated (>80% utilization).
@@ -261,140 +296,60 @@ impl IOReportReader {
             return;
         }
         // Release previous baseline if any.
-        if let Some((ptr, _)) = self.prev.take() {
-            unsafe { apollo_ioreport_release(ptr) };
-        }
+        self.clear_baseline();
         let s = unsafe { apollo_ioreport_sample(self.sub, self.channels) };
         if !s.is_null() {
             self.prev = Some((s, Instant::now()));
         }
     }
 
-    /// Take a second sample, compute delta, and parse hardware metrics.
-    ///
-    /// Returns `None` if no baseline exists or IOReport unavailable.
+    /// Sample once, promoting this sample to the next rolling baseline.
     #[cfg(target_os = "macos")]
     pub fn end_sample(&mut self) -> Option<IOReportSnapshot> {
         if !self.available {
             return None;
         }
-        let (prev_ptr, _t) = self.prev.as_ref()?;
-        let prev_ptr = *prev_ptr;
-
-        let s2 = unsafe { apollo_ioreport_sample(self.sub, self.channels) };
-        if s2.is_null() {
+        let now = Instant::now();
+        let current = unsafe { apollo_ioreport_sample(self.sub, self.channels) };
+        if current.is_null() {
+            self.clear_baseline();
             return None;
         }
-
-        let delta = unsafe { apollo_ioreport_delta(prev_ptr, s2) };
-        unsafe { apollo_ioreport_release(s2) };
-
+        let (previous, started_at) = self.prev.replace((current, now))?;
+        let age = now.saturating_duration_since(started_at);
+        let delta = if age > Duration::ZERO && age <= Duration::from_secs(12) {
+            unsafe { apollo_ioreport_delta(previous, current) }
+        } else {
+            std::ptr::null_mut()
+        };
+        unsafe { apollo_ioreport_release(previous) };
         if delta.is_null() {
             return None;
         }
 
-        let snap = Self::parse_delta(delta);
-        unsafe { apollo_ioreport_release(delta) };
-        Some(snap)
-    }
-
-    /// Parse a delta CFDictionaryRef into an `IOReportSnapshot`.
-    #[cfg(target_os = "macos")]
-    fn parse_delta(delta: *mut c_void) -> IOReportSnapshot {
-        // Accumulator state passed through the C callback via void*.
-        struct Acc {
-            snap: IOReportSnapshot,
-        }
-
         extern "C" fn callback(ch: *const RawChannel, ctx: *mut c_void) {
             let ch = unsafe { &*ch };
-            let acc = unsafe { &mut *(ctx as *mut Acc) };
-
-            let driver = c_chars_to_str(&ch.driver);
-            let channel = c_chars_to_str(&ch.channel);
-
-            // ── CPU cluster utilization ──────────────────────────────────────
-            // macOS ≤15: "CPU Complex Performance States 0/1"
-            // macOS 26+: channel name may differ; match any CPU+Performance States combo.
-            if channel.contains("CPU Complex Performance States")
-                || (channel.contains("CPU") && channel.contains("Performance States"))
-            {
-                let active_pct = active_fraction(&ch.duty_cycles, &ch.state_names, ch.state_count);
-                // Cluster 0 = E-cores, Cluster 1 = P-cores on M1.
-                if channel.ends_with('0') {
-                    acc.snap.e_cluster_pct = active_pct;
-                } else if channel.ends_with('1') {
-                    acc.snap.p_cluster_pct = active_pct;
-                } else {
-                    // Fallback: treat as P-core if only one cluster reported.
-                    acc.snap.p_cluster_pct = acc.snap.p_cluster_pct.max(active_pct);
-                }
-            }
-
-            // ── GPU utilization ──────────────────────────────────────────────
-            if channel.contains("GPU Performance States") || driver.contains("GPU") {
-                let active_pct = active_fraction(&ch.duty_cycles, &ch.state_names, ch.state_count);
-                acc.snap.gpu_pct = acc.snap.gpu_pct.max(active_pct);
-            }
-
-            // ── ANE (Neural Engine) ──────────────────────────────────────────
-            if channel.contains("ANE") || driver.contains("ANE") {
-                // Seeing the channel at all is what makes a subsequent `false`
-                // a measurement rather than an absence.
-                acc.snap.ane_channel_present = true;
-                if ch.state_count > 0 {
-                    let active = active_fraction(&ch.duty_cycles, &ch.state_names, ch.state_count);
-                    if active > 0.01 {
-                        acc.snap.ane_busy = true;
-                    }
-                } else if ch.value > 0 {
-                    acc.snap.ane_busy = true;
-                }
-            }
-
-            // ── AMC (memory controller bandwidth) ────────────────────────────
-            // AMC Stats channels have performance state duty cycles.
-            // Active fraction = memory bandwidth utilization.
-            if (channel.contains("AMC") || driver.contains("AMC")) && ch.state_count > 0 {
-                let active_pct = active_fraction(&ch.duty_cycles, &ch.state_names, ch.state_count);
-                // Take max across multiple AMC channels (one per memory port).
-                acc.snap.amc_bandwidth_pct = acc.snap.amc_bandwidth_pct.max(active_pct);
-            }
-
-            // ── Power (milliwatts) ────────────────────────────────────────────
-            // Energy Model channels report cumulative microjoules in the delta.
-            // channel names: "CPU", "GPU", "DRAM", "Package"
-            if ch.state_count == 0 && ch.value > 0 {
-                let lc = channel.to_ascii_lowercase();
-                // Convert energy delta (µJ) to average power (mW).
-                // The delta covers ~1s of sampling; value / 1000 → mW.
-                // (More accurate with actual elapsed time, but 1s is the
-                //  typical poll interval from smc_reader.)
-                let mw = ch.value as f64 / 1000.0;
-                if lc.contains("cpu") && !lc.contains("complex") {
-                    acc.snap.cpu_mw += mw;
-                } else if lc.contains("gpu") {
-                    acc.snap.gpu_mw += mw;
-                } else if lc.contains("dram") || lc.contains("memory") {
-                    acc.snap.dram_mw += mw;
-                } else if lc.contains("package") || lc.contains("total") {
-                    acc.snap.package_mw += mw;
-                }
-            }
+            let accumulator = unsafe { &mut *(ctx as *mut ResidencyAccumulator) };
+            accumulator.observe(ch);
         }
 
-        let mut acc = Acc {
-            snap: IOReportSnapshot::default(),
-        };
-        unsafe { apollo_ioreport_iterate(delta, callback, &mut acc as *mut Acc as *mut c_void) };
+        let mut acc = ResidencyAccumulator::default();
+        unsafe {
+            apollo_ioreport_iterate(
+                delta,
+                callback,
+                &mut acc as *mut ResidencyAccumulator as *mut c_void,
+            );
+            apollo_ioreport_release(delta);
+        }
+        acc.snapshot(age)
+    }
 
-        // Clamp fractions to [0,1].
-        let s = &mut acc.snap;
-        s.p_cluster_pct = s.p_cluster_pct.clamp(0.0, 1.0);
-        s.e_cluster_pct = s.e_cluster_pct.clamp(0.0, 1.0);
-        s.gpu_pct = s.gpu_pct.clamp(0.0, 1.0);
-
-        acc.snap
+    #[cfg(target_os = "macos")]
+    fn clear_baseline(&mut self) {
+        if let Some((previous, _)) = self.prev.take() {
+            unsafe { apollo_ioreport_release(previous) };
+        }
     }
 
     // Non-macOS stubs.
@@ -413,50 +368,133 @@ impl Default for IOReportReader {
     }
 }
 
-// Note: no Drop impl — IOReportReader is designed to live for the process
-// lifetime.  The subscription (sub, channels) and any pending sample (prev)
-// are intentionally leaked; the OS reclaims all CF objects on exit.
-// Implementing Drop would require the C bridge symbols to be linked into every
-// binary that uses the library, including test binaries that never create an
-// IOReportReader, causing spurious link failures.
+#[cfg(target_os = "macos")]
+impl Drop for IOReportReader {
+    fn drop(&mut self) {
+        self.clear_baseline();
+        unsafe {
+            apollo_ioreport_release(self.sub);
+            apollo_ioreport_release(self.channels);
+        }
+    }
+}
+
+struct ResidencyAccumulator {
+    // Deduplicate by physical core index, not by callback order.
+    p: [Option<f64>; 64],
+    e: [Option<f64>; 64],
+    gpu: Option<f64>,
+}
+
+impl Default for ResidencyAccumulator {
+    fn default() -> Self {
+        Self {
+            p: [None; 64],
+            e: [None; 64],
+            gpu: None,
+        }
+    }
+}
+
+impl ResidencyAccumulator {
+    fn observe(&mut self, raw: &RawChannel) {
+        let subgroup = c_chars_to_str(&raw.subgroup);
+        let name = c_chars_to_str(&raw.channel);
+        match subgroup {
+            "CPU Core Performance States" => {
+                let (cores, suffix) = if let Some(suffix) = name.strip_prefix("PCPU") {
+                    (&mut self.p, suffix)
+                } else if let Some(suffix) = name.strip_prefix("ECPU") {
+                    (&mut self.e, suffix)
+                } else {
+                    return;
+                };
+                if !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+                    if let Some(slot) = suffix.parse::<usize>().ok().and_then(|i| cores.get_mut(i))
+                    {
+                        if slot.is_none() {
+                            *slot = active_fraction(raw);
+                        }
+                    }
+                }
+            }
+            "GPU Performance States" => {
+                if let Some(active) = active_fraction(raw) {
+                    self.gpu = Some(self.gpu.map_or(active, |prior| prior.max(active)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn snapshot(self, age: Duration) -> Option<IOReportSnapshot> {
+        fn cluster(cores: [Option<f64>; 64]) -> (f64, u8) {
+            let (sum, count) = cores
+                .into_iter()
+                .flatten()
+                .fold((0.0, 0), |(sum, n), v| (sum + v, n + 1));
+            (
+                if count > 0 {
+                    sum / f64::from(count)
+                } else {
+                    0.0
+                },
+                count,
+            )
+        }
+        let (p_cluster_pct, p_cluster_cores) = cluster(self.p);
+        let (e_cluster_pct, e_cluster_cores) = cluster(self.e);
+        let gpu = self.gpu.filter(|_| age <= Duration::from_secs(3));
+        (p_cluster_cores > 0 || e_cluster_cores > 0 || gpu.is_some()).then(|| IOReportSnapshot {
+            p_cluster_pct,
+            p_cluster_cores,
+            e_cluster_pct,
+            e_cluster_cores,
+            gpu_pct: gpu.unwrap_or(0.0),
+            gpu_residency_valid: gpu.is_some(),
+            ..Default::default()
+        })
+    }
+}
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-/// Compute the "active" fraction from a performance-state duty cycle array.
-///
-/// Performance states are ordered from lowest (idle/off) to highest frequency.
-/// State[0] is typically "IDLE" or the lowest P-state (CPU in WFI).
-/// We sum duty cycles of all states except the lowest (index 0).
-fn active_fraction(duty_cycles: &[f64; 32], state_names: &[[c_char; 64]; 32], count: i32) -> f64 {
-    if count <= 0 {
-        return 0.0;
+/// State ordering is not an idle-state contract.
+fn active_fraction(channel: &RawChannel) -> Option<f64> {
+    let count = usize::try_from(channel.state_count).ok()?;
+    if count == 0 || count > channel.duty_cycles.len() {
+        return None;
     }
-    let n = count.min(32) as usize;
-    let mut active = 0.0_f64;
-
-    for i in 0..n {
-        let name = c_chars_to_str(&state_names[i]);
-        let dc = duty_cycles[i];
-        // Skip explicit idle state (index 0 or named "IDLE"/"WFI"/"OFF").
-        let is_idle = i == 0
-            || name.eq_ignore_ascii_case("idle")
-            || name.eq_ignore_ascii_case("wfi")
-            || name.eq_ignore_ascii_case("off");
-        if !is_idle && dc > 0.0 {
-            active += dc;
+    let mut saw_idle = false;
+    let mut total = 0.0;
+    let mut active = 0.0;
+    for (name, &duty) in channel.state_names[..count]
+        .iter()
+        .zip(&channel.duty_cycles[..count])
+    {
+        let name = c_chars_to_str(name);
+        if name.is_empty() || !(0.0..=1.0).contains(&duty) {
+            return None;
+        }
+        total += duty;
+        if ["idle", "off", "down", "wfi"]
+            .iter()
+            .any(|idle| name.eq_ignore_ascii_case(idle))
+        {
+            saw_idle = true;
+        } else {
+            active += duty;
         }
     }
-    active.clamp(0.0, 1.0)
+    (saw_idle && (0.99..=1.01).contains(&total)).then(|| active / total)
 }
 
-/// Convert a null-terminated C char array to a &str (lossy).
-fn c_chars_to_str(arr: &[c_char]) -> String {
-    let bytes: Vec<u8> = arr
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8_lossy(&bytes).into_owned()
+fn c_chars_to_str(arr: &[c_char]) -> &str {
+    let bytes = unsafe { std::slice::from_raw_parts(arr.as_ptr().cast::<u8>(), arr.len()) };
+    std::ffi::CStr::from_bytes_until_nul(bytes)
+        .ok()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -464,6 +502,115 @@ fn c_chars_to_str(arr: &[c_char]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn state_channel(subgroup: &str, name: &str, active: f64) -> RawChannel {
+        let mut channel = RawChannel {
+            subgroup: [0; 128],
+            channel: [0; 256],
+            state_count: 2,
+            duty_cycles: [0.0; 32],
+            state_names: [[0; 64]; 32],
+        };
+        for (dst, byte) in channel.subgroup.iter_mut().zip(subgroup.bytes()) {
+            *dst = byte as c_char;
+        }
+        for (dst, byte) in channel.channel.iter_mut().zip(name.bytes()) {
+            *dst = byte as c_char;
+        }
+        for (name, bytes) in channel.state_names.iter_mut().zip([b"P000", b"IDLE"]) {
+            for (dst, &src) in name.iter_mut().zip(bytes) {
+                *dst = src as c_char;
+            }
+        }
+        channel.duty_cycles[..2].copy_from_slice(&[active, 1.0 - active]);
+        channel
+    }
+
+    #[test]
+    fn native_subgroups_distinguish_core_residency_and_gpu_from_other_counters() {
+        let mut acc = ResidencyAccumulator::default();
+        let cpu = "CPU Core Performance States";
+        acc.observe(&state_channel(cpu, "PCPU0", 0.25));
+        acc.observe(&state_channel(cpu, "PCPU1", 0.75));
+        acc.observe(&state_channel(cpu, "PCPU0", 1.0));
+        acc.observe(&state_channel(cpu, "ECPU0", 0.0));
+        acc.observe(&state_channel(cpu, "ECPU", 1.0));
+        acc.observe(&state_channel("Other", "PCPU2", 1.0));
+        acc.observe(&state_channel("GPU Performance States", "GPUPH", 0.3));
+        acc.observe(&state_channel(
+            "GPU Boost Controller Performance States",
+            "BSTGPUPH",
+            1.0,
+        ));
+        let snap = acc.snapshot(Duration::from_secs(1)).unwrap();
+        assert_eq!((snap.p_cluster_cores, snap.p_cluster_pct), (2, 0.5));
+        assert_eq!((snap.e_cluster_cores, snap.e_cluster_pct), (1, 0.0));
+        assert_eq!(
+            snap.gpu_residency(Duration::ZERO).unwrap().fraction(),
+            Some(0.3)
+        );
+        assert_eq!(snap.ane_observation(), IOREPORT_UNAVAILABLE);
+        assert!(!snap.memory_bandwidth_saturated());
+    }
+
+    #[test]
+    fn gpu_only_is_not_a_cpu_measurement_and_long_gpu_windows_are_rejected() {
+        let measured = state_channel("GPU Performance States", "GPUPH", 0.0);
+        let mut acc = ResidencyAccumulator::default();
+        acc.observe(&measured);
+        let recent = acc.snapshot(Duration::from_secs(2)).unwrap();
+        assert_eq!(recent.p_cluster_cores, 0);
+        assert!(!recent.is_system_idle());
+        let mut acc = ResidencyAccumulator::default();
+        acc.observe(&measured);
+        assert!(acc.snapshot(Duration::from_secs(4)).is_none());
+    }
+
+    #[test]
+    fn gpu_duty_cycles_use_named_idle_not_state_index_and_reject_corruption() {
+        let mut channel = state_channel("GPU Performance States", "GPUPH", 0.0);
+        for (active, idle) in [(0.0, 1.0), (0.25, 0.75), (1.0, 0.0)] {
+            channel.duty_cycles[..2].copy_from_slice(&[active, idle]);
+            assert_eq!(active_fraction(&channel), Some(active));
+        }
+        for duties in [[25.0, 75.0], [f64::NAN, 1.0], [0.0, 0.0], [-0.1, 1.0]] {
+            channel.duty_cycles[..2].copy_from_slice(&duties);
+            assert_eq!(active_fraction(&channel), None);
+        }
+        channel.duty_cycles[..2].copy_from_slice(&[0.25, 0.75]);
+        channel.state_count = 33;
+        assert_eq!(active_fraction(&channel), None);
+        channel.state_count = 1;
+        channel.duty_cycles[0] = 1.0;
+        assert_eq!(active_fraction(&channel), None);
+    }
+
+    #[test]
+    fn gpu_residency_distinguishes_unavailable_idle_and_expired_sources() {
+        let mut io = IOReportSnapshot::default();
+        assert!(io.gpu_residency(Duration::ZERO).is_none());
+        io.gpu_residency_valid = true;
+        assert_eq!(
+            io.gpu_residency(Duration::from_secs(3)).unwrap().fraction(),
+            Some(0.0)
+        );
+        assert!(io.gpu_residency(Duration::from_millis(3001)).is_none());
+        assert!(GpuActiveResidency::from_sample(
+            0.35,
+            GpuResidencySource::Powermetrics,
+            Duration::from_millis(12001)
+        )
+        .is_none());
+        let pm = GpuActiveResidency::from_sample(
+            0.35,
+            GpuResidencySource::Powermetrics,
+            Duration::from_secs(12),
+        )
+        .unwrap();
+        let selected = io.gpu_residency(Duration::from_secs(4)).unwrap_or(pm);
+        assert_eq!(selected.source, GpuResidencySource::Powermetrics);
+        assert_eq!(selected.fraction(), Some(0.35));
+    }
 
     /// `ane_busy: false` is the struct default, so a host whose IOReport
     /// subscription carries no ANE channel reports exactly what an idle
@@ -491,10 +638,6 @@ mod tests {
         assert!(measured_busy.ane_channel_present && measured_busy.ane_busy);
     }
 
-    /// The no-snapshot path is the live one on macOS 26+, where IOReport needs
-    /// Apple-private entitlements. Publishing the status only from the
-    /// snapshot branch left it empty there, which reads as "no opinion" rather
-    /// than "the sensor is gone" — the same defect one level up.
     #[test]
     fn a_missing_snapshot_reports_unavailable_rather_than_nothing() {
         assert_eq!(ane_observation_of(None), IOREPORT_UNAVAILABLE);
@@ -524,28 +667,40 @@ mod tests {
         let _ = reader.available;
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
-    fn active_fraction_all_idle() {
-        let mut names = [[0i8; 64]; 32];
-        // State 0 = idle
-        let idle_name = b"IDLE\0";
-        for (i, &b) in idle_name.iter().enumerate() {
-            names[0][i] = b as i8;
+    #[ignore = "live Apple Silicon IOReport contract, not available on every host"]
+    fn live_ioreport_reads_native_residency_without_privilege_changes() {
+        let mut reader = IOReportReader::new();
+        assert!(reader.available, "read-only CPU/GPU subscription failed");
+        assert!(reader.end_sample().is_none(), "first sample only primes");
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(900));
+            let started = Instant::now();
+            let snap = reader.end_sample().expect("native residency delta");
+            let p = super::super::sysctl_direct::read_u32_val("hw.perflevel0.logicalcpu").unwrap();
+            let e = super::super::sysctl_direct::read_u32_val("hw.perflevel1.logicalcpu").unwrap();
+            assert_eq!(
+                (
+                    u32::from(snap.p_cluster_cores),
+                    u32::from(snap.e_cluster_cores)
+                ),
+                (p, e)
+            );
+            let gpu = snap
+                .gpu_residency(Duration::ZERO)
+                .and_then(GpuActiveResidency::fraction)
+                .expect("native GPU residency");
+            println!(
+                "P {:.1}% ({}), E {:.1}% ({}), GPU {:.1}%; native sample {:?}",
+                snap.p_cluster_pct * 100.0,
+                p,
+                snap.e_cluster_pct * 100.0,
+                e,
+                gpu * 100.0,
+                started.elapsed()
+            );
         }
-        let mut cycles = [0.0f64; 32];
-        cycles[0] = 1.0; // 100% in idle state
-        let frac = active_fraction(&cycles, &names, 1);
-        assert_eq!(frac, 0.0);
-    }
-
-    #[test]
-    fn active_fraction_fully_loaded() {
-        let names = [[0i8; 64]; 32];
-        let mut cycles = [0.0f64; 32];
-        cycles[0] = 0.0; // no idle time
-        cycles[1] = 1.0; // 100% at max P-state
-        let frac = active_fraction(&cycles, &names, 2);
-        assert_eq!(frac, 1.0);
     }
 
     #[test]
@@ -578,6 +733,9 @@ mod tests {
             p_cluster_pct: 0.02,
             e_cluster_pct: 0.05,
             gpu_pct: 0.01,
+            p_cluster_cores: 4,
+            e_cluster_cores: 6,
+            gpu_residency_valid: true,
             ..Default::default()
         };
         assert!(snap.is_system_idle());

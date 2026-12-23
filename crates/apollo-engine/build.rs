@@ -49,6 +49,16 @@ fn main() {
         // Re-run if the bridge C file changes.
         println!("cargo:rerun-if-changed=native/ioreport_bridge.c");
 
+        cc::Build::new()
+            .file("native/foreground_observer.m")
+            .flag("-fobjc-arc")
+            .flag("-fblocks")
+            .flag("-isysroot")
+            .flag(&sdk_path)
+            .compile("foreground_observer");
+        println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rerun-if-changed=native/foreground_observer.m");
+
         // ── SMC bridge ───────────────────────────────────────────────────
         cc::Build::new()
             .file("native/smc_bridge.c")

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::engine::context_agent::ContextSummary;
+use crate::engine::context_agent::{ContextSummary, ForegroundActivation};
 use crate::engine::policy_store::LearnedPolicy;
 use crate::engine::webflow_types::WebFlowEvent;
 
@@ -10,8 +10,9 @@ use crate::engine::webflow_types::WebFlowEvent;
 ///
 /// Cross-crate visibility: read by apollo-optimizerctl to detect daemon version mismatches.
 /// Audited 2026-05-09 during Sprint 5 Mes 0 workspace split.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 9;
 use crate::engine::assistant_api::{CognitiveReply, CognitiveRequest};
+use crate::engine::machine_understanding::{UnderstandingQuery, UnderstandingReply};
 use crate::engine::types::{
     BlockerScore, CapabilityReport, DaemonStatus, HealthReport, LatencyTarget, OptimizationProfile,
     ProfileTransition, RuntimeMetrics, UsageResponse,
@@ -27,6 +28,11 @@ use crate::engine::types::{
 pub enum DaemonRequest {
     GetStatus,
     GetMetrics,
+    /// Read-only technical snapshot, with bounded claims and provenance.
+    /// Restricted: even opaque per-process metadata is scoped to the owner.
+    GetUnderstanding {
+        query: UnderstandingQuery,
+    },
     GetTopBlockers,
     GetCapabilities,
     SetProfile {
@@ -55,6 +61,10 @@ pub enum DaemonRequest {
     /// start withholding real pre-warms, so it needs the same authority as a
     /// profile change and is never available to a read-only client.
     SetCanaryEnabled {
+        enabled: bool,
+    },
+    /// Separate consent for randomized omission of discretionary boosts.
+    SetBoostTrialEnabled {
         enabled: bool,
     },
     /// Arm a bounded one-shot: the next `draws` eligible opportunities skip the
@@ -93,6 +103,9 @@ pub enum DaemonRequest {
     SubmitContext {
         summary: ContextSummary,
     },
+    SubmitForegroundActivation {
+        activation: ForegroundActivation,
+    },
     /// Submit one validated, content-free browser navigation observation.
     /// The authenticated context agent is the only accepted production peer.
     SubmitWebFlow {
@@ -121,9 +134,12 @@ impl DaemonRequest {
             | Self::GetVersion
             | Self::GetHealth
             | Self::SubmitContext { .. }
+            | Self::SubmitForegroundActivation { .. }
             | Self::SubmitWebFlow { .. } => false,
 
             Self::Cognitive(request) => request.is_privileged(),
+
+            Self::GetUnderstanding { .. } => true,
 
             Self::SetProfile { .. }
             | Self::SetLatencyTarget { .. }
@@ -133,6 +149,7 @@ impl DaemonRequest {
             | Self::PanicRestore
             | Self::Feedback { .. }
             | Self::SetCanaryEnabled { .. }
+            | Self::SetBoostTrialEnabled { .. }
             | Self::ArmCanaryBurst { .. }
             | Self::SetRsiEnabled { .. }
             | Self::RsiRollback
@@ -173,6 +190,7 @@ pub enum DaemonResponse {
     Ok,
     Status(DaemonStatus),
     Metrics(RuntimeMetrics),
+    Understanding(UnderstandingReply),
     TopBlockers(Vec<BlockerScore>),
     ProfileTimeline(Vec<ProfileTransition>),
     Capabilities(CapabilityReport),
@@ -209,6 +227,8 @@ mod tests {
         // must never be able to start an intervention.
         assert!(DaemonRequest::SetCanaryEnabled { enabled: true }.is_privileged());
         assert!(DaemonRequest::SetCanaryEnabled { enabled: false }.is_privileged());
+        assert!(DaemonRequest::SetBoostTrialEnabled { enabled: true }.is_privileged());
+        assert!(DaemonRequest::SetBoostTrialEnabled { enabled: false }.is_privileged());
         assert!(DaemonRequest::ArmCanaryBurst { draws: 8 }.is_privileged());
         assert!(DaemonRequest::SetRsiEnabled { enabled: false }.is_privileged());
         assert!(DaemonRequest::RsiRollback.is_privileged());

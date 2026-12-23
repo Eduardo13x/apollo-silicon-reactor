@@ -68,6 +68,10 @@ pub struct CpuSaturation {
     pub per_core_busy: Vec<f64>,
     /// Mean busy ratio across all cores — rough aggregate saturation.
     pub mean_busy: f64,
+    /// Mean fraction of total ticks spent in system mode, not a process attribution.
+    pub mean_system: Option<f64>,
+    /// Physical beginning of this delta, supplied by the native collector.
+    pub interval_start: Option<std::time::Instant>,
     /// Maximum per-core busy ratio — "hottest core" signal.
     pub max_busy: f64,
     /// Fraction of cores with busy ratio ≥ 0.80 — pegged-core count / total.
@@ -82,22 +86,30 @@ impl CpuSaturation {
     /// this lets callers treat the first cycle as "no signal yet"
     /// without special-casing.
     pub fn compute(prev: &[PerCoreTicks], curr: &[PerCoreTicks]) -> Self {
-        if prev.is_empty() || prev.len() != curr.len() {
+        if prev.is_empty() || prev.len() != curr.len() || prev == curr {
             return Self::default();
         }
         let n = prev.len();
         let mut per_core = Vec::with_capacity(n);
         let mut sum = 0.0_f64;
+        let mut system = 0.0_f64;
         let mut max = 0.0_f64;
         let mut pegged = 0_usize;
         for (p, c) in prev.iter().zip(curr.iter()) {
+            // A reset/wrap in a single Mach counter invalidates this interval;
+            // an increase elsewhere must not mask the discontinuity.
+            if c.user < p.user || c.system < p.system || c.nice < p.nice || c.idle < p.idle {
+                return Self::default();
+            }
             let busy_delta = c.busy().saturating_sub(p.busy()) as f64;
             let total_delta = c.total().saturating_sub(p.total()) as f64;
-            let ratio = if total_delta > 0.0 {
-                (busy_delta / total_delta).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            // A core whose counters did not advance was not measured. It
+            // must not dilute the host mean or pegged-core denominator.
+            if total_delta <= 0.0 {
+                return Self::default();
+            }
+            let ratio = (busy_delta / total_delta).clamp(0.0, 1.0);
+            system += (c.system - p.system) as f64 / total_delta;
             per_core.push(ratio);
             sum += ratio;
             if ratio > max {
@@ -110,6 +122,8 @@ impl CpuSaturation {
         Self {
             per_core_busy: per_core,
             mean_busy: sum / n as f64,
+            mean_system: Some(system / n as f64),
+            interval_start: None,
             max_busy: max,
             pegged_fraction: pegged as f64 / n as f64,
         }
@@ -137,7 +151,7 @@ mod ffi {
 
     #[link(name = "System", kind = "dylib")]
     extern "C" {
-        pub fn mach_host_self() -> MachPortT;
+
         pub fn host_processor_info(
             host: MachPortT,
             flavor: ProcessorFlavorT,
@@ -168,9 +182,10 @@ pub fn read_per_core_ticks() -> Vec<PerCoreTicks> {
     // SAFETY: host_processor_info is a pure kernel query. We own the
     // returned vm_allocation and free it with vm_deallocate before
     // returning, ensuring no leak on any control-flow path.
+    let host = super::host_port::HostPort::acquire();
     let kr = unsafe {
         host_processor_info(
-            mach_host_self(),
+            host.raw(),
             PROCESSOR_CPU_LOAD_INFO,
             &mut processor_count,
             &mut info_array,
@@ -194,10 +209,10 @@ pub fn read_per_core_ticks() -> Vec<PerCoreTicks> {
                 // they're unsigned cumulative counters — Apple's own
                 // top(1) casts them the same way we do here.
                 out.push(PerCoreTicks {
-                    user: slice[base] as u64,
-                    system: slice[base + 1] as u64,
-                    idle: slice[base + 2] as u64,
-                    nice: slice[base + 3] as u64,
+                    user: u64::from(slice[base] as u32),
+                    system: u64::from(slice[base + 1] as u32),
+                    idle: u64::from(slice[base + 2] as u32),
+                    nice: u64::from(slice[base + 3] as u32),
                 });
             }
         }
@@ -270,6 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn system_ticks_use_the_same_denominator_as_busy_and_exclude_nice() {
+        let base = [PerCoreTicks::default(); 2];
+        let end = [
+            PerCoreTicks {
+                user: 30,
+                nice: 10,
+                system: 50,
+                idle: 10,
+            },
+            PerCoreTicks {
+                user: 20,
+                nice: 0,
+                system: 0,
+                idle: 30,
+            },
+        ];
+        let measured = CpuSaturation::compute(&base, &end);
+        assert_eq!(measured.mean_system, Some(0.25));
+        assert!((measured.mean_busy - 0.65).abs() < 1e-9);
+        assert_eq!(CpuSaturation::compute(&end, &base).mean_system, None);
+        assert_eq!(CpuSaturation::compute(&base, &base).mean_system, None);
+    }
+
+    #[test]
     fn saturation_mean_and_max_across_cores() {
         // 4 cores: 0%, 50%, 80% (pegged), 100% (pegged).
         let prev = vec![PerCoreTicks::default(); 4];
@@ -306,6 +345,34 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_core_delta_is_unknown_not_idle() {
+        let prev = vec![PerCoreTicks::default(); 2];
+        let absent_and_pegged = vec![
+            PerCoreTicks::default(),
+            PerCoreTicks {
+                user: 100,
+                ..Default::default()
+            },
+        ];
+        assert!(CpuSaturation::compute(&prev, &absent_and_pegged)
+            .per_core_busy
+            .is_empty());
+        let real_idle_and_pegged = vec![
+            PerCoreTicks {
+                idle: 100,
+                ..Default::default()
+            },
+            PerCoreTicks {
+                user: 100,
+                ..Default::default()
+            },
+        ];
+        let measured = CpuSaturation::compute(&prev, &real_idle_and_pegged);
+        assert_eq!(measured.per_core_busy, vec![0.0, 1.0]);
+        assert_eq!(measured.mean_busy, 0.5);
+    }
+
+    #[test]
     fn saturation_clamps_nonmonotonic_sample() {
         // Backwards read should not produce negative or > 1 values.
         let prev = vec![PerCoreTicks {
@@ -319,7 +386,18 @@ mod tests {
             ..Default::default()
         }];
         let sat = CpuSaturation::compute(&prev, &curr);
-        assert!(sat.mean_busy >= 0.0 && sat.mean_busy <= 1.0);
+        assert!(sat.per_core_busy.is_empty());
+        assert!(CpuSaturation::compute(&curr, &curr)
+            .per_core_busy
+            .is_empty());
+        let mixed = [PerCoreTicks {
+            user: 99,
+            idle: 300,
+            ..Default::default()
+        }];
+        assert!(CpuSaturation::compute(&prev, &mixed)
+            .per_core_busy
+            .is_empty());
     }
 
     #[cfg(target_os = "macos")]

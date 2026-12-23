@@ -429,7 +429,9 @@ impl InterventionPolicy {
     /// only *remove* a capability, so a stale flag over-protects and never
     /// under-protects.
     pub fn for_name(name: &str) -> Self {
-        let class = ProcessInterventionClass::for_name(name);
+        // Cache the class, never the authority. A build may have started
+        // since the previous call, even for an identical name.
+        let class = cached_intervention_class(name);
         let mut policy = Self::for_class(class);
         if class == ProcessInterventionClass::BuildTool
             && is_build_toolchain(name)
@@ -439,6 +441,18 @@ impl InterventionPolicy {
         }
         policy
     }
+}
+
+fn cached_intervention_class(name: &str) -> ProcessInterventionClass {
+    use crate::engine::match_engine::ExactNameCache;
+    if !crate::engine::match_engine::name_indexes_enabled() {
+        return ProcessInterventionClass::for_name(name);
+    }
+    thread_local! {
+        static CLASSES: std::cell::RefCell<ExactNameCache<ProcessInterventionClass, 1024>> =
+            const { std::cell::RefCell::new(ExactNameCache::new(ProcessInterventionClass::for_name)) };
+    }
+    CLASSES.with_borrow_mut(|cache| cache.classify(name))
 }
 
 /// Returns true if the named process is a Chromium family member.

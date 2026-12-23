@@ -42,6 +42,22 @@ pub struct NeuroState {
     pub low_pressure_streak: u32,
 }
 
+/// Falling pressure is a dopamine and arousal reward only while the host held.
+/// A regression yields no pressure-drop credit and no surprise credit.
+pub fn pressure_fall_reward(
+    host_held: bool,
+    pressure_smooth: f64,
+    pressure_velocity: f64,
+    ode_swap_urgency: f64,
+) -> (f64, f64) {
+    if !host_held {
+        return (0.0, 0.0);
+    }
+    let pressure_drop = -pressure_smooth * pressure_velocity;
+    let ode_rss_surprise = (ode_swap_urgency * (-pressure_velocity).max(0.0)).clamp(0.0, 1.0);
+    (pressure_drop, ode_rss_surprise)
+}
+
 /// Input signals from Apollo's subsystems, collected each cycle.
 pub struct NeuroSignals {
     // Dopamine inputs
@@ -286,6 +302,14 @@ impl ApolloNeuromodulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pressure_fall_does_not_reward_dopamine_when_the_host_regressed() {
+        let (drop, surprise) = pressure_fall_reward(true, 0.50, -0.20, 1.0);
+        assert!((drop - 0.10).abs() < 1e-9);
+        assert!((surprise - 0.20).abs() < 1e-9);
+        assert_eq!(pressure_fall_reward(false, 0.50, -0.20, 1.0), (0.0, 0.0));
+    }
 
     fn default_signals() -> NeuroSignals {
         NeuroSignals {

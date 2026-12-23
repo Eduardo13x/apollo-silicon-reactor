@@ -501,11 +501,8 @@ pub struct LearnedState {
     #[serde(default)]
     pub overflow_guard_history: Option<OverflowHistory>,
 
-    /// Frozen process state — persisted here so a daemon crash leaves the
-    /// system consistent: on restart, Apollo knows which PIDs were frozen and
-    /// can SIGCONT them before any new freeze decisions are made.  Stored as
-    /// the same `FrozenStatePersisted` format used by `frozen_state.json`
-    /// (dual-write preserved).  `None` on first run or old file format.
+    /// Historical compatibility field. Only the dedicated same-boot
+    /// frozen-state snapshot can supply crash-recovery ownership.
     #[serde(default)]
     pub frozen_pids: Option<FrozenStatePersisted>,
 
@@ -677,6 +674,8 @@ pub struct LearnedState {
 /// rewriting, and fsyncing the complete state for each field.
 #[derive(Debug, Clone, Default)]
 pub struct LearnedStateSupplement {
+    /// Trial-only writer selection. Not part of the serialized model.
+    pub single_checkpoint_encoding: bool,
     pub local_consolidator: Option<LocalConsolidator>,
     pub unfreeze_decay_tau: Option<HashMap<String, TauEstimate>>,
     pub neuro_state: Option<NeuroState>,
@@ -928,11 +927,8 @@ impl LearnedState {
     /// Runs `validate()` first to sanitize corrupt or out-of-range data.
     /// Each component handles missing data gracefully (keeps defaults).
     ///
-    /// Returns `(overflow_history, frozen_pids)` — the caller is responsible
-    /// for wiring these into `OverflowGuard::import_history()` and the frozen
-    /// state map respectively.  Returning `None` in either slot means the
-    /// field was absent in the file (old format or cold start); the caller
-    /// should fall back to the legacy single-purpose file.
+    /// The historical frozen-PID slot is retained for decoding compatibility.
+    /// It does not grant ownership; crash recovery uses the dedicated snapshot.
     #[allow(clippy::too_many_arguments)]
     pub fn apply(
         mut self,
@@ -1274,7 +1270,7 @@ impl LearnedState {
         nested_learner: Option<NestedLearner>,
         maintenance_state: &MaintenanceState,
         supplement: LearnedStateSupplement,
-    ) {
+    ) -> bool {
         let mut state = Self::collect(
             signal_intel,
             outcome_tracker,
@@ -1313,7 +1309,7 @@ impl LearnedState {
             state.preserve_uncollected_fields(previous);
         }
         state.self_improve();
-        state.persist(path);
+        state.persist_checkpoint(path, supplement.single_checkpoint_encoding)
     }
 
     /// Persist to disk (best-effort, never panics).
@@ -1328,6 +1324,10 @@ impl LearnedState {
     /// [Gray & Reuter 1992] §10 — WAL/atomic-replace: the previous
     /// committed state must survive any single-point failure.
     pub fn persist(&self, path: &Path) {
+        self.persist_checkpoint(path, false);
+    }
+
+    fn persist_checkpoint(&self, path: &Path, single_encoding: bool) -> bool {
         if read_learned_state_bounded(path)
             .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
             .and_then(|value| value.get("version").and_then(serde_json::Value::as_u64))
@@ -1338,18 +1338,26 @@ impl LearnedState {
                 supported = CURRENT_SCHEMA_VERSION,
                 "refusing to overwrite newer learned-state schema"
             );
-            return;
+            return false;
         }
         // The transactional writer serializes checkpoints, retains one previous
         // generation, fsyncs the replacement, atomically renames it, and fsyncs
         // the parent directory. It never falls back to truncate-in-place.
         // [Gray & Reuter 1992 §10 — durability requires fsync, not just
         // atomic rename].
-        if let Err(error) =
-            crate::engine::policy_store::write_json_transactional(path, self, Some(0o600))
-        {
+        use crate::engine::policy_store::{
+            write_learned_state_single_encoding, write_learned_state_transactional,
+        };
+        let write = if single_encoding {
+            write_learned_state_single_encoding
+        } else {
+            write_learned_state_transactional
+        };
+        if let Err(error) = write(path, self, Some(0o600)) {
             tracing::error!(path = %path.display(), %error, "learned-state checkpoint failed");
+            return false;
         }
+        true
     }
 
     /// Patch only the `process_baselines` field of an existing persisted file.

@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use apollo_engine::engine::daemon_helpers::{
-    should_rotate_oldest, should_unfreeze, unfreeze_outcome_events, unfreeze_pids_outcome,
+    should_rotate_oldest, should_unfreeze, unfreeze_outcome_events, unfreeze_pids_verified_outcome,
     write_frozen_state,
 };
 use apollo_engine::engine::daemon_state::{MetricsState, SharedState};
@@ -77,7 +77,11 @@ pub fn run_ttl_unfreeze_sweep(
         }
     }
     if !expired.is_empty() {
-        let outcome = unfreeze_pids_outcome(expired.iter().copied());
+        let entries = expired
+            .iter()
+            .filter_map(|pid| frozen_state.get(pid).cloned().map(|entry| (*pid, entry)))
+            .collect();
+        let outcome = unfreeze_pids_verified_outcome(&entries);
         for pid in outcome.forgettable_pids() {
             frozen_state.remove(&pid);
         }

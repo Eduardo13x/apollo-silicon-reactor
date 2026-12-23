@@ -365,7 +365,8 @@ fn targeting_lives_in_the_core_not_decide_actions() {
         .split("#[cfg(test)]")
         .next()
         .unwrap();
-    assert!(core.contains("let ranked = rank("));
+    assert!(core.contains("let ranked = rank_with_veto("));
+    assert!(!decide.contains("rank_with_veto("));
 }
 
 #[test]

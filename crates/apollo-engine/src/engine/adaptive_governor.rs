@@ -269,29 +269,20 @@ impl AdaptiveGovernor {
         protected_pids: &std::collections::HashSet<u32>,
         include_protected_observations: bool,
     ) -> Vec<ProcessDecision> {
-        // 1. Update user profile
-        self.user_profile
-            .observe(foreground_app, all_proc_names, hour_of_day);
-
-        // 1b. ML: Gaussian NB de hardware + clasificador de texto fusionados.
+        // Read priors before this observation increments the hour bucket
+        // and resets the returning app's recency to zero.
         {
-            let hour_model = self.user_profile.hour_model_ref().clone();
-            let app_stats = self.user_profile.app_stats_ref().clone();
-            let classification = self.workload_classifier.classify_with_hw(
+            let (classification, teacher) = self.workload_classifier.classify_with_teacher(
                 foreground_app,
                 all_proc_names,
-                &hour_model,
-                &app_stats,
+                self.user_profile.hour_model_ref(),
+                self.user_profile.app_stats_ref(),
                 hour_of_day,
                 hw.as_ref(),
             );
-            // Aprendizaje online: si texto+hora tienen confianza alta, entrena el NB de HW.
-            if let Some(ref hw_feat) = hw {
-                self.workload_classifier.maybe_observe(
-                    hw_feat,
-                    classification.workload,
-                    classification.confidence,
-                );
+            if let (Some(features), Some((workload, confidence))) = (hw.as_ref(), teacher) {
+                self.workload_classifier
+                    .maybe_observe(features, workload, confidence);
             }
             if classification.confidence >= 0.60 {
                 self.config.aggressive_in_coding = matches!(
@@ -304,6 +295,8 @@ impl AdaptiveGovernor {
             self.last_classification = classification;
         }
 
+        self.user_profile
+            .observe(foreground_app, all_proc_names, hour_of_day);
         let workload = self.user_profile.current_workload();
 
         // The daemon-level ZombieHunter is the sole persistence and action
@@ -824,23 +817,17 @@ impl AdaptiveGovernor {
     }
 
     /// Classify the current workload using ML Ligero.
-    ///
-    /// Clones hour_model and app_stats to avoid a split-borrow: we cannot
-    /// borrow `self.user_profile` while also using `self.workload_classifier`.
     pub fn classify_workload(
         &mut self,
         foreground_app: Option<&str>,
         all_proc_names: &[&str],
         hour_of_day: u8,
     ) -> WorkloadClassification {
-        let hour_model = self.user_profile.hour_model_ref().clone();
-        let app_stats = self.user_profile.app_stats_ref().clone();
-
         let classification = self.workload_classifier.classify(
             foreground_app,
             all_proc_names,
-            &hour_model,
-            &app_stats,
+            self.user_profile.hour_model_ref(),
+            self.user_profile.app_stats_ref(),
             hour_of_day,
         );
         self.last_classification = classification.clone();

@@ -110,17 +110,17 @@ mod scenarios {
         );
     }
 
-    /// L06: Foreground completely starved (0% CPU) — app frozen to user.
-    /// Even with everything else nominal, this is broken.
+    /// L06: Foreground at 0% CPU while repeatedly rescheduled shows contention.
     #[test]
     fn l06_fg_starved_triggers_boost() {
         let mut sig = nominal();
         sig.foreground_cpu = 0.0;
         sig.jitter_us = 400.0; // slight jitter from whatever stole the CPU
+        sig.foreground_csw_per_sec = 2_000.0;
         let s = compute_latency(&sig);
         assert!(
             s.needs_boost,
-            "FG at 0% CPU = completely starved — must boost. Score: {}",
+            "FG at 0% CPU with process contention must boost. Score: {}",
             s.score
         );
     }
@@ -201,5 +201,16 @@ mod scenarios {
             s.category,
             s.score
         );
+    }
+
+    /// L11: A sleeping foreground and mild probe jitter do not prove starvation.
+    #[test]
+    fn l11_zero_cpu_without_foreground_contention_does_not_boost() {
+        let mut sig = nominal();
+        sig.foreground_cpu = 0.0;
+        sig.jitter_us = 400.0;
+        let s = compute_latency(&sig);
+        assert!(!s.needs_boost, "idle foreground score: {}", s.score);
+        assert_eq!(s.category, LatencyCategory::Responsive);
     }
 }

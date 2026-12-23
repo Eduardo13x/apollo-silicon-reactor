@@ -177,85 +177,84 @@ pub fn read_u32_val(key: &str) -> Option<u32> {
     read_i32(key).map(|v| v as u32)
 }
 
+fn sysctl_rc(rc: i32) -> Result<(), i32> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
+    }
+}
+
 /// Write an i32 value to a sysctl key. Returns true on success.
 pub fn write_i32(key: &str, value: i32) -> bool {
-    let ckey = match CString::new(key) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
+    write_i32_result(key, value).is_ok()
+}
 
+pub fn write_i32_result(key: &str, value: i32) -> Result<(), i32> {
+    let ckey = CString::new(key).map_err(|_| 0)?;
     unsafe {
-        libc::sysctlbyname(
+        sysctl_rc(libc::sysctlbyname(
             ckey.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &value as *const i32 as *mut _,
             std::mem::size_of::<i32>(),
-        ) == 0
+        ))
     }
 }
 
 pub fn write_i64(key: &str, value: i64) -> bool {
-    let ckey = match CString::new(key) {
-        Ok(key) => key,
-        Err(_) => return false,
-    };
+    write_i64_result(key, value).is_ok()
+}
+
+pub fn write_i64_result(key: &str, value: i64) -> Result<(), i32> {
+    let ckey = CString::new(key).map_err(|_| 0)?;
     unsafe {
-        libc::sysctlbyname(
+        sysctl_rc(libc::sysctlbyname(
             ckey.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &value as *const i64 as *mut _,
             std::mem::size_of::<i64>(),
-        ) == 0
+        ))
     }
 }
 
 pub fn write_numeric(key: &str, value: i64, width: NumericSysctlWidth) -> bool {
+    write_numeric_result(key, value, width).is_ok()
+}
+
+pub fn write_numeric_result(key: &str, value: i64, width: NumericSysctlWidth) -> Result<(), i32> {
     match width {
         NumericSysctlWidth::I32 => i32::try_from(value)
-            .ok()
-            .is_some_and(|value| write_i32(key, value)),
-        NumericSysctlWidth::I64 => write_i64(key, value),
+            .map_err(|_| 0)
+            .and_then(|value| write_i32_result(key, value)),
+        NumericSysctlWidth::I64 => write_i64_result(key, value),
     }
 }
 
 /// Write a string value to a sysctl key, parsing as i32 if possible.
 /// This mirrors `sysctl -w key=value` behavior.
 pub fn write_str_value(key: &str, value: &str) -> bool {
-    // Try parsing as integer first (most common case).
+    write_str_result(key, value).is_ok()
+}
+
+pub fn write_str_result(key: &str, value: &str) -> Result<(), i32> {
     if let Ok(int_val) = value.parse::<i32>() {
-        return write_i32(key, int_val);
+        return write_i32_result(key, int_val);
     }
-    // Try as i64.
     if let Ok(int_val) = value.parse::<i64>() {
-        let ckey = match CString::new(key) {
-            Ok(k) => k,
-            Err(_) => return false,
-        };
-        return unsafe {
-            libc::sysctlbyname(
-                ckey.as_ptr(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &int_val as *const i64 as *mut _,
-                std::mem::size_of::<i64>(),
-            ) == 0
-        };
+        return write_i64_result(key, int_val);
     }
-    // Raw string write.
-    let ckey = match CString::new(key) {
-        Ok(k) => k,
-        Err(_) => return false,
-    };
+    let ckey = CString::new(key).map_err(|_| 0)?;
     unsafe {
-        libc::sysctlbyname(
+        sysctl_rc(libc::sysctlbyname(
             ckey.as_ptr(),
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             value.as_ptr() as *mut _,
             value.len(),
-        ) == 0
+        ))
     }
 }
 
@@ -363,6 +362,15 @@ fn parse_swap_usage(buf: &[u8]) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sysctl_key_with_a_nul_does_not_invent_an_errno() {
+        assert_eq!(write_str_result("bad\0key", "1"), Err(0));
+        assert_eq!(write_str_result("bad\0key", "2147483648"), Err(0));
+        assert_eq!(write_str_result("bad\0key", "not-numeric"), Err(0));
+        assert_eq!(write_i32_result("bad\0key", 1), Err(0));
+        assert!(!write_str_value("bad\0key", "1"));
+    }
 
     #[test]
     fn read_kern_ostype() {

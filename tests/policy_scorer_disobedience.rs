@@ -94,7 +94,7 @@ fn scorer_diverges_from_old_gate_on_high_p_oom_with_sleep_assertion() {
     // disobedience test we pass LOW p_oom so the reactive path is what's
     // being tested — in prod ActionContext.p_oom_30s=0.35 would flow through
     // shadow_signals and trigger the bypass, which is the desired behavior.
-    let old_blocks = user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, 0.0);
+    let old_blocks = user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, Some(0.0));
     assert!(
         old_blocks,
         "precondition: old gate must BLOCK in this scenario when p_oom is zeroed \
@@ -166,7 +166,7 @@ fn scorer_still_agrees_with_old_gate_when_protected_process() {
     };
 
     assert!(
-        user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, 0.0),
+        user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, Some(0.0)),
         "precondition: old gate still blocks on sleep assertion"
     );
 
@@ -229,7 +229,7 @@ fn scorer_agrees_with_old_gate_on_pure_reactive_crisis() {
         media_playback_active: false,
     };
     assert!(
-        !user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, 0.0),
+        !user_ctx.freeze_protected(ctx.pressure, ctx.thrashing_score, Some(0.0)),
         "precondition: old gate permits freeze in reactive crisis with no sleep assertion"
     );
 

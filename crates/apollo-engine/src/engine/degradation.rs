@@ -330,6 +330,14 @@ mod tests {
     }
 
     #[test]
+    fn rolling_failure_rate_tracks_recent_execute_failures_not_lifetime_cycles() {
+        let mut ctrl = DegradationController::new(4, 95.0, Duration::from_secs(300), 60);
+        ctrl.update(&inputs(2));
+        assert_eq!(ctrl.failures_in_last_60s(), 2);
+        assert!((ctrl.failure_rate_60s() - 0.5).abs() < f32::EPSILON);
+    }
+
+    #[test]
     fn transitions_to_emergency_when_circuit_open_too_long() {
         let mut ctrl = DegradationController::new(3, 95.0, Duration::from_millis(10), 60);
         let inp = DegradationInputs {

@@ -193,6 +193,7 @@ fn parse_answers(body: &Value) -> Result<GoldDistillFeatures, DistillParseError>
         ux_visible: score_value(answers, "ux_visible")?,
         ux_confidence: score_confidence(answers, "ux_visible")?,
         who_agrees: noul(answers, "who_agrees")?,
+        measurement_loud: false,
     })
 }
 

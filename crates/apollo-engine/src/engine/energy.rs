@@ -162,13 +162,10 @@ impl EnergyTracker {
     /// * `dt_secs` — Time elapsed since the last update, in seconds. If this
     ///   is unreasonably large (daemon was paused), it will be capped.
     pub fn update(&mut self, processes: &[ProcessStats], hw: &HardwareSnapshot, dt_secs: f64) {
-        // Sanitize dt: clamp to [MIN_DT_SECS, MAX_DT_SECS].
-        let dt = dt_secs.clamp(MIN_DT_SECS, MAX_DT_SECS);
-
-        // If dt was provided as NaN or negative, bail out entirely.
-        if !dt.is_finite() || dt <= 0.0 {
+        if !dt_secs.is_finite() || dt_secs < MIN_DT_SECS {
             return;
         }
+        let dt = dt_secs.min(MAX_DT_SECS);
 
         let now = Instant::now();
         self.last_update = Some(now);
@@ -179,9 +176,9 @@ impl EnergyTracker {
         let package_watts = hw.power.package_watts.map(|w| w as f64).unwrap_or(0.0);
 
         // Clamp negative power readings (sensor glitch) to zero.
-        let cpu_watts = cpu_watts.max(0.0);
-        let gpu_watts = gpu_watts.max(0.0);
-        let package_watts = package_watts.max(0.0);
+        let cpu_watts = sanitize_f64(cpu_watts);
+        let gpu_watts = sanitize_f64(gpu_watts);
+        let package_watts = sanitize_f64(package_watts);
 
         let dt_hours = dt / 3600.0;
 
@@ -360,9 +357,8 @@ impl EnergyTracker {
         // TDP data), savings will be near zero. This is intentionally conservative;
         // inflated savings claims are worse than under-reporting.
         //
-        // Future improvement: when the daemon freezes process P that was using X%
-        // CPU, call `record_savings(X% * cpu_watts * dt_hours)` to accumulate
-        // real savings data.
+        // Pre-action process watts and coincident package-power drops do not
+        // identify saved energy. Production requires a matched control window.
         let savings = (self.hypothetical_wh - self.package_cumulative_wh).max(0.0);
         if savings.is_finite() {
             savings
@@ -371,15 +367,13 @@ impl EnergyTracker {
         }
     }
 
-    /// Record energy saved by a specific optimization action.
-    ///
-    /// Call this when the daemon freezes or throttles a process. Provide the
-    /// estimated watts that process was consuming before the action.
+    /// Legacy arithmetic accumulator; it does not establish causal savings.
+    /// Production must not supply pre-action watts as an attributable benefit.
     ///
     /// # Arguments
     ///
-    /// * `saved_watts` — Power the process was drawing before freeze/throttle.
-    /// * `duration_secs` — How long the process has been frozen/throttled.
+    /// * `saved_watts` — Externally established incremental power reduction.
+    /// * `duration_secs` — Aligned measurement duration.
     pub fn record_savings(&mut self, saved_watts: f64, duration_secs: f64) {
         if saved_watts > 0.0
             && duration_secs > 0.0
@@ -388,6 +382,26 @@ impl EnergyTracker {
         {
             let dt = duration_secs.min(MAX_DT_SECS);
             self.hypothetical_wh += saved_watts * (dt / 3600.0);
+        }
+    }
+
+    /// Legacy observational arithmetic, not an attributable learning reward.
+    /// A coincident pressure outcome cannot identify the cause of a power drop.
+    /// Retained for compatibility; the daemon does not use it for reinforcement.
+    pub fn package_drop_reward(
+        host_effective_outcomes: usize,
+        previous_watts: f64,
+        current_watts: f64,
+    ) -> f64 {
+        if host_effective_outcomes == 0 || !previous_watts.is_finite() || !current_watts.is_finite()
+        {
+            return 0.0;
+        }
+        let delta = (previous_watts - current_watts).max(0.0);
+        if delta > 1.0 {
+            (delta / 5.0 * 0.3).clamp(0.0, 0.3)
+        } else {
+            0.0
         }
     }
 
@@ -579,6 +593,49 @@ mod tests {
     use super::*;
     use crate::engine::iokit_sensors::{ClusterTemps, PowerReading, ThermalState};
 
+    #[test]
+    fn integrity_invalid_intervals_cannot_create_energy() {
+        for dt in [
+            -1.0,
+            0.0,
+            0.0001,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let mut tracker = EnergyTracker::new();
+            tracker.update(
+                &[make_proc("App", 100.0)],
+                &make_hw(Some(4.0), Some(2.0), Some(8.0)),
+                dt,
+            );
+            assert_eq!(tracker.session_summary().total_package_wh, 0.0, "dt={dt}");
+            assert!(tracker.top_consumers(1).is_empty());
+        }
+    }
+
+    #[test]
+    fn integrity_corrupt_power_does_not_erase_valid_history() {
+        let mut tracker = EnergyTracker::new();
+        let procs = [make_proc("App", 100.0)];
+        tracker.update(&procs, &make_hw(Some(4.0), Some(2.0), Some(8.0)), 10.0);
+        let before = tracker.session_summary();
+        tracker.update(
+            &procs,
+            &make_hw(
+                Some(f32::INFINITY),
+                Some(f32::INFINITY),
+                Some(f32::INFINITY),
+            ),
+            10.0,
+        );
+        let after = tracker.session_summary();
+        assert_eq!(after.total_package_wh, before.total_package_wh);
+        assert_eq!(after.total_cpu_wh, before.total_cpu_wh);
+        assert_eq!(after.total_gpu_wh, before.total_gpu_wh);
+        assert_eq!(after.estimated_savings_wh, 0.0);
+    }
+
     /// Build a HardwareSnapshot with specified power values.
     fn make_hw(cpu_w: Option<f32>, gpu_w: Option<f32>, pkg_w: Option<f32>) -> HardwareSnapshot {
         HardwareSnapshot {
@@ -727,9 +784,9 @@ mod tests {
         let hw = make_hw(Some(6.0), None, Some(8.0));
         let procs = vec![make_proc("App", 100.0)];
 
-        // Negative dt should be clamped to MIN_DT_SECS, not cause issues.
+        // Negative elapsed time is rejected before any integration.
         tracker.update(&procs, &hw, -5.0);
-        // Should still produce finite values, just with minimal energy.
+        assert_eq!(tracker.package_cumulative_wh, 0.0);
         let top = tracker.top_consumers(10);
         for entry in &top {
             assert!(entry.current_watts.is_finite());
@@ -961,6 +1018,15 @@ mod tests {
         tracker.record_savings(5.0, f64::INFINITY);
 
         assert_eq!(tracker.savings_estimate_wh(), before);
+    }
+
+    #[test]
+    fn a_package_drop_without_a_host_effective_outcome_is_not_a_reward() {
+        assert_eq!(EnergyTracker::package_drop_reward(0, 8.0, 4.0), 0.0);
+        assert_eq!(EnergyTracker::package_drop_reward(1, 8.0, 9.0), 0.0);
+        assert_eq!(EnergyTracker::package_drop_reward(1, 8.0, 7.5), 0.0);
+        let rewarded = EnergyTracker::package_drop_reward(2, 8.0, 5.0);
+        assert!((rewarded - 0.18).abs() < 1e-9);
     }
 
     #[test]

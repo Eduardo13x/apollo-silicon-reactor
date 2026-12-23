@@ -47,6 +47,30 @@ fn input(now_ms: u64) -> WebFlowTickInput {
 }
 
 #[test]
+fn partial_vitals_neither_settle_create_nor_renew_navigation_leases() {
+    let phase: WebFlowPhase = serde_json::from_str("\"vitals\"").expect("passive vitals phase");
+    assert!(!phase.terminal());
+    let mut controller = WebFlowController::new(WebFlowRolloutPhase::Shadow);
+    controller.tick(input(1020), [event(2, 3, 1, WebFlowPhase::Started)]);
+    let mut partial = event(2, 3, 2, phase);
+    partial.event.source = WebFlowSource::ExtensionVitals;
+    let output = controller.tick(input(2020), [partial]);
+    assert!(output.closed.is_empty());
+    assert_eq!(output.observation.active_navigations, 1);
+    assert!(
+        output.intent.unwrap().ttl_ms <= 1000,
+        "sampling cannot extend a lease"
+    );
+    let expired = controller.tick(input(3100), []);
+    assert_eq!(expired.observation.active_navigations, 0);
+    let mut after_close = event(2, 3, 3, phase);
+    after_close.event.source = WebFlowSource::ExtensionVitals;
+    let late = controller.tick(input(4000), [after_close]);
+    assert_eq!(late.observation.active_navigations, 0);
+    assert!(late.intent.is_none());
+}
+
+#[test]
 fn valid_started_event_produces_a_two_second_shadow_intent() {
     let mut controller = WebFlowController::new(WebFlowRolloutPhase::Shadow);
     let output = controller.tick(input(1_020), [event(2, 3, 1, WebFlowPhase::Started)]);
@@ -64,6 +88,31 @@ fn newer_navigation_abandons_the_previous_tab_episode() {
     assert_eq!(output.closed.len(), 1);
     assert_eq!(output.closed[0].closure, WebFlowClosure::Abandoned);
     assert_eq!(output.observation.active_navigations, 1);
+}
+
+#[test]
+fn obsolete_terminal_and_progress_do_not_touch_the_current_navigation() {
+    let mut controller = WebFlowController::new(WebFlowRolloutPhase::Active);
+    controller.tick(input(1020), [event(2, 4, 1, WebFlowPhase::Started)]);
+    let old = controller.tick(
+        input(1040),
+        [
+            event(2, 3, 2, WebFlowPhase::Settled),
+            event(2, 3, 3, WebFlowPhase::Loaded),
+        ],
+    );
+    assert!(old.closed.is_empty());
+    assert_eq!(old.intent.unwrap().navigation_id, Some(id(4)));
+
+    let mut other_browser = event(2, 4, 1, WebFlowPhase::Failed);
+    other_browser.event.browser_session_id = id(9);
+    assert!(controller
+        .tick(input(1041), [other_browser])
+        .closed
+        .is_empty());
+    let current = controller.tick(input(1050), [event(2, 4, 4, WebFlowPhase::Settled)]);
+    assert_eq!(current.closed[0].navigation_id, id(4));
+    assert_eq!(current.observation.active_navigations, 0);
 }
 
 #[test]
@@ -112,20 +161,37 @@ fn hard_deadline_caps_continuous_renewal_at_fifteen_seconds() {
 
 #[test]
 fn constraints_remove_actuation_but_keep_numeric_observation() {
-    for constrained in ["pressure", "thermal", "power", "sleep", "kill"] {
+    for constrained in ["pressure", "thermal", "power"] {
         let mut controller = WebFlowController::new(WebFlowRolloutPhase::Active);
         let mut tick = input(1_020);
         match constrained {
             "pressure" => tick.pressure_constrained = true,
             "thermal" => tick.thermal_constrained = true,
             "power" => tick.low_power = true,
-            "sleep" => tick.sleeping = true,
-            "kill" => tick.kill_switch = true,
             _ => unreachable!(),
         }
         let output = controller.tick(tick, [event(2, 3, 1, WebFlowPhase::Started)]);
         assert!(output.intent.is_none(), "{constrained}");
         assert_eq!(output.observation.accepted_events, 1, "{constrained}");
+    }
+}
+
+#[test]
+fn suspension_invalidates_existing_episodes_without_accepting_new_reports() {
+    for sleeping in [true, false] {
+        let mut controller = WebFlowController::new(WebFlowRolloutPhase::Active);
+        controller.tick(input(1020), [event(2, 3, 1, WebFlowPhase::Started)]);
+        let tick = WebFlowTickInput {
+            sleeping,
+            kill_switch: !sleeping,
+            ..input(1030)
+        };
+        let output = controller.tick(tick, [event(2, 4, 2, WebFlowPhase::Started)]);
+        assert_eq!(output.observation.accepted_events, 0);
+        assert_eq!(output.closed.len(), 1);
+        assert_eq!(output.closed[0].navigation_id, id(3));
+        assert_eq!(output.closed[0].closure, WebFlowClosure::Invalidated);
+        assert!(output.intent.is_none());
     }
 }
 

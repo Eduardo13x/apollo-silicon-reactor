@@ -11,7 +11,7 @@
 //!    fields into the shared `MetricsState` for `GetStatus` consumption.
 //!
 //! 2. **`merge_cycle_metrics`** — Phase 3: merge `ExecuteOutcomes` into
-//!    `MetricsState`, record cycle duration, write to disk.
+//!    `MetricsState` and prepare a rate-limited snapshot for the caller.
 
 #![allow(clippy::too_many_arguments)]
 
@@ -19,12 +19,12 @@ use apollo_engine::engine::staleness_ceiling::StalenessCeiling;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 
 use apollo_engine::engine::cognitive_runtime::PerformanceAwareness;
-use apollo_engine::engine::daemon_helpers::{append_timeline, compute_p95, write_metrics};
+use apollo_engine::engine::daemon_helpers::{append_timeline, compute_p95};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{DecisionLedger, DecisionLifecycle};
 use apollo_engine::engine::execute_actions::ExecuteOutcomes;
@@ -33,6 +33,7 @@ use apollo_engine::engine::intelligence_score::RuntimeAisSnapshot;
 use apollo_engine::engine::learning_pipeline::LearningPipeline;
 use apollo_engine::engine::local_consolidation::LocalConsolidator;
 use apollo_engine::engine::lock_ext::LockRecover;
+use apollo_engine::engine::model_calibration::{same_prediction_producer, CalibrationProvenance};
 use apollo_engine::engine::nars_belief::ArousalState;
 use apollo_engine::engine::network_monitor::NetworkMonitor;
 use apollo_engine::engine::overflow_guard::OverflowThresholds;
@@ -40,7 +41,9 @@ use apollo_engine::engine::pipeline::learning_context::LearningContext;
 use apollo_engine::engine::predictive_agent::Intervention;
 use apollo_engine::engine::profile_governor::GovernorDecision;
 use apollo_engine::engine::signal_intelligence::SignalDigest;
-use apollo_engine::engine::telemetry_medallion::{EvidenceTier, TelemetryMedallion};
+use apollo_engine::engine::telemetry_medallion::{
+    EvidenceTier, TelemetryMedallion, WorldModelDecisionForecast, WorldStateDelta,
+};
 use apollo_engine::engine::types::{BlockerScore, OptimizationProfile, RuntimeMetrics};
 use apollo_engine::engine::unified_learning_health::{
     AdviceRecord, ClosureObservation, ClosureOutcome, ExplorationLearningSnapshot,
@@ -203,17 +206,9 @@ fn build_unified_learning_health(
         |evidence| {
             let id = evidence.decision_id?.0;
             let details = evidence.learning_details.as_ref();
-            let expected_utility = details.map(|details| details.expected_utility).or_else(|| {
-                evidence
-                    .calibration_provenance
-                    .predictions
-                    .iter()
-                    .find(|prediction| {
-                        prediction.source == evidence.calibration_provenance.proposer
-                    })
-                    .or_else(|| evidence.calibration_provenance.predictions.first())
-                    .map(|prediction| prediction.expected_utility)
-            });
+            let expected_utility = details
+                .map(|details| details.expected_utility)
+                .or_else(|| proposer_expected_utility(&evidence.calibration_provenance));
             let authority = details.is_some_and(|details| details.is_authoritative());
             Some(LatestResolvedEpisodeSnapshot {
                 present: true,
@@ -262,8 +257,20 @@ fn build_unified_learning_health(
             ..ExplorationLearningSnapshot::default()
         },
         latest_resolved_episodes,
+        calibration_missing_forecast_total: telemetry
+            .model_calibration_metrics()
+            .missing_forecast_total,
         ..UnifiedLearningInput::default()
     })
+}
+
+fn proposer_expected_utility(provenance: &CalibrationProvenance) -> Option<f64> {
+    provenance
+        .predictions
+        .iter()
+        .find(|prediction| same_prediction_producer(&prediction.source, &provenance.proposer))
+        .or_else(|| provenance.predictions.first())
+        .map(|prediction| prediction.expected_utility)
 }
 
 fn closure_outcome(lifecycle: DecisionLifecycle) -> ClosureOutcome {
@@ -280,6 +287,69 @@ fn closure_outcome(lifecycle: DecisionLifecycle) -> ClosureOutcome {
             ClosureOutcome::Pending
         }
     }
+}
+
+fn project_resolved_world_trace(
+    metrics: &mut RuntimeMetrics,
+    observed: WorldStateDelta,
+    forecast: Option<WorldModelDecisionForecast>,
+    prediction_error: Option<WorldStateDelta>,
+    bellman_target: Option<f64>,
+) {
+    metrics.last_episode_observed_state_vector = observed.values().to_vec();
+    metrics.last_episode_observed_state_axes = observed.observed_axes;
+
+    metrics.last_episode_world_forecast_available = false;
+    metrics.last_episode_world_baseline_vector.clear();
+    metrics.last_episode_world_baseline_axes = 0;
+    metrics.last_episode_world_action_vector.clear();
+    metrics.last_episode_world_action_axes = 0;
+    metrics
+        .last_episode_world_action_minus_baseline_vector
+        .clear();
+    metrics.last_episode_world_action_minus_baseline_axes = 0;
+    metrics.last_episode_world_supported_axes = 0;
+    metrics.last_episode_world_empirical_support = 0.0;
+    metrics.last_episode_world_transition_calibration_risk = 0.0;
+    metrics.last_episode_world_decision_value_support = 0.0;
+    metrics.last_episode_world_decision_value_calibration_risk = 0.0;
+    metrics.last_episode_world_decision_value_calibrated = false;
+    metrics.last_episode_world_model_influence = 0.0;
+    metrics.last_episode_world_out_of_support = false;
+    metrics.last_episode_world_authoritative = false;
+    if let Some(forecast) = forecast {
+        metrics.last_episode_world_forecast_available = true;
+        metrics.last_episode_world_baseline_vector = forecast.baseline_forecast.values().to_vec();
+        metrics.last_episode_world_baseline_axes = forecast.baseline_forecast.observed_axes;
+        metrics.last_episode_world_action_vector = forecast.action_forecast.values().to_vec();
+        metrics.last_episode_world_action_axes = forecast.action_forecast.observed_axes;
+        metrics.last_episode_world_action_minus_baseline_vector =
+            forecast.action_minus_baseline.values().to_vec();
+        metrics.last_episode_world_action_minus_baseline_axes =
+            forecast.action_minus_baseline.observed_axes;
+        metrics.last_episode_world_supported_axes = forecast.supported_axes;
+        metrics.last_episode_world_empirical_support = forecast.empirical_support;
+        metrics.last_episode_world_transition_calibration_risk =
+            forecast.transition_calibration_risk;
+        metrics.last_episode_world_decision_value_support = forecast.decision_value_support;
+        metrics.last_episode_world_decision_value_calibration_risk =
+            forecast.decision_value_calibration_risk;
+        metrics.last_episode_world_decision_value_calibrated = forecast.decision_value_calibrated;
+        metrics.last_episode_world_model_influence = forecast.model_influence;
+        metrics.last_episode_world_out_of_support = forecast.out_of_support;
+        metrics.last_episode_world_authoritative = forecast.authoritative;
+    }
+
+    metrics.last_episode_world_prediction_error_available = false;
+    metrics.last_episode_world_prediction_error_vector.clear();
+    metrics.last_episode_world_prediction_error_axes = 0;
+    if let Some(error) = prediction_error {
+        metrics.last_episode_world_prediction_error_available = true;
+        metrics.last_episode_world_prediction_error_vector = error.values().to_vec();
+        metrics.last_episode_world_prediction_error_axes = error.observed_axes;
+    }
+    metrics.last_episode_world_bellman_target_available = bellman_target.is_some();
+    metrics.last_episode_world_bellman_target = bellman_target.unwrap_or(0.0);
 }
 
 fn publish_world_model_metrics(
@@ -323,6 +393,9 @@ fn publish_world_model_metrics(
     metrics.world_model_actuator_gold_quality_pass_total = context.actuator_gold_quality_pass_total;
     metrics.world_model_actuator_gold_fail_non_finite =
         context.actuator_gold_quality_fail_by_reason.non_finite;
+    metrics.world_model_actuator_gold_fail_no_counterfactual = context
+        .actuator_gold_quality_fail_by_reason
+        .unidentified_counterfactual;
     metrics.world_model_actuator_gold_fail_confounded =
         context.actuator_gold_quality_fail_by_reason.confounded;
     metrics.world_model_actuator_gold_fail_insufficient_quality = context
@@ -389,6 +462,8 @@ fn publish_world_model_metrics(
         ) && evidence.resolved_cycle > metrics.last_episode_resolved_cycle
         {
             metrics.last_episode_id = evidence.id;
+            metrics.last_episode_gain_decision_id =
+                evidence.decision_id.map(|id| id.0).unwrap_or(0);
             metrics.last_episode_resolved_cycle = evidence.resolved_cycle;
             metrics.last_episode_action = evidence.action_key.clone();
             metrics.last_episode_target = evidence.target.clone();
@@ -409,6 +484,36 @@ fn publish_world_model_metrics(
             metrics.last_episode_supporters = evidence.attribution.supporters.clone();
             metrics.last_episode_vetoes = evidence.attribution.vetoes.clone();
             metrics.last_episode_predicted_gain = evidence.attribution.predicted_gain;
+            metrics.last_episode_provenance = match evidence.provenance {
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::ObservedLocal => {
+                    "observed_local"
+                }
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::SyntheticCounter => {
+                    "synthetic_counter"
+                }
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::GpuImagined => {
+                    "gpu_imagined"
+                }
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::ModelCounterfactual => {
+                    "model_counterfactual"
+                }
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::Advisory => {
+                    "advisory"
+                }
+                apollo_engine::engine::telemetry_medallion::EvidenceProvenance::LegacyUnknown => {
+                    "legacy_unknown"
+                }
+            }
+            .to_string();
+            metrics.last_episode_effective = evidence.effective;
+            metrics.last_episode_confounder_count = u32::from(evidence.confounder_count);
+            project_resolved_world_trace(
+                metrics,
+                evidence.net_state_delta,
+                evidence.attribution.world_model_forecast,
+                evidence.world_model_state_prediction_error,
+                evidence.world_model_bellman_target,
+            );
         }
     }
     metrics.world_model_gpu_bronze_total = context.gpu_prediction_bronze_total;
@@ -478,6 +583,7 @@ fn publish_world_model_metrics(
         )
         .collect();
     metrics.world_model_curated_actions = world_model.known_actions() as u64;
+    metrics.experience_dynamics = world_model.experience_status();
     metrics.world_model_ready_actions = world_model.ready_actions() as u64;
     metrics.world_model_gold_evidence = world_model.curated_observations();
     metrics.world_model_contextual_actions = world_model.contextual_actions() as u64;
@@ -787,7 +893,34 @@ impl AisRuntimeWorker {
     }
 }
 
-/// Phase 3: Merge execution outcomes into metrics, update cycle timing, write to disk.
+#[cfg(test)]
+#[test]
+fn completed_cycle_p95_keeps_the_tail_and_bounds_the_window() {
+    let mut metrics = RuntimeMetrics::default();
+    for _ in 0..120 {
+        record_completed_cycle(&mut metrics, Duration::from_millis(40));
+    }
+    for _ in 0..12 {
+        record_completed_cycle(&mut metrics, Duration::from_millis(90));
+    }
+    assert_eq!(metrics.cycle_durations_ms.len(), 120);
+    assert_eq!(metrics.p95_cycle_ms, 90.0);
+    assert_eq!(metrics.daemon_cycle_p95_ms, metrics.p95_cycle_ms);
+}
+
+pub(super) fn record_completed_cycle(metrics: &mut RuntimeMetrics, elapsed: Duration) {
+    while metrics.cycle_durations_ms.len() >= 120 {
+        metrics.cycle_durations_ms.pop_front();
+    }
+    metrics
+        .cycle_durations_ms
+        .push_back(elapsed.as_millis() as u64);
+    let p95 = compute_p95(metrics.cycle_durations_ms.make_contiguous());
+    metrics.p95_cycle_ms = p95;
+    metrics.daemon_cycle_p95_ms = p95;
+}
+
+/// Phase 3: Merge execution outcomes into metrics and write to disk.
 ///
 /// Acquires `state.metrics` once, merges all `exec_outcomes` counters, records
 /// timing, profile transitions, and RL metrics, then writes the snapshot to disk.
@@ -800,25 +933,24 @@ pub fn merge_cycle_metrics<'a>(
     state: &SharedState,
     exec_outcomes: &ExecuteOutcomes,
     network_monitor: &NetworkMonitor,
-    decision_reactor_weight: f64,
+
     decision_blockers: &[BlockerScore],
     current_profile: OptimizationProfile,
     governor_decision: &GovernorDecision,
     lctx: &LearningContext<'a>,
     ais_worker: &mut AisRuntimeWorker,
     overflow_thresholds: &OverflowThresholds,
-    cycle_start: &Instant,
+
     reactor_weight: f64,
     override_was_active: &mut bool,
     critical_failure_timestamps: &mut Vec<Instant>,
     timeline_path: &Path,
-    metrics_path: &Path,
     cycle_count: u64,
     daemon_epoch: u64,
     in_sleep: bool,
     optional_work_allowed: bool,
     persistence_allowed: bool,
-) {
+) -> Option<RuntimeMetrics> {
     // File parsing happens on the AIS worker; this poll is non-blocking.
     let ais_snapshot = ais_worker.poll_and_schedule(cycle_count, optional_work_allowed);
 
@@ -857,6 +989,9 @@ pub fn merge_cycle_metrics<'a>(
 
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.daemon_epoch = daemon_epoch;
+    metrics.metrics.native_focus = super::native_focus::status();
+    metrics.metrics.acceleration_exact_native_undo_ready =
+        Some(super::daemon_cycle_tail::ACCEL_NATIVE_TASK_AND_IO_WAL_READY);
     metrics.metrics.boosts_applied += exec_outcomes.boosts_applied;
     metrics.metrics.throttles_applied += exec_outcomes.throttles_applied;
     metrics.metrics.freezes_applied += exec_outcomes.freezes_applied;
@@ -902,9 +1037,7 @@ pub fn merge_cycle_metrics<'a>(
     let had_new_failures = exec_outcomes.failures > 0;
 
     metrics.metrics.cycles += 1;
-    if decision_reactor_weight > 0.2 {
-        apollo_engine::engine::lse_counters::LSE_COUNTERS.increment_reactor_pulses();
-    }
+
     metrics.metrics.last_cycle_at = Some(Utc::now());
     metrics.metrics.last_blockers = decision_blockers.to_vec();
     metrics.metrics.effective_profile = current_profile;
@@ -934,16 +1067,7 @@ pub fn merge_cycle_metrics<'a>(
     }
     *override_was_active = governor_decision.override_active;
 
-    let elapsed = cycle_start.elapsed().as_millis() as u64;
-    metrics.metrics.cycle_durations_ms.push_back(elapsed);
-    if metrics.metrics.cycle_durations_ms.len() > 120 {
-        metrics.metrics.cycle_durations_ms.pop_front();
-    }
-    metrics.metrics.p95_cycle_ms =
-        compute_p95(metrics.metrics.cycle_durations_ms.make_contiguous());
-    metrics.metrics.daemon_cycle_p95_ms = metrics.metrics.p95_cycle_ms;
-
-    // reactor_weight: write back local accumulated value to MetricsState
+    // Export the computed weight; the reactor's input latch is not telemetry.
     apollo_engine::engine::lse_counters::LSE_COUNTERS.set_reactor_event_weight(reactor_weight);
 
     let nowi = Instant::now();
@@ -1012,7 +1136,7 @@ pub fn merge_cycle_metrics<'a>(
     let should_write = should_snapshot_metrics(in_sleep, persistence_allowed);
     // Clone only when a write is due. Previously RuntimeMetrics (including
     // vectors and deques) was cloned on 24 cycles out of 25 and discarded.
-    let metrics_snapshot = if should_write {
+    if should_write {
         metrics.metrics.metrics_disk_writes_total =
             metrics.metrics.metrics_disk_writes_total.saturating_add(1);
         Some(metrics.metrics.clone())
@@ -1022,16 +1146,6 @@ pub fn merge_cycle_metrics<'a>(
             .metrics_snapshot_clone_skips_total
             .saturating_add(1);
         None
-    };
-    drop(metrics);
-    // Rate-limit disk writes: atomic write (temp+rename) at 300ms/cycle was
-    // writing 11KB × 2 = 22KB every 300ms = 73KB/s. Write every 25 cycles
-    // (~7.5s) to stay within macOS's 24.86KB/s daily disk write budget.
-    // Also skip writes while the system is sleeping — macOS accounts disk
-    // writes against the daemon even during pre-sleep, burning the daily
-    // budget while the machine is idle.
-    if let Some(metrics_snapshot) = metrics_snapshot {
-        write_metrics(metrics_path, &metrics_snapshot);
     }
 }
 
@@ -1162,6 +1276,30 @@ mod tests {
     }
 
     #[test]
+    fn temporal_world_model_alias_is_selected_for_proposer_observability() {
+        use apollo_engine::engine::decision_ledger::PredictionRecord;
+
+        let provenance = CalibrationProvenance {
+            proposer: "world-model".to_string(),
+            predictions: vec![
+                PredictionRecord {
+                    source: "gpu-model".to_string(),
+                    expected_utility: 0.90,
+                    ..PredictionRecord::default()
+                },
+                PredictionRecord {
+                    source: "world-model-temporal".to_string(),
+                    expected_utility: 0.25,
+                    ..PredictionRecord::default()
+                },
+            ],
+            ..CalibrationProvenance::default()
+        };
+
+        assert_eq!(proposer_expected_utility(&provenance), Some(0.25));
+    }
+
+    #[test]
     fn cached_health_refreshes_after_unattributed_applied_receipt() {
         let mut ledger = apollo_engine::engine::decision_ledger::DecisionLedger::new();
         let decision_id =
@@ -1238,6 +1376,79 @@ mod tests {
         let wire = serde_json::to_string(&metrics).unwrap();
         assert!(!wire.contains("installation_id"));
         assert!(!wire.contains("0000000000001234"));
+    }
+
+    #[test]
+    fn resolved_world_trace_separates_forecast_actual_error_and_clears_stale_state() {
+        let baseline = WorldStateDelta {
+            pressure: 0.10,
+            observed_axes: 1,
+            ..WorldStateDelta::default()
+        };
+        let action = WorldStateDelta {
+            pressure: -0.20,
+            observed_axes: 1,
+            ..WorldStateDelta::default()
+        };
+        let observed = WorldStateDelta {
+            pressure: -0.10,
+            observed_axes: 1,
+            ..WorldStateDelta::default()
+        };
+        let error = WorldStateDelta {
+            pressure: 0.20,
+            observed_axes: 1,
+            ..WorldStateDelta::default()
+        };
+        let forecast = WorldModelDecisionForecast {
+            horizon_cycles: 5,
+            action_count: 1,
+            baseline_forecast: baseline,
+            action_forecast: action,
+            action_minus_baseline: action.minus(baseline),
+            supported_axes: 1,
+            empirical_support: 0.80,
+            transition_calibration_risk: 0.10,
+            decision_value_support: 0.70,
+            decision_value_calibration_risk: 0.20,
+            decision_value_calibrated: true,
+            model_influence: 0.60,
+            out_of_support: false,
+            authoritative: true,
+        };
+        let mut metrics = RuntimeMetrics::default();
+
+        project_resolved_world_trace(
+            &mut metrics,
+            observed,
+            Some(forecast),
+            Some(error),
+            Some(0.25),
+        );
+        assert!(metrics.last_episode_world_forecast_available);
+        assert_eq!(metrics.last_episode_observed_state_axes, 1);
+        assert_eq!(metrics.last_episode_world_baseline_axes, 1);
+        assert_eq!(metrics.last_episode_world_action_axes, 1);
+        assert_eq!(metrics.last_episode_world_prediction_error_axes, 1);
+        assert!(metrics.last_episode_world_prediction_error_available);
+        assert!(metrics.last_episode_world_bellman_target_available);
+        assert_eq!(metrics.last_episode_world_bellman_target, 0.25);
+        assert!(metrics.last_episode_world_authoritative);
+
+        project_resolved_world_trace(&mut metrics, WorldStateDelta::default(), None, None, None);
+        assert!(!metrics.last_episode_world_forecast_available);
+        assert!(metrics.last_episode_world_baseline_vector.is_empty());
+        assert!(metrics.last_episode_world_action_vector.is_empty());
+        assert!(metrics
+            .last_episode_world_action_minus_baseline_vector
+            .is_empty());
+        assert!(!metrics.last_episode_world_prediction_error_available);
+        assert!(metrics
+            .last_episode_world_prediction_error_vector
+            .is_empty());
+        assert!(!metrics.last_episode_world_bellman_target_available);
+        assert_eq!(metrics.last_episode_world_bellman_target, 0.0);
+        assert!(!metrics.last_episode_world_authoritative);
     }
 
     /// The seam, not the counter. A measurement lost at the telemetry -> ledger

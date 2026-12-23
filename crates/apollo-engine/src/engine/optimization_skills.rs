@@ -34,6 +34,60 @@ impl SkillOrigin {
     }
 }
 
+/// A causal edge reduced to the fields a skill registration is allowed to see.
+#[derive(Clone, Debug)]
+pub struct CausalSkillEdge {
+    pub cause: String,
+    pub avg_delta: f32,
+}
+
+impl CausalSkillEdge {
+    /// A raw solid edge may name a throttle skill only when gold has not
+    /// already recorded that action as an ineffective host treatment.
+    /// A large pressure delta does not override that refusal.
+    pub fn from_solid_throttle(
+        cause: &str,
+        avg_delta: f32,
+        curated_treatment_failed: bool,
+    ) -> Option<Self> {
+        if curated_treatment_failed
+            || cause
+                .strip_prefix("throttle:")
+                .is_none_or(|target| target.is_empty())
+        {
+            return None;
+        }
+        Some(Self {
+            cause: cause.to_string(),
+            avg_delta,
+        })
+    }
+}
+
+/// One curated outcome, borrowed, for attributing an induced trial.
+#[derive(Clone, Copy, Debug)]
+pub struct InducedTrialObservation<'a> {
+    pub process: &'a str,
+    pub is_throttle: bool,
+    pub pre_pressure: f64,
+    pub post_pressure: f64,
+    pub host_effective: bool,
+}
+
+/// The single credit an induced trial may take from a batch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InducedTrialCredit {
+    pub effective: bool,
+    pub pressure: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InducedTrialResolution {
+    Waiting,
+    Measured(InducedTrialCredit),
+    Unmeasured,
+}
+
 /// A learned optimization recipe.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OptimizationSkill {
@@ -165,6 +219,29 @@ impl SkillRegistry {
         skill.min_pressure = skill.min_pressure * 0.9 + pressure * 0.1;
     }
 
+    /// Register throttle skills named by causal edges that are already solid.
+    ///
+    /// The same edge is still solid on the next persist. Registering it again
+    /// may move the trigger threshold. It must not record another application:
+    /// one measured link is not a new success every persist.
+    pub fn register_solid_throttle_edges(&mut self, edges: &[CausalSkillEdge]) {
+        for edge in edges {
+            let Some(target) = edge.cause.strip_prefix("throttle:") else {
+                continue;
+            };
+            if target.is_empty() {
+                continue;
+            }
+            let trigger_pressure = if edge.avg_delta > 0.08 { 0.55 } else { 0.65 };
+            self.learn(
+                &edge.cause,
+                trigger_pressure,
+                "any",
+                vec![target.to_string()],
+            );
+        }
+    }
+
     /// Record result for a skill.
     pub fn record_result(&mut self, name: &str, was_effective: bool) {
         if let Some(skill) = self.skills.get_mut(name) {
@@ -181,6 +258,73 @@ impl SkillRegistry {
             if was_effective {
                 skill.adapt_pressure(pressure);
             }
+        }
+    }
+
+    /// One observation of an induced trial (`group:` / `batch:`).
+    ///
+    /// A Gold throttle teaches the trial only when the process is one of that
+    /// trial's own targets. Other processes in the same batch are not
+    /// evidence. Several matching throttles still count once: the trial
+    /// helped only when every one of them dropped pressure by at least one
+    /// point.
+    pub fn credit_induced_trial(
+        &self,
+        trial_name: &str,
+        outcomes: &[InducedTrialObservation<'_>],
+    ) -> Option<InducedTrialCredit> {
+        if !(trial_name.starts_with("group:") || trial_name.starts_with("batch:")) {
+            return None;
+        }
+        let skill = self.skills.get(trial_name)?;
+        let mut matched = 0u32;
+        let mut all_effective = true;
+        let mut pressure = 0.0f32;
+        for outcome in outcomes {
+            if !outcome.is_throttle
+                || !skill
+                    .throttle_targets
+                    .iter()
+                    .any(|target| target == outcome.process)
+            {
+                continue;
+            }
+            if matched == 0 {
+                pressure = outcome.pre_pressure as f32;
+            }
+            matched = matched.saturating_add(1);
+            let delta = outcome.pre_pressure - outcome.post_pressure;
+            if !(delta.is_finite() && delta >= 0.01 && outcome.host_effective) {
+                all_effective = false;
+            }
+        }
+        if matched == 0 {
+            None
+        } else {
+            Some(InducedTrialCredit {
+                effective: all_effective,
+                pressure,
+            })
+        }
+    }
+
+    /// Measured credit wins over the wait. The wait expiring without a
+    /// matching throttle is one unmeasured observation, not a success and
+    /// not one record per foreign outcome.
+    pub fn resolve_induced_trial(
+        &self,
+        trial_name: &str,
+        outcomes: &[InducedTrialObservation<'_>],
+        age_secs: u64,
+        wait_secs: u64,
+    ) -> InducedTrialResolution {
+        if let Some(credit) = self.credit_induced_trial(trial_name, outcomes) {
+            return InducedTrialResolution::Measured(credit);
+        }
+        if wait_secs > 0 && age_secs >= wait_secs {
+            InducedTrialResolution::Unmeasured
+        } else {
+            InducedTrialResolution::Waiting
         }
     }
 
@@ -836,5 +980,95 @@ mod tests {
         // Pressure should have adapted
         let p = reg.skills["group:safari+dropbox"].min_pressure;
         assert!(p > 0.60, "pressure should adapt toward 0.70, got {p}");
+    }
+
+    fn trial_outcome<'a>(
+        process: &'a str,
+        is_throttle: bool,
+        pre_pressure: f64,
+        post_pressure: f64,
+    ) -> InducedTrialObservation<'a> {
+        InducedTrialObservation {
+            process,
+            is_throttle,
+            pre_pressure,
+            post_pressure,
+            host_effective: true,
+        }
+    }
+
+    #[test]
+    fn induced_trial_ignores_other_processes_and_counts_its_targets_once() {
+        let mut reg = SkillRegistry::new();
+        let mut skill = induced_skill("group:safari+dropbox", 0.60, 0);
+        skill.throttle_targets = vec!["Safari".into(), "Dropbox".into()];
+        reg.register_induced(skill);
+        let outcomes = [
+            trial_outcome("Mail", true, 0.80, 0.50),
+            trial_outcome("Notes", true, 0.70, 0.40),
+            trial_outcome("Safari", true, 0.62, 0.60),
+            trial_outcome("Safari", false, 0.90, 0.10),
+        ];
+        let credit = reg
+            .credit_induced_trial("group:safari+dropbox", &outcomes)
+            .expect("the trial's own throttle is the observation");
+        assert!(credit.effective);
+        assert!((credit.pressure - 0.62).abs() < 0.001);
+        let mut harmed = outcomes[2];
+        harmed.host_effective = false;
+        let harmed_credit = reg
+            .credit_induced_trial("group:safari+dropbox", &[harmed])
+            .expect("the measured throttle still belongs to the trial");
+        assert!(!harmed_credit.effective);
+        assert_eq!(
+            reg.resolve_induced_trial("group:safari+dropbox", &outcomes[..2], 0, 30),
+            InducedTrialResolution::Waiting
+        );
+        assert_eq!(
+            reg.resolve_induced_trial("group:safari+dropbox", &outcomes[..2], 30, 30),
+            InducedTrialResolution::Unmeasured
+        );
+        let mixed = [
+            trial_outcome("Safari", true, 0.62, 0.60),
+            trial_outcome("Dropbox", true, 0.62, 0.70),
+        ];
+        let mixed_credit = reg
+            .credit_induced_trial("group:safari+dropbox", &mixed)
+            .expect("both targets belong to the trial");
+        assert!(!mixed_credit.effective);
+        assert!(reg
+            .credit_induced_trial("throttle:Safari", &outcomes)
+            .is_none());
+    }
+
+    #[test]
+    fn replaying_a_solid_throttle_edge_does_not_add_a_success() {
+        let mut reg = SkillRegistry::new();
+        let edge = CausalSkillEdge {
+            cause: "throttle:Safari".to_string(),
+            avg_delta: 0.10,
+        };
+        reg.register_solid_throttle_edges(&[edge.clone()]);
+        reg.record_result("throttle:Safari", true);
+        reg.register_solid_throttle_edges(&[edge.clone(), edge]);
+        assert_eq!(reg.skills["throttle:Safari"].apply_count, 1);
+        assert_eq!(reg.skills["throttle:Safari"].success_count, 1);
+        reg.register_solid_throttle_edges(&[CausalSkillEdge {
+            cause: "freeze:Safari".to_string(),
+            avg_delta: 0.20,
+        }]);
+        assert!(!reg.skills.contains_key("freeze:Safari"));
+        assert!(!reg.skills["throttle:Safari"].is_reliable());
+    }
+
+    #[test]
+    fn a_gold_failed_treatment_does_not_register_a_throttle_skill() {
+        assert!(CausalSkillEdge::from_solid_throttle("throttle:Editor", 0.20, true).is_none());
+        let kept = CausalSkillEdge::from_solid_throttle("throttle:Mail", 0.20, false)
+            .expect("a solid throttle without a gold refusal can register");
+        let mut reg = SkillRegistry::new();
+        reg.register_solid_throttle_edges(&[kept]);
+        assert!(reg.skills.contains_key("throttle:Mail"));
+        assert_eq!(reg.skills["throttle:Mail"].min_pressure, 0.55);
     }
 }

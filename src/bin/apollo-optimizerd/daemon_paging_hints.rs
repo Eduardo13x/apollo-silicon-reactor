@@ -320,6 +320,7 @@ mod tests {
                     vm_consecutive_low: 0,
                     fs_consecutive_high: 0,
                     fs_consecutive_low: 0,
+                    last_proposed_values: Default::default(),
                 },
             })),
             usage: Arc::new(Mutex::new(UsageDomainState {

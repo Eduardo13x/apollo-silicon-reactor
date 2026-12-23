@@ -15,7 +15,6 @@ use apollo_engine::engine::effectiveness_tracker::EffectivenessTracker;
 use apollo_engine::engine::energy::EnergyTracker;
 use apollo_engine::engine::energy_pid::EnergyPidTracker;
 use apollo_engine::engine::evolved_anomaly::EvolvedAnomalyDetector;
-use apollo_engine::engine::ioreport::IOReportReader;
 use apollo_engine::engine::learning_pipeline::LearningPipeline;
 use apollo_engine::engine::memory_analyzer::MemoryAnalyzer;
 use apollo_engine::engine::memory_regime::MemoryCapabilities;
@@ -68,7 +67,6 @@ pub(super) struct DaemonSubsystems {
     pub coalition_tracker: CoalitionTracker,
     pub action_queue: ActionQueue,
     pub learning_pipeline: LearningPipeline,
-    pub ioreport: IOReportReader,
     pub energy_pid_tracker: EnergyPidTracker,
     pub cycle_ipc_tracker: CycleIpcTracker,
     /// First-order ODE model of post-SIGCONT RSS re-accumulation.
@@ -390,7 +388,6 @@ impl DaemonSubsystems {
             coalition_tracker: CoalitionTracker::new(),
             action_queue: ActionQueue::new(20, 100),
             learning_pipeline: LearningPipeline::new(),
-            ioreport: IOReportReader::new(),
             energy_pid_tracker: EnergyPidTracker::new(),
             cycle_ipc_tracker: CycleIpcTracker::new(),
             unfreeze_decay: UnfreezeDecayModel::new(),

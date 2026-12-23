@@ -60,6 +60,8 @@ impl CanaryIntent {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct PersistedIntent {
     #[serde(default)]
+    boost_enabled: bool,
+    #[serde(default)]
     intent: CanaryIntent,
     /// The declared experiment, so a restart resumes the one that was running
     /// rather than minting a second under the same name. Absent in every file
@@ -82,6 +84,20 @@ fn load(path: &Path) -> PersistedIntent {
 /// answers `Unset`, which leaves the canary off.
 pub fn load_intent(path: &Path) -> CanaryIntent {
     load(path).intent
+}
+
+pub fn load_boost_enabled(path: &Path) -> bool {
+    load(path).boost_enabled
+}
+
+pub fn store_boost_enabled(path: &Path, enabled: bool) -> std::io::Result<()> {
+    store(
+        path,
+        &PersistedIntent {
+            boost_enabled: enabled,
+            ..load(path)
+        },
+    )
 }
 
 /// Read the declared experiment, holding it to the same completeness rule it
@@ -188,6 +204,21 @@ mod tests {
             assert_eq!(load_intent(&path), intent);
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn boost_is_separate_additive_consent_and_off_survives_global_toggles() {
+        let path = scratch("boost-consent");
+        store_intent(&path, CanaryIntent::On).unwrap();
+        assert!(!load_boost_enabled(&path));
+        store_boost_enabled(&path, true).unwrap();
+        store_intent(&path, CanaryIntent::Off).unwrap();
+        assert!(load_boost_enabled(&path));
+        assert_eq!(load_intent(&path), CanaryIntent::Off);
+        store_boost_enabled(&path, false).unwrap();
+        store_intent(&path, CanaryIntent::On).unwrap();
+        assert!(!load_boost_enabled(&path));
+        let _ = std::fs::remove_file(path);
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

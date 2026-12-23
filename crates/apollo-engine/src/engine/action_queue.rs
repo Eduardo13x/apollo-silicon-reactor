@@ -18,7 +18,23 @@ use crate::engine::cognitive_contract::CognitiveDecisionContext;
 use crate::engine::recently_applied::CachedActionKind;
 use crate::engine::types::RootAction;
 
-type PendingPidKey = (u32, CachedActionKind, u32);
+type PendingPidKey = (u32, CachedActionKind, u128);
+
+/// The queue had no slot. This is capacity, not a second copy of the same act.
+pub const QUEUE_DROP_BACKPRESSURE: &str =
+    "admitted unified action was dropped by action-queue backpressure";
+/// The same process action was already waiting. The new copy does not run,
+/// and the waiting one keeps its place unless a higher thread-QoS rank replaces it.
+pub const QUEUE_DROP_SUPERSEDED: &str =
+    "admitted unified action was superseded while already queued";
+/// Receipts kept until the daemon drains them. Past this, the identity is
+/// not stored and `dropped_context_overflow` is the visible loss.
+const DROPPED_CONTEXT_BOUND: usize = 4096;
+
+struct DroppedCognitiveContext {
+    context: CognitiveDecisionContext,
+    reason: &'static str,
+}
 
 #[derive(Debug, Clone)]
 pub struct QueuedAction {
@@ -54,9 +70,9 @@ fn remove_pending_key(
 
 fn pending_pid_key(action: &RootAction) -> Option<PendingPidKey> {
     match action {
-        RootAction::SetThreadQoS {
-            pid, thread_index, ..
-        } => Some((*pid, CachedActionKind::SetThreadQoS, *thread_index)),
+        RootAction::SetThreadQoS { pid, thread_id, .. } => {
+            Some((*pid, CachedActionKind::SetThreadQoS, u128::from(*thread_id)))
+        }
         _ => CachedActionKind::from_root_action(action),
     }
 }
@@ -133,10 +149,13 @@ pub struct ActionQueue {
     capacity_drops: u64,
     /// Background actions evicted to admit higher-priority normal work.
     background_evictions: u64,
-    /// Cognitive decisions that were admitted by the Core but were later
-    /// rejected/superseded by queue backpressure. The daemon drains this
-    /// bounded side channel into explicit Blocked ledger receipts.
-    dropped_cognitive_contexts: VecDeque<CognitiveDecisionContext>,
+    /// Cognitive decisions that were admitted by the Core but did not stay in
+    /// the queue. Each entry names why. The daemon drains this side channel
+    /// into explicit Blocked ledger receipts.
+    dropped_cognitive_contexts: VecDeque<DroppedCognitiveContext>,
+    /// Admitted contexts that did not fit in the receipt buffer. Their
+    /// identity was not written; this count is the loss.
+    dropped_context_overflow: u64,
 }
 
 impl ActionQueue {
@@ -155,6 +174,7 @@ impl ActionQueue {
             capacity_drops: 0,
             background_evictions: 0,
             dropped_cognitive_contexts: VecDeque::with_capacity(capacity.max(1)),
+            dropped_context_overflow: 0,
         }
     }
 
@@ -196,7 +216,7 @@ impl ActionQueue {
             if let Some(existing_rank) = self.pending_pid_keys.get(&key).copied() {
                 if key.1 != CachedActionKind::SetThreadQoS || new_rank <= existing_rank {
                     if let Some(context) = queued.cognitive_context.take() {
-                        self.record_dropped_context(context);
+                        self.record_dropped_context(context, QUEUE_DROP_SUPERSEDED);
                     }
                     return false;
                 }
@@ -207,7 +227,7 @@ impl ActionQueue {
                 remove_pending_key(&mut self.normal, key, &mut dropped);
                 remove_pending_key(&mut self.background, key, &mut dropped);
                 for context in dropped {
-                    self.record_dropped_context(context);
+                    self.record_dropped_context(context, QUEUE_DROP_SUPERSEDED);
                 }
                 self.pending_pid_keys.remove(&key);
             }
@@ -221,20 +241,20 @@ impl ActionQueue {
                 if let Some(evicted) = self.background.pop_back() {
                     self.release_pending_key(&evicted.action);
                     if let Some(context) = evicted.cognitive_context {
-                        self.record_dropped_context(context);
+                        self.record_dropped_context(context, QUEUE_DROP_BACKPRESSURE);
                     }
                     self.background_evictions = self.background_evictions.saturating_add(1);
                 } else {
                     self.capacity_drops = self.capacity_drops.saturating_add(1);
                     if let Some(context) = queued.cognitive_context.take() {
-                        self.record_dropped_context(context);
+                        self.record_dropped_context(context, QUEUE_DROP_BACKPRESSURE);
                     }
                     return false;
                 }
             } else {
                 self.capacity_drops = self.capacity_drops.saturating_add(1);
                 if let Some(context) = queued.cognitive_context.take() {
-                    self.record_dropped_context(context);
+                    self.record_dropped_context(context, QUEUE_DROP_BACKPRESSURE);
                 }
                 return false;
             }
@@ -259,12 +279,13 @@ impl ActionQueue {
         }
     }
 
-    fn record_dropped_context(&mut self, context: CognitiveDecisionContext) {
-        let bound = self.capacity.max(1);
-        if self.dropped_cognitive_contexts.len() >= bound {
-            self.dropped_cognitive_contexts.pop_front();
+    fn record_dropped_context(&mut self, context: CognitiveDecisionContext, reason: &'static str) {
+        if self.dropped_cognitive_contexts.len() >= DROPPED_CONTEXT_BOUND {
+            self.dropped_context_overflow = self.dropped_context_overflow.saturating_add(1);
+            return;
         }
-        self.dropped_cognitive_contexts.push_back(context);
+        self.dropped_cognitive_contexts
+            .push_back(DroppedCognitiveContext { context, reason });
     }
 
     fn release_pending_key(&mut self, action: &RootAction) {
@@ -327,8 +348,19 @@ impl ActionQueue {
         out
     }
 
-    pub fn drain_dropped_cognitive_contexts(&mut self) -> Vec<CognitiveDecisionContext> {
-        self.dropped_cognitive_contexts.drain(..).collect()
+    pub fn drain_dropped_cognitive_contexts(
+        &mut self,
+    ) -> Vec<(CognitiveDecisionContext, &'static str)> {
+        self.dropped_cognitive_contexts
+            .drain(..)
+            .map(|dropped| (dropped.context, dropped.reason))
+            .collect()
+    }
+
+    /// Contexts that were dropped after the receipt buffer was full.
+    /// Reading it clears the counter for the next cycle.
+    pub fn take_dropped_context_overflow(&mut self) -> u64 {
+        std::mem::take(&mut self.dropped_context_overflow)
     }
 
     /// Backpressure ratio [0.0, 1.0].
@@ -476,7 +508,7 @@ mod tests {
         RootAction::SetThreadQoS {
             pid,
             name: format!("proc{pid}"),
-            thread_index: 1,
+            thread_id: 1,
             tier: tier.to_string(),
             reason: "test".to_string(),
             decision_reason: DecisionReason::ThreadQoSRouting,
@@ -645,11 +677,11 @@ mod tests {
     fn thread_qos_dedup_is_scoped_to_thread_index() {
         let mut first = make_thread_qos(42, "interactive");
         let mut second = make_thread_qos(42, "interactive");
-        if let RootAction::SetThreadQoS { thread_index, .. } = &mut first {
-            *thread_index = 1;
+        if let RootAction::SetThreadQoS { thread_id, .. } = &mut first {
+            *thread_id = 1;
         }
-        if let RootAction::SetThreadQoS { thread_index, .. } = &mut second {
-            *thread_index = 2;
+        if let RootAction::SetThreadQoS { thread_id, .. } = &mut second {
+            *thread_id = 2;
         }
 
         let mut q = ActionQueue::new(10, 100);
@@ -716,5 +748,66 @@ mod tests {
         assert!(q.push(make_unfreeze(1)));
         assert_eq!(q.urgent_len(), 1);
         assert_eq!(q.capacity_drops(), 1);
+    }
+
+    #[test]
+    fn a_pending_duplicate_is_not_backpressure() {
+        let mut q = ActionQueue::new(10, 8);
+        let first = make_throttle(7);
+        let second = make_throttle(7);
+        let kept = cognitive_context(&first);
+        let dropped = cognitive_context(&second);
+        assert!(q.push_with_cognitive_context(first, kept));
+        assert!(!q.push_with_cognitive_context(second, dropped));
+        let drops = q.drain_dropped_cognitive_contexts();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].1, QUEUE_DROP_SUPERSEDED);
+        assert_eq!(q.take_dropped_context_overflow(), 0);
+        assert_eq!(q.drain_cycle_tagged().len(), 1);
+    }
+
+    #[test]
+    fn a_capacity_drop_stays_backpressure() {
+        let mut q = ActionQueue::new(10, 1);
+        let first = make_throttle(1);
+        let second = make_throttle(2);
+        assert!(q.push_with_cognitive_context(first.clone(), cognitive_context(&first)));
+        assert!(!q.push_with_cognitive_context(second.clone(), cognitive_context(&second)));
+        let drops = q.drain_dropped_cognitive_contexts();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].1, QUEUE_DROP_BACKPRESSURE);
+        assert_eq!(q.capacity_drops(), 1);
+    }
+
+    #[test]
+    fn a_promoted_qos_supersedes_without_calling_it_backpressure() {
+        let mut q = ActionQueue::new(10, 8);
+        let background = make_thread_qos(42, "background");
+        let interactive = make_thread_qos(42, "interactive");
+        assert!(q.push_with_cognitive_context(background.clone(), cognitive_context(&background)));
+        assert!(q.push_with_cognitive_context(interactive.clone(), cognitive_context(&interactive)));
+        let drops = q.drain_dropped_cognitive_contexts();
+        assert_eq!(drops.len(), 1);
+        assert_eq!(drops[0].1, QUEUE_DROP_SUPERSEDED);
+        assert_eq!(q.capacity_drops(), 0);
+    }
+
+    #[test]
+    fn a_drop_past_the_receipt_buffer_is_counted() {
+        let mut q = ActionQueue::new(10, 8);
+        let first = make_throttle(7);
+        assert!(q.push_with_cognitive_context(first.clone(), cognitive_context(&first)));
+        for _ in 0..DROPPED_CONTEXT_BOUND {
+            let extra = make_throttle(7);
+            assert!(!q.push_with_cognitive_context(extra.clone(), cognitive_context(&extra)));
+        }
+        let overflow = make_throttle(7);
+        assert!(!q.push_with_cognitive_context(overflow.clone(), cognitive_context(&overflow)));
+        assert_eq!(
+            q.drain_dropped_cognitive_contexts().len(),
+            DROPPED_CONTEXT_BOUND
+        );
+        assert_eq!(q.take_dropped_context_overflow(), 1);
+        assert_eq!(q.drain_cycle_tagged().len(), 1);
     }
 }

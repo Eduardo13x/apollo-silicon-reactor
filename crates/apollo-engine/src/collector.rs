@@ -114,14 +114,60 @@ pub struct ProcessStats {
     pub cpu_wall_ratio: Option<f32>,
 }
 
+const TOP_CPU_COUNT: usize = 10;
+
+// Keep only IDs and ranking keys on the stack; never copy names for non-winners.
+fn top_cpu_ids(rows: impl Iterator<Item = (u32, f32)>) -> impl Iterator<Item = u32> {
+    let mut best = [(0u32, 0.0f32); TOP_CPU_COUNT];
+    let mut len = 0;
+    for (pid, raw) in rows {
+        let cpu = if raw.is_finite() {
+            raw
+        } else {
+            f32::NEG_INFINITY
+        };
+        let ahead = |&(id, v): &(u32, f32)| v > cpu || (v == cpu && id < pid);
+        if len == TOP_CPU_COUNT && ahead(&best[len - 1]) {
+            continue;
+        }
+        let pos = best[..len].partition_point(ahead);
+        if pos < TOP_CPU_COUNT {
+            len = (len + 1).min(TOP_CPU_COUNT);
+            best.copy_within(pos..len - 1, pos + 1);
+            best[pos] = (pid, cpu);
+        }
+    }
+    best.into_iter().take(len).map(|(pid, _)| pid)
+}
+
+#[derive(Default)]
+struct MemoryRateBaseline {
+    at: Option<Instant>,
+    swap: Option<u64>,
+    faults: Option<u64>,
+}
+
+impl MemoryRateBaseline {
+    fn observe(&mut self, now: Instant, swap: Option<u64>, faults: Option<u64>) -> (f64, f64) {
+        let dt = self
+            .at
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f64());
+        let swap_rate = swap.zip(self.swap).map_or(0.0, |(n, p)| {
+            (i128::from(n) - i128::from(p)) as f64 / dt.max(0.001)
+        });
+        let fault_rate = faults.map_or(0.0, |n| refault_rate(n, self.faults, dt));
+        *self = Self {
+            at: Some(now),
+            swap,
+            faults,
+        };
+        (swap_rate, fault_rate)
+    }
+}
+
 pub struct SystemCollector {
     sys: System,
-    prev_swap_used_bytes: Option<u64>,
-    prev_swap_at: Option<Instant>,
-    /// Previous cumulative fault-in counter (pageins+swapins+decompressions)
-    /// for the per-cycle `refault_delta_per_sec` derivative. Shares the
-    /// `prev_swap_at` timestamp (same cycle).
-    prev_refault: Option<u64>,
+    memory_rates: MemoryRateBaseline,
     /// Number of process refresh cycles skipped (startup grace).
     pub process_refresh_skip_count: u32,
     /// Light call count (cycles since creation, for startup grace period).
@@ -149,6 +195,36 @@ pub struct SystemCollector {
     /// Consumers must not infer this from duration because light and full
     /// refresh timings overlap across Apple Silicon generations.
     last_process_refresh_performed: bool,
+    process_census_revision: u64,
+    /// Conservative lower bound of the last real sysinfo process-table
+    /// acquisition. A delayed completion is never a new physical census;
+    /// cached snapshots never renew this clock.
+    last_process_refresh_at: Option<Instant>,
+}
+
+/// Pure, bounded physical-pressure census scheduler. A missing, stale,
+/// swap-only or invalid VM read is UNKNOWN, never a nominal zero. Unknown
+/// selects the existing elevated cadence, not the every-cycle emergency
+/// cadence; this does not sample an extra native process or elevate optional
+/// Machine Understanding permissions.
+fn process_census_interval(physical_vm_pressure: Option<f64>) -> u32 {
+    match physical_vm_pressure.filter(|value| value.is_finite() && (0.0..=1.0).contains(value)) {
+        Some(value) if value >= 0.80 => 1,
+        Some(value) if value >= 0.65 => 4,
+        Some(_) => 8,
+        None => 4,
+    }
+}
+
+// sysinfo may finish its physical scan before this thread is scheduled again.
+// Never let a post-syscall time promote an old process census. The owner
+// already refuses census older than two seconds; a wider acquisition itself
+// cannot establish a usable physical inventory at ANY instant in its span.
+fn process_census_original_bound(started: Instant, completed: Instant) -> Option<Instant> {
+    completed
+        .checked_duration_since(started)
+        .filter(|span| *span <= Duration::from_secs(2))
+        .map(|_| started)
 }
 
 #[allow(clippy::new_without_default, dead_code)]
@@ -167,47 +243,53 @@ impl SystemCollector {
         sys.refresh_processes();
         Self {
             sys,
-            prev_swap_used_bytes: None,
-            prev_swap_at: None,
-            prev_refault: None,
+            memory_rates: MemoryRateBaseline::default(),
             process_refresh_skip_count: 0,
             light_call_count: 0,
             compressor_ema: 0.0,
             cached_top_processes: Vec::with_capacity(10),
             last_process_refresh_performed: false,
+            process_census_revision: 0,
+            last_process_refresh_at: None,
         }
+    }
+
+    /// Generation of the actual sysinfo table, even across skipped control ticks.
+    /// Not evidence of liveness or authority to act on a PID.
+    pub fn process_census_revision(&self) -> u64 {
+        self.process_census_revision
     }
 
     pub fn last_process_refresh_performed(&self) -> bool {
         self.last_process_refresh_performed
     }
 
+    pub fn process_refresh_original_bound_at(&self) -> Option<Instant> {
+        self.last_process_refresh_performed
+            .then_some(self.last_process_refresh_at)
+            .flatten()
+    }
+
     /// Rebuild the top_processes cache from current sysinfo state.
     /// Invariant: caller has just refreshed processes (or is OK with stale).
     fn rebuild_top_processes_cache(&mut self) {
-        let mut processes: Vec<ProcessStats> = self
-            .sys
-            .processes()
-            .iter()
-            .map(|(pid, process)| ProcessStats {
-                pid: pid.as_u32(),
-                name: process.name().to_string(),
+        let sys = &self.sys;
+        let winners = top_cpu_ids(
+            sys.processes()
+                .iter()
+                .map(|(pid, p)| (pid.as_u32(), p.cpu_usage())),
+        );
+        self.cached_top_processes.clear();
+        self.cached_top_processes.extend(winners.filter_map(|pid| {
+            let process = sys.process(sysinfo::Pid::from_u32(pid))?;
+            Some(ProcessStats {
+                pid,
+                name: process.name().to_owned(),
                 cpu_usage: process.cpu_usage(),
                 memory_usage: process.memory(),
                 cpu_wall_ratio: None,
             })
-            .collect();
-        let by_cpu = |a: &ProcessStats, b: &ProcessStats| {
-            b.cpu_usage
-                .partial_cmp(&a.cpu_usage)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        };
-        if processes.len() > 10 {
-            processes.select_nth_unstable_by(10, by_cpu);
-            processes.truncate(10);
-        }
-        processes.sort_by(by_cpu);
-        self.cached_top_processes = processes;
+        }));
     }
 
     pub fn system(&self) -> &System {
@@ -215,6 +297,13 @@ impl SystemCollector {
     }
 
     pub fn collect_snapshot(&mut self) -> (SystemSnapshot, Duration) {
+        self.collect_snapshot_profiled(|_| {})
+    }
+
+    pub fn collect_snapshot_profiled(
+        &mut self,
+        mut mark: impl FnMut(&'static str),
+    ) -> (SystemSnapshot, Duration) {
         let snapshot_started_at = Utc::now();
         let start = Instant::now();
         // Refresh system stats — skip process refresh for first 3 cycles
@@ -225,23 +314,32 @@ impl SystemCollector {
         // expensive (~30-50ms on macOS with 200 processes) and unneeded each cycle
         // for scheduling decisions. SMC reader handles temps independently.
         // [Bhatt 2009 "Reducing overhead of application tracing"; sysinfo docs]
-        self.light_call_count += 1;
+        self.light_call_count = self.light_call_count.wrapping_add(1);
+        self.sys.refresh_cpu();
+        mark("census_cpu");
+        self.sys.refresh_memory();
+        mark("census_memory");
         let refreshed_processes = if self.light_call_count <= 3 {
             self.process_refresh_skip_count += 1;
-            self.sys.refresh_cpu();
-            self.sys.refresh_memory();
             false
         } else {
             // Light path: enough for all scheduling decisions.
             // Disk/network refresh was removed — DiskStats/NetworkStats captured
             // but never consumed, and sysinfo's macOS disk refresh triggers the
             // CacheDelete framework logging subsystem (→ logd spam, wasted power).
-            self.sys.refresh_cpu();
-            self.sys.refresh_memory();
+            let census_started = Instant::now();
             self.sys.refresh_processes_specifics(proc_refresh_kind());
+            self.process_census_revision = self.process_census_revision.wrapping_add(1);
+            self.last_process_refresh_at =
+                process_census_original_bound(census_started, Instant::now());
             true
         };
         self.last_process_refresh_performed = refreshed_processes;
+        mark(if refreshed_processes {
+            "census_processes"
+        } else {
+            "census_cached"
+        });
 
         // CPU
         let global_cpu = self.sys.global_cpu_info().cpu_usage();
@@ -257,13 +355,13 @@ impl SystemCollector {
         // Pressure (public commands, no private APIs)
         let (
             _,
-            swap_used_bytes,
-            swap_total_bytes,
+            swap_reading,
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
             compressor_occupancy,
         ) = collect_pressure_facts();
+        mark("census_vm");
         // EMA smoothing on compressor_pressure (α=0.25) to remove single-sample noise
         // before MAX fusion. Kalman in signal_intelligence still smooths the fused value,
         // but pre-smoothing here reduces the noise it has to compensate for (less lag).
@@ -271,26 +369,12 @@ impl SystemCollector {
             smooth_compressor_pressure(self.compressor_ema, compressor_pressure_raw);
         self.compressor_ema = compressor_pressure;
         let mem_pressure = kernel_pressure.max(compressor_pressure);
-        let nowi = Instant::now();
-        let swap_delta_bps = match (self.prev_swap_used_bytes, self.prev_swap_at) {
-            (Some(prev_used), Some(prev_at)) => {
-                let dt = nowi.duration_since(prev_at).as_secs_f64().max(0.001);
-                // Signed delta: negative when swap shrinks (pressure resolving).
-                // [Arlitt & Williamson 1997] — rate metrics must be signed.
-                (swap_used_bytes as i64 - prev_used as i64) as f64 / dt
-            }
-            _ => 0.0,
-        };
-        let refault_delta_bps = {
-            let dt = self
-                .prev_swap_at
-                .map(|p| nowi.duration_since(p).as_secs_f64())
-                .unwrap_or(0.0);
-            refault_rate(refault_cumulative, self.prev_refault, dt)
-        };
-        self.prev_refault = Some(refault_cumulative);
-        self.prev_swap_used_bytes = Some(swap_used_bytes);
-        self.prev_swap_at = Some(nowi);
+        let (swap_delta_bps, refault_delta_bps) = self.memory_rates.observe(
+            Instant::now(),
+            swap_reading.map(|(used, _)| used),
+            refault_cumulative,
+        );
+        let (swap_used_bytes, swap_total_bytes) = swap_reading.unwrap_or((used_swap, total_swap));
 
         // Disks/networks: captured fields retained for Metrics struct
         // compatibility but never refreshed (see refresh path above).
@@ -342,30 +426,50 @@ impl SystemCollector {
         )
     }
 
-    /// Light snapshot: skips disk/network refresh and uses direct sysctl calls
-    /// instead of subprocesses. Use when hw_pressure is Nominal and memory is low.
-    /// ~10x faster than collect_snapshot().
+    /// Compatibility helper for callers that already have a verified physical
+    /// pressure value. The daemon uses the explicit optional-pressure version:
+    /// a swap-only cache publication is not a nominal VM pressure reading.
     pub fn collect_snapshot_light(&mut self, pressure: f64) -> (SystemSnapshot, Duration) {
+        self.collect_snapshot_light_with_verified_pressure(Some(pressure))
+    }
+
+    /// Light snapshot without disk/network refresh. The optional hint is
+    /// exclusively the *census cadence selector*, never a new sensor reading,
+    /// and is not copied into the returned physical pressure snapshot.
+    /// Unknown pressure selects the preexisting bounded elevated tier (4),
+    /// not an invented 0.0 nominal or an unbudgeted every-cycle census.
+    pub fn collect_snapshot_light_with_verified_pressure(
+        &mut self,
+        physical_vm_pressure: Option<f64>,
+    ) -> (SystemSnapshot, Duration) {
+        self.collect_snapshot_light_profiled(physical_vm_pressure, |_| {})
+    }
+
+    pub fn collect_snapshot_light_profiled(
+        &mut self,
+        physical_vm_pressure: Option<f64>,
+        mut mark: impl FnMut(&'static str),
+    ) -> (SystemSnapshot, Duration) {
         let snapshot_started_at = Utc::now();
         let start = Instant::now();
 
         self.sys.refresh_cpu();
+        mark("census_cpu");
         self.sys.refresh_memory();
+        mark("census_memory");
 
         // Staggered process refresh:
         // Normal (<0.65): refresh every 8 cycles (~2.4s)
         // Elevated (0.65-0.80): refresh every 4 cycles (~1.2s)
         // Critical (>0.80): refresh EVERY cycle
-        let refresh_interval = if pressure >= 0.80 {
-            1
-        } else if pressure >= 0.65 {
-            4
-        } else {
-            8
-        };
+        let refresh_interval = process_census_interval(physical_vm_pressure);
 
         let refreshed_processes = if self.light_call_count.is_multiple_of(refresh_interval) {
+            let census_started = Instant::now();
             self.sys.refresh_processes_specifics(proc_refresh_kind());
+            self.process_census_revision = self.process_census_revision.wrapping_add(1);
+            self.last_process_refresh_at =
+                process_census_original_bound(census_started, Instant::now());
             true
         } else {
             false
@@ -374,6 +478,11 @@ impl SystemCollector {
         self.light_call_count = self.light_call_count.wrapping_add(1);
 
         let refresh_duration = start.elapsed();
+        mark(if refreshed_processes {
+            "census_processes"
+        } else {
+            "census_cached"
+        });
 
         let global_cpu = self.sys.global_cpu_info().cpu_usage();
         let core_count = self.sys.cpus().len();
@@ -386,37 +495,23 @@ impl SystemCollector {
 
         let (
             _,
-            swap_used_bytes,
-            swap_total_bytes,
+            swap_reading,
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
             compressor_occupancy,
         ) = collect_pressure_facts();
+        mark("census_vm");
         let compressor_pressure =
             smooth_compressor_pressure(self.compressor_ema, compressor_pressure_raw);
         self.compressor_ema = compressor_pressure;
         let mem_pressure = kernel_pressure.max(compressor_pressure);
-        let nowi = Instant::now();
-        let swap_delta_bps = match (self.prev_swap_used_bytes, self.prev_swap_at) {
-            (Some(prev_used), Some(prev_at)) => {
-                let dt = nowi.duration_since(prev_at).as_secs_f64().max(0.001);
-                // Signed delta: negative when swap shrinks (pressure resolving).
-                // [Arlitt & Williamson 1997] — rate metrics must be signed.
-                (swap_used_bytes as i64 - prev_used as i64) as f64 / dt
-            }
-            _ => 0.0,
-        };
-        let refault_delta_bps = {
-            let dt = self
-                .prev_swap_at
-                .map(|p| nowi.duration_since(p).as_secs_f64())
-                .unwrap_or(0.0);
-            refault_rate(refault_cumulative, self.prev_refault, dt)
-        };
-        self.prev_refault = Some(refault_cumulative);
-        self.prev_swap_used_bytes = Some(swap_used_bytes);
-        self.prev_swap_at = Some(nowi);
+        let (swap_delta_bps, refault_delta_bps) = self.memory_rates.observe(
+            Instant::now(),
+            swap_reading.map(|(used, _)| used),
+            refault_cumulative,
+        );
+        let (swap_used_bytes, swap_total_bytes) = swap_reading.unwrap_or((used_swap, total_swap));
 
         // Cross-cycle cache (Phase A): rebuild top_processes only when
         // refresh_processes() actually fired. On staggered-skip cycles the
@@ -488,8 +583,7 @@ impl SystemCollector {
 
         let (
             _,
-            swap_used_bytes,
-            swap_total_bytes,
+            swap_reading,
             compressor_pressure_raw,
             kernel_pressure,
             refault_cumulative,
@@ -499,24 +593,12 @@ impl SystemCollector {
             smooth_compressor_pressure(self.compressor_ema, compressor_pressure_raw);
         self.compressor_ema = compressor_pressure;
         let mem_pressure = kernel_pressure.max(compressor_pressure);
-        let nowi = Instant::now();
-        let swap_delta_bps = match (self.prev_swap_used_bytes, self.prev_swap_at) {
-            (Some(prev_used), Some(prev_at)) => {
-                let dt = nowi.duration_since(prev_at).as_secs_f64().max(0.001);
-                (swap_used_bytes as i64 - prev_used as i64) as f64 / dt
-            }
-            _ => 0.0,
-        };
-        let refault_delta_bps = {
-            let dt = self
-                .prev_swap_at
-                .map(|p| nowi.duration_since(p).as_secs_f64())
-                .unwrap_or(0.0);
-            refault_rate(refault_cumulative, self.prev_refault, dt)
-        };
-        self.prev_refault = Some(refault_cumulative);
-        self.prev_swap_used_bytes = Some(swap_used_bytes);
-        self.prev_swap_at = Some(nowi);
+        let (swap_delta_bps, refault_delta_bps) = self.memory_rates.observe(
+            Instant::now(),
+            swap_reading.map(|(used, _)| used),
+            refault_cumulative,
+        );
+        let (swap_used_bytes, swap_total_bytes) = swap_reading.unwrap_or((used_swap, total_swap));
 
         // Cross-cycle cache (Phase A): no_process_refresh path NEVER refreshes,
         // so always reuse cached top_processes. Only rebuild on first call
@@ -623,14 +705,16 @@ pub(crate) fn compressor_pressure_relieved(
     (raw - relief).max(0.0)
 }
 
-/// Returns (fused, swap_used, swap_total, compressor_pressure_raw, kernel, refault, occupancy).
+type PressureFacts = (f64, Option<(u64, u64)>, f64, f64, Option<u64>, f64);
+
+/// Returns (fused, swap pair, compressor pressure, kernel pressure, refault count, occupancy).
 /// `memory_pressure_fused` = MAX(kernel_pressure, compressor_pressure_raw) — callers that want
 /// EMA-smoothed compressor should recompute the fusion with the smoothed value.
-fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64, f64) {
+fn collect_pressure_facts() -> PressureFacts {
     // Cumulative fault-in counter (pageins+swapins+decompressions). Filled from
     // the same host_statistics64 read used for compressor pressure. Pure: the
     // per-cycle derivative is computed by the stateful collector.
-    let mut refault_cumulative: u64 = 0;
+    let mut refault_cumulative = None;
     // kern.memorystatus_level: 0–100 (% memory available).
     // Faster than spawning /usr/bin/memory_pressure — direct kernel read.
     let kernel_pressure = sysctl_u64(c"kern.memorystatus_level")
@@ -642,105 +726,37 @@ fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64, f64) {
     // We read raw VM stats via host_statistics64 to get the logical uncompressed size
     // held in the compressor.  Blend: MAX(kernel_pressure, compressor_ratio × 0.85)
     // so Apollo acts early when the compressor is thrashing even if jetsam hasn't fired.
-    let (compressor_pressure, compressor_occupancy): (f64, f64) = {
-        use std::ffi::c_uint;
-        extern "C" {
-            fn host_statistics64(
-                host: libc::mach_port_t,
-                flavor: c_uint,
-                host_info: *mut libc::c_int,
-                count: *mut c_uint,
-            ) -> libc::kern_return_t;
-        }
-        extern "C" {
-            fn mach_host_self() -> libc::mach_port_t;
-        }
-
-        // vm_statistics64 struct — exact layout from XNU osfmk/mach/vm_statistics.h.
-        // Mixed u32/u64 fields; #[repr(C)] matches the ABI on ARM64 macOS.
-        // Verified byte offsets (Python/ctypes):
-        //   compressor_page_count                    → offset 128
-        //   total_uncompressed_pages_in_compressor   → offset 144
-        #[repr(C)]
-        struct VmStats64 {
-            free_count: u32,
-            active_count: u32, // 0, 4
-            inactive_count: u32,
-            wire_count: u32,      // 8, 12
-            zero_fill_count: u64, // 16
-            reactivations: u64,   // 24
-            pageins: u64,         // 32
-            pageouts: u64,        // 40
-            faults: u64,          // 48
-            cow_faults: u64,      // 56
-            lookups: u64,         // 64
-            hits: u64,            // 72
-            purges: u64,          // 80
-            purgeable_count: u32,
-            speculative_count: u32,                      // 88, 92
-            decompressions: u64,                         // 96
-            compressions: u64,                           // 104
-            swapins: u64,                                // 112
-            swapouts: u64,                               // 120
-            compressor_page_count: u32,                  // 128 — physical pages used by compressor
-            throttled_count: u32,                        // 132
-            external_page_count: u32,                    // 136
-            internal_page_count: u32,                    // 140
-            total_uncompressed_pages_in_compressor: u64, // 144 — logical (uncompressed) pages
-        }
-
-        // HOST_VM_INFO64 = 4; count is in natural_t (u32) units → 152 / 4 = 38.
-        const HOST_VM_INFO64: c_uint = 4;
-        let count_val = (std::mem::size_of::<VmStats64>() / std::mem::size_of::<u32>()) as c_uint;
-
-        let mut stats = std::mem::MaybeUninit::<VmStats64>::zeroed();
-        let mut count = count_val;
-        let port = unsafe { mach_host_self() };
-        let kr = unsafe {
-            host_statistics64(
-                port,
-                HOST_VM_INFO64,
-                stats.as_mut_ptr() as *mut libc::c_int,
-                &mut count,
-            )
-        };
-        if kr == 0 {
-            let s = unsafe { stats.assume_init() };
-            refault_cumulative = s
-                .pageins
-                .wrapping_add(s.swapins)
-                .wrapping_add(s.decompressions);
-            let total_pages = sysctl_u64(c"hw.memsize")
-                .map(|b| b / 16384)
-                .unwrap_or(1)
-                .max(1);
-            // Blend physical and logical compressor size:
-            // - Physical (compressor_page_count): actual RAM consumed by compressor.
-            // - Logical (uncompressed): decompression latency proxy.
-            // Weight physical 0.65, logical 0.35 — RAM cost matters more than
-            // latency (kernel_pressure already captures latency via memorystatus).
-            // Previous approach used 100% logical × 0.85, which over-reported
-            // pressure when compressor had high compression ratio (common on M1).
-            let phys_pages = s.compressor_page_count as f64;
-            let logical_pages = s.total_uncompressed_pages_in_compressor as f64;
-            let total = total_pages as f64;
-            let occupancy = compressor_occupancy_ratio(phys_pages, total);
-            let soft_available = (s.inactive_count as u64
-                + s.purgeable_count as u64
-                + s.speculative_count as u64) as f64;
-            let pressure = compressor_pressure_relieved(
-                phys_pages,
-                logical_pages,
-                s.free_count as f64,
-                soft_available,
-                total,
+    let (compressor_pressure, compressor_occupancy) =
+        if let Some((s, page_size)) = crate::engine::host_vm_info::read_vm_counters() {
+            refault_cumulative = Some(
+                s.pageins
+                    .wrapping_add(s.swapins)
+                    .wrapping_add(s.decompressions),
             );
-            (pressure, occupancy)
+            // Fall back to counted resident pages if the capacity query failed,
+            // never to a fictitious host of one page. Free includes speculative.
+            let total_pages = sysctl_u64(c"hw.memsize")
+                .and_then(|n| n.checked_div(page_size))
+                .filter(|&n| n > 0)
+                .unwrap_or_else(|| {
+                    u64::from(s.free_count)
+                        + u64::from(s.active_count)
+                        + u64::from(s.inactive_count)
+                        + u64::from(s.wire_count)
+                        + u64::from(s.compressor_page_count)
+                }) as f64;
+            let physical = f64::from(s.compressor_page_count);
+            let pressure = compressor_pressure_relieved(
+                physical,
+                s.total_uncompressed_pages_in_compressor as f64,
+                f64::from(s.free_count),
+                f64::from(s.inactive_count) + f64::from(s.purgeable_count),
+                total_pages,
+            );
+            (pressure, compressor_occupancy_ratio(physical, total_pages))
         } else {
             (0.0, 0.0)
-        }
-    };
-
+        };
     // Use the higher of the two signals so Apollo acts on whichever is worse.
     let memory_pressure = kernel_pressure.max(compressor_pressure);
 
@@ -758,16 +774,11 @@ fn collect_pressure_facts() -> (f64, u64, u64, f64, f64, u64, f64) {
         )
     } == 0;
 
-    let (swap_used_bytes, swap_total_bytes) = if swap_ok {
-        (xsw[2], xsw[0]) // used = xsw[2], total = xsw[0]
-    } else {
-        (0, 0)
-    };
-
+    let swap_reading =
+        (swap_ok && len >= 3 * std::mem::size_of::<u64>()).then_some((xsw[2], xsw[0]));
     (
         memory_pressure,
-        swap_used_bytes,
-        swap_total_bytes,
+        swap_reading,
         compressor_pressure,
         kernel_pressure,
         refault_cumulative,
@@ -788,6 +799,80 @@ fn refault_rate(cumulative: u64, prev: Option<u64>, dt_secs: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_cpu_matches_reference_for_empty_tied_and_crowded_tables() {
+        for count in [0, 1, 9, 10, 11, 1024] {
+            let input: Vec<_> = (0..count)
+                .rev()
+                .map(|pid| {
+                    let cpu = if pid % 13 == 0 {
+                        f32::NAN
+                    } else {
+                        (pid % 19) as f32
+                    };
+                    (pid, cpu)
+                })
+                .collect();
+            let mut reference = input.clone();
+            reference.sort_by(|(a, x), (b, y)| {
+                let key = |v: f32| if v.is_finite() { v } else { f32::NEG_INFINITY };
+                key(*y).total_cmp(&key(*x)).then(a.cmp(b))
+            });
+            let expected: Vec<_> = reference.iter().take(10).map(|row| row.0).collect();
+            assert_eq!(top_cpu_ids(input.into_iter()).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
+    fn host_fluidity_probes_balance_kernel_rights() {
+        // Isolate the task-wide reference count from other concurrently running tests.
+        const CHILD: &str = "APOLLO_HOST_REF_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "collector::tests::host_fluidity_probes_balance_kernel_rights"
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        extern "C" {
+            fn mach_port_get_refs(task: u32, name: u32, right: i32, refs: *mut u32) -> i32;
+            fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        }
+        #[allow(deprecated)]
+        let (task, host) = unsafe { (libc::mach_task_self(), libc::mach_host_self()) };
+        let refs = || {
+            let mut count = 0;
+            assert_eq!(unsafe { mach_port_get_refs(task, host, 0, &mut count) }, 0);
+            count
+        };
+        let before = refs();
+        for _ in 0..32 {
+            let _ = collect_pressure_facts();
+            assert!(crate::engine::host_vm_info::read_vm_stats().is_some());
+            assert!(!crate::engine::cpu_saturation::read_per_core_ticks().is_empty());
+        }
+        assert_eq!(refs(), before);
+        assert_eq!(unsafe { mach_port_deallocate(task, host) }, 0);
+    }
+
+    #[test]
+    fn sensor_gaps_do_not_invent_memory_churn() {
+        let mut rates = MemoryRateBaseline::default();
+        let t = Instant::now();
+        let mut sample = |s, swap, faults| rates.observe(t + Duration::from_secs(s), swap, faults);
+        assert_eq!(sample(0, Some(100), Some(1000)), (0.0, 0.0));
+        assert_eq!(sample(1, None, Some(1010)), (0.0, 10.0));
+        assert_eq!(sample(2, Some(120), None), (0.0, 0.0));
+        assert_eq!(sample(3, Some(110), Some(5000)), (-10.0, 0.0));
+        assert_eq!(sample(4, Some(120), Some(2)), (10.0, 0.0));
+        assert_eq!(sample(5, Some(120), Some(5)), (0.0, 3.0));
+    }
 
     // ── Struct construction ──────────────────────────────────────────────────
 
@@ -938,9 +1023,12 @@ mod tests {
 
     #[test]
     fn collect_pressure_facts_returns_valid_range() {
-        let (fused, swap_used, swap_total, comp_raw, kernel, refault, occupancy) =
-            collect_pressure_facts();
-        assert!(refault < u64::MAX, "refault cumulative sane: {refault}");
+        let (fused, swap, comp_raw, kernel, refault, occupancy) = collect_pressure_facts();
+        let (swap_used, swap_total) = swap.expect("host swap reading");
+        assert!(
+            refault.is_some_and(|n| n < u64::MAX),
+            "refault cumulative sane: {refault:?}"
+        );
         // refault_rate: monotonic delta / dt; counter reset or no-prev → 0.
         assert_eq!(refault_rate(1000, Some(900), 1.0), 100.0);
         assert_eq!(refault_rate(1000, None, 1.0), 0.0, "no prev → 0");
@@ -1004,18 +1092,89 @@ mod tests {
     }
 
     #[test]
+    fn missing_vm_is_not_a_nominal_census_tier_or_an_unbounded_refresh() {
+        assert_eq!(process_census_interval(Some(0.1)), 8);
+        assert_eq!(process_census_interval(Some(0.69)), 4);
+        assert_eq!(process_census_interval(Some(0.9)), 1);
+        for invalid in [
+            None,
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+            Some(-0.1),
+            Some(1.1),
+        ] {
+            assert_eq!(process_census_interval(invalid), 4);
+        }
+        let mut unknown = SystemCollector::new();
+        unknown.light_call_count = 1;
+        let _ = unknown.collect_snapshot_light_with_verified_pressure(None);
+        assert!(!unknown.last_process_refresh_performed());
+        unknown.light_call_count = 4;
+        let _ = unknown.collect_snapshot_light_with_verified_pressure(None);
+        assert!(unknown.last_process_refresh_performed());
+        // The same original light-cycle slot with a verified high VM reading
+        // is eligible for a REAL census, never for a synthetic native RSS.
+        let mut high = SystemCollector::new();
+        high.light_call_count = 1;
+        let _ = high.collect_snapshot_light_with_verified_pressure(Some(0.9));
+        assert!(high.last_process_refresh_performed());
+        assert!(high.process_refresh_original_bound_at().is_some());
+    }
+
+    #[test]
     fn collector_reports_whether_process_refresh_ran() {
         let mut collector = SystemCollector::new();
         assert!(!collector.last_process_refresh_performed());
+        assert_eq!(collector.process_census_revision(), 0);
 
+        let before_physical_refresh = Instant::now();
         let _ = collector.collect_snapshot_light(0.5);
         assert!(collector.last_process_refresh_performed());
+        assert_eq!(collector.process_census_revision(), 1);
+        let original = collector
+            .process_refresh_original_bound_at()
+            .expect("real sysinfo refresh has an original bounded receipt");
+        assert!(original >= before_physical_refresh);
+        assert!(original <= Instant::now());
 
         let _ = collector.collect_snapshot_light(0.5);
         assert!(!collector.last_process_refresh_performed());
+        assert_eq!(collector.process_refresh_original_bound_at(), None);
 
         let _ = collector.collect_snapshot_no_process_refresh();
         assert!(!collector.last_process_refresh_performed());
+        assert_eq!(collector.process_refresh_original_bound_at(), None);
+        assert_eq!(collector.process_census_revision(), 1);
+        let _ = collector.collect_snapshot_light(0.9);
+        assert_eq!(collector.process_census_revision(), 2);
+    }
+
+    #[test]
+    fn delayed_sysinfo_census_never_becomes_a_postissued_source1_opportunity() {
+        let origin = Instant::now();
+        let started = origin + Duration::from_millis(300);
+        // Kernel census returned before issuance at t=500ms; worker resumed
+        // much later. A post-return timestamp is not an XNU acquisition.
+        let delayed_completion = origin + Duration::from_millis(1100);
+        let conservative = process_census_original_bound(started, delayed_completion)
+            .expect("bounded sysinfo refresh remains eligible");
+        assert_eq!(conservative, started);
+        assert!(conservative < origin + Duration::from_millis(500));
+        assert_eq!(
+            process_census_original_bound(started, started + Duration::from_millis(20)),
+            Some(started),
+            "normal fast process census is still usable"
+        );
+        assert_eq!(
+            process_census_original_bound(started, started + Duration::from_secs(3)),
+            None,
+            "unbounded process census must be censored, not stamped as a new one"
+        );
+        assert_eq!(
+            process_census_original_bound(delayed_completion, started),
+            None,
+            "a reversed syscall window has no native acquisition"
+        );
     }
 
     #[test]

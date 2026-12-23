@@ -10,7 +10,7 @@
 //! own JavaScript, and a regime dominated by it has no lever regardless of what
 //! is contending for CPU.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +43,7 @@ pub enum IneligibilityReason {
     BelowCpuFloor,
     /// Single-threaded: task-level scheduling already covers it.
     SingleThreaded,
+    UnknownThreadCount,
 }
 
 impl IneligibilityReason {
@@ -53,6 +54,7 @@ impl IneligibilityReason {
             Self::Protected => "protected",
             Self::BelowCpuFloor => "below-cpu-floor",
             Self::SingleThreaded => "single-threaded",
+            Self::UnknownThreadCount => "unknown-thread-count",
         }
     }
 }
@@ -82,6 +84,10 @@ impl Contender {
 pub struct ContentionSnapshot {
     pub foreground_name_hash: u64,
     pub contenders: Vec<Contender>,
+    #[serde(default)]
+    pub contenders_complete: bool,
+    #[serde(default)]
+    pub contenders_omitted: u32,
     pub total_cpu_percent: f64,
     pub runnable_threads: u32,
     pub context_switches_per_sec: u64,
@@ -879,7 +885,9 @@ where
             cpu_percent: *cpu,
             thread_count: *threads,
             ineligible: classify(name).or({
-                if *threads < 2 {
+                if *threads == 0 {
+                    Some(IneligibilityReason::UnknownThreadCount)
+                } else if *threads < 2 {
                     Some(IneligibilityReason::SingleThreaded)
                 } else {
                     None
@@ -890,10 +898,13 @@ where
     // Bounded: an unbounded contender list would grow persisted state with the
     // machine's process count.
     contenders.sort_by(|a, b| b.cpu_percent.total_cmp(&a.cpu_percent));
+    let contenders_omitted = contenders.len().saturating_sub(8).min(u32::MAX as usize) as u32;
     contenders.truncate(8);
     ContentionSnapshot {
         foreground_name_hash,
         contenders,
+        contenders_complete: contenders_omitted == 0,
+        contenders_omitted,
         total_cpu_percent,
         runnable_threads: 0,
         context_switches_per_sec: 0,
@@ -1005,6 +1016,18 @@ mod wiring_tests {
             Some(IneligibilityReason::SingleThreaded)
         );
         assert_eq!(snap.actionable_count(), 0);
+    }
+
+    #[test]
+    fn unavailable_thread_counts_are_not_fabricated_or_called_single_threaded() {
+        let processes = vec![(7, "worker".to_string(), 70.0, 0)];
+        let snapshot = snapshot_from_processes(1, &processes, |_| None, 70.0, 0.3, "nominal");
+        assert_eq!(snapshot.contenders[0].thread_count, 0);
+        assert_eq!(
+            snapshot.contenders[0].ineligible.unwrap().as_str(),
+            "unknown-thread-count"
+        );
+        assert!(!snapshot.contenders[0].is_actionable());
     }
 
     #[test]
@@ -1374,6 +1397,8 @@ pub const MIN_ASSOCIATION_DELTA_MS: i32 = 10;
 /// One with/without comparison for a single contender family.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservationalAssociation {
+    #[serde(default)]
+    pub cohort: AssociationCohort,
     pub contender_family: String,
     pub actionable: bool,
     pub samples_with: u32,
@@ -1400,8 +1425,160 @@ fn median_of(values: &mut [u32]) -> Option<u32> {
     if values.is_empty() {
         return None;
     }
-    values.sort_unstable();
-    Some(values[values.len() / 2])
+    let middle = values.len() / 2;
+    Some(*values.select_nth_unstable(middle).1)
+}
+
+pub const MAX_ASSOCIATION_INPUTS: usize = 128;
+pub const MAX_ASSOCIATION_COHORTS: usize = 64;
+pub const MAX_ASSOCIATION_FAMILIES: usize = 16;
+pub const MAX_CONTEXT_CONTENDERS: usize = 8;
+
+/// Matching observation precision and activity, not the contender being tested.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AssociationCohort {
+    pub source: PerceptualSourceKind,
+    pub producer: crate::engine::perceptual::types::PerceptualId,
+    pub surface: Option<crate::engine::perceptual::types::PerceptualId>,
+    pub mode: MeasurementMode,
+    pub modality: u8,
+    pub foreground: u64,
+    pub surface_context: Option<u64>,
+    pub pressure_band: u8,
+    pub thermal_band: u8,
+}
+
+impl AssociationCohort {
+    fn of(item: &PerceptualRegimeEvidence) -> Option<Self> {
+        let pressure = item.contention.memory_pressure;
+        if !pressure.is_finite() || !(0.0..=1.0).contains(&pressure) {
+            return None;
+        }
+        let thermal = item.contention.thermal_level.as_str();
+        Some(Self {
+            source: item.source_kind(),
+            producer: item.observation.header().scope.producer_session_id,
+            surface: item.observation.header().scope.surface_session_id,
+            mode: item.measurement_mode(),
+            modality: match item.observation {
+                PerceptualObservation::InstrumentedInteraction(_) => 0,
+                PerceptualObservation::InferredInteraction(_) => 1,
+                PerceptualObservation::PerceptualWindow(_) => 2,
+            },
+            foreground: item.contention.foreground_name_hash,
+            surface_context: item
+                .observation
+                .header()
+                .scope
+                .context_hash
+                .map(|key| key.0),
+            pressure_band: (pressure * 4.0).floor().min(3.0) as u8,
+            thermal_band: if thermal.eq_ignore_ascii_case("nominal") {
+                1
+            } else if thermal.eq_ignore_ascii_case("fair") {
+                2
+            } else if thermal.eq_ignore_ascii_case("serious")
+                || thermal.eq_ignore_ascii_case("high")
+            {
+                3
+            } else if thermal.eq_ignore_ascii_case("critical") {
+                4
+            } else {
+                0
+            },
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssociationAnalysisMetrics {
+    pub examined: u32,
+    pub cohorts: u32,
+    pub input_truncated: u32,
+    pub cohort_refused: u32,
+    pub family_truncated: u32,
+    pub contender_truncated: u32,
+    pub invalid_context: u32,
+    pub non_individual_excluded: u32,
+    pub incomplete_contexts: u32,
+}
+
+#[derive(Debug, Default)]
+pub struct AssociationAnalysis {
+    pub associations: Vec<ObservationalAssociation>,
+    pub metrics: AssociationAnalysisMetrics,
+}
+
+/// Indexed cohorts and fixed family fanout avoid an all-families/all-events
+/// quadratic scan. Median selection is linear; sorting is limited to top-K.
+pub fn analyze_associations(evidence: &[PerceptualRegimeEvidence]) -> AssociationAnalysis {
+    let mut out = AssociationAnalysis::default();
+    out.metrics.input_truncated = evidence
+        .len()
+        .saturating_sub(MAX_ASSOCIATION_INPUTS)
+        .min(u32::MAX as usize) as u32;
+    let mut cohorts: BTreeMap<AssociationCohort, Vec<&PerceptualRegimeEvidence>> = BTreeMap::new();
+    for item in evidence
+        .iter()
+        .skip(evidence.len().saturating_sub(MAX_ASSOCIATION_INPUTS))
+    {
+        out.metrics.examined += 1;
+        if !item.admits_to_aggregate() || item.total_duration_ms().is_none() {
+            continue;
+        }
+        let Some(key) = AssociationCohort::of(item) else {
+            out.metrics.invalid_context += 1;
+            continue;
+        };
+        if cohorts.len() == MAX_ASSOCIATION_COHORTS && !cohorts.contains_key(&key) {
+            out.metrics.cohort_refused += 1;
+            continue;
+        }
+        cohorts.entry(key).or_default().push(item);
+    }
+    out.metrics.cohorts = cohorts.len() as u32;
+    for (cohort, items) in cohorts {
+        let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for item in &items {
+            if !item.contention.contenders_complete {
+                out.metrics.incomplete_contexts += 1;
+            }
+            out.metrics.contender_truncated = out.metrics.contender_truncated.saturating_add(
+                item.contention.contenders_omitted.saturating_add(
+                    item.contention
+                        .contenders
+                        .len()
+                        .saturating_sub(MAX_CONTEXT_CONTENDERS)
+                        .min(u32::MAX as usize) as u32,
+                ),
+            );
+            for contender in item
+                .contention
+                .contenders
+                .iter()
+                .take(MAX_CONTEXT_CONTENDERS)
+            {
+                if contender.family.len() <= 48 {
+                    *counts.entry(contender.family.as_str()).or_default() += 1;
+                } else {
+                    out.metrics.invalid_context += 1;
+                }
+            }
+        }
+        let mut families: Vec<_> = counts.into_iter().collect();
+        if families.len() > MAX_ASSOCIATION_FAMILIES {
+            out.metrics.family_truncated += (families.len() - MAX_ASSOCIATION_FAMILIES) as u32;
+            families.select_nth_unstable_by(MAX_ASSOCIATION_FAMILIES, |a, b| {
+                b.1.cmp(&a.1).then(a.0.cmp(b.0))
+            });
+            families.truncate(MAX_ASSOCIATION_FAMILIES);
+        }
+        families.sort_unstable_by_key(|(family, _)| *family);
+        out.associations
+            .extend(associate_one_cohort(&items, &families, cohort));
+    }
+    out
 }
 
 /// Compare latency with and without each contender family, within one stratum.
@@ -1413,27 +1590,29 @@ fn median_of(values: &mut [u32]) -> Option<u32> {
 pub fn associate_by_contender(
     evidence: &[PerceptualRegimeEvidence],
 ) -> Vec<ObservationalAssociation> {
-    let usable: Vec<&PerceptualRegimeEvidence> = evidence
-        .iter()
-        .filter(|e| e.admits_to_aggregate() && e.total_duration_ms().is_some())
-        .collect();
-    if usable.is_empty() {
-        return Vec::new();
-    }
-    let mut families: Vec<String> = Vec::new();
-    for item in &usable {
-        for contender in &item.contention.contenders {
-            if !families.contains(&contender.family) {
-                families.push(contender.family.clone());
-            }
-        }
-    }
+    analyze_associations(evidence).associations
+}
 
+fn associate_one_cohort(
+    usable: &[&PerceptualRegimeEvidence],
+    families: &[(&str, usize)],
+    cohort: AssociationCohort,
+) -> Vec<ObservationalAssociation> {
     families
-        .into_iter()
-        .map(|family| {
+        .iter()
+        .map(|&(family, _)| {
             let present = |e: &PerceptualRegimeEvidence| {
-                e.contention.contenders.iter().any(|c| c.family == family)
+                e.contention
+                    .contenders
+                    .iter()
+                    .take(MAX_CONTEXT_CONTENDERS)
+                    .any(|c| c.family == family)
+            };
+            let absent = |e: &PerceptualRegimeEvidence| {
+                e.contention.contenders_complete
+                    && e.contention.contenders_omitted == 0
+                    && e.contention.contenders.len() <= MAX_CONTEXT_CONTENDERS
+                    && !present(e)
             };
             let mut with: Vec<u32> = usable
                 .iter()
@@ -1442,7 +1621,7 @@ pub fn associate_by_contender(
                 .collect();
             let mut without: Vec<u32> = usable
                 .iter()
-                .filter(|e| !present(e))
+                .filter(|e| absent(e))
                 .filter_map(|e| e.total_duration_ms())
                 .collect();
             let samples_with = with.len() as u32;
@@ -1450,7 +1629,7 @@ pub fn associate_by_contender(
             let actionable = usable
                 .iter()
                 .filter(|e| present(e))
-                .flat_map(|e| e.contention.contenders.iter())
+                .flat_map(|e| e.contention.contenders.iter().take(MAX_CONTEXT_CONTENDERS))
                 .any(|c| c.family == family && c.is_actionable());
 
             let median_with = median_of(&mut with);
@@ -1469,7 +1648,7 @@ pub fn associate_by_contender(
                     .collect();
                 let mut b: Vec<u32> = usable
                     .iter()
-                    .filter(|e| !present(e))
+                    .filter(|e| absent(e))
                     .filter_map(|e| e.observation.measurement().component(kind))
                     .collect();
                 match (median_of(&mut a), median_of(&mut b)) {
@@ -1513,7 +1692,8 @@ pub fn associate_by_contender(
             };
 
             ObservationalAssociation {
-                contender_family: family,
+                cohort,
+                contender_family: family.to_string(),
                 actionable,
                 samples_with,
                 samples_without,
@@ -1611,6 +1791,7 @@ mod association_tests {
             contention: ContentionSnapshot {
                 foreground_name_hash: 42,
                 contenders,
+                contenders_complete: true,
                 ..ContentionSnapshot::default()
             },
         }
@@ -1644,6 +1825,118 @@ mod association_tests {
             !compiler.verdict.is_causal(),
             "association is not causation"
         );
+    }
+
+    #[test]
+    fn experience_association_never_compares_different_foregrounds_or_precision() {
+        for variant in 0..4 {
+            let mut samples = dataset(600, 100, 12, true);
+            for sample in samples.iter_mut().skip(1).step_by(2) {
+                match variant {
+                    0 => sample.contention.foreground_name_hash = 777,
+                    1 => {
+                        let crate::engine::perceptual::types::PerceptualObservation::InferredInteraction(episode) = &mut sample.observation else { unreachable!() };
+                        episode.measurement.measurement_mode = MeasurementMode::Correlated;
+                    }
+                    2 => sample.contention.memory_pressure = 0.9,
+                    _ => sample.contention.thermal_level = "critical".into(),
+                }
+            }
+            assert!(
+                associate_by_contender(&samples)
+                    .iter()
+                    .all(|a| a.verdict == AssociationVerdict::InsufficientSamples),
+                "different context/precision must not invent a with/without association: {variant}"
+            );
+        }
+    }
+
+    #[test]
+    fn experience_association_has_bounded_family_fanout() {
+        let mut samples = Vec::new();
+        for family in 0..80 {
+            samples.push(evidence(300, Some(&format!("family-{family:03}")), true));
+        }
+        for _ in 0..8 {
+            samples.push(evidence(100, None, true));
+        }
+        assert!(associate_by_contender(&samples).len() <= 16);
+    }
+
+    #[test]
+    fn experience_different_surfaces_cannot_supply_each_others_control_group() {
+        for context_hash in [
+            None,
+            Some(crate::engine::perceptual::types::ContextBucket(5)),
+        ] {
+            let mut samples = dataset(600, 100, 12, true);
+            for (index, sample) in samples.iter_mut().enumerate() {
+                let PerceptualObservation::InferredInteraction(episode) = &mut sample.observation
+                else {
+                    unreachable!()
+                };
+                episode.header.scope.context_hash = context_hash;
+                episode.header.scope.surface_session_id =
+                    Some(crate::engine::perceptual::types::PerceptualId(
+                        [if index % 2 == 0 { 1 } else { 2 }; 16],
+                    ));
+            }
+            assert!(associate_by_contender(&samples)
+                .iter()
+                .all(|a| a.verdict == AssociationVerdict::InsufficientSamples));
+        }
+    }
+
+    #[test]
+    fn experience_top_process_truncation_does_not_prove_a_family_absent() {
+        let mut samples = dataset(600, 100, 12, true);
+        let mut processes = vec![(10, "Brave Helper".to_string(), 90.0, 8); 8];
+        processes.push((99, "rustc".to_string(), 20.0, 8));
+        let hidden = snapshot_from_processes(42, &processes, |_| None, 90.0, 0.3, "nominal");
+        for (index, sample) in samples.iter_mut().enumerate() {
+            sample.contention.memory_pressure = 0.3;
+            sample.contention.thermal_level = "nominal".into();
+            if index % 2 != 0 {
+                sample.contention = hidden.clone();
+            }
+        }
+        let analysis = analyze_associations(&samples);
+        let compiler = analysis
+            .associations
+            .iter()
+            .find(|a| a.contender_family == "compiler")
+            .unwrap();
+        assert_eq!(compiler.samples_without, 0, "ninth is unknown, not absent");
+        assert_eq!(compiler.verdict, AssociationVerdict::InsufficientSamples);
+        assert!(analysis.metrics.contender_truncated > 0);
+    }
+
+    #[test]
+    fn experience_association_work_stays_bounded_as_input_cardinality_grows() {
+        for length in [128, 512, 4096] {
+            let samples: Vec<_> = (0..length)
+                .map(|index| {
+                    let mut item = evidence(100, Some("worker"), true);
+                    item.contention.foreground_name_hash = index as u64 + 1;
+                    item
+                })
+                .collect();
+            let analysis = analyze_associations(&samples);
+            assert_eq!(analysis.metrics.examined, MAX_ASSOCIATION_INPUTS as u32);
+            assert_eq!(
+                analysis.metrics.input_truncated as usize,
+                length - MAX_ASSOCIATION_INPUTS
+            );
+            assert_eq!(analysis.metrics.cohorts as usize, MAX_ASSOCIATION_COHORTS);
+            assert_eq!(
+                analysis.metrics.cohort_refused as usize,
+                MAX_ASSOCIATION_INPUTS - MAX_ASSOCIATION_COHORTS
+            );
+            assert!(
+                analysis.associations.len() <= MAX_ASSOCIATION_COHORTS * MAX_ASSOCIATION_FAMILIES
+            );
+            assert!(analysis.associations.iter().all(|a| !a.verdict.is_causal()));
+        }
     }
 
     #[test]

@@ -6,13 +6,15 @@
 //! turned a `ResolvedDecisionEpisode` into a `TimedPairEndpoint`.
 
 use apollo_engine::engine::decision_ledger::{
-    DecisionEnvelope, DecisionId, DecisionLifecycle, ExecutionDisposition, ExecutionReceipt,
+    ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionEnvelope,
+    DecisionId, DecisionLedger, DecisionLifecycle, ExecutionDisposition, ExecutionReceipt,
     ReceiptAttribution, ResolvedDecisionEpisode,
 };
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationKey, ExplorationMetadata,
     ExplorationMode, ExplorationOrigin, HardwareIdentity, ProbeCorrelation, TerminalDiagnostic,
 };
+use apollo_engine::engine::lab_pair_proof::LabArmIssue;
 use apollo_engine::engine::microexperiment_actions::{
     canonical_action_key, family_horizon_cycles, parse_action_key, ActionKeyError, ActionVariant,
     LEGACY_MARKOV_KEY,
@@ -132,6 +134,7 @@ fn episode(
                 observed_cycle: settled_cycle,
                 attribution: Some(attribution),
                 detail: String::new(),
+                reversion_reason: Default::default(),
             }),
             exploration,
             ..DecisionEnvelope::default()
@@ -279,7 +282,7 @@ fn a_similar_key_from_another_family_never_matches() {
     assert!(!qos.matches(markov));
     assert_eq!(
         parse_action_key("boost:Editor"),
-        Err(ActionKeyError::UnknownFamily)
+        Err(ActionKeyError::UnknownClass)
     );
 }
 
@@ -571,7 +574,61 @@ fn a_shadow_arm_can_bind_the_catalogued_action_that_triggered_it_one_cycle_earli
     let bindings = adapter.drain_new_bindings();
     assert_eq!(bindings.len(), 1);
     assert_eq!(bindings[0].decision_id, 92);
+    assert!(
+        bindings[0]
+            .experience_pair_arm(adapter.epoch(), 10)
+            .is_none(),
+        "a natural shadow observation must not masquerade as an issued randomized arm"
+    );
     assert!(adapter.outstanding_control_actions().is_empty());
+}
+
+#[test]
+fn action_time_binding_must_not_authenticate_pair_when_multiple_same_key_arms_overlap() {
+    let mut adapter = adapter_with_live_path(1);
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    open_pair(&mut lab, qos_candidate(1));
+    let directive = issue_one(&mut lab, 10);
+    let mut sibling = directive.clone();
+    sibling.pair_id = apollo_engine::engine::microexperiment_lab::PairId(directive.pair_id.0 + 1);
+    adapter.register_directives(&[directive.clone(), sibling], 10);
+    adapter.observe_episodes(
+        &[episode(
+            98,
+            &directive.action_key,
+            clean_lifecycle_for(directive.arm),
+            11,
+            Some(metadata_for(directive.arm)),
+        )],
+        11,
+    );
+    let mut bindings = adapter.drain_new_bindings();
+    assert_eq!(bindings.len(), 1);
+    let binding = bindings.remove(0);
+    assert_eq!(binding.decision_id, 98);
+    assert!(
+        binding.experience_pair_arm(adapter.epoch(), 11).is_none(),
+        "action+role+time can select the wrong overlapping pair and is not an exact receipt"
+    );
+    assert!(
+        adapter.outstanding_len() > 0,
+        "the ambiguous sibling remained unbound"
+    );
+    assert!(binding
+        .experience_pair_arm(adapter.epoch().saturating_add(1), 11)
+        .is_none());
+    assert!(binding.experience_pair_arm(adapter.epoch(), 9).is_none());
+    assert!(binding
+        .experience_pair_arm(adapter.epoch(), u64::MAX)
+        .is_none());
+    assert!(
+        adapter.drain_new_bindings().is_empty(),
+        "exact-once dequeue"
+    );
+    assert!(
+        adapter.drain_ready().is_empty(),
+        "an apparent arm join is not a measured endpoint or PairGold by itself"
+    );
 }
 
 #[test]
@@ -967,6 +1024,13 @@ fn a_failed_rollback_is_reflected_and_never_becomes_gold() {
     assert_eq!(endpoints.len(), 1);
     assert_eq!(endpoints[0].endpoint.rollback, RollbackClosure::Failed);
     assert_eq!(adapter.counters().rollback_failed, 1);
+    assert!(
+        adapter
+            .drain_new_bindings()
+            .iter()
+            .all(|binding| binding.experience_pair_arm(adapter.epoch(), 11).is_none()),
+        "failed rollback cannot mint an authenticated stage-to-pair arm witness"
+    );
 
     let disposition = lab
         .record_timed_endpoint(endpoints[0].clone())
@@ -1004,6 +1068,72 @@ fn a_pending_utility_leaves_the_arm_open_and_produces_no_gold() {
     assert_eq!(adapter.counters().pending_utility, 1);
     assert!(adapter.drain_ready().is_empty());
     assert_eq!(lab.metrics().pair_gold_total, 0);
+}
+
+#[test]
+fn future_or_pre_settle_utility_timestamp_never_closes_a_pair_horizon() {
+    let mut adapter = adapter_with_live_path(1);
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    open_pair(&mut lab, qos_candidate(1));
+    let directive = issue_one(&mut lab, 10);
+    adapter.register_directives(std::slice::from_ref(&directive), 10);
+    adapter.observe_episodes(
+        &[episode(
+            704,
+            &directive.action_key,
+            clean_lifecycle_for(directive.arm),
+            11,
+            Some(metadata_for(directive.arm)),
+        )],
+        11,
+    );
+    assert_eq!(adapter.bound_len(), 1);
+    let horizon = directive.complete_not_before_cycle;
+    for claimed_cycle in [horizon + 100, 10] {
+        adapter.observe_utilities(
+            &[EndpointUtilitySample {
+                decision_id: 704,
+                utility_micros: 10_000,
+                resolved_cycle: claimed_cycle,
+                confounded: false,
+            }],
+            horizon,
+        );
+        assert_eq!(
+            adapter.bound_len(),
+            1,
+            "invalid receipt does not consume a real bound decision"
+        );
+        assert!(adapter.drain_ready().is_empty());
+        assert_eq!(lab.metrics().pair_gold_total, 0);
+    }
+    assert_eq!(adapter.counters().rejected_utility_clock, 2);
+    adapter.observe_utilities(
+        &[EndpointUtilitySample {
+            decision_id: 704,
+            utility_micros: 10_000,
+            resolved_cycle: horizon,
+            confounded: false,
+        }],
+        horizon,
+    );
+    let ready = adapter.drain_ready();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].completed_cycle, horizon);
+    assert_eq!(ready[0].endpoint.horizon, HorizonClosure::Complete);
+    adapter.observe_utilities(
+        &[EndpointUtilitySample {
+            decision_id: 704,
+            utility_micros: 999_999,
+            resolved_cycle: horizon,
+            confounded: false,
+        }],
+        horizon,
+    );
+    assert!(
+        adapter.drain_ready().is_empty(),
+        "replayed sample must not emit a second endpoint"
+    );
 }
 
 #[test]
@@ -1345,6 +1475,114 @@ fn routine_traffic_never_inflates_the_rejection_counters() {
     assert_eq!(busy.invalid_experimental, 1, "treatment for a control arm");
     assert_eq!(busy.routine_unclaimed, 1, "another family, nobody waiting");
     assert_eq!(busy.rejected_authority, 0);
+}
+
+#[test]
+fn exact_lab_issuer_correlation_binds_a_real_ledger_id_but_legacy_time_matching_never_does() {
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    let mut candidate = qos_candidate(88);
+    candidate.horizon_cycles = 30;
+    candidate.washout_cycles = 3;
+    open_pair(&mut lab, candidate);
+    let directive = issue_one(&mut lab, 10);
+    assert_eq!(directive.arm, ArmKind::Control);
+    let witness = LabArmIssue::from_directive(&directive, origin(), 7, LabPhase::Active)
+        .expect("actual Lab-issued nonce");
+    let mut events = CycleDecisionEvents::default();
+    events.push(
+        ActuatorDecisionEvent::local(
+            directive.action_key.clone(),
+            "pid:4242",
+            10,
+            ActuatorDecisionOutcome::Blocked,
+            "lab-control-test",
+            "deliberately withheld at eligible opportunity",
+        )
+        .with_correlation(witness.correlation.ledger_correlation_id())
+        .with_lab_issuer(Some(witness.clone()), true),
+    );
+    let mut ledger = DecisionLedger::new();
+    let exact_episode = ledger.ingest_cycle_events(&mut events).remove(0);
+    assert_eq!(exact_episode.envelope.lab_issuer, Some(witness));
+    assert_ne!(
+        exact_episode.id.0,
+        directive
+            .issuer_correlation
+            .unwrap()
+            .ledger_correlation_id()
+    );
+    let mut exact = adapter_with_live_path(1);
+    exact.register_directives(std::slice::from_ref(&directive), 10);
+    exact.observe_episodes(std::slice::from_ref(&exact_episode), 10);
+    let exact_binding = exact.drain_new_bindings();
+    assert_eq!(exact_binding.len(), 1);
+    assert!(exact_binding[0].experience_pair_arm(7, 10).is_some());
+
+    let mut legacy = adapter_with_live_path(1);
+    legacy.register_directives(std::slice::from_ref(&directive), 10);
+    let legacy_episode = episode(
+        989,
+        &directive.action_key,
+        DecisionLifecycle::NoOp,
+        10,
+        Some(control_metadata()),
+    );
+    legacy.observe_episodes(&[legacy_episode], 10);
+    let weak = legacy.drain_new_bindings();
+    assert_eq!(
+        weak.len(),
+        1,
+        "legacy descriptive endpoint is still observable"
+    );
+    assert!(
+        weak[0].experience_pair_arm(7, 10).is_none(),
+        "action/role/time cannot fabricate issuer provenance"
+    );
+}
+
+#[test]
+fn mismatched_lab_witness_cannot_fall_back_to_shadow_natural_baseline() {
+    use apollo_engine::engine::lab_pair_proof::LabArmIssue;
+    let mut active = MicroexperimentLab::cold_start(origin());
+    let mut catalogued = qos_candidate(90);
+    catalogued.horizon_cycles = 30;
+    catalogued.washout_cycles = 3;
+    open_pair(&mut active, catalogued.clone());
+    open_pair(&mut active, catalogued);
+    let treatment = active
+        .issue_ready_arms(10, PairGates::healthy_enabled())
+        .into_iter()
+        .find(|directive| directive.arm == ArmKind::Treatment)
+        .expect("second pair assigned treatment first");
+    let witness = LabArmIssue::from_directive(&treatment, origin(), 7, LabPhase::Active)
+        .expect("issued Lab treatment");
+
+    let mut shadow_lab = MicroexperimentLab::cold_start(origin());
+    shadow_lab
+        .evaluate_shadow(qos_candidate(91), PairGates::healthy_enabled())
+        .unwrap();
+    let shadow = shadow_lab
+        .issue_shadow_arms(10, PairGates::healthy_enabled())
+        .remove(0);
+    assert!(shadow.observe_only);
+    assert_eq!(shadow.action_key, treatment.action_key);
+
+    let mut adapter = adapter_with_live_path(1);
+    adapter.register_directives(&[treatment.clone(), shadow], 10);
+    let mut episode = episode(
+        2020,
+        &treatment.action_key,
+        DecisionLifecycle::Applied,
+        10,
+        None,
+    );
+    episode.envelope.lab_issuer = Some(witness.clone());
+    episode.envelope.ledger_correlation = Some(witness.correlation.ledger_correlation_id());
+    adapter.observe_episodes(&[episode], 10);
+    assert!(adapter.drain_ready_natural().is_empty());
+    assert!(adapter.drain_new_bindings().is_empty());
+    assert_eq!(adapter.counters().invalid_experimental, 1);
+    assert_eq!(adapter.outstanding_len(), 2);
 }
 
 /// A genuine key mismatch must remain visible rather than being absorbed as

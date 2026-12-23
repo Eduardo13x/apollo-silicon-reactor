@@ -113,6 +113,10 @@ pub struct ThermalBailout {
     /// Prevents the main loop from counting a cached 3-second sensor sample as
     /// dozens of fresh 250ms observations.
     last_sample_at: Option<Instant>,
+    /// Exact acquisition identity for phase escalation/recovery. A cached
+    /// SMC snapshot may be served multiple times by the 500ms daemon loop;
+    /// it is ONE hardware observation, not independent confirmations.
+    last_phase_sample_at: Option<Instant>,
 }
 
 // WarmBand pre-stage (2026-06-28 heat-aware throttle scheduling).
@@ -145,11 +149,35 @@ impl ThermalBailout {
             recover_ticks: 0,
             warm_samples: VecDeque::with_capacity(WARM_BUFFER_SIZE),
             last_sample_at: None,
+            last_phase_sample_at: None,
         }
+    }
+
+    /// No SMC sample arrived in the bounded physical window. It cannot
+    /// represent cooling, but it also cannot justify a new thermal actuator
+    /// request. Preserve the last VERIFIED phase for the next fresh sample
+    /// without reusing partial hysteresis across a telemetry outage.
+    pub fn observe_unavailable(&mut self) -> ThermalAction {
+        self.escalate_ticks = 0;
+        self.recover_ticks = 0;
+        self.warm_samples.clear();
+        // Preserve both acquisition clocks. A delayed older sample must not
+        // become fresh merely because the sensor was temporarily absent.
+        ThermalAction::normal()
     }
 
     /// Evaluate current hardware snapshot and return the action to take.
     pub fn evaluate(&mut self, hw: &HardwareSnapshot) -> ThermalAction {
+        if self
+            .last_phase_sample_at
+            .is_some_and(|last| hw.sampled_at <= last)
+        {
+            // The thermal phase remains last VERIFIED, but a replayed SMC
+            // reading does not advance hysteresis, WarmBand counters, or the
+            // number of independent temperature confirmations.
+            return self.action_for_phase(self.current_phase);
+        }
+        self.last_phase_sample_at = Some(hw.sampled_at);
         // Estimated temperatures are compatibility display values, not sensors.
         // For those snapshots use macOS' hardware-normalized thermal state.
         let measured_temp = (!hw.temps_estimated).then(|| self.peak_temp(hw)).flatten();
@@ -451,6 +479,83 @@ mod tests {
     }
 
     #[test]
+    fn pass21_cached_smc_acquisition_cannot_count_as_multiple_independent_thermal_confirmations() {
+        let mut tb = ThermalBailout::new();
+        let hot = hw_with_temp(103.0);
+        let first = tb.evaluate(&hot);
+        assert_eq!(first.phase, CoolingPhase::Normal);
+        for _ in 0..8 {
+            let repeated = tb.evaluate(&hot);
+            assert_eq!(
+                repeated.phase,
+                CoolingPhase::Normal,
+                "a cached 103C sample is ONE physical observation, not nine escalation confirmations"
+            );
+            assert!(!repeated.freeze_all_non_critical);
+        }
+        let mut second = hot.clone();
+        second.sampled_at += Duration::from_millis(500);
+        let confirmed = tb.evaluate(&second);
+        assert_eq!(confirmed.phase, CoolingPhase::Phase4Emergency);
+        assert!(confirmed.freeze_all_non_critical);
+
+        let mut cool = hw_with_temp(70.0);
+        cool.sampled_at = second.sampled_at + Duration::from_millis(500);
+        assert_eq!(tb.evaluate(&cool).phase, CoolingPhase::Phase4Emergency);
+        for _ in 0..8 {
+            assert_eq!(
+                tb.evaluate(&cool).phase,
+                CoolingPhase::Phase4Emergency,
+                "a cached cold reading cannot supply four independent thermal recovery confirmations"
+            );
+        }
+        for i in 1..4 {
+            cool.sampled_at += Duration::from_millis(500);
+            let observed = tb.evaluate(&cool);
+            if i < 3 {
+                assert_eq!(observed.phase, CoolingPhase::Phase4Emergency);
+            } else {
+                assert_eq!(observed.phase, CoolingPhase::Normal);
+            }
+        }
+    }
+
+    #[test]
+    fn pass21_missing_smc_must_not_manufacture_four_fresh_normal_recovery_receipts() {
+        let mut tb = ThermalBailout::new();
+        let mut hot = hw_with_temp(103.0);
+        tb.evaluate(&hot);
+        hot.sampled_at += Duration::from_millis(500);
+        assert_eq!(tb.evaluate(&hot).phase, CoolingPhase::Phase4Emergency);
+        // This is the precise old main.rs fallback: missing SMC turns into a
+        // synthetic Normal observation with a new timestamp on every cycle.
+        for _ in 0..5 {
+            assert_eq!(
+                tb.observe_unavailable().phase,
+                CoolingPhase::Normal,
+                "unknown source cannot authorize fresh thermal freezing"
+            );
+            assert_eq!(
+                tb.current_phase,
+                CoolingPhase::Phase4Emergency,
+                "missing sensor must not be counted as an independent physical cool-down"
+            );
+        }
+        let mut cool = hw_with_temp(70.0);
+        cool.sampled_at = hot.sampled_at + Duration::from_secs(6);
+        assert_eq!(tb.evaluate(&cool).phase, CoolingPhase::Phase4Emergency);
+        for independent_cool_sample in 1..4 {
+            cool.sampled_at += Duration::from_millis(500);
+            let recovered = tb.evaluate(&cool);
+            if independent_cool_sample < 3 {
+                assert_eq!(recovered.phase, CoolingPhase::Phase4Emergency);
+            } else {
+                assert_eq!(recovered.phase, CoolingPhase::Normal);
+            }
+        }
+    }
+
+    #[test]
     fn warm_band_absolute_temp_stable_returns_positive_boost() {
         let before = crate::engine::lse_counters::LSE_COUNTERS
             .warm_band_fires
@@ -573,6 +678,10 @@ mod tests {
 
         for _ in 0..TICKS_TO_ESCALATE {
             tb.evaluate(&hw);
+            // Two independent OS-normalized observations must have distinct
+            // acquisition timestamps; replaying one cached state is not an
+            // additional physical confirmation.
+            hw.sampled_at += Duration::from_millis(500);
         }
         let action = tb.evaluate(&hw);
         assert_eq!(action.phase, CoolingPhase::Phase3Aggressive);

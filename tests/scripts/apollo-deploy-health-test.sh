@@ -37,12 +37,52 @@ check "last error dominates AIS warmup" \
     fail-last-error 83.91 83.00 834 0 timeout 0
 check "no cycle progress is unhealthy" \
     fail-cycles 83.91 83.00 0 0 None 0
-check "insufficient cycle warmup remains non-deployable" \
-    fail-warmup 83.91 83.00 799 0 None 0
+check "slow healthy startup can pass warming after proving progress" \
+    pass-warming 83.91 83.00 420 0 None 0
+check "failures cannot hide behind an immature cycle count" \
+    fail-failures 83.91 83.00 2 1 None 0
+check "errors cannot hide behind an immature cycle count" \
+    fail-last-error 83.91 83.00 2 0 timeout 0
 check "recovery baseline below absolute floor may remain close" \
     pass 74.9 74.5 3000 0 None 1
 check "non-finite mature AIS is rejected" \
     fail-ais-invalid 83.91 NaN 3000 0 None 1
+
+DIR=$(mktemp -d)
+trap 'rm "$DIR/pre" "$DIR/first" "$DIR/current"; rmdir "$DIR"' EXIT
+printf '%s\n' '{"daemon_epoch":1795831089295028005,"cycles":5245,"failures":0,"last_error":null}' > "$DIR/pre"
+printf '%s\n' '{"daemon_epoch":1795874894454148238,"cycles":45,"failures":0,"last_error":null}' > "$DIR/first"
+
+probe() {
+    description=$1 expected=$2 payload=$3
+    printf '%s\n' "$payload" > "$DIR/current"
+    TESTS=$((TESTS + 1))
+    actual=$(apollo_deploy_progress_verdict "$DIR/pre" "$DIR/first" "$DIR/current")
+    if [ "$actual" = "$expected" ]; then
+        echo "ok - $description"
+    else
+        echo "not ok - $description: expected '$expected', got '$actual'" >&2
+        FAILED=$((FAILED + 1))
+    fi
+}
+
+probe 'progress is checked in the candidate epoch' progress \
+    '{"daemon_epoch":1795874894454148238,"cycles":420,"failures":0,"last_error":null}'
+probe 'stalled cycles do not pass' wait-progress \
+    '{"daemon_epoch":1795874894454148238,"cycles":45,"failures":0,"last_error":null}'
+probe 'previous daemon cannot pass' fail-epoch \
+    '{"daemon_epoch":1795831089295028005,"cycles":5400,"failures":0,"last_error":null}'
+probe 'restart during verification cannot pass' fail-epoch \
+    '{"daemon_epoch":1795874894454148239,"cycles":51,"failures":0,"last_error":null}'
+probe 'cycle counter must not regress in the same epoch' fail-cycles \
+    '{"daemon_epoch":1795874894454148238,"cycles":44,"failures":0,"last_error":null}'
+probe 'missing last_error is not proof of health' fail-telemetry \
+    '{"daemon_epoch":1795874894454148238,"cycles":46,"failures":0}'
+probe 'daemon error aborts while waiting for progress' fail-last-error \
+    '{"daemon_epoch":1795874894454148238,"cycles":45,"failures":0,"last_error":"timeout"}'
+probe 'failed sample is not a slow sample' fail-telemetry '{}'
+probe 'real execution failure aborts while waiting for progress' fail-failures \
+    '{"daemon_epoch":1795874894454148238,"cycles":45,"failures":1,"last_error":null}'
 
 if [ "$FAILED" -ne 0 ]; then
     echo "$FAILED of $TESTS deploy health tests failed" >&2

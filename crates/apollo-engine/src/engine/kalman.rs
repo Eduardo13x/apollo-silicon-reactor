@@ -426,6 +426,9 @@ pub struct KalmanMV8 {
     /// KPC IPC-derived R scale for pressure dimensions [0,1]. Default=1.0.
     #[serde(skip, default = "mv8_default_r_scale")]
     kpc_r_scale: f64,
+    /// Restored filters may contain the old process-list proxy in axis 6.
+    #[serde(skip)]
+    has_host_cpu: bool,
 }
 
 impl Default for KalmanMV8 {
@@ -442,6 +445,7 @@ impl KalmanMV8 {
             initialized: false,
             warmup_cycles: 0,
             kpc_r_scale: 1.0,
+            has_host_cpu: false,
         }
     }
 
@@ -512,6 +516,32 @@ impl KalmanMV8 {
                 self.p[i * MV8_D + j] = sym;
                 self.p[j * MV8_D + i] = sym;
             }
+        }
+        true
+    }
+
+    /// Axis 6 is an independent scalar block in F, Q, R and initial P.
+    /// With no new Mach receipt leave its posterior equal to its prediction,
+    /// including variance. The other seven axes still consume their readings.
+    pub(super) fn update_host(&mut self, z: &[f64; MV8_D], cpu: Option<f64>) -> bool {
+        const CPU: usize = 6;
+        let cpu = cpu.filter(|v| (0.0..=1.0).contains(v));
+        let prior = if self.has_host_cpu { self.x[CPU] } else { 0.0 };
+        let variance = self.variance(CPU);
+        let mut measured = *z;
+        measured[CPU] = cpu.unwrap_or(prior);
+        if !self.update(&measured) {
+            return false;
+        }
+        if let Some(value) = cpu {
+            if !self.has_host_cpu {
+                self.x[CPU] = value;
+                self.p[CPU * MV8_D + CPU] = MV8_Q[CPU];
+                self.has_host_cpu = true;
+            }
+        } else {
+            self.x[CPU] = prior;
+            self.p[CPU * MV8_D + CPU] = variance;
         }
         true
     }
@@ -606,6 +636,7 @@ impl KalmanMV8 {
 
     pub fn reset_state(&mut self) {
         self.x = [0.0; MV8_D];
+        self.has_host_cpu = false;
         self.p = mv8_default_p();
         self.initialized = false;
         self.warmup_cycles = 0;
@@ -911,6 +942,34 @@ mod tests {
         // 100 update cycles → α = 0.5.
         let alpha = kf.blend_alpha();
         assert!((alpha - 0.5).abs() < 0.01, "expected α≈0.5, got {alpha:.3}");
+    }
+
+    #[test]
+    fn missing_host_cpu_does_not_learn_idle_or_reduce_uncertainty() {
+        let mut kf = KalmanMV8::new();
+        let mut z = [0.1; 8];
+        assert!(kf.update_host(&z, Some(0.8)));
+        z[0] = 0.7;
+        for sample in [None, Some(f64::NAN), Some(1.1)] {
+            kf.predict(1.0);
+            let prior = kf.variance(6);
+            assert!(kf.update_host(&z, sample));
+            assert_eq!(kf.variance(6), prior);
+            assert_eq!(kf.cpu_saturation(), 0.8);
+            for i in 0..8 {
+                if i != 6 {
+                    assert_eq!(kf.p[6 * MV8_D + i], 0.0);
+                }
+            }
+        }
+        assert!(kf.memory_pressure() > 0.1);
+        let mut restored: KalmanMV8 =
+            serde_json::from_str(&serde_json::to_string(&kf).unwrap()).unwrap();
+        assert!(restored.update_host(&z, Some(0.0)));
+        assert_eq!(restored.cpu_saturation(), 0.0);
+        restored.reset_state();
+        assert!(restored.update_host(&z, Some(0.9)));
+        assert_eq!(restored.cpu_saturation(), 0.9);
     }
 
     #[test]

@@ -2,17 +2,20 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::cognitive_contract::{ActionNomination, BoundedProbability};
+use crate::engine::cognitive_contract::{
+    ActionNomination, BoundedProbability, CognitiveIdentity, NominationSource,
+};
 use crate::engine::cognitive_generation::CognitiveGeneration;
 use crate::engine::rsi::GenerationId;
 use crate::engine::unified_cognitive_heads::{
     intent_has_live_actuator_bridge, next_absorption_state, AbsorptionState, ApplyFloorGap,
-    HeadFactors, HeadParityEvidence, HeadStatus, PlanAbstentionReason, PlanOutcome, TeacherIntent,
-    UnifiedHead, UnifiedHeads, UnifiedPlan, WithholdReason, MAX_TEACHER_INTENTS,
-    UNIFIED_HEAD_COUNT,
+    HeadFactors, HeadParityEvidence, HeadStatus, PlanAbstentionReason, PlanOutcome,
+    PlanningTerminalReason, TeacherIntent, UnifiedHead, UnifiedHeads, UnifiedPlan,
+    MAX_TEACHER_INTENTS, UNIFIED_HEAD_COUNT,
 };
 use crate::engine::unified_cognitive_learning::{
-    LearningEpisode, RlcdMemorySummary, UnifiedLearner, UnifiedLearningState,
+    LearningEpisode, LearningScopeMismatch, LearningScopeStatus, RlcdLookupStatus,
+    RlcdMemorySummary, UnifiedLearner, UnifiedLearningState,
 };
 use crate::engine::unified_cognitive_state::UnifiedState;
 use crate::engine::world_state::WorldIdentity;
@@ -45,6 +48,9 @@ pub struct CognitiveRuntimeStatus {
     pub recommend_action_budget: u64,
     /// Nominations rejected because their identity was not current.
     pub stale_targets: u64,
+    pub decisive_vetoed: u64,
+    pub nomination_capacity_dropped: u64,
+    pub terminal_conservation_mismatches: u64,
     /// Why emitted below-floor recommendations missed Apply, plus how far.
     pub apply_floor_gap: ApplyFloorGap,
     pub abstained: u64,
@@ -52,11 +58,24 @@ pub struct CognitiveRuntimeStatus {
     pub materialized: u64,
     pub effects: u64,
     pub rlcd_recalibrated: u64,
+    /// Admitted or reverted effects that cannot train because materialization,
+    /// admission, or execution identity is missing. The handoff is terminal:
+    /// those ids are stamped before the ledger, so a retry cannot create them.
+    pub learning_lineage_rejected: u64,
+    pub learning_scope_rejected: LearningScopeStatus,
     pub gate_memory_capped: u64,
     pub rlcd_records_matched: u64,
     pub rlcd_mature_records_matched: u64,
     pub rlcd_probability_capped: u64,
     pub rlcd_confidence_capped: u64,
+    pub rlcd_compiled_bounds_reads: u64,
+    pub rlcd_legacy_ignored: u64,
+    pub rlcd_lookup: RlcdLookupStatus,
+    /// Grounded read-only machine context seen by this decision cycle.
+    pub machine_understanding_seen: u64,
+    /// Only speculative authority that was conservatively lowered, never
+    /// raised, by an independently observed forecast-uncertainty signal.
+    pub machine_understanding_demotions: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -65,6 +84,10 @@ pub struct CognitiveRequest {
     pub factors: HeadFactors,
     pub nominations: Vec<ActionNomination>,
     pub teacher_intents: Vec<TeacherIntent>,
+    /// Source-only candidates that could not be constructed because their
+    /// producer had no valid world identity. They are diagnostic only and
+    /// never enter planning or materialization.
+    pub unavailable_sources: Vec<NominationSource>,
     /// Metacognitive AIS diagnosis. This is context only: it must never grant
     /// action authority, increase nomination probability, or become reward.
     pub ais_awareness: Option<AisAwareness>,
@@ -398,9 +421,63 @@ fn valid_positive_metric(value: f32) -> bool {
 #[derive(Debug, Clone)]
 pub struct CognitiveCycleOutput {
     pub plan: Option<UnifiedPlan>,
+    /// Bounded source-level terminals for failures before the planner can run.
+    /// Missing world state has no ProposalId; sequence/source still make the
+    /// rejected input count and cause observable without retaining payloads.
+    pub early_terminals: Vec<EarlyCognitiveTerminal>,
+    pub early_terminal_overflow: u64,
     pub may_materialize: bool,
     pub decision_state: CognitiveDecisionState,
     pub status: CognitiveRuntimeStatus,
+}
+
+pub const MAX_EARLY_COGNITIVE_TERMINALS: usize = 128;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EarlyTerminalReason {
+    StateUnavailable,
+    GenerationMismatch,
+    InvalidTeacherInput,
+    InvalidLearningState,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EarlyCognitiveTerminal {
+    pub identity: Option<CognitiveIdentity>,
+    pub sequence: u32,
+    pub source: NominationSource,
+    pub reason: EarlyTerminalReason,
+}
+
+fn early_terminals(
+    nominations: &[ActionNomination],
+    teachers: &[TeacherIntent],
+    unavailable_sources: &[NominationSource],
+    identity: Option<CognitiveIdentity>,
+    reason: EarlyTerminalReason,
+) -> (Vec<EarlyCognitiveTerminal>, u64) {
+    let total = nominations
+        .len()
+        .saturating_add(teachers.len())
+        .saturating_add(unavailable_sources.len());
+    let records = nominations
+        .iter()
+        .map(|nomination| nomination.source)
+        .chain(teachers.iter().map(TeacherIntent::nomination_source))
+        .chain(unavailable_sources.iter().copied())
+        .take(MAX_EARLY_COGNITIVE_TERMINALS)
+        .enumerate()
+        .map(|(sequence, source)| EarlyCognitiveTerminal {
+            identity,
+            sequence: sequence.min(u32::MAX as usize) as u32,
+            source,
+            reason,
+        })
+        .collect();
+    (
+        records,
+        total.saturating_sub(MAX_EARLY_COGNITIVE_TERMINALS) as u64,
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -424,8 +501,22 @@ pub enum CognitiveDecisionState {
     Failed(CognitiveFailure),
 }
 
+use crate::engine::model_calibration::expert_memory;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CognitiveRuntimeCheckpoint {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "expert_memory::decode_prior"
+    )]
+    pub expert_prior: Option<Box<expert_memory::Prior>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "expert_memory::resources::decode"
+    )]
+    pub resource_history: Option<Box<expert_memory::resources::History>>,
     pub generation: GenerationId,
     pub learning: UnifiedLearningState,
     #[serde(default)]
@@ -433,6 +524,8 @@ pub struct CognitiveRuntimeCheckpoint {
 }
 
 pub struct CognitiveRuntime {
+    pub experts: expert_memory::Pool,
+    pub resources: Box<expert_memory::resources::Bank>,
     generation: CognitiveGeneration,
     rollout: CognitiveRollout,
     heads: UnifiedHeads,
@@ -443,15 +536,20 @@ pub struct CognitiveRuntime {
     current_world: Option<WorldIdentity>,
     ais_awareness: Option<AisAwareness>,
     performance_awareness: Option<PerformanceAwareness>,
+    /// The latest host UX sample in this process was scored. A restored streak
+    /// does not count until a new measurement arrives.
+    ux_measurement_current: bool,
 }
 
 impl Clone for CognitiveRuntime {
     fn clone(&self) -> Self {
         Self {
             generation: self.generation.clone(),
+            experts: self.experts.clone(),
+            resources: self.resources.clone(),
             rollout: self.rollout,
             heads: self.heads.clone(),
-            learner: self.learner.clone(),
+            learner: self.learner,
             learning: self.learning.clone(),
             head_parity: self.head_parity,
             status: self.status.clone(),
@@ -460,8 +558,36 @@ impl Clone for CognitiveRuntime {
             // cognitive state. Transaction snapshots must not resurrect it.
             ais_awareness: None,
             performance_awareness: None,
+            ux_measurement_current: self.ux_measurement_current,
         }
     }
+}
+
+/// Advisory forecasts may only lower authority of speculative nominations.
+/// Native restoration, Survival, safety and verified causal actions keep their
+/// prior gates; understanding never grants a nomination, creates an action or
+/// produces a Gold receipt.
+fn machine_uncertainty_cap(
+    source: NominationSource,
+    interval_width: Option<f32>,
+    existing: f32,
+) -> f32 {
+    let Some(width) =
+        interval_width.filter(|width| width.is_finite() && (0.65..=1.0).contains(width))
+    else {
+        return existing;
+    };
+    if !matches!(
+        source,
+        NominationSource::WorldModel
+            | NominationSource::Markov
+            | NominationSource::Jepa
+            | NominationSource::Mpc
+    ) {
+        return existing;
+    }
+    let fraction = 0.25 * ((width - 0.65) / 0.35).clamp(0.0, 1.0);
+    (existing * (1.0 - fraction)).min(existing).clamp(0.0, 1.0)
 }
 
 impl CognitiveRuntime {
@@ -489,10 +615,13 @@ impl CognitiveRuntime {
             heads: UnifiedHeads::new(),
             learner: UnifiedLearner,
             head_parity,
+            experts: Default::default(),
+            resources: Default::default(),
             status: CognitiveRuntimeStatus::default(),
             current_world: None,
             ais_awareness: None,
             performance_awareness: None,
+            ux_measurement_current: false,
         })
     }
 
@@ -516,33 +645,54 @@ impl CognitiveRuntime {
             }
             runtime.learning = checkpoint.learning;
             runtime.head_parity = checkpoint.head_parity;
+            runtime.experts.restore(checkpoint.expert_prior);
+            runtime.resources.restore(checkpoint.resource_history);
         }
         Ok(runtime)
     }
 
+    /// Expire the previous authorization even when this cycle skips planning.
+    pub fn begin_cycle(&mut self) {
+        self.current_world = None;
+        self.ais_awareness = None;
+        self.performance_awareness = None;
+    }
+
+    pub fn is_current_for(&self, identity: CognitiveIdentity) -> bool {
+        self.generation.id == identity.generation && self.current_world == Some(identity.world)
+    }
+
     pub fn decide(&mut self, request: CognitiveRequest) -> CognitiveCycleOutput {
+        self.begin_cycle();
         let CognitiveRequest {
             state,
             factors,
             mut nominations,
             teacher_intents,
+            unavailable_sources,
             ais_awareness,
             performance_awareness,
             canary_eligible,
         } = request;
-        // Awareness is cycle-local diagnostic context. Clear it before any
-        // fail-closed early return so a missing/mismatched state cannot leave a
-        // stale prior-cycle diagnosis visible as current Core knowledge.
-        self.ais_awareness = None;
-        self.performance_awareness = None;
-        self.status.nominations_seen = self
-            .status
-            .nominations_seen
-            .saturating_add(nominations.len().saturating_add(teacher_intents.len()) as u64);
+        self.status.nominations_seen = self.status.nominations_seen.saturating_add(
+            nominations
+                .len()
+                .saturating_add(teacher_intents.len())
+                .saturating_add(unavailable_sources.len()) as u64,
+        );
         let Some(state) = state else {
             self.status.abstained = self.status.abstained.saturating_add(1);
+            let (early_terminals, early_terminal_overflow) = early_terminals(
+                &nominations,
+                &teacher_intents,
+                &unavailable_sources,
+                None,
+                EarlyTerminalReason::StateUnavailable,
+            );
             return CognitiveCycleOutput {
                 plan: None,
+                early_terminals,
+                early_terminal_overflow,
                 may_materialize: false,
                 decision_state: CognitiveDecisionState::Abstained(
                     CognitiveAbstentionReason::StateUnavailable,
@@ -552,8 +702,17 @@ impl CognitiveRuntime {
         };
         if state.identity.generation != self.generation.id {
             self.status.failed = self.status.failed.saturating_add(1);
+            let (early_terminals, early_terminal_overflow) = early_terminals(
+                &nominations,
+                &teacher_intents,
+                &unavailable_sources,
+                Some(state.identity),
+                EarlyTerminalReason::GenerationMismatch,
+            );
             return CognitiveCycleOutput {
                 plan: None,
+                early_terminals,
+                early_terminal_overflow,
                 may_materialize: false,
                 decision_state: CognitiveDecisionState::Failed(
                     CognitiveFailure::GenerationMismatch,
@@ -563,8 +722,17 @@ impl CognitiveRuntime {
         }
         if teacher_intents.len() > MAX_TEACHER_INTENTS {
             self.status.failed = self.status.failed.saturating_add(1);
+            let (early_terminals, early_terminal_overflow) = early_terminals(
+                &nominations,
+                &teacher_intents,
+                &unavailable_sources,
+                Some(state.identity),
+                EarlyTerminalReason::InvalidTeacherInput,
+            );
             return CognitiveCycleOutput {
                 plan: None,
+                early_terminals,
+                early_terminal_overflow,
                 may_materialize: false,
                 decision_state: CognitiveDecisionState::Failed(
                     CognitiveFailure::InvalidTeacherInput,
@@ -572,11 +740,21 @@ impl CognitiveRuntime {
                 status: self.status.clone(),
             };
         }
-        for teacher in teacher_intents {
-            let Ok(nomination) = teacher.into_runtime_nomination(state.identity) else {
+        let mut converted_teachers = Vec::with_capacity(teacher_intents.len());
+        for teacher in &teacher_intents {
+            let Ok(nomination) = teacher.clone().into_runtime_nomination(state.identity) else {
                 self.status.failed = self.status.failed.saturating_add(1);
+                let (early_terminals, early_terminal_overflow) = early_terminals(
+                    &nominations,
+                    &teacher_intents,
+                    &unavailable_sources,
+                    Some(state.identity),
+                    EarlyTerminalReason::InvalidTeacherInput,
+                );
                 return CognitiveCycleOutput {
                     plan: None,
+                    early_terminals,
+                    early_terminal_overflow,
                     may_materialize: false,
                     decision_state: CognitiveDecisionState::Failed(
                         CognitiveFailure::InvalidTeacherInput,
@@ -584,13 +762,46 @@ impl CognitiveRuntime {
                     status: self.status.clone(),
                 };
             };
-            nominations.push(nomination);
+            converted_teachers.push(nomination);
         }
+        nominations.extend(converted_teachers);
+        let generation_cap = self.generation.action_head_authority();
+        if !generation_cap.is_finite() || !(0.0..=1.0).contains(&generation_cap) {
+            self.status.failed = self.status.failed.saturating_add(1);
+            let (early_terminals, early_terminal_overflow) = early_terminals(
+                &nominations,
+                &[],
+                &unavailable_sources,
+                Some(state.identity),
+                EarlyTerminalReason::InvalidLearningState,
+            );
+            return CognitiveCycleOutput {
+                plan: None,
+                early_terminals,
+                early_terminal_overflow,
+                may_materialize: false,
+                decision_state: CognitiveDecisionState::Failed(
+                    CognitiveFailure::InvalidLearningState,
+                ),
+                status: self.status.clone(),
+            };
+        }
+        let uncertainty = state
+            .machine_understanding()
+            .and_then(|projection| projection.promoted_interval_width);
+        if state.machine_understanding().is_some() {
+            self.status.machine_understanding_seen =
+                self.status.machine_understanding_seen.saturating_add(1);
+        }
+        let mut authorities = Vec::with_capacity(nominations.len());
         let current_pressure = state.legacy_core_signals().pressure;
         for nomination in &mut nominations {
-            let audit = self
+            let (audit, learned) = self
                 .learning
-                .calibrate_nomination_with_audit(nomination, current_pressure);
+                .calibrate_and_authorize(nomination, current_pressure);
+            self.status
+                .rlcd_lookup
+                .record_with_scope(audit.rlcd_lookup, audit.rlcd_scope_mismatch);
             if audit.gate_memory_capped {
                 self.status.gate_memory_capped = self.status.gate_memory_capped.saturating_add(1);
             }
@@ -601,6 +812,13 @@ impl CognitiveRuntime {
             if audit.rlcd_record_mature {
                 self.status.rlcd_mature_records_matched =
                     self.status.rlcd_mature_records_matched.saturating_add(1);
+            }
+            if audit.rlcd_compiled_bounds_used {
+                self.status.rlcd_compiled_bounds_reads =
+                    self.status.rlcd_compiled_bounds_reads.saturating_add(1);
+            }
+            if audit.rlcd_legacy_ignored {
+                self.status.rlcd_legacy_ignored = self.status.rlcd_legacy_ignored.saturating_add(1);
             }
             if audit.rlcd_probability_capped {
                 self.status.rlcd_probability_capped =
@@ -613,29 +831,27 @@ impl CognitiveRuntime {
             if audit.rlcd_changed() {
                 self.status.rlcd_recalibrated = self.status.rlcd_recalibrated.saturating_add(1);
             }
-        }
-        let generation_cap = self.generation.action_head_authority();
-        if !generation_cap.is_finite() || !(0.0..=1.0).contains(&generation_cap) {
-            self.status.failed = self.status.failed.saturating_add(1);
-            return CognitiveCycleOutput {
-                plan: None,
-                may_materialize: false,
-                decision_state: CognitiveDecisionState::Failed(
-                    CognitiveFailure::InvalidLearningState,
-                ),
-                status: self.status.clone(),
-            };
-        }
-        let mut authorities = Vec::with_capacity(nominations.len());
-        for nomination in &nominations {
-            let learned = self
-                .learning
-                .authority_for_nomination(nomination, current_pressure);
-            let capped = learned.min(generation_cap).clamp(0.0, 1.0);
+            let base = learned.min(generation_cap).clamp(0.0, 1.0);
+            let capped = machine_uncertainty_cap(nomination.source, uncertainty, base);
+            if capped < base {
+                self.status.machine_understanding_demotions = self
+                    .status
+                    .machine_understanding_demotions
+                    .saturating_add(1);
+            }
             let Ok(authority) = BoundedProbability::try_new(capped) else {
                 self.status.failed = self.status.failed.saturating_add(1);
+                let (early_terminals, early_terminal_overflow) = early_terminals(
+                    &nominations,
+                    &[],
+                    &unavailable_sources,
+                    Some(state.identity),
+                    EarlyTerminalReason::InvalidLearningState,
+                );
                 return CognitiveCycleOutput {
                     plan: None,
+                    early_terminals,
+                    early_terminal_overflow,
                     may_materialize: false,
                     decision_state: CognitiveDecisionState::Failed(
                         CognitiveFailure::InvalidLearningState,
@@ -648,9 +864,24 @@ impl CognitiveRuntime {
         self.ais_awareness = ais_awareness;
         self.performance_awareness = performance_awareness;
         self.current_world = Some(state.identity.world);
+        let nominations_considered = nominations.len();
         let plan =
             self.heads
                 .plan_with_nomination_authorities(&state, factors, nominations, &authorities);
+        if !plan.terminals_account_for(nominations_considered) {
+            self.status.terminal_conservation_mismatches = self
+                .status
+                .terminal_conservation_mismatches
+                .saturating_add(1);
+        }
+        self.status.decisive_vetoed = self
+            .status
+            .decisive_vetoed
+            .saturating_add(u64::from(plan.decisive_vetoed));
+        self.status.nomination_capacity_dropped = self
+            .status
+            .nomination_capacity_dropped
+            .saturating_add(u64::from(plan.nomination_capacity_dropped));
         self.status.decisions_proposed = self
             .status
             .decisions_proposed
@@ -671,25 +902,25 @@ impl CognitiveRuntime {
                 })
                 .count() as u64,
         );
-        for decision in &plan.recommendations {
-            match decision.withhold {
-                Some(WithholdReason::BelowApplyFloor) => {
+        for terminal in &plan.terminal_records {
+            match terminal.reason {
+                reason if reason.is_apply_floor() => {
                     self.status.recommend_below_apply_floor =
                         self.status.recommend_below_apply_floor.saturating_add(1);
                 }
-                Some(WithholdReason::NoBridge) => {
+                PlanningTerminalReason::RecommendationNoBridge => {
                     self.status.recommend_no_bridge =
                         self.status.recommend_no_bridge.saturating_add(1);
                 }
-                Some(WithholdReason::UnsupportedFamily) => {
+                PlanningTerminalReason::RecommendationUnsupportedFamily => {
                     self.status.recommend_unsupported_family =
                         self.status.recommend_unsupported_family.saturating_add(1);
                 }
-                Some(WithholdReason::ActionBudget) => {
+                PlanningTerminalReason::ActionBudget => {
                     self.status.recommend_action_budget =
                         self.status.recommend_action_budget.saturating_add(1);
                 }
-                None => {}
+                _ => {}
             }
         }
         self.status.apply_floor_gap.saturating_add(&plan.floor_gap);
@@ -713,6 +944,8 @@ impl CognitiveRuntime {
             || matches!(self.rollout, CognitiveRollout::Canary) && canary_eligible;
         CognitiveCycleOutput {
             plan: Some(plan),
+            early_terminals: Vec::new(),
+            early_terminal_overflow: 0,
             may_materialize,
             decision_state,
             status: self.status.clone(),
@@ -726,15 +959,49 @@ impl CognitiveRuntime {
         self.status.materialized = self.status.materialized.saturating_add(count as u64);
     }
 
+    /// A handoff with this error cannot become trainable on a later cycle.
+    /// `learning-world-unavailable` stays retryable: the world may appear.
+    pub fn learning_handoff_is_terminal(error: &str) -> bool {
+        matches!(
+            error,
+            "learning-generation-mismatch"
+                | "learning-world-authority-mismatch"
+                | "learning-decision-id-zero"
+                | "actuator learning requires materialization, admission, and execution lineage"
+        )
+    }
+
     pub fn observe(&mut self, episode: LearningEpisode) -> Result<(), &'static str> {
         if episode.decision_id.0 == 0 {
             return Err("learning-decision-id-zero");
         }
         if episode.identity.generation != self.generation.id {
+            let mut mismatch =
+                self.current_world
+                    .map_or_else(LearningScopeMismatch::default, |world| {
+                        LearningScopeMismatch::between(
+                            episode.identity,
+                            CognitiveIdentity {
+                                world,
+                                generation: self.generation.id,
+                            },
+                        )
+                    });
+            mismatch.generation = true;
+            self.status.learning_scope_rejected.record(mismatch);
             return Err("learning-generation-mismatch");
         }
         let current_world = self.current_world.ok_or("learning-world-unavailable")?;
         if !episode.identity.world.shares_authority_with(current_world) {
+            self.status
+                .learning_scope_rejected
+                .record(LearningScopeMismatch::between(
+                    episode.identity,
+                    CognitiveIdentity {
+                        world: current_world,
+                        generation: self.generation.id,
+                    },
+                ));
             return Err("learning-world-authority-mismatch");
         }
         if self
@@ -744,7 +1011,17 @@ impl CognitiveRuntime {
             return Err("duplicate-learning-episode");
         }
         let decision_id = episode.decision_id;
-        let update = self.learner.apply(&mut self.learning, episode)?;
+        let update = match self.learner.apply(&mut self.learning, episode) {
+            Ok(update) => update,
+            Err(
+                error @ "actuator learning requires materialization, admission, and execution lineage",
+            ) => {
+                self.status.learning_lineage_rejected =
+                    self.status.learning_lineage_rejected.saturating_add(1);
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         self.learning
             .mark_processed(self.generation.id, decision_id);
         if update.actuator_effect.is_some() {
@@ -769,6 +1046,8 @@ impl CognitiveRuntime {
         self.learning = generation.learning.clone();
         self.head_parity = generation.head_parity;
         self.generation = generation;
+        self.experts = Default::default();
+        self.resources = Default::default();
         self.current_world = None;
         self.ais_awareness = None;
         self.performance_awareness = None;
@@ -786,6 +1065,8 @@ impl CognitiveRuntime {
         self.learning = generation.learning.clone();
         self.head_parity = generation.head_parity;
         self.generation = generation;
+        self.experts = Default::default();
+        self.resources = Default::default();
         self.current_world = None;
         self.ais_awareness = None;
         self.performance_awareness = None;
@@ -794,6 +1075,8 @@ impl CognitiveRuntime {
 
     pub fn checkpoint(&self) -> CognitiveRuntimeCheckpoint {
         CognitiveRuntimeCheckpoint {
+            expert_prior: self.experts.checkpoint(),
+            resource_history: self.resources.checkpoint(),
             generation: self.generation.id,
             learning: self.learning.clone(),
             head_parity: self.head_parity,
@@ -860,9 +1143,28 @@ impl CognitiveRuntime {
     /// Host UX applies to every head. Expansion stays closed until the
     /// unchanged latency minimum is a healthy streak. A regression clears it.
     pub fn record_host_ux(&mut self, regressed: bool) {
+        self.ux_measurement_current = true;
         for evidence in &mut self.head_parity {
             evidence.record_scored_ux(regressed);
         }
+    }
+
+    /// The current cycle has no scored UX sample. The healthy streak stays,
+    /// but promotion cannot treat that gap as a fresh measurement.
+    pub fn note_host_ux_unmeasured(&mut self) {
+        self.ux_measurement_current = false;
+    }
+
+    /// RSI promotion may proceed only after every head has the same healthy
+    /// streak the absorption gate already requires, and this process has a
+    /// current measurement. The latency minimum is not lowered here.
+    pub fn ux_expansion_ready(&self) -> bool {
+        self.ux_measurement_current
+            && self.head_parity.iter().all(|evidence| {
+                evidence.ux_scored >= crate::engine::latency_monitor::LATENCY_MIN_SAMPLES
+                    && evidence.ux_healthy_streak
+                        >= crate::engine::latency_monitor::LATENCY_MIN_SAMPLES
+            })
     }
 
     pub fn record_canary_parity(
@@ -878,6 +1180,7 @@ impl CognitiveRuntime {
         self.head_parity[head.index()].record_oracle_unavailable(abstained);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_head_acceptance_health(
         &mut self,
         head: UnifiedHead,

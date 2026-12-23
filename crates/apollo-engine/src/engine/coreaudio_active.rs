@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 const SUCCESS_CACHE_TTL: Duration = Duration::from_secs(1);
 const FAILURE_BACKOFF_INITIAL: Duration = Duration::from_secs(15);
 const FAILURE_BACKOFF_MAX: Duration = Duration::from_secs(300);
+pub(crate) const OUTPUT_OVERLOAD_FRESH_NS: u64 = 5_000_000_000;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioActivitySnapshot {
@@ -34,6 +35,8 @@ pub struct AudioActivitySnapshot {
     pub direct_samples: u64,
     pub cache_hits: u64,
     pub failures: u64,
+    /// Session-local HAL handle. Do not serialize it.
+    pub output_device_id: Option<u32>,
 }
 
 impl AudioActivitySnapshot {
@@ -59,6 +62,7 @@ impl AudioActivitySnapshot {
 struct DeviceReading {
     active: bool,
     available: bool,
+    device_id: Option<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -143,6 +147,7 @@ impl AudioProbeCache {
             direct_samples: self.direct_samples,
             cache_hits: self.cache_hits,
             failures: self.failures,
+            output_device_id: output.device_id,
         }
     }
 }
@@ -239,6 +244,7 @@ fn probe_output_device() -> DeviceReading {
         DeviceReading {
             active: running != 0,
             available: true,
+            device_id: Some(device_id),
         }
     }
 }
@@ -307,6 +313,7 @@ fn probe_input_device() -> DeviceReading {
         DeviceReading {
             active: running != 0,
             available: true,
+            device_id: None,
         }
     }
 }
@@ -389,6 +396,197 @@ pub fn audio_activity_snapshot() -> AudioActivitySnapshot {
         probe_output_device,
         probe_input_device,
     )
+}
+
+/// User-session default-output deadline overruns only. Silence from this
+/// observer does not certify healthy audio or cover non-default devices.
+pub(crate) fn default_output_overload_at_ns(audio: AudioActivitySnapshot) -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    if audio.session_supported {
+        return output_overload::sample(audio.output_device_id);
+    }
+    let _ = audio;
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod output_overload {
+    use super::*;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const OVERLOAD: u32 = u32::from_be_bytes(*b"over");
+    const STAMP_MASK: u64 = (1 << 48) - 1;
+    const BAD_OBJECT: OSStatus = i32::from_be_bytes(*b"!obj");
+    const BAD_DEVICE: OSStatus = i32::from_be_bytes(*b"!dev");
+    static EVENT: AtomicU64 = AtomicU64::new(0);
+
+    const ADDRESS: AudioObjectPropertyAddress = AudioObjectPropertyAddress {
+        selector: OVERLOAD,
+        scope: K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+        element: K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN,
+    };
+
+    type Listener = unsafe extern "C" fn(
+        AudioObjectID,
+        u32,
+        *const AudioObjectPropertyAddress,
+        *mut c_void,
+    ) -> OSStatus;
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectAddPropertyListener(
+            device: AudioObjectID,
+            address: *const AudioObjectPropertyAddress,
+            listener: Listener,
+            context: *mut c_void,
+        ) -> OSStatus;
+        fn AudioObjectRemovePropertyListener(
+            device: AudioObjectID,
+            address: *const AudioObjectPropertyAddress,
+            listener: Listener,
+            context: *mut c_void,
+        ) -> OSStatus;
+    }
+
+    fn record(slot: &AtomicU64, generation: u64, now_ns: u64) {
+        let timestamp = now_ns / 1_000_000;
+        let previous = slot.load(Ordering::Relaxed);
+        if generation != 0
+            && previous >> 48 == generation
+            && timestamp <= STAMP_MASK
+            && timestamp > (previous & STAMP_MASK)
+        {
+            let _ = slot.compare_exchange(
+                previous,
+                generation << 48 | timestamp,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    // HAL can call this on its I/O thread: no locks, allocation or logging.
+    unsafe extern "C" fn on_overload(
+        _device: AudioObjectID,
+        count: u32,
+        addresses: *const AudioObjectPropertyAddress,
+        context: *mut c_void,
+    ) -> OSStatus {
+        if !addresses.is_null()
+            && (0..count.min(8))
+                .any(|index| unsafe { (*addresses.add(index as usize)).selector == OVERLOAD })
+        {
+            if let Some(now) = crate::engine::daemon_helpers::shared_host_monotonic_ns() {
+                record(&EVENT, context as usize as u64, now);
+            }
+        }
+        0
+    }
+
+    fn read(stamp: u64, generation: u16, now: u64) -> Option<u64> {
+        let at = (stamp & STAMP_MASK) * 1_000_000;
+        (stamp >> 48 == u64::from(generation)
+            && at > 0
+            && now
+                .checked_sub(at)
+                .is_some_and(|age| age <= OUTPUT_OVERLOAD_FRESH_NS))
+        .then_some(at)
+    }
+
+    fn can_release_binding(status: OSStatus) -> bool {
+        matches!(status, 0 | BAD_OBJECT | BAD_DEVICE)
+    }
+
+    #[derive(Default)]
+    struct Registration {
+        // Retain the registration on a failed remove; never add a second one.
+        bound: Option<(u32, u16)>,
+        generation: u16,
+        retry_at: Option<Instant>,
+    }
+
+    pub(super) fn sample(device: Option<u32>) -> Option<u64> {
+        static REGISTRATION: OnceLock<Mutex<Registration>> = OnceLock::new();
+        let mut state = REGISTRATION
+            .get_or_init(|| Mutex::new(Registration::default()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((bound, generation)) = state.bound {
+            let stamp = EVENT.load(Ordering::Relaxed);
+            if Some(bound) == device && stamp >> 48 == u64::from(generation) {
+                if stamp & STAMP_MASK == 0 {
+                    return None;
+                }
+                let now = crate::engine::daemon_helpers::shared_host_monotonic_ns()?;
+                return read(stamp, generation, now);
+            }
+        }
+        // Invalidate before a possible rebind, including callbacks already in flight.
+        EVENT.store(0, Ordering::Relaxed);
+        let now = Instant::now();
+        if state.retry_at.is_some_and(|retry| now < retry) {
+            return None;
+        }
+        if let Some((bound, generation)) = state.bound {
+            let result = unsafe {
+                AudioObjectRemovePropertyListener(
+                    bound,
+                    &ADDRESS,
+                    on_overload,
+                    generation as usize as *mut c_void,
+                )
+            };
+            if !can_release_binding(result) {
+                state.retry_at = Some(now + FAILURE_BACKOFF_INITIAL);
+                return None;
+            }
+            state.bound = None;
+        }
+        let device = device?;
+        let generation = state.generation.checked_add(1)?;
+        state.generation = generation;
+        let result = unsafe {
+            AudioObjectAddPropertyListener(
+                device,
+                &ADDRESS,
+                on_overload,
+                generation as usize as *mut c_void,
+            )
+        };
+        if result == 0 {
+            state.bound = Some((device, generation));
+            state.retry_at = None;
+            EVENT.store(u64::from(generation) << 48, Ordering::Relaxed);
+        } else {
+            state.retry_at = Some(now + FAILURE_BACKOFF_INITIAL);
+        }
+        None
+    }
+
+    #[test]
+    fn late_device_callback_cannot_populate_a_new_binding_or_fabricate_zero() {
+        let slot = AtomicU64::new(2 << 48);
+        record(&slot, 1, 30_000_000);
+        assert_eq!(read(slot.load(Ordering::Relaxed), 2, 50_000_000), None);
+        record(&slot, 2, 35_000_000);
+        let stamp = slot.load(Ordering::Relaxed);
+        assert_eq!(read(stamp, 2, 35_000_000), Some(35_000_000));
+        assert_eq!(read(stamp, 2, 34_000_000), None);
+        assert_eq!(
+            read(stamp, 2, 35_000_000 + OUTPUT_OVERLOAD_FRESH_NS + 1),
+            None
+        );
+    }
+
+    #[test]
+    fn disconnected_device_allows_rebind_but_unrelated_error_does_not() {
+        assert!(can_release_binding(0));
+        assert!(can_release_binding(BAD_OBJECT));
+        assert!(can_release_binding(BAD_DEVICE));
+        assert!(!can_release_binding(i32::from_be_bytes(*b"nope")));
+    }
 }
 
 /// True when audio is actively flowing through the default output device.
@@ -478,6 +676,7 @@ mod tests {
         DeviceReading {
             active,
             available: true,
+            device_id: None,
         }
     }
 

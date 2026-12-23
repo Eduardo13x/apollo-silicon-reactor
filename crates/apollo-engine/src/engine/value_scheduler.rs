@@ -30,6 +30,78 @@ const JOB_COUNT: usize = 11;
 const MAX_NON_TERMINAL_COMPLETIONS_PER_CYCLE: usize =
     MAX_COMPLETIONS_PER_CYCLE - MAX_IN_FLIGHT_OPTIONAL;
 
+/// Work classes are accounting boundaries only. Control work remains on the
+/// daemon's mandatory path and is never admitted by this optional scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CognitiveWorkTier {
+    Control,
+    Decision,
+    Research,
+}
+
+impl CognitiveWorkTier {
+    pub const ALL: [Self; 3] = [Self::Control, Self::Decision, Self::Research];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Control => 0,
+            Self::Decision => 1,
+            Self::Research => 2,
+        }
+    }
+}
+
+/// Shadow-only budget report. Quotas are diagnostics and cannot authorize
+/// work; actual time is accumulated only from accepted worker completions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CognitiveTierBudget {
+    pub quota_us: u64,
+    pub due_jobs: u64,
+    pub selected_jobs: u64,
+    pub deferred_jobs: u64,
+    pub predicted_us: u64,
+    pub actual_us_total: u64,
+    /// Accepted worker time since the preceding scheduler report, not lifetime.
+    pub actual_us_window: u64,
+    pub cancelled_jobs_total: u64,
+    pub cancelled_jobs_window: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CognitiveTierUsageWindow {
+    pub actual_us_by_tier: [u64; 3],
+    pub cancelled_by_tier: [u64; 3],
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CognitiveBudgetSnapshot {
+    pub shadow: bool,
+    pub total_optional_budget_us: u64,
+    pub control_p95_us: u64,
+    /// Due jobs that have no connected daemon consumer and cannot be handed off.
+    pub unwired_due_jobs: u64,
+    pub unwired_due_by_tier: [u64; 3],
+    /// Concrete missing consumers, bounded by JobId::ALL at publication.
+    pub unwired_due_job_ids: Vec<JobId>,
+    pub control: CognitiveTierBudget,
+    pub decision: CognitiveTierBudget,
+    pub research: CognitiveTierBudget,
+    pub blocker: String,
+}
+
+impl CognitiveBudgetSnapshot {
+    pub fn tier(&self, tier: CognitiveWorkTier) -> &CognitiveTierBudget {
+        match tier {
+            CognitiveWorkTier::Control => &self.control,
+            CognitiveWorkTier::Decision => &self.decision,
+            CognitiveWorkTier::Research => &self.research,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum JobId {
@@ -103,6 +175,7 @@ impl JobId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobDescriptor {
     pub id: JobId,
+    pub tier: CognitiveWorkTier,
     pub base_value_q: u32,
     pub target_max_interval_us: u64,
     pub static_floor_us: u64,
@@ -113,6 +186,7 @@ impl JobDescriptor {
     pub const ALL: [Self; JOB_COUNT] = [
         Self {
             id: JobId::GpuImagination,
+            tier: CognitiveWorkTier::Research,
             base_value_q: 8_500,
             target_max_interval_us: 10_000_000,
             static_floor_us: 4_000,
@@ -120,6 +194,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::ReflexReasoningRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 9_800,
             target_max_interval_us: 2_000_000,
             static_floor_us: 2_000,
@@ -127,6 +202,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::WorldModelRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 8_900,
             target_max_interval_us: 5_000_000,
             static_floor_us: 6_000,
@@ -134,6 +210,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::AisRuntimeRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 7_000,
             target_max_interval_us: 30_000_000,
             static_floor_us: 1_500,
@@ -141,6 +218,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::HardwarePrediction,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 7_600,
             target_max_interval_us: 5_000_000,
             static_floor_us: 3_000,
@@ -148,6 +226,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::HoltWintersRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 7_800,
             target_max_interval_us: 5_000_000,
             static_floor_us: 1_000,
@@ -155,6 +234,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::PageReclaimRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 8_100,
             target_max_interval_us: 2_000_000,
             static_floor_us: 2_500,
@@ -162,6 +242,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::PlannerAdviceRefresh,
+            tier: CognitiveWorkTier::Decision,
             base_value_q: 8_000,
             target_max_interval_us: 5_000_000,
             static_floor_us: 2_500,
@@ -169,6 +250,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::PeriodicLearningMaintenance,
+            tier: CognitiveWorkTier::Research,
             base_value_q: 5_500,
             target_max_interval_us: 60_000_000,
             static_floor_us: 5_000,
@@ -176,6 +258,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::TelemetryFlush,
+            tier: CognitiveWorkTier::Research,
             base_value_q: 6_500,
             target_max_interval_us: 10_000_000,
             static_floor_us: 750,
@@ -183,6 +266,7 @@ impl JobDescriptor {
         },
         Self {
             id: JobId::SurvivalSimulation,
+            tier: CognitiveWorkTier::Research,
             // Keep Reflex above this optional worker even when a closed
             // incident gives Survival a strong urgency signal.
             base_value_q: 8_500,
@@ -245,6 +329,9 @@ pub struct SchedulerInputs {
     pub elapsed_since_success_us: [u64; MAX_JOBS],
     pub consecutive_budget_skips: [u32; MAX_JOBS],
     pub cost_estimate_us: [Option<f64>; MAX_JOBS],
+    /// Producer-owned revision of each job's model or policy payload.
+    /// Zero means that the producer has no separately versioned payload.
+    pub model_revision: [u64; MAX_JOBS],
     pub in_flight: usize,
     pub kill_switch: bool,
     pub sleeping: bool,
@@ -264,6 +351,7 @@ impl Default for SchedulerInputs {
             elapsed_since_success_us: [0; MAX_JOBS],
             consecutive_budget_skips: [0; MAX_JOBS],
             cost_estimate_us: [None; MAX_JOBS],
+            model_revision: [0; MAX_JOBS],
             in_flight: 0,
             kill_switch: false,
             sleeping: false,
@@ -337,6 +425,10 @@ impl SchedulerInputs {
         self.cost_estimate_us[job.index()] = Some(estimate_us);
     }
 
+    pub fn set_model_revision(&mut self, job: JobId, revision: u64) {
+        self.model_revision[job.index()] = revision;
+    }
+
     pub fn with_in_flight(mut self, in_flight: usize) -> Self {
         self.in_flight = in_flight;
         self
@@ -362,6 +454,7 @@ pub struct JobPermit {
     pub thermal_power_revision: u64,
     pub process_identity_revision: u64,
     pub generation: u64,
+    pub model_revision: u64,
     pub submitted_mono_us: u64,
     pub deadline_mono_us: u64,
     pub predicted_us: u64,
@@ -405,6 +498,7 @@ pub struct JobCompletion {
     pub thermal_power_revision: u64,
     pub process_identity_revision: u64,
     pub generation: u64,
+    pub model_revision: u64,
     pub deadline_mono_us: u64,
     pub completed_mono_us: u64,
     pub elapsed_us: u32,
@@ -426,6 +520,7 @@ impl JobCompletion {
             thermal_power_revision: permit.thermal_power_revision,
             process_identity_revision: permit.process_identity_revision,
             generation: permit.generation,
+            model_revision: permit.model_revision,
             deadline_mono_us: permit.deadline_mono_us,
             completed_mono_us,
             elapsed_us,
@@ -515,6 +610,23 @@ impl SchedulerHandoffBatch {
         self.permits.is_empty()
     }
 
+    /// A planning-time Survival selection is only a budget reservation, not
+    /// an executable permit. The real short-lived grant must be issued by the
+    /// same scheduler immediately before the optional worker is dispatched.
+    /// The other jobs retain their original (unmodified) deadline/claim path.
+    pub fn partition_deferred_survival(self) -> (Option<JobPermit>, Option<Self>) {
+        let mut deferred = None;
+        let mut immediate = Vec::with_capacity(self.permits.len());
+        for permit in self.permits {
+            if permit.job == JobId::SurvivalSimulation {
+                deferred = Some(permit);
+            } else {
+                immediate.push(permit);
+            }
+        }
+        (deferred, Self::from_permits(immediate))
+    }
+
     fn into_permits(self) -> Vec<JobPermit> {
         self.permits
     }
@@ -531,6 +643,8 @@ pub struct ValueSchedulerMetrics {
     pub budget_us: u64,
     pub predicted_us: u64,
     pub actual_us: u64,
+    pub completed_actual_us_total_by_tier: [u64; 3],
+    pub cancelled_total_by_tier: [u64; 3],
     pub selection_latency_us: u64,
     pub max_selection_latency_us: u64,
     pub completed_total: u64,
@@ -565,6 +679,8 @@ impl Default for ValueSchedulerMetrics {
             budget_us: NOMINAL_BUDGET_US,
             predicted_us: 0,
             actual_us: 0,
+            completed_actual_us_total_by_tier: [0; 3],
+            cancelled_total_by_tier: [0; 3],
             selection_latency_us: 0,
             max_selection_latency_us: 0,
             completed_total: 0,
@@ -593,6 +709,7 @@ impl Default for ValueSchedulerMetrics {
 struct PermitIdentity {
     identity: SnapshotIdentity,
     generation: u64,
+    model_revision: u64,
     submitted_mono_us: u64,
     deadline_mono_us: u64,
     lifecycle: PermitLifecycle,
@@ -635,6 +752,8 @@ pub struct ValueScheduler {
     jobs: [JobState; MAX_JOBS],
     metrics: ValueSchedulerMetrics,
     current_snapshot: Option<SnapshotIdentity>,
+    reported_actual_us_by_tier: [u64; 3],
+    reported_cancelled_by_tier: [u64; 3],
 }
 
 impl ValueScheduler {
@@ -648,6 +767,8 @@ impl ValueScheduler {
             jobs: [JobState::default(); MAX_JOBS],
             metrics,
             current_snapshot: None,
+            reported_actual_us_by_tier: [0; 3],
+            reported_cancelled_by_tier: [0; 3],
         }
     }
 
@@ -662,6 +783,22 @@ impl ValueScheduler {
 
     pub fn metrics(&self) -> &ValueSchedulerMetrics {
         &self.metrics
+    }
+
+    /// Returns accepted worker usage since the previous scheduler report.
+    /// Lifetime counters remain available separately for trend reporting.
+    pub fn take_completed_tier_usage_window(&mut self) -> CognitiveTierUsageWindow {
+        let mut window = CognitiveTierUsageWindow::default();
+        for index in 0..CognitiveWorkTier::ALL.len() {
+            window.actual_us_by_tier[index] = self.metrics.completed_actual_us_total_by_tier[index]
+                .saturating_sub(self.reported_actual_us_by_tier[index]);
+            window.cancelled_by_tier[index] = self.metrics.cancelled_total_by_tier[index]
+                .saturating_sub(self.reported_cancelled_by_tier[index]);
+            self.reported_actual_us_by_tier[index] =
+                self.metrics.completed_actual_us_total_by_tier[index];
+            self.reported_cancelled_by_tier[index] = self.metrics.cancelled_total_by_tier[index];
+        }
+        window
     }
 
     pub fn estimated_cost_us(&self, job: JobId) -> u64 {
@@ -709,7 +846,7 @@ impl ValueScheduler {
         self.current_snapshot = Some(snapshot.identity());
         self.metrics.completions_seen = 0;
         self.metrics.actual_us = 0;
-        self.expire_stale_active(snapshot.identity());
+        self.expire_stale_active(snapshot.identity(), &inputs.model_revision);
         let blocked = self.phase == SchedulerPhase::Disabled
             || inputs.kill_switch
             || inputs.sleeping
@@ -825,6 +962,7 @@ impl ValueScheduler {
                     state.active = Some(PermitIdentity {
                         identity,
                         generation,
+                        model_revision: inputs.model_revision[candidate.job.index()],
                         submitted_mono_us,
                         deadline_mono_us,
                         lifecycle: PermitLifecycle::Pending,
@@ -843,6 +981,7 @@ impl ValueScheduler {
                     thermal_power_revision: snapshot.thermal_power_revision,
                     process_identity_revision: snapshot.process_identity_revision,
                     generation,
+                    model_revision: inputs.model_revision[candidate.job.index()],
                     submitted_mono_us,
                     deadline_mono_us,
                     predicted_us: candidate.cost_us,
@@ -890,6 +1029,7 @@ impl ValueScheduler {
         if active.lifecycle != PermitLifecycle::Pending
             || active.identity != permit.identity()
             || active.generation != permit.generation
+            || active.model_revision != permit.model_revision
             || active.submitted_mono_us != permit.submitted_mono_us
             || active.deadline_mono_us != permit.deadline_mono_us
         {
@@ -918,6 +1058,88 @@ impl ValueScheduler {
         SchedulerHandoffBatch::from_permits(claimed)
     }
 
+    /// Convert a *never executable* same-cycle Survival budget reservation
+    /// into a fresh, one-use permit. This is a new issuance with a new
+    /// generation and original budgeted cost, NOT extension of an expired
+    /// executable permit. Only the daemon's owner may pass a fresh policy and
+    /// hardware-protection gate. The reservation is consumed even on refusal.
+    pub fn issue_deferred_survival(
+        &mut self,
+        reservation: JobPermit,
+        issued_mono_us: u64,
+        current: SnapshotIdentity,
+        model_generation: u64,
+        safe_now: bool,
+    ) -> Option<JobPermit> {
+        if reservation.job != JobId::SurvivalSimulation {
+            return None;
+        }
+        let reserved = self.jobs[JobId::SurvivalSimulation.index()].active;
+        let still_reserved = reserved.is_some_and(|active| {
+            active.lifecycle == PermitLifecycle::Pending
+                && active.identity == reservation.identity()
+                && active.generation == reservation.generation
+                && active.model_revision == reservation.model_revision
+                && active.submitted_mono_us == reservation.submitted_mono_us
+                && active.deadline_mono_us == reservation.deadline_mono_us
+        });
+        if !still_reserved {
+            return None;
+        }
+        let authorized = self.phase == SchedulerPhase::Active
+            && safe_now
+            && reservation.should_execute
+            && self.current_snapshot == Some(current)
+            && reservation.identity() == current
+            && reservation.model_revision == model_generation
+            && reservation.predicted_us >= JobId::SurvivalSimulation.descriptor().static_floor_us
+            && reservation.predicted_us <= self.metrics.budget_us
+            && reservation
+                .deadline_mono_us
+                .checked_sub(reservation.submitted_mono_us)
+                == Some(reservation.predicted_us);
+        let fresh = if authorized {
+            checked_next_generation(reservation.generation).and_then(|generation| {
+                let deadline = issued_mono_us.checked_add(reservation.predicted_us)?;
+                Some((generation, deadline))
+            })
+        } else {
+            None
+        };
+        let Some((generation, deadline_mono_us)) = fresh else {
+            self.release_pending(&reservation, PendingRelease::Discarded);
+            self.refresh_in_flight_metric();
+            return None;
+        };
+        let mut permit = reservation;
+        permit.generation = generation;
+        permit.submitted_mono_us = issued_mono_us;
+        permit.deadline_mono_us = deadline_mono_us;
+        let state = &mut self.jobs[JobId::SurvivalSimulation.index()];
+        state.generation = generation;
+        state.active = Some(PermitIdentity {
+            identity: current,
+            generation,
+            model_revision: permit.model_revision,
+            submitted_mono_us: issued_mono_us,
+            deadline_mono_us,
+            lifecycle: PermitLifecycle::Running,
+        });
+        self.refresh_in_flight_metric();
+        Some(permit)
+    }
+
+    pub fn discard_deferred_survival(&mut self, reservation: JobPermit) -> bool {
+        if reservation.job != JobId::SurvivalSimulation {
+            return false;
+        }
+        let discarded = self.release_pending(&reservation, PendingRelease::Discarded);
+        if discarded {
+            self.refresh_in_flight_metric();
+        }
+        discarded
+    }
+
     /// Cancels work that was published but never claimed by the daemon.
     pub fn discard_handoff(&mut self, batch: SchedulerHandoffBatch) -> usize {
         let discarded = batch
@@ -939,6 +1161,7 @@ impl ValueScheduler {
                 && active.identity.thermal_power_revision == completion.thermal_power_revision
                 && active.identity.process_identity_revision == completion.process_identity_revision
                 && active.generation == completion.generation
+                && active.model_revision == completion.model_revision
                 && active.deadline_mono_us == completion.deadline_mono_us
         });
         let revision_is_current = self.current_snapshot.is_some_and(|current| {
@@ -996,7 +1219,14 @@ impl ValueScheduler {
             .metrics
             .actual_us
             .saturating_add(u64::from(completion.elapsed_us));
-        self.update_cost(completion.job, completion.elapsed_us);
+        let tier_index = completion.job.descriptor().tier.index();
+        self.metrics.completed_actual_us_total_by_tier[tier_index] =
+            self.metrics.completed_actual_us_total_by_tier[tier_index]
+                .saturating_add(u64::from(completion.elapsed_us));
+        // A permit returned before preparation is not a measured zero-cost run.
+        if completion.status != JobCompletionStatus::Cancelled || completion.elapsed_us != 0 {
+            self.update_cost(completion.job, completion.elapsed_us);
+        }
         match completion.status {
             JobCompletionStatus::Succeeded => {
                 self.jobs[completion.job.index()].last_success_sequence =
@@ -1007,6 +1237,8 @@ impl ValueScheduler {
                 self.metrics.failed_total = self.metrics.failed_total.saturating_add(1)
             }
             JobCompletionStatus::Cancelled => {
+                self.metrics.cancelled_total_by_tier[tier_index] =
+                    self.metrics.cancelled_total_by_tier[tier_index].saturating_add(1);
                 self.metrics.cancelled_total = self.metrics.cancelled_total.saturating_add(1)
             }
             JobCompletionStatus::TimedOut => {
@@ -1022,6 +1254,7 @@ impl ValueScheduler {
             active.lifecycle == PermitLifecycle::Pending
                 && active.identity == permit.identity()
                 && active.generation == permit.generation
+                && active.model_revision == permit.model_revision
                 && active.submitted_mono_us == permit.submitted_mono_us
                 && active.deadline_mono_us == permit.deadline_mono_us
         });
@@ -1052,8 +1285,12 @@ impl ValueScheduler {
             .count() as u64;
     }
 
-    fn expire_stale_active(&mut self, current: SnapshotIdentity) {
-        for state in &mut self.jobs {
+    fn expire_stale_active(
+        &mut self,
+        current: SnapshotIdentity,
+        current_model_revisions: &[u64; MAX_JOBS],
+    ) {
+        for (index, state) in self.jobs.iter_mut().enumerate() {
             let expired = state.active.is_some_and(|active| {
                 active.identity.snapshot_id.daemon_epoch != current.snapshot_id.daemon_epoch
                     || active.identity.workload_id != current.workload_id
@@ -1066,6 +1303,7 @@ impl ValueScheduler {
                         .sequence
                         .saturating_sub(active.identity.snapshot_id.sequence)
                         > 2
+                    || active.model_revision != current_model_revisions[index]
             });
             if expired {
                 state.active = None;
@@ -1278,6 +1516,43 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_unprepared_permit_does_not_train_cost_or_failure() {
+        let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+        let plan = scheduler.plan(&fixture_snapshot(1), SchedulerInputs::nominal_all_due());
+        let batch = SchedulerHandoffBatch::from_plan(&plan).unwrap();
+        let claimed = scheduler
+            .claim_handoff(batch, plan.permits[0].submitted_mono_us + 1)
+            .unwrap();
+        let p = &claimed.permits()[0];
+        let before = scheduler.jobs[p.job.index()];
+        let completion = JobCompletion::from_permit(
+            p,
+            p.submitted_mono_us + 2,
+            0,
+            JobCompletionStatus::Cancelled,
+        );
+        assert_eq!(
+            scheduler.complete(completion),
+            CompletionDisposition::Accepted
+        );
+        let after = scheduler.jobs[p.job.index()];
+        assert_eq!(
+            (
+                before.ewma_us,
+                before.last_observed_us,
+                before.last_success_sequence
+            ),
+            (
+                after.ewma_us,
+                after.last_observed_us,
+                after.last_success_sequence
+            )
+        );
+        assert_eq!(scheduler.metrics().cancelled_total, 1);
+        assert_eq!(scheduler.metrics().failed_total, 0);
+    }
+
+    #[test]
     fn shadow_plan_never_exposes_a_handoff() {
         let mut scheduler = ValueScheduler::new(SchedulerPhase::Shadow);
         let plan = scheduler.plan(&fixture_snapshot(1), SchedulerInputs::nominal_all_due());
@@ -1320,6 +1595,124 @@ mod tests {
         assert_eq!(scheduler.metrics().in_flight_jobs, 0);
         assert_eq!(scheduler.metrics().timed_out_total, 1);
         assert_eq!(scheduler.metrics().completed_total, 0);
+    }
+
+    #[test]
+    fn survival_planning_reservation_is_not_a_rebased_expired_executable_permit() {
+        let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+        let plan = scheduler.plan(
+            &fixture_snapshot(1),
+            SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &[JobId::SurvivalSimulation]),
+        );
+        let (reservation, immediate) = SchedulerHandoffBatch::from_plan(&plan)
+            .unwrap()
+            .partition_deferred_survival();
+        assert!(immediate.is_none());
+        let reserved = reservation.unwrap();
+        assert_eq!(reserved.predicted_us, plan.predicted_us);
+        let old_deadline = reserved.deadline_mono_us;
+        let claim_at = old_deadline + 100_000;
+        let issued = scheduler
+            .issue_deferred_survival(
+                reserved.clone(),
+                claim_at,
+                reserved.identity(),
+                reserved.model_revision,
+                true,
+            )
+            .expect("same-cycle reserved cost, newly issued deadline");
+        assert_eq!(issued.submitted_mono_us, claim_at);
+        assert_eq!(issued.deadline_mono_us, claim_at + reserved.predicted_us);
+        assert_ne!(issued.generation, reserved.generation);
+        assert_eq!(issued.predicted_us, reserved.predicted_us);
+        assert_eq!(
+            scheduler.complete(JobCompletion::from_permit(
+                &reserved,
+                reserved.deadline_mono_us,
+                1,
+                JobCompletionStatus::Succeeded,
+            )),
+            CompletionDisposition::Stale,
+            "the unissued provisional reservation can never ACK a worker"
+        );
+        assert!(scheduler
+            .issue_deferred_survival(
+                reserved,
+                claim_at + 1,
+                issued.identity(),
+                issued.model_revision,
+                true
+            )
+            .is_none());
+        assert_eq!(
+            scheduler.complete(JobCompletion::from_permit(
+                &issued,
+                issued.submitted_mono_us + 1,
+                1,
+                JobCompletionStatus::Succeeded,
+            )),
+            CompletionDisposition::Accepted
+        );
+        assert_eq!(scheduler.metrics().in_flight_jobs, 0);
+        assert_eq!(scheduler.metrics().success_total, 1);
+    }
+
+    #[test]
+    fn survival_reserved_budget_rejects_foreign_epoch_model_protection_and_replay() {
+        for case in 0..5 {
+            let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+            let plan = scheduler.plan(
+                &fixture_snapshot(1),
+                SchedulerInputs::with_due_jobs(
+                    SchedulerLevel::Nominal,
+                    &[JobId::SurvivalSimulation],
+                ),
+            );
+            let reserved = plan.permits[0].clone();
+            let mut identity = reserved.identity();
+            let mut generation = reserved.model_revision;
+            let safe = case != 2;
+            if case == 0 {
+                identity.snapshot_id.daemon_epoch += 1;
+            }
+            if case == 1 {
+                generation += 1;
+            }
+            if case == 3 {
+                identity.workload_id += 1;
+            }
+            if case == 4 {
+                identity.process_identity_revision += 1;
+            }
+            assert!(scheduler
+                .issue_deferred_survival(reserved.clone(), 100_000, identity, generation, safe)
+                .is_none());
+            assert_eq!(scheduler.metrics().in_flight_jobs, 0);
+            assert!(!scheduler.discard_deferred_survival(reserved));
+        }
+    }
+
+    #[test]
+    fn survival_reserved_insufficient_budget_does_not_create_running_work() {
+        let mut scheduler = ValueScheduler::new(SchedulerPhase::Active);
+        let plan = scheduler.plan(
+            &fixture_snapshot(1),
+            SchedulerInputs::with_due_jobs(SchedulerLevel::Nominal, &[JobId::SurvivalSimulation]),
+        );
+        let reserved = plan.permits[0].clone();
+        // A mutated request cannot inflate the budget originally allocated.
+        let mut forged = reserved.clone();
+        forged.predicted_us = scheduler.metrics().budget_us.saturating_add(1);
+        assert!(scheduler
+            .issue_deferred_survival(
+                forged,
+                100_000,
+                reserved.identity(),
+                reserved.model_revision,
+                true,
+            )
+            .is_none());
+        assert_eq!(scheduler.metrics().in_flight_jobs, 0);
     }
 
     fn predicted(plan: &SchedulerPlan, job: JobId) -> Option<u64> {

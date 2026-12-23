@@ -417,6 +417,28 @@ test_deploy_retries_transient_service_bootstrap_failures() (
         "deployed daemon after transient bootstrap failures"
 )
 
+test_deploy_waits_for_stable_context_agent() (
+    set -eu
+    new_fixture
+    printf '%s\n' 2 > "$root/context-readiness-failures-remaining"
+    deploy_fixture
+    assert_file_content "$root/context-readiness-failures-remaining" 0 "agent readiness retries"
+    assert_eq 4 "$(/bin/cat "$root/context-readiness-attempts")" "two stable agent samples"
+)
+
+test_deploy_rejects_an_agent_that_never_initializes() (
+    set -eu
+    new_fixture
+    : > "$root/fail-context-readiness"
+    set +e
+    run_deploy_helper > "$root/deploy.stdout" 2> "$root/deploy.stderr"
+    status=$?
+    set -e
+    assert_eq 70 "$status" "agent initialization failure"
+    assert_contains "context agent did not become stably running" "$root/deploy.stderr" "agent diagnostic"
+    assert_file_content "$root/usr/local/libexec/apollo-optimizerd" daemon-old "failed deploy restoration"
+)
+
 test_mid_copy_failure_restores_complete_previous_release() (
     set -eu
     new_fixture
@@ -474,6 +496,56 @@ test_rollback_rejects_malformed_manifest() (
         "daemon after rejected malformed manifest"
 )
 
+test_rollback_refuses_missing_expected_learned_state_before_service_changes() (
+    set -eu
+    new_fixture
+    deploy_fixture
+    only_backup
+    /bin/rm -f "$backup/learned_state.json"
+    set +e
+    run_helper rollback "$backup" > "$root/rollback.stdout" 2> "$root/rollback.stderr"
+    status=$?
+    set -e
+    assert_eq 65 "$status" "missing expected learned-state backup exit"
+    assert_file_content "$root/usr/local/libexec/apollo-optimizerd" daemon-new \
+        "do not alter deployed daemon if rollback backup is incomplete"
+    assert_file_content "$root/var/lib/apollo/learned_state.json" \
+        '{"version":2,"marker":"state-current"}' "current state preserved"
+)
+
+test_manifest_hashes_copied_state_not_racy_live_state() (
+    set -eu
+    new_fixture
+    # In test mode mutate the live file after copying the backup, before
+    # manifest generation. A live hash would make the backup un-restorable.
+    : > "$root/mutate-live-state-before-manifest"
+    deploy_fixture
+    only_backup
+    assert_eq "$(sha256 "$backup/learned_state.json")" \
+        "$(manifest_value "$backup/manifest" learned_state_sha256)" \
+        "manifest should seal copied state bytes"
+    assert_eq "$(sha256 "$backup/learned_state.json.previous")" \
+        "$(manifest_value "$backup/manifest" learned_state_previous_sha256)" \
+        "manifest should seal copied previous state bytes"
+)
+
+test_bootout_failure_tries_scoped_restore_before_returning() (
+    set -eu
+    new_fixture
+    : > "$root/fail-bootout-once"
+    set +e
+    run_deploy_helper > "$root/deploy.stdout" 2> "$root/deploy.stderr"
+    status=$?
+    set -e
+    assert_eq 70 "$status" "bootout transaction error"
+    assert_contains "previous release restored" "$root/deploy.stderr" \
+        "restoration attempted before returning"
+    assert_file_content "$root/usr/local/libexec/apollo-optimizerd" daemon-old \
+        "prior daemon retained"
+    assert_file_content "$root/var/lib/apollo/learned_state.json" \
+        '{"version":2,"marker":"state-current"}' "state preserved"
+)
+
 run_test() {
     TESTS_RUN=$((TESTS_RUN + 1))
     name=$1
@@ -510,10 +582,18 @@ run_test "deploy waits for transient runtime readiness" \
     test_deploy_waits_for_transient_runtime_readiness
 run_test "deploy retries transient service bootstrap failures" \
     test_deploy_retries_transient_service_bootstrap_failures
+run_test "deploy waits for stable context agent" test_deploy_waits_for_stable_context_agent
+run_test "deploy rejects never-initialized context agent" test_deploy_rejects_an_agent_that_never_initializes
 run_test "mid-copy failure restores the complete previous release" \
     test_mid_copy_failure_restores_complete_previous_release
 run_test "rollback rejects a malformed manifest" \
     test_rollback_rejects_malformed_manifest
+run_test "rollback rejects missing expected state without touching services" \
+    test_rollback_refuses_missing_expected_learned_state_before_service_changes
+run_test "backup manifest hashes copied state after concurrent live update" \
+    test_manifest_hashes_copied_state_not_racy_live_state
+run_test "bootout failure triggers restoration, not early shell exit" \
+    test_bootout_failure_tries_scoped_restore_before_returning
 
 echo "1..$TESTS_RUN"
 [ "$TESTS_FAILED" -eq 0 ] || exit 1

@@ -1,5 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const vm = require('node:vm');
 
 const {
   MAX_MESSAGE_BYTES,
@@ -11,6 +13,152 @@ const {
 } = require('../extensions/apollo-webflow-chromium/protocol.js');
 
 const FORBIDDEN = ['url', 'origin', 'title', 'text', 'cookie', 'header', 'body', 'dom', 'host', 'path'];
+
+function contentHarness() {
+  const observers = new Map();
+  const listeners = new Map();
+  const timers = new Map();
+  const reports = [];
+  let now = 0;
+  let nextTimer = 0;
+  const navigation = { responseStart: 20, domContentLoadedEventEnd: 0, loadEventEnd: 0 };
+  const context = {
+    ApolloWebFlowProtocol: require('../extensions/apollo-webflow-chromium/protocol.js'),
+    PerformanceObserver: function(callback) { this.observe = ({ type }) => observers.set(type, callback); },
+    performance: { now: () => now, timeOrigin: 0, getEntriesByType: () => [navigation] },
+    setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, due: now + delay }); return id; },
+    clearTimeout: (id) => timers.delete(id),
+    addEventListener: (name, callback) => listeners.set(name, callback),
+    chrome: { runtime: { id: 'contract', sendMessage: (message) => { reports.push(message); return Promise.resolve(); } } },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extensions/apollo-webflow-chromium/content.js'), 'utf8'), context);
+  return {
+    reports, navigation,
+    paint(at) { now = at; observers.get('paint')({ getEntries: () => [{ name: 'first-contentful-paint', startTime: at }] }); },
+    largestPaint(at) { now = at; observers.get('largest-contentful-paint')({ getEntries: () => [{ startTime: at }] }); },
+    load(at) { now = at; navigation.loadEventEnd = at; navigation.domContentLoadedEventEnd = at - 100; listeners.get('load')(); },
+    advance(at) { now = at; for (const [id, timer] of timers) { if (timer.due <= at) { timers.delete(id); timer.callback(); } } },
+    restore() { listeners.get('pagehide')(); listeners.get('pageshow')({ persisted: true }); },
+  };
+}
+
+test('FCP reports partial vitals without claiming load or DOM completion', () => {
+  const page = contentHarness();
+  page.paint(100);
+  page.advance(850);
+  assert.equal(page.reports.length, 1);
+  assert.equal(page.reports[0].navigationComplete, false);
+  assert.equal(page.reports[0].metrics.fcpMs, 100);
+  assert.equal(page.reports[0].metrics.loadMs, undefined);
+  assert.equal(page.reports[0].metrics.domReadyMs, undefined);
+  page.load(3000);
+  page.advance(3750);
+  assert.equal(page.reports[1].navigationComplete, true);
+  assert.equal(page.reports[1].metrics.loadMs, 3000);
+});
+
+test('a late largest paint reaches the daemon even with no new input or load', () => {
+  const page = contentHarness();
+  page.paint(100);
+  page.advance(850);
+  page.largestPaint(1400);
+  page.advance(2200);
+  assert.equal(page.reports.length, 2);
+  assert.equal(page.reports[1].metrics.lcpMs, 1400);
+  assert.equal(page.reports[1].navigationComplete, false);
+});
+
+test('restored documents do not present the original load and paint as a new measurement', () => {
+  const page = contentHarness();
+  page.paint(100);
+  page.load(400);
+  page.advance(1150);
+  assert.equal(page.reports.at(-1).metrics.loadMs, 400);
+  page.restore();
+  page.advance(10000);
+  assert.equal(page.reports.at(-1).metrics.loadMs, undefined);
+  assert.equal(page.reports.at(-1).metrics.fcpMs, undefined);
+  assert.equal(page.reports.at(-1).metrics.ttfbMs, undefined);
+});
+
+test('a periodic report while a slow page loads is nonterminal', () => {
+  const page = contentHarness();
+  page.advance(10_000);
+  assert.equal(page.reports[0].navigationComplete, false);
+  assert.equal(page.reports[0].metrics.loadMs, undefined);
+  page.load(30_000);
+  page.advance(30_750);
+  assert.equal(page.reports[1].navigationComplete, true);
+});
+
+test('the closed v2 schema accepts passive vitals separately from settled', () => {
+  assert.equal(buildEvent({ ...ids(), sequence: 1, phase: 'vitals', source: 'extension-vitals' }).phase, 'vitals');
+});
+
+test('the background forwards partial and legacy reports as vitals, completed reports as settled', async () => {
+  const listeners = {};
+  const nativeEvents = [];
+  const event = (name) => ({ addListener: (callback) => { listeners[name] = callback; } });
+  const chrome = {
+    webNavigation: Object.fromEntries(['onBeforeNavigate', 'onCommitted', 'onDOMContentLoaded', 'onCompleted', 'onErrorOccurred'].map((name) => [name, event(name)])),
+    tabs: { onRemoved: event('removed') },
+    storage: { local: { get: async () => ({ siteSecret: Array(32).fill(7), siteSecretCreated: Date.now() }) } },
+    runtime: {
+      onMessage: event('message'), onStartup: event('startup'), onInstalled: event('installed'),
+      connectNative: () => ({ onDisconnect: { addListener() {} }, postMessage: (message) => nativeEvents.push(message) }),
+    },
+    action: { onClicked: event('clicked') },
+  };
+  vm.runInNewContext(fs.readFileSync(require.resolve('../extensions/apollo-webflow-chromium/background.js'), 'utf8'), {
+    importScripts() {}, ApolloWebFlowProtocol: require('../extensions/apollo-webflow-chromium/protocol.js'),
+    chrome, URL, TextEncoder, crypto: { subtle: {
+      importKey: async () => true,
+      sign: async (_algorithm, _key, bytes) => Array(16).fill(new TextDecoder().decode(bytes).includes('final.example') ? 2 : 1),
+    } },
+  });
+  listeners.onBeforeNavigate({ frameId: 0, tabId: 1, url: 'https://start.example/' });
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  await flush();
+  listeners.onCommitted({ frameId: 0, tabId: 1, documentId: 'old-document', url: 'https://final.example/' });
+  await flush();
+  assert.equal(nativeEvents[0].site_bucket, undefined, 'a pending URL is not the document origin');
+  assert.equal(nativeEvents[1].site_bucket[0], 2, 'bind the bucket to the final document');
+  const sender = { tab: { id: 1 }, frameId: 0, documentId: 'old-document' };
+  listeners.message({ type: 'apollo-webflow-vitals', navigationComplete: false, metrics: { fcpMs: 100 } }, sender);
+  await flush();
+  assert.equal(nativeEvents.at(-1).phase, 'vitals');
+  assert.equal(nativeEvents.at(-1).metrics.first_contentful_paint_ms, 100);
+  listeners.message({ type: 'apollo-webflow-vitals', metrics: {} }, sender);
+  await flush();
+  assert.equal(nativeEvents.at(-1).phase, 'vitals');
+  listeners.message({ type: 'apollo-webflow-vitals', navigationComplete: true, metrics: { loadMs: 3000 } }, sender);
+  await flush();
+  assert.equal(nativeEvents.at(-1).phase, 'settled');
+  assert.equal(nativeEvents.at(-1).metrics.load_ms, 3000);
+
+  listeners.onBeforeNavigate({ frameId: 0, tabId: 1 });
+  await flush();
+  const awaitingCommit = nativeEvents.length;
+  listeners.message({ type: 'apollo-webflow-vitals', metrics: { loadMs: 9000 } }, sender);
+  await flush();
+  assert.equal(nativeEvents.length, awaitingCommit, 'outgoing page cannot populate the pending navigation');
+
+  listeners.onCommitted({ frameId: 0, tabId: 1, documentId: 'new-document' });
+  await flush();
+  const committed = nativeEvents.length;
+  const vitals = { type: 'apollo-webflow-vitals', metrics: { fcpMs: 700 } };
+  listeners.message(vitals, sender);
+  listeners.message(vitals, { ...sender, documentId: 'new-document', frameId: 1 });
+  listeners.onCompleted({ tabId: 1, frameId: 0, documentId: 'old-document' });
+  await flush();
+  assert.equal(nativeEvents.length, committed, 'only the committed top frame may provide data');
+
+  listeners.message(vitals, { ...sender, documentId: 'new-document' });
+  await flush();
+  assert.equal(nativeEvents.length, committed + 1);
+  assert.equal(nativeEvents.at(-1).metrics.first_contentful_paint_ms, 700);
+  assert.ok(!JSON.stringify(nativeEvents).includes('new-document'), 'document IDs stay in the worker');
+});
 
 function ids() {
   return {
@@ -77,6 +225,26 @@ test('metrics are clamped and unknown fields are discarded', () => {
   });
 });
 
+test('paint milestone remains an optional bounded navigation measurement, distinct from usability', () => {
+  assert.deepEqual(normalizeMetrics({ fcpMs: 315.3 }), { first_contentful_paint_ms: 315 });
+  assert.deepEqual(normalizeMetrics({ fcpMs: Infinity }), {});
+  assert.deepEqual(normalizeMetrics({ fcpMs: -50 }), { first_contentful_paint_ms: 0 });
+  const content = require('node:fs').readFileSync('extensions/apollo-webflow-chromium/content.js', 'utf8');
+  assert.ok(content.includes("observe('paint'"));
+  assert.ok(content.includes("entry.name === 'first-contentful-paint'"));
+  assert.ok(!content.includes('contentUsableMs'));
+  assert.deepEqual(normalizeMetrics({ paintSupported: false }), { paint_supported: false });
+  assert.deepEqual(normalizeMetrics({ paintSupported: true }), { paint_supported: true });
+  assert.ok(content.includes('{ durationThreshold: 16 }'));
+});
+
+test('unimplemented page collectors remain unavailable instead of reporting zero', () => {
+  const content = require('node:fs').readFileSync('extensions/apollo-webflow-chromium/content.js', 'utf8');
+  for (const name of ['clsMilli', 'longTaskCount', 'longTaskTotalMs', 'resourceCount', 'transferBytes']) {
+    assert.ok(content.includes(name + ': undefined,'), name);
+  }
+});
+
 test('oversized or malformed events fail closed', () => {
   assert.throws(() => buildEvent({ ...ids(), sequence: 0, phase: 'started', source: 'extension-lifecycle' }));
   assert.throws(() => buildEvent({ ...ids(), sequence: 1, phase: 'invented', source: 'extension-lifecycle' }));
@@ -121,6 +289,7 @@ const {
   foldInteractions,
   inpEstimateMs,
   componentTotals,
+  interactionLatencyHistogram,
   MAX_TRACKED_INTERACTIONS,
 } = require('../extensions/apollo-webflow-chromium/protocol.js');
 
@@ -209,6 +378,22 @@ test('late entries update an existing interaction only when longer', () => {
   assert.equal(second.interactions.get(1).totalMs, 200);
   const third = foldInteractions([entry({ duration: 260 })], second);
   assert.equal(third.interactions.get(1).totalMs, 260);
+});
+
+test('a revised interaction moves buckets without adding another observation', () => {
+  const first = foldInteractions([entry({ duration: 32 })]);
+  assert.deepEqual(interactionLatencyHistogram(first.interactions), [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+  const second = foldInteractions([entry({ duration: 90 })], first);
+  const histogram = interactionLatencyHistogram(second.interactions);
+  assert.deepEqual(histogram, [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
+
+  const payload = { ...ids(), sequence: 1, phase: 'vitals', source: 'extension-vitals' };
+  const publish = (count, dropped) => buildEvent({
+    ...payload, metrics: { interactionCount: count, interactionsDropped: dropped, interactionLatencyHistogram: histogram },
+  }).metrics.interaction_latency_histogram;
+  assert.deepEqual(publish(1, 0), histogram);
+  assert.equal(publish(2, 0), undefined);
+  assert.equal(publish(1, 1), undefined);
 });
 
 test('duplicate identical entries do not inflate the interaction count', () => {

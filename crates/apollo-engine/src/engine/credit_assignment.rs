@@ -110,7 +110,7 @@ impl AttributedOutcome {
         } else {
             let mut confidence = outcome.observed_metrics().quality;
             confidence = discount_for_confounders(confidence, &self.confounders);
-            if !self.competing_actions.is_empty() {
+            if outcome.intervention_overlap() || !self.competing_actions.is_empty() {
                 confidence *= 1.0 - f64::from(EXTERNAL_BLAME_PENALTY);
             }
             AttributionConfidence::Known(confidence)
@@ -175,7 +175,7 @@ pub fn attribute(outcome: &ObservedOutcome, cohort: &[ObservedOutcome]) -> Attri
 
     let mut confidence = outcome.observed_metrics().quality;
     confidence = discount_for_confounders(confidence, &confounders);
-    if !competing_actions.is_empty() {
+    if outcome.intervention_overlap() || !competing_actions.is_empty() {
         // Presence of rivals is a confounder of attribution, not a reason to
         // carve the measured effect into equal shares. Same discount the graph
         // already applies to a blamed edge.

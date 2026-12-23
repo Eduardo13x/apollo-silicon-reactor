@@ -37,9 +37,14 @@ OUT_DIR = Path.home() / ".apollo-audit" / "scenarios"
 # Everything the episode record in the spec asks for that can be read without
 # inventing it. Anything Apollo does not publish is absent rather than zero.
 SAMPLED = [
+    "daemon_epoch",
     "cycles",
     "memory_pressure",
     "p95_cycle_ms",
+    "user_interaction_p95_ms",
+    "gpu_active_residency",
+    "ioreport_available",
+    "swap_total_bytes",
     "ais_score",
     "continuity_state",
     "continuity_reason",

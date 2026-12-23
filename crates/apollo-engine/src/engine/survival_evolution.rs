@@ -955,6 +955,17 @@ impl VerifiedSurvivalSimulation {
         Self { request, result }
     }
 
+    /// A short-lived optional permit can expire while the worker is queued or
+    /// searching. No partial search result is an authenticated simulation.
+    /// The daemon supplies a physical deadline and a revocable dispatch guard.
+    pub fn run_guarded(
+        request: SurvivalSimulationRequest,
+        mut still_authorized: impl FnMut() -> bool,
+    ) -> Option<Self> {
+        let result = simulate_request_guarded(&request, &mut still_authorized)?;
+        Some(Self { request, result })
+    }
+
     pub fn result(&self) -> &SurvivalSimulationResult {
         &self.result
     }
@@ -1445,11 +1456,12 @@ fn sanitize_episode(mut episode: SurvivalEpisode) -> Option<SurvivalEpisode> {
     }
     let episode_authority_eligible = episode.authority_eligible;
     for decision in &mut episode.decisions {
+        // Older checkpoints may have treated a local `Reverted` label as
+        // proof of complete recovery. This persisted record has no exact
+        // Applied parent or per-effect ACK, so it must not be resurrected
+        // into Survival component credit by a matching origin/schema.
         decision.authority_eligible &= episode_authority_eligible
-            && matches!(
-                decision.disposition,
-                DecisionDisposition::Applied | DecisionDisposition::Reverted
-            )
+            && decision.disposition == DecisionDisposition::Applied
             && decision_cycles_valid(decision.proposed_cycle, decision.observed_cycle, u64::MAX);
         decision.survival_support = decision
             .survival_support
@@ -2336,10 +2348,11 @@ impl SurvivalEvolutionEngine {
             // This bit is a projection of already-proven local attribution
             // and a clean treatment. Applied and cleanly reverted treatments
             // may carry it; every other terminal disposition is descriptive.
-            projected.authority_eligible &= matches!(
-                projected.disposition,
-                DecisionDisposition::Applied | DecisionDisposition::Reverted
-            );
+            // A recovered effect's own local `Reverted` receipt can be
+            // retained descriptively. Survival has not joined that receipt
+            // to ALL EffectLedger members and the original Applied parent;
+            // do not let an in-memory caller bypass the daemon's same rule.
+            projected.authority_eligible &= projected.disposition == DecisionDisposition::Applied;
             let changed = match locations[0] {
                 EpisodeLocation::Active => {
                     let active = self.active.as_mut().expect("active attribution location");
@@ -2387,14 +2400,15 @@ impl SurvivalEvolutionEngine {
     ) -> SurvivalGoldJoinOutcome {
         let pair_id = observation.pair_id;
         let outcome = self.join_pair_gold_inner(installation_id, current_cycle, observation);
-        if outcome == SurvivalGoldJoinOutcome::Rejected && pair_id != 0 {
-            if !self.rejected_pair_gold_ids.contains(&pair_id) {
-                if self.rejected_pair_gold_ids.len() >= MAX_PAIR_GOLD_TERMINALS {
-                    self.rejected_pair_gold_ids.pop_front();
-                }
-                self.rejected_pair_gold_ids.push_back(pair_id);
-                self.persistence_revision = self.persistence_revision.saturating_add(1);
+        if outcome == SurvivalGoldJoinOutcome::Rejected
+            && pair_id != 0
+            && !self.rejected_pair_gold_ids.contains(&pair_id)
+        {
+            if self.rejected_pair_gold_ids.len() >= MAX_PAIR_GOLD_TERMINALS {
+                self.rejected_pair_gold_ids.pop_front();
             }
+            self.rejected_pair_gold_ids.push_back(pair_id);
+            self.persistence_revision = self.persistence_revision.saturating_add(1);
         }
         outcome
     }
@@ -3297,7 +3311,13 @@ impl SurvivalEvolutionEngine {
         result: SurvivalSimulationResult,
         oracle_verified: bool,
     ) -> bool {
-        if kill_switch || sleeping {
+        if kill_switch
+            || sleeping
+            || matches!(
+                self.lifecycle,
+                SurvivalLifecycle::Active | SurvivalLifecycle::Recovering
+            )
+        {
             self.in_flight_simulation = None;
             self.rejected_stale_results = self.rejected_stale_results.saturating_add(1);
             return false;
@@ -3938,6 +3958,17 @@ fn bounded_candidates(candidates: &[StrategyStep]) -> Vec<StrategyStep> {
 /// receives and returns data only; strategy insertion happens exclusively in
 /// `SurvivalEvolutionEngine::accept_simulation_result`.
 pub fn simulate_request(request: &SurvivalSimulationRequest) -> SurvivalSimulationResult {
+    simulate_request_guarded(request, &mut || true)
+        .expect("unrestricted deterministic simulation cannot be cancelled")
+}
+
+fn simulate_request_guarded(
+    request: &SurvivalSimulationRequest,
+    still_authorized: &mut dyn FnMut() -> bool,
+) -> Option<SurvivalSimulationResult> {
+    if !still_authorized() {
+        return None;
+    }
     let candidates = bounded_candidates(&request.candidates);
     let eligible = request.episode.closure == Some(EpisodeClosure::Closed)
         && request.deadline_mono_ms >= request.captured_mono_ms;
@@ -3945,16 +3976,20 @@ pub fn simulate_request(request: &SurvivalSimulationRequest) -> SurvivalSimulati
     let available_source_mask = model_advice.map_or(0, |advice| advice.available_source_mask);
     let steps = if eligible {
         let allowed = eligible_candidates(&candidates, model_advice, available_source_mask);
-        deterministic_beam_search(
+        deterministic_beam_search_guarded(
             &request.episode,
             &allowed,
             model_advice,
             available_source_mask,
-        )
+            still_authorized,
+        )?
     } else {
         Vec::new()
     };
     let evaluation = model_evaluation(&steps, model_advice, available_source_mask);
+    if !still_authorized() {
+        return None;
+    }
     let decisive_source_mask = if eligible {
         decisive_source_mask(
             &request.episode,
@@ -3966,7 +4001,10 @@ pub fn simulate_request(request: &SurvivalSimulationRequest) -> SurvivalSimulati
     } else {
         0
     };
-    SurvivalSimulationResult {
+    if !still_authorized() {
+        return None;
+    }
+    Some(SurvivalSimulationResult {
         completed_mono_ms: 0,
         identity: request.identity,
         generation: request.generation,
@@ -3989,7 +4027,7 @@ pub fn simulate_request(request: &SurvivalSimulationRequest) -> SurvivalSimulati
         explored_candidates: candidates.len(),
         beam_width: SIMULATION_BEAM_WIDTH,
         horizon: SIMULATION_HORIZON,
-    }
+    })
 }
 
 fn deterministic_beam_search(
@@ -3998,15 +4036,41 @@ fn deterministic_beam_search(
     model_advice: Option<&SurvivalModelAdvice>,
     available_source_mask: u16,
 ) -> Vec<StrategyStep> {
+    deterministic_beam_search_guarded(
+        episode,
+        candidates,
+        model_advice,
+        available_source_mask,
+        &mut || true,
+    )
+    .expect("unrestricted search cannot be cancelled")
+}
+
+fn deterministic_beam_search_guarded(
+    episode: &SurvivalEpisode,
+    candidates: &[StrategyStep],
+    model_advice: Option<&SurvivalModelAdvice>,
+    available_source_mask: u16,
+    still_authorized: &mut dyn FnMut() -> bool,
+) -> Option<Vec<StrategyStep>> {
     let mut beam = vec![Vec::new()];
     for _ in 0..SIMULATION_HORIZON {
+        if !still_authorized() {
+            return None;
+        }
         let mut expanded = Vec::with_capacity(beam.len().saturating_mul(candidates.len()));
         for sequence in &beam {
+            if !still_authorized() {
+                return None;
+            }
             for candidate in candidates {
                 let mut next = sequence.clone();
                 next.push(candidate.clone());
                 expanded.push(next);
             }
+        }
+        if !still_authorized() {
+            return None;
         }
         expanded.sort_by(|left, right| {
             evaluated_sequence_score(episode, right, model_advice, available_source_mask)
@@ -4025,18 +4089,23 @@ fn deterministic_beam_search(
         }
         beam = expanded;
     }
-    beam.into_iter()
-        .max_by(|left, right| {
-            evaluated_sequence_score(episode, left, model_advice, available_source_mask)
-                .cmp(&evaluated_sequence_score(
-                    episode,
-                    right,
-                    model_advice,
-                    available_source_mask,
-                ))
-                .then_with(|| sequence_order(right, left))
-        })
-        .unwrap_or_default()
+    if !still_authorized() {
+        return None;
+    }
+    Some(
+        beam.into_iter()
+            .max_by(|left, right| {
+                evaluated_sequence_score(episode, left, model_advice, available_source_mask)
+                    .cmp(&evaluated_sequence_score(
+                        episode,
+                        right,
+                        model_advice,
+                        available_source_mask,
+                    ))
+                    .then_with(|| sequence_order(right, left))
+            })
+            .unwrap_or_default(),
+    )
 }
 
 fn sequence_score(episode: &SurvivalEpisode, steps: &[StrategyStep]) -> i16 {
@@ -4432,6 +4501,45 @@ mod tests {
         .unwrap();
         assert_eq!(foreign.episodes().len(), 1);
         assert!(foreign.strategies().is_empty());
+    }
+
+    #[test]
+    fn current_schema_legacy_reverted_credits_are_demoted_on_same_origin_restore() {
+        let (engine, _) = closed_engine();
+        let mut state = engine.persisted_state_for(InstallationId(44), 3);
+        let episode = state.episodes.first_mut().expect("closed episode");
+        // Compatibility `observe()` uses monotonic time for cycles and this
+        // fixture starts at zero. An issued DecisionId can only be projected
+        // from a positive cycle within that still-closed incident.
+        let start = episode.incident_started_cycle.max(1);
+        let end = episode.last_observed_cycle;
+        assert!(start <= end);
+        episode.decisions.push(ProjectedDecision {
+            decision_id: DecisionId(99_123),
+            disposition: DecisionDisposition::Reverted,
+            authority_eligible: true, // forged/stale legacy authority bit
+            proposed_cycle: start,
+            observed_cycle: end,
+            observed_mono_ms: 0,
+            survival_support: None,
+        });
+        // A same-schema, same-installation checkpoint previously preserved
+        // this bare label as causal Survival support. Preserve the terminal
+        // history but never reconstruct missing per-effect ACKs at restore.
+        let restored = SurvivalEvolutionEngine::from_persisted_for_context(
+            state,
+            InstallationId(44),
+            3,
+            SURVIVAL_CONTEXT_SCHEMA_VERSION,
+        )
+        .unwrap();
+        let restored_receipt = restored.episodes()[0]
+            .decisions
+            .iter()
+            .find(|decision| decision.decision_id == DecisionId(99_123))
+            .expect("historical negative disposition retained");
+        assert_eq!(restored_receipt.disposition, DecisionDisposition::Reverted);
+        assert!(!restored_receipt.authority_eligible);
     }
 
     #[test]

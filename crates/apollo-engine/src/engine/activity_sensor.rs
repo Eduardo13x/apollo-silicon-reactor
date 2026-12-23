@@ -8,43 +8,89 @@
 //!    (terminals running builds, scripts, long-running commands, etc.).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver};
+use std::time::{Duration, Instant, SystemTime};
 
-/// Return the set of PIDs that hold any active power assertion via IOKit.
-/// These processes are actively doing something the user or system considers
-/// important — freezing them would break it.
-///
-/// Cost: ~0.1ms (direct IOKit call, no subprocess). Cache the result per freeze cycle.
-/// Note: IOPMCopyAssertionsByProcess can block indefinitely as root under kernel
-/// contention. We run it in a thread with a 500ms timeout to avoid hanging the daemon.
-pub fn pids_with_assertions() -> HashSet<u32> {
-    #[cfg(not(target_os = "macos"))]
-    {
-        return HashSet::new();
+/// A single batch owns its receiver. Dropping it detaches the result, not a
+/// permission to start another reader while the native call is still stuck.
+pub struct PowerAssertionQuery {
+    started: Instant,
+    wall_started: SystemTime,
+    result: Receiver<HashSet<u32>>,
+    snapshot: Option<HashSet<u32>>,
+}
+
+struct ReaderPermit(&'static AtomicBool);
+
+impl Drop for ReaderPermit {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+impl PowerAssertionQuery {
+    pub fn start() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            static BUSY: AtomicBool = AtomicBool::new(false);
+            Self::spawn(&BUSY, pids_with_assertions_inner)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            None
+        }
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        // Run IOKit call in a thread with timeout to prevent indefinite blocking.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(pids_with_assertions_inner());
-        });
-        rx.recv_timeout(std::time::Duration::from_millis(500))
-            .unwrap_or_default()
+    #[cfg(any(target_os = "macos", test))]
+    fn spawn(
+        busy: &'static AtomicBool,
+        read: impl FnOnce() -> Option<HashSet<u32>> + Send + 'static,
+    ) -> Option<Self> {
+        busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        let permit = ReaderPermit(busy);
+        let (tx, result) = sync_channel(1);
+        let started = Instant::now();
+        let wall_started = SystemTime::now();
+        std::thread::Builder::new()
+            .name("apollo-power-assertions".into())
+            .spawn(move || {
+                let _permit = permit;
+                if let Some(snapshot) = read() {
+                    let _ = tx.try_send(snapshot);
+                }
+            })
+            .ok()?;
+        Some(Self {
+            started,
+            wall_started,
+            result,
+            snapshot: None,
+        })
+    }
+
+    /// The old 500 ms wait is now only a maximum age, never a wait budget.
+    /// Check wall time as well: the monotonic clock can pause during sleep.
+    pub fn try_snapshot(&mut self) -> Option<&HashSet<u32>> {
+        const MAX_AGE: Duration = Duration::from_millis(500);
+        if self.started.elapsed() >= MAX_AGE || self.wall_started.elapsed().ok()? >= MAX_AGE {
+            return None;
+        }
+        if self.snapshot.is_none() {
+            self.snapshot = Some(self.result.try_recv().ok()?);
+        }
+        self.snapshot.as_ref()
     }
 }
 
 #[cfg(target_os = "macos")]
-fn pids_with_assertions_inner() -> HashSet<u32> {
+fn pids_with_assertions_inner() -> Option<HashSet<u32>> {
     {
         extern "C" {
             fn IOPMCopyAssertionsByProcess(assertions_by_pid: *mut *const std::ffi::c_void) -> i32;
             fn CFArrayGetCount(array: *const std::ffi::c_void) -> i64;
-            #[allow(dead_code)]
-            fn CFArrayGetValueAtIndex(
-                array: *const std::ffi::c_void,
-                idx: i64,
-            ) -> *const std::ffi::c_void;
+            fn CFDictionaryGetTypeID() -> u64;
             fn CFDictionaryGetCount(dict: *const std::ffi::c_void) -> i64;
             fn CFDictionaryGetKeysAndValues(
                 dict: *const std::ffi::c_void,
@@ -69,52 +115,61 @@ fn pids_with_assertions_inner() -> HashSet<u32> {
         // Any PID with a non-empty assertion array is "active".
 
         let mut dict_ref: *const std::ffi::c_void = std::ptr::null();
-        let mut pids = HashSet::new();
-
+        // SAFETY: the Copy call transfers a dictionary on success. Release it
+        // even when an unexpected key/value invalidates the entire sample.
         unsafe {
             let kr = IOPMCopyAssertionsByProcess(&mut dict_ref);
             if kr != 0 || dict_ref.is_null() {
-                return pids;
+                return None;
             }
-
-            let count = CFDictionaryGetCount(dict_ref);
-            if count <= 0 {
-                CFRelease(dict_ref);
-                return pids;
-            }
-
-            let mut keys = vec![std::ptr::null(); count as usize];
-            let mut values = vec![std::ptr::null(); count as usize];
-            CFDictionaryGetKeysAndValues(dict_ref, keys.as_mut_ptr(), values.as_mut_ptr());
-
-            for i in 0..count as usize {
-                let key = keys[i];
-                let value = values[i];
-
-                // key is CFNumber (PID)
-                if key.is_null() || CFGetTypeID(key) != CFNumberGetTypeID() {
-                    continue;
+            let snapshot = (|| {
+                if CFGetTypeID(dict_ref) != CFDictionaryGetTypeID() {
+                    return None;
                 }
-                // value is CFArray of assertions — if non-empty, PID is active
-                if value.is_null() || CFGetTypeID(value) != CFArrayGetTypeID() {
-                    continue;
+                let count = CFDictionaryGetCount(dict_ref);
+                if !(0..=65536).contains(&count) {
+                    return None;
                 }
-                if CFArrayGetCount(value) == 0 {
-                    continue;
+                let mut pids = HashSet::new();
+                if count == 0 {
+                    return Some(pids);
                 }
 
-                let mut pid: i32 = 0;
-                if CFNumberGetValue(key, K_CF_NUMBER_SINT32_TYPE, &mut pid as *mut _ as *mut _)
-                    && pid > 0
-                {
-                    pids.insert(pid as u32);
-                }
-            }
+                let mut keys = vec![std::ptr::null(); count as usize];
+                let mut values = vec![std::ptr::null(); count as usize];
+                CFDictionaryGetKeysAndValues(dict_ref, keys.as_mut_ptr(), values.as_mut_ptr());
 
+                for i in 0..count as usize {
+                    let key = keys[i];
+                    let value = values[i];
+
+                    // key is CFNumber (PID)
+                    if key.is_null() || CFGetTypeID(key) != CFNumberGetTypeID() {
+                        return None;
+                    }
+                    // value is CFArray of assertions — if non-empty, PID is active
+                    if value.is_null() || CFGetTypeID(value) != CFArrayGetTypeID() {
+                        return None;
+                    }
+                    if CFArrayGetCount(value) == 0 {
+                        continue;
+                    }
+
+                    let mut pid: i32 = 0;
+                    if !CFNumberGetValue(key, K_CF_NUMBER_SINT32_TYPE, &mut pid as *mut _ as *mut _)
+                        || pid < 0
+                    {
+                        return None;
+                    }
+                    if pid > 0 {
+                        pids.insert(pid as u32);
+                    }
+                }
+                Some(pids)
+            })();
             CFRelease(dict_ref);
+            snapshot
         }
-
-        pids
     }
 }
 
@@ -221,13 +276,23 @@ pub fn pids_with_open_sockets(candidate_pids: &[u32], min_sockets: usize) -> Has
 ///
 /// `processes` should come from a `sysinfo::System` that is already refreshed.
 pub fn active_pids(processes: &HashMap<sysinfo::Pid, sysinfo::Process>) -> HashSet<u32> {
-    let mut result = pids_with_assertions();
-    result.extend(pids_with_active_children(processes, 10.0));
+    if processes.is_empty() {
+        return HashSet::new();
+    }
+    let Some(mut query) = PowerAssertionQuery::start() else {
+        return processes.keys().map(|p| p.as_u32()).collect();
+    };
+    let mut result = pids_with_active_children(processes, 10.0);
     // Detect network-active processes not covered by power assertions:
     // curl, wget, brew, rsync, cloud sync daemons, streaming apps, etc.
     // Threshold: >= 3 open sockets (1-2 sockets is normal for most daemons).
     let candidates: Vec<u32> = processes.keys().map(|p| p.as_u32()).collect();
     result.extend(pids_with_open_sockets(&candidates, 3));
+    // No answer is not evidence of inactivity. Protect the whole census.
+    let Some(assertions) = query.try_snapshot() else {
+        return candidates.into_iter().collect();
+    };
+    result.extend(assertions.iter().copied());
     result
 }
 
@@ -236,12 +301,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn assertions_returns_hashset() {
-        // Just check it doesn't panic and returns something reasonable.
-        let pids = pids_with_assertions();
-        // IOPMCopyAssertionsByProcess may be empty when no assertions active.
-        // The call must succeed without panicking.
-        let _ = pids;
+    fn query_distinguishes_pending_empty_active_and_expired() {
+        let (tx, result) = sync_channel(1);
+        let mut query = PowerAssertionQuery {
+            started: Instant::now(),
+            wall_started: SystemTime::now(),
+            result,
+            snapshot: None,
+        };
+        assert!(query.try_snapshot().is_none());
+        tx.try_send(HashSet::new()).unwrap();
+        assert!(query.try_snapshot().unwrap().is_empty());
+        query.started -= Duration::from_secs(1);
+        assert!(query.try_snapshot().is_none());
+
+        let (tx, result) = sync_channel(1);
+        let mut next = PowerAssertionQuery {
+            started: Instant::now(),
+            wall_started: SystemTime::now(),
+            result,
+            snapshot: None,
+        };
+        tx.try_send(HashSet::from([42])).unwrap();
+        assert!(next.try_snapshot().unwrap().contains(&42));
+        next.wall_started -= Duration::from_secs(1);
+        assert!(next.try_snapshot().is_none());
+    }
+
+    #[test]
+    fn hung_reader_is_single_flight_and_cannot_supply_another_batch() {
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let (release, blocked) = sync_channel(1);
+        let mut query = PowerAssertionQuery::spawn(&BUSY, move || {
+            blocked.recv().ok()?;
+            Some(HashSet::from([42]))
+        })
+        .unwrap();
+        assert!(query.try_snapshot().is_none());
+        drop(query);
+        assert!(PowerAssertionQuery::spawn(&BUSY, || panic!("duplicate reader")).is_none());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while BUSY.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut failed = PowerAssertionQuery::spawn(&BUSY, || None).unwrap();
+        assert!(failed.try_snapshot().is_none());
     }
 
     #[test]
@@ -283,14 +389,13 @@ mod tests {
         }
     }
 
-    /// active_pids with empty process map returns a set (possibly from IOKit assertions).
+    /// Empty census requires no native reader.
     #[test]
     fn active_pids_no_crash_empty_system() {
         let processes = HashMap::new();
         // Must not panic even with empty process map.
         let result = active_pids(&processes);
-        // Result may be non-empty if the test runner holds power assertions (rare).
-        let _ = result;
+        assert!(result.is_empty());
     }
 
     /// pids_with_open_sockets: min_sockets=usize::MAX returns empty (no process has that many).

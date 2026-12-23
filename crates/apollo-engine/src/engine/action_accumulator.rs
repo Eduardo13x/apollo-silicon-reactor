@@ -1463,7 +1463,7 @@ mod tests {
             RootAction::SetThreadQoS {
                 pid: 6,
                 name: "Xcode".into(),
-                thread_index: 0,
+                thread_id: 0,
                 tier: "background".into(),
                 reason: "r".into(),
                 decision_reason: DecisionReason::PressureContext,

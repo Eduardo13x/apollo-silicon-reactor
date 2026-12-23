@@ -61,7 +61,7 @@ pub struct PersistRecord {
     /// Per-kind discriminator. Thread QoS packs thread index + target tier;
     /// legacy records and every process-wide action deserialize as zero.
     #[serde(default)]
-    pub discriminator: u32,
+    pub discriminator: u128,
     /// Unix wall-clock seconds at write time.
     pub wall_unix_sec: u64,
 }
@@ -103,13 +103,13 @@ pub enum CachedActionKind {
 impl CachedActionKind {
     /// Scope thread QoS by both thread and target tier. A recent background
     /// demotion must never suppress a later interactive promotion.
-    pub fn thread_qos_discriminator(thread_index: u32, tier: &str) -> u32 {
+    pub fn thread_qos_discriminator(thread_id: u64, tier: &str) -> u128 {
         let tier_code = match tier {
             "interactive" => 3,
             "background" => 1,
             _ => 2, // utility/default
         };
-        (thread_index << 2) | tier_code
+        (u128::from(thread_id) << 2) | tier_code
     }
 
     /// Map a `GovernorDecision` to a cache kind.
@@ -125,7 +125,7 @@ impl CachedActionKind {
 
     /// Map a `RootAction` to its cache kind, if it's a per-PID action.
     /// Non-PID actions (SetSysctl, ToggleSpotlight, QuarantineDaemon) → None.
-    pub fn from_root_action(action: &RootAction) -> Option<(u32, Self, u32)> {
+    pub fn from_root_action(action: &RootAction) -> Option<(u32, Self, u128)> {
         match action {
             RootAction::ThrottleProcess { pid, .. } => Some((*pid, Self::Throttle, 0)),
             RootAction::FreezeProcess { pid, .. } => Some((*pid, Self::Freeze, 0)),
@@ -134,13 +134,13 @@ impl CachedActionKind {
             RootAction::SetMemorystatus { pid, .. } => Some((*pid, Self::SetMemorystatus, 0)),
             RootAction::SetThreadQoS {
                 pid,
-                thread_index,
+                thread_id,
                 tier,
                 ..
             } => Some((
                 *pid,
                 Self::SetThreadQoS,
-                Self::thread_qos_discriminator(*thread_index, tier),
+                Self::thread_qos_discriminator(*thread_id, tier),
             )),
             _ => None,
         }
@@ -149,7 +149,7 @@ impl CachedActionKind {
 
 /// Recently-applied decisions per (PID, kind, discriminator) with TTL.
 pub struct RecentlyApplied {
-    map: HashMap<(u32, CachedActionKind, u32), Instant>,
+    map: HashMap<(u32, CachedActionKind, u128), Instant>,
     ttl: Duration,
     capacity: usize,
     /// Sprint 13 BUG #6 (2026-05-30) — 2-strike ABA guard. Counts
@@ -192,9 +192,9 @@ impl RecentlyApplied {
         self.record_scoped(pid, kind, 0);
     }
 
-    /// Record a sub-resource action. Thread QoS passes `thread_index`; all
+    /// Record a sub-resource action. Thread QoS passes `thread_id`; all
     /// process-wide actions use discriminator zero through [`Self::record`].
-    pub fn record_scoped(&mut self, pid: u32, kind: CachedActionKind, discriminator: u32) {
+    pub fn record_scoped(&mut self, pid: u32, kind: CachedActionKind, discriminator: u128) {
         // Evict oldest if at capacity (cheap O(n) sweep, only when full).
         if self.map.len() >= self.capacity {
             self.evict_oldest();
@@ -209,7 +209,7 @@ impl RecentlyApplied {
     }
 
     /// Scoped counterpart to [`Self::is_recent`].
-    pub fn is_recent_scoped(&self, pid: u32, kind: CachedActionKind, discriminator: u32) -> bool {
+    pub fn is_recent_scoped(&self, pid: u32, kind: CachedActionKind, discriminator: u128) -> bool {
         match self.map.get(&(pid, kind, discriminator)) {
             Some(t) => t.elapsed() <= self.ttl,
             None => false,

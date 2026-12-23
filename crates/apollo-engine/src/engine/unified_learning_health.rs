@@ -49,6 +49,9 @@ pub struct TrustInventorySnapshot {
     pub degraded: u64,
     pub recovery_best_gold: u64,
     pub recovery_target_gold: u64,
+    /// Local Gold that calibration refused because the decision carried no
+    /// forecast. Aggregate history, not a per-model recovery blocker.
+    pub calibration_missing_forecast_total: u64,
     pub local_gold_decisions: u64,
     pub active_trusted: u64,
     pub worst_producer: String,
@@ -311,6 +314,9 @@ pub struct UnifiedLearningInput {
     /// Bounded resolved-episode candidates used to choose one deterministic
     /// latest display projection.
     pub latest_resolved_episodes: Vec<LatestResolvedEpisodeSnapshot>,
+    /// Copied from model calibration. It explains a zero recovery count; it
+    /// does not lower the ten-observation recovery target.
+    pub calibration_missing_forecast_total: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -372,6 +378,8 @@ impl UnifiedLearningHealth {
             input.trusted_active_models,
             &input.advice_records,
         );
+        trust_inventory.calibration_missing_forecast_total =
+            input.calibration_missing_forecast_total;
         normalize_latest_worst(&mut trust_inventory);
         let advice = input
             .advice_records

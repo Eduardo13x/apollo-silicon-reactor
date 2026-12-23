@@ -6,6 +6,10 @@ edition = "2021"
 [lib]
 path = "src/lib.rs"
 
+[[example]]
+name = "presentation_qos"
+crate-type = ["cdylib"]
+
 [dependencies]
 sysinfo = { workspace = true, features = ["serde"] }
 serde = { workspace = true, features = ["derive"] }
@@ -18,7 +22,6 @@ tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["json", "env-filter"] }
 aho-corasick = { workspace = true }
 
-[dev-dependencies]
 tempfile.workspace = true
 
 [build-dependencies]

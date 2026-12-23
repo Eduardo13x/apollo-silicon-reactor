@@ -123,6 +123,7 @@ pub enum WebFlowPhase {
     Committed,
     DomReady,
     Loaded,
+    Vitals,
     Settled,
     Failed,
     Abandoned,
@@ -176,6 +177,12 @@ pub enum WebFlowErrorClass {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebFlowMetrics {
+    /// Whether this particular content script could register the paint probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_supported: Option<bool>,
+    /// Direct browser navigation-to-FCP marker; does not establish usability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_contentful_paint_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttfb_ms: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +199,9 @@ pub struct WebFlowMetrics {
     /// `interactionId`. Distinct series from `event_duration_ms`; never join them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inp_estimate_ms: Option<u32>,
+    /// Cumulative browser-observed interaction durations (fixed bins).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interaction_latency_histogram: Option<[u16; 10]>,
     /// Interactions (not entries) behind `inp_estimate_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interaction_count: Option<u32>,
@@ -218,9 +228,42 @@ pub struct WebFlowMetrics {
     pub error_class: Option<WebFlowErrorClass>,
 }
 
+pub const WEB_INTERACTION_UPPER_MS: [u32; 9] = [16, 32, 64, 96, 128, 256, 512, 1024, 2048];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserInteractionDistribution {
+    pub observed_interactions: u16,
+    pub p95_upper_ms: Option<u32>,
+    pub p95_above_2048_ms: bool,
+}
+
+/// Numeric checkpoints from one recently observed browser navigation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserNavigationTiming {
+    pub ttfb_ms: Option<u32>,
+    pub fcp_ms: Option<u32>,
+    pub lcp_ms: Option<u32>,
+    pub load_ms: Option<u32>,
+}
+
 impl WebFlowMetrics {
     fn validate(self) -> Result<(), WebFlowValidationError> {
+        if let Some(bins) = self.interaction_latency_histogram {
+            let total: u32 = bins.into_iter().map(u32::from).sum();
+            if total > 256
+                || self.interaction_count != Some(total)
+                || self.interactions_dropped != Some(0)
+            {
+                return Err(WebFlowValidationError::MetricOutOfRange);
+            }
+        }
+        if self.paint_supported == Some(false) && self.first_contentful_paint_ms.is_some() {
+            return Err(WebFlowValidationError::MetricOutOfRange);
+        }
         for value in [
+            self.first_contentful_paint_ms,
             self.ttfb_ms,
             self.dom_ready_ms,
             self.load_ms,
@@ -379,7 +422,10 @@ impl WebFlowEvent {
                 return Err(WebFlowValidationError::MetricOutOfRange);
             }
         }
-        if !self.transport.is_plausible() {
+        if !self.transport.is_plausible()
+            || (self.metrics.interaction_latency_histogram.is_some()
+                && self.source != WebFlowSource::ExtensionVitals)
+        {
             return Err(WebFlowValidationError::MetricOutOfRange);
         }
         self.metrics.validate()
@@ -517,6 +563,14 @@ pub fn drain_process_webflow(maximum: usize) -> Vec<ReceivedWebFlowEvent> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .drain(maximum)
+}
+
+pub fn discard_process_webflow() {
+    process_webflow_ingress()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .queue
+        .clear();
 }
 
 pub fn process_webflow_ingress_counters() -> WebFlowIngressCounters {
@@ -1052,6 +1106,7 @@ mod schema_v2_tests {
         assert!(legacy.validate().is_ok());
         assert_eq!(legacy.metrics.inp_estimate_ms, None);
         assert_eq!(legacy.metrics.interaction_count, None);
+        assert_eq!(legacy.metrics.first_contentful_paint_ms, None);
     }
 
     #[test]
@@ -1087,6 +1142,10 @@ mod schema_v2_tests {
     #[test]
     fn every_interaction_timing_is_range_checked_like_the_legacy_ones() {
         for build in [
+            |value| WebFlowMetrics {
+                first_contentful_paint_ms: Some(value),
+                ..WebFlowMetrics::default()
+            },
             |value| WebFlowMetrics {
                 inp_estimate_ms: Some(value),
                 ..WebFlowMetrics::default()
@@ -1128,6 +1187,34 @@ mod schema_v2_tests {
         assert_eq!(round_trip.metrics.event_duration_ms, Some(440));
         assert_eq!(round_trip.metrics.inp_estimate_ms, Some(184));
         assert_eq!(round_trip.metrics.interaction_count, Some(312));
+    }
+
+    #[test]
+    fn navigation_paint_marker_round_trips_independently_of_interaction_timing() {
+        let event = event(WebFlowMetrics {
+            paint_supported: Some(true),
+            first_contentful_paint_ms: Some(315),
+            inp_estimate_ms: Some(184),
+            ..WebFlowMetrics::default()
+        });
+        assert!(event.validate().is_ok());
+        let restored = WebFlowEvent::from_bounded_json(&event.bounded_json().unwrap()).unwrap();
+        assert_eq!(restored.metrics.first_contentful_paint_ms, Some(315));
+        assert_eq!(restored.metrics.paint_supported, Some(true));
+        assert_eq!(restored.metrics.inp_estimate_ms, Some(184));
+    }
+
+    #[test]
+    fn unsupported_paint_probe_does_not_claim_a_measured_fcp() {
+        let invalid = event(WebFlowMetrics {
+            paint_supported: Some(false),
+            first_contentful_paint_ms: Some(40),
+            ..WebFlowMetrics::default()
+        });
+        assert_eq!(
+            invalid.validate(),
+            Err(WebFlowValidationError::MetricOutOfRange)
+        );
     }
 }
 

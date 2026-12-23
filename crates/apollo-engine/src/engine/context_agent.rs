@@ -204,8 +204,15 @@ pub struct ContextSummary {
     pub monotonic_ns: u64,
     pub audio_output: TriState,
     pub audio_input: TriState,
+    /// Last default-output overload observed by HAL on the shared host clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_output_overload_at_ns: Option<u64>,
     pub visual_change_q: f64,
+    #[serde(default)]
+    pub visual_change_available: bool,
     pub interaction_q: f64,
+    #[serde(default)]
+    pub interaction_available: bool,
     pub permissions: ContextPermissions,
 }
 
@@ -218,14 +225,38 @@ impl Default for ContextSummary {
             monotonic_ns: 1,
             audio_output: TriState::Unknown,
             audio_input: TriState::Unknown,
+            audio_output_overload_at_ns: None,
             visual_change_q: 0.0,
+            visual_change_available: false,
             interaction_q: 0.0,
+            interaction_available: false,
             permissions: ContextPermissions::default(),
         }
     }
 }
 
 impl ContextSummary {
+    pub fn measured_visual_change(&self) -> Option<f64> {
+        self.visual_change_available.then_some(self.visual_change_q)
+    }
+
+    pub fn sampled_interaction(&self) -> Option<f64> {
+        self.interaction_available.then_some(self.interaction_q)
+    }
+
+    pub fn recent_output_overload(&self, now_ns: Option<u64>) -> bool {
+        self.audio_output_overload_at_ns
+            .filter(|&at| at != 0)
+            .and_then(|at| now_ns?.checked_sub(at))
+            .is_some_and(|age| age <= coreaudio_active::OUTPUT_OVERLOAD_FRESH_NS)
+    }
+
+    pub fn has_recent_native_output_overload(&self) -> bool {
+        self.audio_output_overload_at_ns.is_some()
+            && self
+                .recent_output_overload(crate::engine::daemon_helpers::shared_host_monotonic_ns())
+    }
+
     pub fn validate(&self) -> Result<(), ContextValidationError> {
         if self.schema_version != CONTEXT_SCHEMA_VERSION {
             return Err(ContextValidationError::UnsupportedSchema);
@@ -236,7 +267,7 @@ impl ContextSummary {
         if self.sequence == 0 {
             return Err(ContextValidationError::ZeroSequence);
         }
-        if self.monotonic_ns == 0 {
+        if self.monotonic_ns == 0 || self.audio_output_overload_at_ns == Some(0) {
             return Err(ContextValidationError::ZeroMonotonicTime);
         }
         validate_quality(self.visual_change_q, "visual_change_q")?;
@@ -425,7 +456,7 @@ pub fn accept_process_context(summary: ContextSummary) -> Result<(), ContextVali
 pub struct ContextCollector {
     daemon_epoch: u64,
     sequence: u64,
-    last_visible_count: Option<usize>,
+    last_visible_apps: Option<HashSet<u32>>,
     last_display_count: Option<u8>,
 }
 
@@ -438,7 +469,7 @@ impl ContextCollector {
         Self {
             daemon_epoch,
             sequence: 0,
-            last_visible_count: None,
+            last_visible_apps: None,
             last_display_count: None,
         }
     }
@@ -447,10 +478,12 @@ impl ContextCollector {
         self.sequence = self.sequence.checked_add(1)?;
 
         let audio = coreaudio_active::audio_activity_snapshot();
-        let visible_count = count_visible_windows();
+        let visible_apps = cg_window::visible_pids();
         let display = cg_display::snapshot();
-        let visual_change_q = self.visual_change_q(visible_count, display.display_count);
-        let interaction_q = interaction_quality();
+        let (visual_change_q, visual_change_available) =
+            self.visual_change_q(visible_apps, display.display_count);
+        let interaction = interaction_quality();
+        let interaction_q = interaction.unwrap_or(0.0);
 
         Some(ContextSummary {
             schema_version: CONTEXT_SCHEMA_VERSION,
@@ -459,38 +492,42 @@ impl ContextCollector {
             monotonic_ns: monotonic_now_ns(),
             audio_output: tri_state(audio.session_supported, audio.output_active),
             audio_input: tri_state(audio.session_supported, audio.input_active),
+            audio_output_overload_at_ns: coreaudio_active::default_output_overload_at_ns(audio),
             visual_change_q,
+            visual_change_available,
             interaction_q,
+            interaction_available: interaction.is_some(),
             permissions: ContextPermissions {
                 screen_capture: screen_capture_permission(),
-                microphone: if audio.input_probe_available {
-                    PermissionState::Granted
-                } else {
-                    PermissionState::Unknown
-                },
+                // HAL activity availability does not imply microphone TCC
+                // authorization. Leave permission unknown without a TCC API.
+                microphone: PermissionState::Unknown,
                 accessibility: accessibility_permission(),
                 input_monitoring: PermissionState::Unknown,
             },
         })
     }
 
-    fn visual_change_q(&mut self, visible_count: Option<usize>, display_count: u8) -> f64 {
-        let Some(visible_count) = visible_count else {
-            self.last_visible_count = None;
+    fn visual_change_q(&mut self, visible_apps: HashSet<u32>, display_count: u8) -> (f64, bool) {
+        if visible_apps.is_empty() {
+            self.last_visible_apps = None;
             self.last_display_count = Some(display_count);
-            return 0.0;
-        };
-        let count_delta = self
-            .last_visible_count
-            .map(|previous| previous.abs_diff(visible_count) as f64)
-            .unwrap_or(0.0);
+            return (0.0, false);
+        }
+        let available = self.last_visible_apps.is_some() && self.last_display_count.is_some();
+        // Compare locally; only the numeric score ever leaves the collector.
+        let app_delta = self.last_visible_apps.as_ref().map_or(0, |previous| {
+            previous.symmetric_difference(&visible_apps).take(8).count()
+        });
         let display_delta = self
             .last_display_count
-            .map(|previous| previous.abs_diff(display_count) as f64)
-            .unwrap_or(0.0);
-        self.last_visible_count = Some(visible_count);
+            .map_or(0, |previous| previous.abs_diff(display_count));
+        self.last_visible_apps = Some(visible_apps);
         self.last_display_count = Some(display_count);
-        (count_delta / 8.0 + display_delta / 2.0).clamp(0.0, 1.0)
+        (
+            (app_delta as f64 / 8.0 + f64::from(display_delta) / 2.0).min(1.0),
+            available,
+        )
     }
 }
 
@@ -500,21 +537,22 @@ impl Default for ContextCollector {
     }
 }
 
-fn count_visible_windows() -> Option<usize> {
-    let windows: HashSet<u32> = cg_window::visible_pids();
-    if windows.is_empty() {
-        None
-    } else {
-        Some(windows.len())
-    }
+#[test]
+fn visible_app_replacement_carries_context_even_when_count_is_unchanged() {
+    let mut c = ContextCollector::new();
+    assert_eq!(c.visual_change_q(HashSet::from([1, 2]), 1), (0.0, false));
+    assert_eq!(c.visual_change_q(HashSet::from([1, 3]), 1), (0.25, true));
+    assert_eq!(c.visual_change_q(HashSet::from([1, 3]), 1), (0.0, true));
+    assert_eq!(c.visual_change_q(HashSet::new(), 1), (0.0, false));
+    assert_eq!(c.visual_change_q(HashSet::from([4, 5]), 1), (0.0, false));
 }
 
-fn interaction_quality() -> f64 {
-    let events_per_minute = user_context::hid_events_per_minute();
+fn interaction_quality() -> Option<f64> {
+    let events_per_minute = user_context::sample_agent_hid_rate()?;
     if events_per_minute.is_finite() && events_per_minute >= 0.0 {
-        (events_per_minute / 120.0).clamp(0.0, 1.0)
+        Some((events_per_minute / 120.0).clamp(0.0, 1.0))
     } else {
-        0.0
+        None
     }
 }
 
@@ -562,6 +600,59 @@ fn monotonic_now_ns() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     let elapsed = START.get_or_init(Instant::now).elapsed().as_nanos();
     elapsed.clamp(1, u64::MAX as u128) as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForegroundActivation {
+    pub pid: u32,
+    pub start_sec: u64,
+    pub start_usec: u64,
+    pub event_ns: u64,
+}
+
+impl ForegroundActivation {
+    pub const MAX_AGE_NS: u64 = 500_000_000;
+
+    pub fn capture(pid: u32) -> Option<Self> {
+        use crate::engine::daemon_helpers::{pid_start_time, shared_host_monotonic_ns};
+        let event_ns = shared_host_monotonic_ns()?;
+        if !(2..=i32::MAX as u32).contains(&pid) {
+            return None;
+        }
+        let (start_sec, start_usec) = pid_start_time(pid);
+        (start_sec > 0).then_some(Self {
+            pid,
+            start_sec,
+            start_usec,
+            event_ns,
+        })
+    }
+
+    pub fn is_fresh(self, now_ns: u64) -> bool {
+        (2..=i32::MAX as u32).contains(&self.pid)
+            && self.start_sec > 0
+            && self.start_usec < 1_000_000
+            && self.event_ns > 0
+            && now_ns
+                .checked_sub(self.event_ns)
+                .is_some_and(|age| age <= Self::MAX_AGE_NS)
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn observe_foreground_macos(callback: extern "C" fn(i32)) {
+    extern "C" {
+        fn apollo_run_foreground_observer(callback: extern "C" fn(i32));
+    }
+    // The caller owns the session main thread and supplies a static callback.
+    unsafe { apollo_run_foreground_observer(callback) }
+}
+
+pub fn send_foreground_activation(activation: ForegroundActivation) -> io::Result<()> {
+    let bytes = serde_json::to_vec(&DaemonRequest::SubmitForegroundActivation { activation })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    send_daemon_request(&bytes)
 }
 
 pub fn send_once(collector: &mut ContextCollector) -> io::Result<()> {

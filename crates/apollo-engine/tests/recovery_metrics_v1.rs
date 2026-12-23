@@ -107,7 +107,9 @@ fn event_kind_round_trip() {
     let s = serde_json::to_string(&ev).unwrap();
     let back: MetricEvent = serde_json::from_str(&s).unwrap();
     assert_eq!(back.kind, EventKind::Evaluation);
-    let mut m = ScopedMetrics::default();
-    m.pass_by_criterion = BTreeMap::from([("ux".into(), 1)]);
+    let m = ScopedMetrics {
+        pass_by_criterion: BTreeMap::from([("ux".into(), 1)]),
+        ..ScopedMetrics::default()
+    };
     assert_eq!(m.pass_by_criterion["ux"], 1);
 }

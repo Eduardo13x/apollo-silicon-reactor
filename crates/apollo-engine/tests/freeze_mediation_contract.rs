@@ -26,6 +26,84 @@ const LEARNED_NAME: &str = "things";
 const LEARNED_PATTERN: &str = "Things";
 
 #[test]
+fn signal_backend_rejects_new_stops_before_even_probing_a_pid() {
+    use apollo_engine::engine::mediator::{BlockReason, Effect, Effector, SignalEffector};
+    assert!(matches!(SignalEffector.apply(&Effect::SigStop {
+        pid: i32::MAX as u32, start_sec: 1,
+    }), Err(BlockReason::GateRejected { gate }) if gate == "freeze-crash-ownership-unavailable"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn requester_crash_preserves_running_and_externally_stopped_children() {
+    use apollo_engine::engine::{
+        chromium_manager::ChromiumManager,
+        mediator::{Effect, Effector, SignalEffector},
+        process_identity::ProcessIdentity,
+    };
+    use std::os::unix::process::ExitStatusExt;
+    const TEST_NAME: &str = "requester_crash_preserves_running_and_externally_stopped_children";
+    const HELPER_TARGET: &str = "APOLLO_TEST_FREEZE_QUARANTINE_CHILD";
+    if let Ok(target) = std::env::var(HELPER_TARGET) {
+        let pid = target.parse().unwrap();
+        let identity = ProcessIdentity::from_pid(pid).unwrap();
+        assert!(SignalEffector
+            .apply(&Effect::SigStop {
+                pid,
+                start_sec: identity.start_sec
+            })
+            .is_err());
+        assert!(!ChromiumManager::freeze_renderer(&identity));
+        // Simulate abrupt owner death, with no destructor or recovery callback.
+        unsafe { libc::raise(libc::SIGKILL) };
+        unreachable!();
+    }
+    struct Child(std::process::Child);
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let child = Child(
+        std::process::Command::new("/bin/sleep")
+            .arg("10")
+            .spawn()
+            .unwrap(),
+    );
+    let pid = child.0.id();
+    let crash_requester = || {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME])
+            .env(HELPER_TARGET, pid.to_string())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.signal(), Some(libc::SIGKILL), "{result:?}");
+    };
+    let stopped = || {
+        let state = std::process::Command::new("/bin/ps")
+            .args(["-o", "state=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        assert!(state.status.success());
+        String::from_utf8_lossy(&state.stdout)
+            .trim()
+            .starts_with('T')
+    };
+    crash_requester();
+    assert!(!stopped());
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGSTOP) }, 0);
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(pid as i32, &mut status, libc::WUNTRACED) },
+        pid as i32
+    );
+    assert!(libc::WIFSTOPPED(status));
+    crash_requester();
+    assert!(stopped());
+}
+
+#[test]
 fn learned_policy_protects_case_insensitively() {
     let policy = vec![LEARNED_PATTERN.to_string()];
     assert_eq!(

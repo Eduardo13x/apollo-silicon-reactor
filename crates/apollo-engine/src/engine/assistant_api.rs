@@ -9,9 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::capability_graph::{CapabilitySnapshot, ComputeClass};
 use crate::engine::cognitive_memory::{CognitiveMemory, MemoryKind, MemoryTrace};
-use crate::engine::cognitive_router::{
-    CognitiveEngine, CognitiveRouter, RouterDecision, RouterQuery,
-};
+use crate::engine::cognitive_router::{CognitiveRouter, RouterDecision, RouterQuery};
 use crate::engine::companion_plane::{
     classify_action, firewall_user_text, CompanionState, ConsentVerb, CoverageCell, DialogueClass,
     GoalClass, IntentReport, PersonalContextSnapshot, SystemPublicView,
@@ -273,7 +271,7 @@ pub enum CognitiveReply {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct CognitivePersist {
+pub struct CognitivePersist {
     schema: u16,
     jepa: JepaRuntime,
     ledger: PredictionLedger,
@@ -362,6 +360,7 @@ impl CognitiveCore {
                 ),
                 hash: generation ^ parent.unwrap_or(0),
             });
+            self.censor_observation_gap();
         }
         self.generation = generation;
         self.parent = parent;
@@ -388,12 +387,15 @@ impl CognitiveCore {
                 ),
                 hash: snapshot.revision,
             });
+            if self.capabilities.is_some() {
+                self.censor_observation_gap();
+            }
         }
         self.capabilities = Some(snapshot);
     }
 
-    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
-        let persist = CognitivePersist {
+    pub fn checkpoint(&self) -> CognitivePersist {
+        CognitivePersist {
             schema: COGNITIVE_SCHEMA,
             jepa: self.jepa.clone(),
             ledger: self.ledger.clone(),
@@ -405,14 +407,25 @@ impl CognitiveCore {
             scars: self.scars,
             last_disagreement: self.last_disagreement,
             companion: self.companion.clone(),
-        };
-        let bytes = serde_json::to_vec(&persist).map_err(|_| "cognitive-serialize")?;
+        }
+    }
+
+    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        self.checkpoint().to_bytes()
+    }
+}
+
+impl CognitivePersist {
+    pub fn to_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let bytes = serde_json::to_vec(self).map_err(|_| "cognitive-serialize")?;
         if bytes.len() > MAX_COGNITIVE_BYTES {
             return Err("cognitive-too-large");
         }
         Ok(bytes)
     }
+}
 
+impl CognitiveCore {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, &'static str> {
         if bytes.len() > MAX_COGNITIVE_BYTES {
             return Err("cognitive-too-large");
@@ -422,6 +435,7 @@ impl CognitiveCore {
                 return Err("cognitive-generation-incompatible");
             }
             let mut core = Self::new();
+            persist.jepa.validate()?;
             core.jepa = persist.jepa;
             core.ledger = persist.ledger;
             core.memory = persist.memory;
@@ -440,6 +454,22 @@ impl CognitiveCore {
         Ok(core)
     }
 
+    pub fn begin_daemon_epoch(&mut self) {
+        self.last_observation = None;
+        self.last_forecast = None;
+        self.last_router = None;
+        self.jepa.begin_daemon_epoch();
+        self.ledger.begin_daemon_epoch();
+    }
+
+    pub fn censor_observation_gap(&mut self) {
+        self.last_observation = None;
+        self.last_forecast = None;
+        self.last_router = None;
+        self.jepa.censor_observation_gap();
+        self.ledger.censor_open();
+    }
+
     pub fn tick(
         &mut self,
         observation: JepaObservation,
@@ -449,6 +479,10 @@ impl CognitiveCore {
         allowed: bool,
     ) -> JepaStatus {
         if !allowed {
+            self.last_observation = None;
+            self.last_forecast = None;
+            self.last_router = None;
+            self.ledger.censor_open();
             // Continuity parks *speculation* (forecast attach, Foundry), not
             // the observational encoder. Skipping `step` here left `last_cycle`
             // frozen; the next allowed tick then hit MAX_STALE_CYCLES and
@@ -468,9 +502,21 @@ impl CognitiveCore {
         let observational = self
             .jepa
             .step(observation, "noop", PredictionKind::Observational);
+        if matches!(
+            observational.verdict,
+            crate::engine::jepa::JepaVerdict::Abstain | crate::engine::jepa::JepaVerdict::Stale
+        ) {
+            self.last_observation = None;
+            self.last_forecast = None;
+            self.last_router = None;
+            self.ledger.censor_open();
+            return self.decorate_status(self.jepa.status());
+        }
         let _ = self.ledger.record(PredictionRecord {
             id: 0,
-            engine: "jepa".to_string(),
+            // Pressure persistence is a baseline. JEPA forecasts latent
+            // vectors and must not inherit its scalar prediction error.
+            engine: "pressure-persistence".to_string(),
             model_version: self.jepa.encoder_hash(),
             generation: self.generation,
             cycle: observation.cycle,
@@ -494,21 +540,17 @@ impl CognitiveCore {
                 .observe(id, observation.pressure, observation.cycle)
             {
                 Ok(record) => Some((
-                    record.regime,
-                    record.horizon,
                     record.error.unwrap_or(1.0),
                     record.cycle,
                     record.latent_hash,
                 )),
                 Err(_) => None,
             };
-            if let Some((regime, horizon, error, cycle, hash)) = update {
-                self.router
-                    .observe_error(CognitiveEngine::Jepa, regime, horizon, error);
+            if let Some((error, cycle, hash)) = update {
                 self.memory.remember(MemoryTrace {
-                    kind: MemoryKind::Causal,
+                    kind: MemoryKind::Prediction,
                     cycle,
-                    summary: format!("prediction-error={error:.2} (not causal evidence)"),
+                    summary: format!("pressure-persistence-error={error:.2} (baseline only)"),
                     hash,
                 });
             }
@@ -580,9 +622,7 @@ impl CognitiveCore {
                 confidence: observational.confidence,
             });
         }
-        if !candidates.is_empty() {
-            self.last_forecast = Some(self.jepa.counterfactuals(observation, candidates));
-        }
+        self.last_forecast = self.jepa.forecast_for_tick(observational, candidates);
         self.decorate_status(self.jepa.status())
     }
 
@@ -681,6 +721,12 @@ impl CognitiveCore {
         }
     }
 
+    pub fn current_forecast(&self, cycle: u64) -> Option<&JepaWorldForecast> {
+        self.last_forecast
+            .as_ref()
+            .filter(|forecast| forecast.cycle == cycle)
+    }
+
     pub fn forecast(&self, candidates: &[&str]) -> Option<JepaWorldForecast> {
         let observation = self.last_observation?;
         Some(self.jepa.counterfactuals(observation, candidates))
@@ -707,7 +753,6 @@ impl CognitiveCore {
                         message: "no-observation".to_string(),
                     };
                 };
-                self.jepa.set_horizon(horizon);
                 let kind = if candidate.as_deref().unwrap_or("noop") == "noop" {
                     PredictionKind::Observational
                 } else {
@@ -1122,7 +1167,18 @@ impl CognitiveCore {
             ExplainTopic::PredictionCorrect => self
                 .ledger
                 .latest_closed()
-                .and_then(|record| record.error.map(|error| format!("error={error:.3}")))
+                .and_then(|record| {
+                    record.error.map(|error| {
+                        // Old snapshots called this scalar baseline "jepa".
+                        // They were never JEPA latent-quality measurements.
+                        let engine = if record.engine == "jepa" {
+                            "pressure-persistence-legacy"
+                        } else {
+                            record.engine.as_str()
+                        };
+                        format!("{engine} error={error:.3}")
+                    })
+                })
                 .unwrap_or_else(|| "outcome-not-yet-observed".to_string()),
             ExplainTopic::CausalEvidence => {
                 "prediction quality is not causal evidence; Attribution owns that".to_string()
@@ -1166,6 +1222,29 @@ mod tests {
             qos: 0.9,
             ..JepaObservation::default()
         }
+    }
+
+    #[test]
+    fn querying_another_horizon_cannot_reconfigure_learning_or_cross_generation() {
+        let mut core = CognitiveCore::new();
+        for cycle in 1..=8 {
+            core.tick(obs(cycle), &["throttle:idle"], true, false, true);
+        }
+        let before = core.jepa.horizon();
+        let reply = core.handle(CognitiveRequest::PredictionQuery {
+            candidate: None,
+            horizon: 8,
+        });
+        assert!(
+            matches!(reply, CognitiveReply::Prediction {prediction} if prediction.horizon == 8)
+        );
+        assert_eq!(core.jepa.horizon(), before);
+        assert!(core.current_forecast(8).is_some());
+        assert!(core.current_forecast(9).is_none());
+        core.set_lineage(1, Some(0), None, 0);
+        assert!(core.current_forecast(8).is_none());
+        assert_eq!(core.jepa.status().predictions_open, 0);
+        assert_eq!(core.ledger.open_len(), 0);
     }
 
     #[test]
@@ -1235,6 +1314,32 @@ mod tests {
         let status = core.tick(obs(21), &["throttle:idle"], true, false, true);
         assert_ne!(status.verdict, "stale");
         assert_ne!(status.abstain_reason, "stale");
+    }
+
+    #[test]
+    fn persistence_error_never_masquerades_as_jepa_latent_quality() {
+        let mut core = CognitiveCore::new();
+        for cycle in 1..=12 {
+            core.tick(obs(cycle), &[], true, false, true);
+        }
+        assert!(core.ledger.closed().iter().any(|record| {
+            record.engine == "pressure-persistence"
+                && record.observed.is_some()
+                && record.error.is_some()
+        }));
+        assert!(core
+            .memory
+            .query(MemoryKind::Prediction)
+            .iter()
+            .any(|trace| trace.summary.contains("pressure-persistence-error=")));
+        assert!(!core
+            .memory
+            .query(MemoryKind::Causal)
+            .iter()
+            .any(|trace| trace.summary.contains("prediction-error=")));
+        // Router engine calibration remains untouched by baseline errors.
+        assert!(format!("{:?}", core.router).contains("hits: 0"));
+        assert!(!format!("{:?}", core.router).contains("hits: 1"));
     }
 
     fn fluid_goal() -> HumanGoal {

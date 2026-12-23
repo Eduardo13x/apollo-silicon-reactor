@@ -5,8 +5,9 @@
 //!
 //! ## Responsibilities
 //! - Apply learned skills: throttle processes with solid causal links (matching_skills)
-//! - Run trial skill: try one unproven induced skill per cycle; record result next cycle
-//!   via WAL (BUG-01 crash recovery [Gray & Reuter 1992 §11])
+//! - Run trial skill: try one unproven induced skill; keep it pending until a Gold
+//!   throttle of its own targets is measured, or the outcome window expires.
+//!   WAL (BUG-01 crash recovery [Gray & Reuter 1992 §11])
 //!
 //! ## Ordering invariant
 //! Must run AFTER decide_actions populates `current_actions` (for dedup), and AFTER
@@ -23,12 +24,19 @@ use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::optimization_skills::SkillRegistry;
 use apollo_engine::engine::outcome_tracker::OutcomeTracker;
-use apollo_engine::engine::policy_store::{
-    delete_file_best_effort, pending_trial_path, write_json_critical,
-};
+use apollo_engine::engine::policy_store::{pending_trial_path, write_json_critical};
 use apollo_engine::engine::process_identity::is_apple_platform_process;
 use apollo_engine::engine::safety::{is_protected_name, protected_processes};
 use apollo_engine::engine::types::RootAction;
+
+fn learned_skill_world_model_veto(
+    assessment: Option<(
+        apollo_engine::engine::world_model_sequence::SequenceActionScore,
+        bool,
+    )>,
+) -> bool {
+    assessment.is_some_and(|(score, authoritative)| authoritative && score.expected_gain <= 0.0)
+}
 
 /// Per-cycle skill application tick.
 ///
@@ -105,16 +113,14 @@ pub fn run_skill_tick(
                 if is_apple_platform_process(pid_u32) {
                     continue;
                 }
-                // World-model gate (2026-06-11): skill emissions were the
-                // last action path bypassing imagination. A learned skill
-                // whose throttle the calibrated causal model says loses to
-                // do-nothing is skipped. TRIAL emissions below stay
-                // exempt — trials are exploration by design (the Gemma
-                // teacher loop needs their outcomes), and the model must
-                // never block exploration.
-                if let apollo_engine::engine::world_model::Imagined::DoNothingDominates { .. } =
-                    world_model.imagine(&format!("throttle:{name}"))
-                {
+                // Use the same multi-resource action-vs-no-action comparator as
+                // root dispatch. Only an authoritative non-positive score may
+                // suppress a learned skill. TRIAL emissions below stay exempt:
+                // exploration must never be blocked by immature imagination.
+                let skill_action_key = format!("throttle:{name}");
+                if learned_skill_world_model_veto(
+                    world_model.plan_action_against_no_action(&skill_action_key, workload_mode),
+                ) {
                     apollo_engine::engine::lse_counters::LSE_COUNTERS
                         .inc_world_model_dominance_skip();
                     tracing::debug!(target_name = %name, "skill-tick: world-model-skip");
@@ -137,101 +143,132 @@ pub fn run_skill_tick(
     }
 
     // ── Trial induced skills ─────────────────────────────────────────────────
-    // Each cycle at elevated pressure: try one unproven skill; record next cycle.
-    // WAL write-ahead ensures trial survives daemon crash [Gray & Reuter 1992 §11].
+    // One unproven skill stays pending until learning measures a Gold throttle
+    // of its own targets. A host pressure drop is not that measurement.
+    // WAL write-ahead ensures the pending name survives a crash [Gray & Reuter 1992 §11].
     {
-        // Resolve pending trial from previous cycle.
-        if let Some((ref pending_name, pressure_before)) = *pending_trial_skill {
-            let effective = snapshot.pressure.memory_pressure < pressure_before - 0.01;
-            skill_registry.record_result_with_pressure(
-                pending_name,
-                effective,
-                pressure_before as f32,
-            );
-            *pending_trial_skill = None;
-            delete_file_best_effort(&pending_trial_path(is_root));
-        }
-
-        let trial = skill_registry
-            .next_trial_skill(snapshot.pressure.memory_pressure as f32, workload_mode);
-        if let Some(skill) = trial {
-            let skill_name = skill.name.clone();
-            let pressure_before = snapshot.pressure.memory_pressure;
-            let policy_prot = state
-                .policy
-                .lock_recover()
-                .learned_policy
-                .protected_patterns
-                .clone();
-            let already_actioned: HashSet<String> = current_actions
-                .iter()
-                .chain(new_actions.iter())
-                .filter_map(|a| match a {
-                    RootAction::ThrottleProcess { name, .. } => Some(name.clone()),
-                    _ => None,
-                })
-                .collect();
-            let mut trialed = false;
-            // "Foreground-blocked" ≠ "ineffective": skill couldn't run this cycle.
-            let mut targets_found_but_skipped = false;
-            // Index the process table once. The previous target×process nested
-            // scan was an N+1 path whenever an induced skill had several targets.
-            let running_by_name: HashMap<&str, u32> = collector
-                .system()
-                .processes()
-                .iter()
-                .map(|(pid, process)| (process.name(), pid.as_u32()))
-                .collect();
-            for target in &skill.throttle_targets {
-                // [Saltzer & Kaashoek 2009] is_protected_name is the single truth point.
-                if is_protected_name(target)
-                    || policy_prot.iter().any(|p| target.contains(p.as_str()))
-                {
-                    continue;
-                }
-                if let Some(&pid_u32) = running_by_name.get(target.as_str()) {
-                    // ApplePlatform pre-filter (also applies to trial skills).
-                    if is_apple_platform_process(pid_u32) {
-                        // Mark trial as not-runnable so skill_registry doesn't
-                        // penalize the skill for SIP-blocked targets.
-                        targets_found_but_skipped = true;
+        if pending_trial_skill.is_none() {
+            if let Some(skill) = skill_registry
+                .next_trial_skill(snapshot.pressure.memory_pressure as f32, workload_mode)
+            {
+                let skill_name = skill.name.clone();
+                let pressure_before = snapshot.pressure.memory_pressure;
+                let policy_prot = state
+                    .policy
+                    .lock_recover()
+                    .learned_policy
+                    .protected_patterns
+                    .clone();
+                let already_actioned: HashSet<String> = current_actions
+                    .iter()
+                    .chain(new_actions.iter())
+                    .filter_map(|a| match a {
+                        RootAction::ThrottleProcess { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                let mut trialed = false;
+                // "Foreground-blocked" ≠ "ineffective": skill couldn't run this cycle.
+                let mut targets_found_but_skipped = false;
+                // Index the process table once. The previous target×process nested
+                // scan was an N+1 path whenever an induced skill had several targets.
+                let running_by_name: HashMap<&str, u32> = collector
+                    .system()
+                    .processes()
+                    .iter()
+                    .map(|(pid, process)| (process.name(), pid.as_u32()))
+                    .collect();
+                for target in &skill.throttle_targets {
+                    // [Saltzer & Kaashoek 2009] is_protected_name is the single truth point.
+                    if is_protected_name(target)
+                        || policy_prot.iter().any(|p| target.contains(p.as_str()))
+                    {
                         continue;
                     }
-                    if Some(pid_u32) == foreground_pid {
-                        targets_found_but_skipped = true;
-                    } else {
-                        if !already_actioned.contains(target) {
-                            nominations.push(
-                                apollo_engine::engine::shadow_signals::ThrottleNomination {
-                                    pid: pid_u32,
-                                    name: target.clone(),
-                                    start_sec: 0,
-                                    source: format!("trial:{skill_name}"),
-                                },
-                            );
+                    if let Some(&pid_u32) = running_by_name.get(target.as_str()) {
+                        // ApplePlatform pre-filter (also applies to trial skills).
+                        if is_apple_platform_process(pid_u32) {
+                            // Mark trial as not-runnable so skill_registry doesn't
+                            // penalize the skill for SIP-blocked targets.
+                            targets_found_but_skipped = true;
+                            continue;
                         }
-                        trialed = true;
+                        if Some(pid_u32) == foreground_pid {
+                            targets_found_but_skipped = true;
+                        } else {
+                            if !already_actioned.contains(target) {
+                                nominations.push(
+                                    apollo_engine::engine::shadow_signals::ThrottleNomination {
+                                        pid: pid_u32,
+                                        name: target.clone(),
+                                        start_sec: 0,
+                                        source: format!("trial:{skill_name}"),
+                                    },
+                                );
+                            }
+                            trialed = true;
+                        }
                     }
                 }
-            }
-            if trialed {
-                *pending_trial_skill = Some((skill_name.clone(), pressure_before));
-                write_json_critical(
-                    &pending_trial_path(is_root),
-                    &*pending_trial_skill,
-                    Some(0o600),
-                );
-            } else if targets_found_but_skipped {
-                // Foreground-blocked — skill is not penalised; wait for next cycle.
-            } else {
-                // Targets absent: mark ineffective so registry GC's the skill.
-                skill_registry.record_result(&skill_name, false);
+                if trialed {
+                    *pending_trial_skill = Some((skill_name.clone(), pressure_before));
+                    write_json_critical(
+                        &pending_trial_path(is_root),
+                        &*pending_trial_skill,
+                        Some(0o600),
+                    );
+                } else if targets_found_but_skipped {
+                    // Foreground-blocked — skill is not penalised; wait for next cycle.
+                } else {
+                    // Targets absent: mark ineffective so registry GC's the skill.
+                    skill_registry.record_result(&skill_name, false);
+                }
             }
         }
     }
 
     apollo_engine::engine::shadow_signals::publish_throttle_nominations(nominations);
     new_actions
+}
+
+#[cfg(test)]
+#[allow(clippy::items_after_test_module)]
+mod tests {
+    use super::*;
+    use apollo_engine::engine::world_model_sequence::SequenceActionScore;
+
+    #[test]
+    fn only_authoritative_nonpositive_world_model_can_veto_a_learned_skill() {
+        assert!(!learned_skill_world_model_veto(None));
+        assert!(!learned_skill_world_model_veto(Some((
+            SequenceActionScore {
+                expected_gain: -0.5,
+                ..SequenceActionScore::default()
+            },
+            false,
+        ))));
+        assert!(!learned_skill_world_model_veto(Some((
+            SequenceActionScore {
+                expected_gain: 0.1,
+                ..SequenceActionScore::default()
+            },
+            true,
+        ))));
+        assert!(learned_skill_world_model_veto(Some((
+            SequenceActionScore {
+                expected_gain: 0.0,
+                ..SequenceActionScore::default()
+            },
+            true,
+        ))));
+        assert!(learned_skill_world_model_veto(Some((
+            SequenceActionScore {
+                expected_gain: -0.1,
+                ..SequenceActionScore::default()
+            },
+            true,
+        ))));
+    }
 }
 
 /// Run autonomous rule induction every 100 cycles.

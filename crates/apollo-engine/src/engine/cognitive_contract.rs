@@ -42,6 +42,21 @@ impl CognitiveIdentity {
     }
 }
 
+/// Unique identity of a nomination within one accepted cognitive world.
+/// `sequence` is assigned by the bounded planner in input order and is never
+/// reused across different world revisions or generations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProposalId {
+    pub identity: CognitiveIdentity,
+    pub sequence: u32,
+}
+
+impl ProposalId {
+    pub const fn new(identity: CognitiveIdentity, sequence: u32) -> Self {
+        Self { identity, sequence }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExpertId {
     Native,
@@ -74,7 +89,7 @@ pub enum SignalFamily {
     Interaction,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NominationSource {
     NativeTargeting,
     LearnedPolicy,
@@ -286,7 +301,8 @@ pub struct ThrottleIntent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThreadQosIntent {
     pub process: ProcessIntent,
-    pub thread_index: u32,
+    #[serde(default)]
+    pub thread_id: u64,
     pub tier: String,
     pub affinity_tag: Option<u32>,
 }
@@ -410,14 +426,24 @@ pub enum UnifiedIntent {
     Coordinated(CoordinatedIntent),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProcessSemanticKind {
+    Boost,
+    Throttle,
+    Freeze,
+    Unfreeze,
+    ThreadQos,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IntentSemanticKey {
     Process {
-        kind: &'static str,
+        kind: ProcessSemanticKind,
         target: CognitiveProcessTarget,
         rationale: IntentRationale,
         aggressive: Option<bool>,
-        thread_index: Option<u32>,
+        thread_id: Option<u64>,
         tier: Option<String>,
         affinity_tag: Option<Option<u32>>,
     },
@@ -619,7 +645,7 @@ impl UnifiedIntent {
             RootAction::SetThreadQoS {
                 pid,
                 name,
-                thread_index,
+                thread_id,
                 tier,
                 affinity_tag,
                 reason,
@@ -630,7 +656,7 @@ impl UnifiedIntent {
                 |process| {
                     Self::ThreadQos(ThreadQosIntent {
                         process,
-                        thread_index: *thread_index,
+                        thread_id: *thread_id,
                         tier: tier.clone(),
                         affinity_tag: *affinity_tag,
                     })
@@ -683,26 +709,52 @@ impl UnifiedIntent {
         }
     }
 
+    /// Whether two intents are the same host actuation.
+    ///
+    /// `SetMemorystatus` has no process name, so reconstructing it produces an
+    /// empty name. That reconstruction is still the decision that named the
+    /// process, provided pid, start time, priority, and rationale match. Two
+    /// nonempty names that differ stay distinct.
+    pub fn same_materialized_actuator(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::MemoryPolicy(left), Self::MemoryPolicy(right)) => {
+                left.priority == right.priority
+                    && left.rationale == right.rationale
+                    && memory_targets_same_actuation(&left.target, &right.target)
+            }
+            _ => self == other,
+        }
+    }
+
     pub fn semantic_key(&self) -> IntentSemanticKey {
         match self {
-            Self::ProcessBoost(process) => process_key("boost", process, None, None, None, None),
+            Self::ProcessBoost(process) => {
+                process_key(ProcessSemanticKind::Boost, process, None, None, None, None)
+            }
             Self::ProcessThrottle(throttle) => process_key(
-                "throttle",
+                ProcessSemanticKind::Throttle,
                 &throttle.process,
                 Some(throttle.aggressive),
                 None,
                 None,
                 None,
             ),
-            Self::ProcessFreeze(process) => process_key("freeze", process, None, None, None, None),
-            Self::ProcessUnfreeze(process) => {
-                process_key("unfreeze", process, None, None, None, None)
+            Self::ProcessFreeze(process) => {
+                process_key(ProcessSemanticKind::Freeze, process, None, None, None, None)
             }
+            Self::ProcessUnfreeze(process) => process_key(
+                ProcessSemanticKind::Unfreeze,
+                process,
+                None,
+                None,
+                None,
+                None,
+            ),
             Self::ThreadQos(qos) => process_key(
-                "thread-qos",
+                ProcessSemanticKind::ThreadQos,
                 &qos.process,
                 None,
-                Some(qos.thread_index),
+                Some(qos.thread_id),
                 Some(qos.tier.clone()),
                 Some(qos.affinity_tag),
             ),
@@ -754,11 +806,27 @@ impl UnifiedIntent {
     }
 }
 
+fn memory_targets_same_actuation(
+    left: &Option<CognitiveProcessTarget>,
+    right: &Option<CognitiveProcessTarget>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => {
+            left.pid == right.pid
+                && left.start_sec == right.start_sec
+                && left.start_usec == right.start_usec
+                && (left.name == right.name || left.name.is_empty() || right.name.is_empty())
+        }
+        _ => false,
+    }
+}
+
 fn process_key(
-    kind: &'static str,
+    kind: ProcessSemanticKind,
     process: &ProcessIntent,
     aggressive: Option<bool>,
-    thread_index: Option<u32>,
+    thread_id: Option<u64>,
     tier: Option<String>,
     affinity_tag: Option<Option<u32>>,
 ) -> IntentSemanticKey {
@@ -767,7 +835,7 @@ fn process_key(
         target: process.target.clone(),
         rationale: process.rationale.clone(),
         aggressive,
-        thread_index,
+        thread_id,
         tier,
         affinity_tag,
     }
@@ -812,6 +880,10 @@ pub struct CognitiveDecisionContext {
     pub intent: UnifiedIntent,
     pub support: BoundedSupportSet,
     pub expected: ExpectedOutcome,
+    /// Per-cycle proposal identity joined to this durable decision when an
+    /// Apply is materialized. Legacy ledger entries omit it.
+    #[serde(default)]
+    proposal_id: Option<ProposalId>,
     /// Proposal-time score emitted by the Unified Core. Quantized so the
     /// persisted ledger context remains Eq/serde friendly without teaching a
     /// later stage to reconstruct probability from outcome-time state.
@@ -860,6 +932,7 @@ impl CognitiveDecisionContext {
             intent,
             support,
             expected,
+            proposal_id: None,
             proposal_probability_q: None,
             proposal_confidence_q: None,
             materialization_id: None,
@@ -879,10 +952,38 @@ impl CognitiveDecisionContext {
         probability: BoundedProbability,
         confidence: BoundedProbability,
     ) -> Result<Self, &'static str> {
+        Self::try_new_scored_with_proposal(
+            identity,
+            intent,
+            support,
+            expected,
+            probability,
+            confidence,
+            None,
+        )
+    }
+
+    pub fn try_new_scored_with_proposal(
+        identity: CognitiveIdentity,
+        intent: UnifiedIntent,
+        support: BoundedSupportSet,
+        expected: ExpectedOutcome,
+        probability: BoundedProbability,
+        confidence: BoundedProbability,
+        proposal_id: Option<ProposalId>,
+    ) -> Result<Self, &'static str> {
+        if proposal_id.is_some_and(|proposal| proposal.identity != identity) {
+            return Err("proposal identity mismatch");
+        }
         let mut context = Self::try_new(identity, intent, support, expected)?;
         context.proposal_probability_q = Some(quantize_probability(probability));
         context.proposal_confidence_q = Some(quantize_probability(confidence));
+        context.proposal_id = proposal_id;
         Ok(context)
+    }
+
+    pub fn proposal_id(&self) -> Option<ProposalId> {
+        self.proposal_id
     }
 
     pub fn proposal_probability(&self) -> Option<BoundedProbability> {
@@ -946,8 +1047,15 @@ impl CognitiveDecisionContext {
     }
 
     pub fn sanitized(self) -> Option<Self> {
+        if self
+            .proposal_id
+            .is_some_and(|proposal| proposal.identity != self.identity)
+        {
+            return None;
+        }
         let materialization_id = self.materialization_id();
         let materialization_reason = self.materialization_reason.clone();
+        let proposal_id = self.proposal_id;
         let admission_id = self.admission_id();
         let admission_reason = self.admission_reason.clone();
         let execution_id = self.execution_id();
@@ -967,6 +1075,7 @@ impl CognitiveDecisionContext {
             .ok(),
             _ => None,
         }?;
+        rebuilt.proposal_id = proposal_id;
         if let Some(id) = materialization_id {
             rebuilt.stamp_materialization(id, &materialization_reason);
         }
@@ -1008,6 +1117,25 @@ pub fn execution_id_for(admission_id: u64, result: &str) -> u64 {
     }
 }
 
+/// Stamp one projection onto the matching context that does not yet have one.
+///
+/// The search covers the whole slice. A cursor that only moves forward would
+/// discard every context it passed while looking for a later proposal.
+pub fn stamp_materialization_for_proposal(
+    contexts: &mut [CognitiveDecisionContext],
+    proposal_id: ProposalId,
+    materialization_id: u64,
+    reason: &str,
+) -> bool {
+    let Some(context) = contexts.iter_mut().find(|context| {
+        context.materialization_id().is_none() && context.proposal_id() == Some(proposal_id)
+    }) else {
+        return false;
+    };
+    context.stamp_materialization(materialization_id, reason);
+    context.materialization_id() == Some(materialization_id)
+}
+
 /// Stamp the first unstamped context whose intent is the action's.
 /// A context without a materialization id is left alone.
 pub fn stamp_matching_admissions(
@@ -1031,10 +1159,9 @@ fn stamp_one_admission(
     let Ok(intent) = UnifiedIntent::from_root_action(action) else {
         return;
     };
-    let Some(context) = contexts
-        .iter_mut()
-        .find(|context| context.admission_id().is_none() && context.intent == intent)
-    else {
+    let Some(context) = contexts.iter_mut().find(|context| {
+        context.admission_id().is_none() && context.intent.same_materialized_actuator(&intent)
+    }) else {
         return;
     };
     let Some(materialization_id) = context.materialization_id() else {
@@ -1159,7 +1286,59 @@ pub struct ActionBatch {
 pub struct PlanningInputs {
     pub nominations: Vec<ActionNomination>,
     pub mechanical: Vec<(RootAction, EmitContext)>,
+    pub mechanical_exceptions: MechanicalExceptionCounts,
     pub nominations_dropped: usize,
+}
+
+/// Explicit inventory of action families that retain their independent
+/// restorative or deterministic-maintenance authority outside Unified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MechanicalExceptionCounts {
+    pub restoration: u64,
+    pub kernel_maintenance: u64,
+    pub memory_policy: u64,
+    pub service_recovery: u64,
+    pub spotlight_policy: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MechanicalException {
+    Restoration,
+    KernelMaintenance,
+    MemoryPolicy,
+    ServiceRecovery,
+    SpotlightPolicy,
+}
+
+pub fn mechanical_exception(action: &RootAction) -> Option<MechanicalException> {
+    match action {
+        RootAction::UnfreezeProcess { .. } => Some(MechanicalException::Restoration),
+        RootAction::SetSysctl(_) => Some(MechanicalException::KernelMaintenance),
+        RootAction::SetMemorystatus { .. } => Some(MechanicalException::MemoryPolicy),
+        RootAction::QuarantineDaemon { .. } => Some(MechanicalException::ServiceRecovery),
+        RootAction::ToggleSpotlight { .. } => Some(MechanicalException::SpotlightPolicy),
+        RootAction::BoostProcess { .. }
+        | RootAction::ThrottleProcess { .. }
+        | RootAction::FreezeProcess { .. }
+        | RootAction::SetThreadQoS { .. } => None,
+    }
+}
+
+impl MechanicalExceptionCounts {
+    pub fn record(&mut self, action: &RootAction) {
+        let Some(exception) = mechanical_exception(action) else {
+            return;
+        };
+        let counter = match exception {
+            MechanicalException::Restoration => &mut self.restoration,
+            MechanicalException::KernelMaintenance => &mut self.kernel_maintenance,
+            MechanicalException::MemoryPolicy => &mut self.memory_policy,
+            MechanicalException::ServiceRecovery => &mut self.service_recovery,
+            MechanicalException::SpotlightPolicy => &mut self.spotlight_policy,
+        };
+        *counter = counter.saturating_add(1);
+    }
 }
 
 impl ActionBatch {
@@ -1198,7 +1377,12 @@ impl ActionBatch {
                             output.nominations_dropped =
                                 output.nominations_dropped.saturating_add(1);
                         }
+                    } else if is_legacy_adaptive_root_action(&action) {
+                        // A malformed/missing identity must never turn an
+                        // ordinary adaptive action into a mechanical bypass.
+                        output.nominations_dropped = output.nominations_dropped.saturating_add(1);
                     } else {
+                        output.mechanical_exceptions.record(&action);
                         output.mechanical.push((action, context));
                     }
                 }

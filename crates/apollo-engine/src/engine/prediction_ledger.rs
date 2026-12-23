@@ -31,6 +31,8 @@ pub struct PredictionRecord {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PredictionLedger {
+    #[serde(default)]
+    censored_total: u64,
     next_id: u64,
     last_unix_ms: u64,
     open: Vec<PredictionRecord>,
@@ -38,11 +40,29 @@ pub struct PredictionLedger {
 }
 
 impl PredictionLedger {
+    /// Open windows belong to one uninterrupted observation timeline.
+    pub fn begin_daemon_epoch(&mut self) {
+        self.censor_open();
+        self.last_unix_ms = 0;
+    }
+
+    pub fn censor_open(&mut self) {
+        self.censored_total = self.censored_total.saturating_add(self.open.len() as u64);
+        self.open.clear();
+    }
+
     pub fn record(&mut self, mut record: PredictionRecord) -> Result<u64, &'static str> {
         if record.observed.is_some() || record.error.is_some() {
             return Err("hindsight");
         }
-        if record.unix_ms == 0 || !record.confidence.is_finite() || !record.predicted.is_finite() {
+        if record.unix_ms == 0
+            || record.horizon == 0
+            || record.horizon > 32
+            || !(0.0..=1.0).contains(&record.confidence)
+            || !(0.0..=1.0).contains(&record.uncertainty)
+            || !(0.0..=1.0).contains(&record.predicted)
+            || !record.regime.is_finite()
+        {
             return Err("non-finite");
         }
         if self.last_unix_ms > 0 && record.unix_ms < self.last_unix_ms {
@@ -54,6 +74,7 @@ impl PredictionLedger {
         self.open.push(record);
         if self.open.len() > MAX_OPEN {
             self.open.remove(0);
+            self.censored_total = self.censored_total.saturating_add(1);
         }
         Ok(self.next_id)
     }
@@ -64,7 +85,7 @@ impl PredictionLedger {
         observed: f64,
         now_cycle: u64,
     ) -> Result<&PredictionRecord, &'static str> {
-        if !observed.is_finite() {
+        if !(0.0..=1.0).contains(&observed) {
             return Err("non-finite");
         }
         let index = self
@@ -75,9 +96,15 @@ impl PredictionLedger {
         if now_cycle < self.open[index].cycle {
             return Err("backwards-timestamp");
         }
-        if now_cycle.saturating_sub(self.open[index].cycle) > 32 {
-            let stale = self.open.remove(index);
-            let _ = stale;
+        let due_cycle = self.open[index]
+            .cycle
+            .saturating_add(u64::from(self.open[index].horizon));
+        if now_cycle < due_cycle {
+            return Err("not-due");
+        }
+        if now_cycle > due_cycle {
+            self.open.remove(index);
+            self.censored_total = self.censored_total.saturating_add(1);
             return Err("stale");
         }
         let mut record = self.open.remove(index);
@@ -183,5 +210,82 @@ mod tests {
         assert!(ledger.get(id).unwrap().observed.is_none());
         ledger.observe(id, 0.35, 3).unwrap();
         assert!(ledger.predicted_before_outcome(id));
+    }
+
+    #[test]
+    fn integrity_epoch_censors_only_unfinished_predictions_and_preserves_ids() {
+        let mut ledger = PredictionLedger::default();
+        let measured = ledger.record(record(100, 1000)).unwrap();
+        ledger.observe(measured, 0.4, 102).unwrap();
+        let unfinished = ledger.record(record(103, 2000)).unwrap();
+        ledger.begin_daemon_epoch();
+        assert_eq!(ledger.open_len(), 0);
+        assert_eq!(ledger.censored_total, 1);
+        ledger.begin_daemon_epoch();
+        assert_eq!(ledger.censored_total, 1);
+        assert!(ledger.get(measured).unwrap().observed.is_some());
+        assert!(ledger.get(unfinished).is_none());
+        let current = ledger.record(record(1, 3000)).unwrap();
+        assert!(current > unfinished);
+    }
+
+    #[test]
+    fn bounded_predictions_must_precede_exactly_their_future_labels() {
+        let mut ledger = PredictionLedger::default();
+        for altered in [
+            PredictionRecord {
+                horizon: 0,
+                ..record(1, 1000)
+            },
+            PredictionRecord {
+                horizon: 33,
+                ..record(1, 1000)
+            },
+            PredictionRecord {
+                confidence: f64::NAN,
+                ..record(1, 1000)
+            },
+            PredictionRecord {
+                uncertainty: 1.1,
+                ..record(1, 1000)
+            },
+            PredictionRecord {
+                predicted: -0.1,
+                ..record(1, 1000)
+            },
+        ] {
+            assert_eq!(ledger.record(altered), Err("non-finite"));
+        }
+        let id = ledger.record(record(10, 1000)).unwrap();
+        assert_eq!(ledger.observe(id, 0.2, 11).unwrap_err(), "not-due");
+        assert_eq!(ledger.open_len(), 1);
+        assert_eq!(ledger.observe(id, f64::NAN, 12).unwrap_err(), "non-finite");
+        assert_eq!(ledger.open_len(), 1);
+        assert_eq!(ledger.observe(id, 0.4, 12).unwrap().cycle, 10);
+        assert_eq!(
+            ledger.observe(id, 0.4, 12).unwrap_err(),
+            "unknown-prediction"
+        );
+        let missed = ledger.record(record(20, 2000)).unwrap();
+        assert_eq!(ledger.observe(missed, 0.4, 23).unwrap_err(), "stale");
+        assert_eq!(ledger.open_len(), 0);
+        assert!(ledger.get(missed).is_none());
+        assert_eq!(ledger.censored_total, 1);
+    }
+
+    #[test]
+    fn capacity_eviction_counts_as_unobserved_not_success() {
+        let mut ledger = PredictionLedger::default();
+        for index in 1..=MAX_OPEN + 1 {
+            ledger
+                .record(record(index as u64, index as u64 * 1_000))
+                .unwrap();
+        }
+        assert_eq!(ledger.open_len(), MAX_OPEN);
+        assert_eq!(ledger.censored_total, 1);
+        assert!(ledger.get(1).is_none());
+        assert!(ledger.get(2).is_some());
+        ledger.begin_daemon_epoch();
+        assert_eq!(ledger.censored_total, (MAX_OPEN + 1) as u64);
     }
 }

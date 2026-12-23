@@ -32,6 +32,7 @@
 //! [Jones 2011] "Chromium Multi-Process Architecture" — renderer isolation model
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use crate::engine::freeze_intelligence::FreezeIntelligence;
 
@@ -107,6 +108,8 @@ const RE_PURGE_INTERVAL_CYCLES: u64 = 500;
 /// Backoff after a kernel-rejected E-core demotion. At the manager's normal
 /// cadence this is roughly one minute and prevents per-cycle retry storms.
 const ECORE_RETRY_COOLDOWN_CYCLES: u64 = 120;
+const ECORE_PERMISSION_COOLDOWN: Duration = Duration::from_secs(60);
+const MAX_ECORE_PERMISSION_COOLDOWNS: usize = 64;
 
 /// Adaptive velocity threshold for `PurgePurgeable` hints, in bytes/sec.
 ///
@@ -318,6 +321,7 @@ pub struct ChromiumManager {
     ecore_demoted: HashSet<u32>,
     /// Earliest manager cycle at which an unconfirmed demotion may be retried.
     ecore_retry_after: HashMap<u32, u64>,
+    ecore_permission_retry_after: HashMap<String, Instant>,
     /// PIDs that received a purgeable-region hint under velocity escalation,
     /// mapped to the cycle counter at which the last hint fired. Re-emit once
     /// `RE_PURGE_INTERVAL_CYCLES` have elapsed so long-lived renderers that
@@ -389,6 +393,7 @@ impl ChromiumManager {
             prev_fg_browser: None,
             ecore_demoted: HashSet::new(),
             ecore_retry_after: HashMap::new(),
+            ecore_permission_retry_after: HashMap::new(),
             markov_predictions: Vec::new(),
             elapsed_dwell_secs: 0.0,
             arousal_thaw_all: false,
@@ -635,7 +640,7 @@ impl ChromiumManager {
     /// # Parameters
     /// - `processes`: full process list `(pid, name, cpu_pct, memory_bytes)`
     /// - `foreground_pid`: PID of the currently focused app (if known)
-    /// - `assertion_pids`: PIDs holding power assertions (from `pids_with_assertions()`)
+    /// - `assertion_pids`: PIDs from a successful power assertion snapshot.
     /// - `main_frozen`: PIDs already frozen by the main daemon system
     pub fn update(
         &mut self,
@@ -645,6 +650,37 @@ impl ChromiumManager {
         assertion_pids: &HashSet<u32>,
         main_frozen: &HashSet<u32>,
     ) -> Vec<ChromiumAction> {
+        self.update_inner(
+            processes,
+            foreground_pid,
+            foreground_app,
+            Some(assertion_pids),
+            main_frozen,
+        )
+    }
+
+    /// Keep inventory, thaw decisions and soft hints live without collecting
+    /// evidence for a disabled action. None is never an empty allow-list.
+    pub fn update_without_freeze(
+        &mut self,
+        processes: &[(u32, &str, f32, u64)],
+        foreground_pid: Option<u32>,
+        foreground_app: Option<&str>,
+        main_frozen: &HashSet<u32>,
+    ) -> Vec<ChromiumAction> {
+        self.update_inner(processes, foreground_pid, foreground_app, None, main_frozen)
+    }
+
+    fn update_inner(
+        &mut self,
+        processes: &[(u32, &str, f32, u64)],
+        foreground_pid: Option<u32>,
+        foreground_app: Option<&str>,
+        assertion_pids: Option<&HashSet<u32>>,
+        main_frozen: &HashSet<u32>,
+    ) -> Vec<ChromiumAction> {
+        let consider_freezes =
+            assertion_pids.is_some() && !self.freeze_paused && !self.freeze_globally_disabled;
         self.ecore_demotions = 0;
         self.freezes_applied = 0;
         self.recoveries_applied = 0;
@@ -652,6 +688,7 @@ impl ChromiumManager {
         // Internal cycle clock for re-purge cadence + reset per-cycle audit log.
         self.cycle_counter = self.cycle_counter.wrapping_add(1);
         self.purged_this_cycle.clear();
+        let now = Instant::now();
 
         // ── Step 1: Build current PID → (name, cpu, mem) maps ─────────────────
         let mut current_renderers: HashMap<u32, (&str, f32, u64)> = HashMap::new();
@@ -688,7 +725,12 @@ impl ChromiumManager {
 
         // ── Step 4: Update or create renderer entries ──────────────────────────
         let do_fd_check = self.fd_check_cycle == 0;
-        self.fd_check_cycle = (self.fd_check_cycle + 1) % FD_CHECK_EVERY_N_CYCLES;
+        self.fd_check_cycle = if consider_freezes {
+            (self.fd_check_cycle + 1) % FD_CHECK_EVERY_N_CYCLES
+        } else {
+            // Always resample before the first eligible pass after a gap.
+            0
+        };
 
         for (&pid, &(name, cpu, mem)) in &current_renderers {
             let browser = Self::browser_name(name).to_string();
@@ -703,7 +745,7 @@ impl ChromiumManager {
             entry.cpu_pct = cpu;
             entry.memory_bytes = mem;
             entry.browser = browser;
-            entry.has_assertion = assertion_pids.contains(&pid);
+            entry.has_assertion = assertion_pids.is_some_and(|pids| pids.contains(&pid));
 
             // Update idle counter
             if cpu < IDLE_CPU_THRESHOLD {
@@ -730,7 +772,9 @@ impl ChromiumManager {
             // had sockets: their socket may have closed since the last check,
             // and we must not skip-freeze based on a stale `has_inet_sockets=true`.
             let is_idle_freeze_candidate = !entry.frozen && entry.consecutive_idle_cycles > 0;
-            if do_fd_check || !entry.has_inet_sockets || is_idle_freeze_candidate {
+            if consider_freezes
+                && (do_fd_check || !entry.has_inet_sockets || is_idle_freeze_candidate)
+            {
                 entry.has_inet_sockets = Self::has_inet_sockets(pid);
             }
         }
@@ -956,7 +1000,12 @@ impl ChromiumManager {
                 .ecore_retry_after
                 .get(pid)
                 .is_none_or(|retry_at| self.cycle_counter >= *retry_at);
-            if demote_eligible && !info.frozen && !self.ecore_demoted.contains(pid) && retry_ready {
+            if demote_eligible
+                && !info.frozen
+                && !self.ecore_demoted.contains(pid)
+                && retry_ready
+                && !self.ecore_permission_cooling_down(&info.browser, now)
+            {
                 tracing::debug!(
                     pid = *pid,
                     name = info.name.as_str(),
@@ -1016,7 +1065,7 @@ impl ChromiumManager {
 
         // Second pass: freeze candidates (only if not paused by fluidity AND
         // not hard-disabled by daemon's pressure gate, Step 2 2026-05-11).
-        if !self.freeze_paused && !self.freeze_globally_disabled {
+        if consider_freezes {
             // Group candidates by browser to enforce MAX_FREEZE_RATIO
             let mut candidates_by_browser: HashMap<String, Vec<u32>> = HashMap::new();
 
@@ -1347,35 +1396,6 @@ impl ChromiumManager {
         candidates
     }
 
-    /// SIGCONT all frozen renderers on daemon shutdown and retain the exact
-    /// disposition for every attempted PID.
-    pub fn shutdown_cleanup_outcome(&mut self) -> ChromiumShutdownCleanupOutcome {
-        let pids: Vec<u32> = self.frozen_pids.drain().collect();
-        let mut outcome = ChromiumShutdownCleanupOutcome::default();
-        for &pid in &pids {
-            if Self::thaw_renderer(pid) {
-                outcome.applied_pids.push(pid);
-            } else {
-                outcome.failed_pids.push(pid);
-            }
-            if let Some(info) = self.renderers.get_mut(&pid) {
-                info.frozen = false;
-            }
-        }
-        outcome
-    }
-
-    /// Compatibility wrapper preserving the historical list of attempted
-    /// PIDs. New callers should consume `shutdown_cleanup_outcome`.
-    pub fn shutdown_cleanup(&mut self) -> Vec<u32> {
-        let outcome = self.shutdown_cleanup_outcome();
-        outcome
-            .applied_pids
-            .into_iter()
-            .chain(outcome.failed_pids)
-            .collect()
-    }
-
     // ── Private helpers ────────────────────────────────────────────────────────
 
     /// Check if a renderer has active TCP/UDP network file descriptors.
@@ -1507,20 +1527,24 @@ impl ChromiumManager {
     /// `allow_freeze = false` (IPC scar), so this returns false for Brave /
     /// Chrome helpers without signalling. Fail closed if the name cannot be
     /// read: a nameless PID is not a license to freeze.
-    pub fn freeze_renderer(pid: u32) -> bool {
+    pub fn freeze_renderer(identity: &crate::engine::process_identity::ProcessIdentity) -> bool {
+        if crate::engine::mediator::NEW_FREEZE_BLOCKER.is_some() {
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
+            let pid = identity.pid;
             let Some(name) = crate::engine::process_identity::proc_name_for_pid(pid) else {
                 return false;
             };
             if crate::engine::safety::freeze_is_permitted(&name, &[], None).is_err() {
                 return false;
             }
-            unsafe { libc::kill(pid as i32, libc::SIGSTOP) == 0 }
+            identity.is_still_valid() && unsafe { libc::kill(pid as i32, libc::SIGSTOP) == 0 }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = pid;
+            let _ = identity;
             false
         }
     }
@@ -1568,6 +1592,26 @@ impl ChromiumManager {
         }
     }
 
+    pub fn ecore_permission_cooling_down(&self, browser: &str, now: Instant) -> bool {
+        self.ecore_permission_retry_after
+            .get(browser)
+            .is_some_and(|retry_after| now < *retry_after)
+    }
+
+    /// Bound probes across short-lived renderer PIDs without turning one
+    /// denial into a permanent capability claim about a browser.
+    pub fn note_ecore_task_port_denial(&mut self, renderer_name: &str, now: Instant) {
+        let browser = Self::browser_name(renderer_name);
+        self.ecore_permission_retry_after
+            .retain(|_, retry_after| now < *retry_after);
+        if self.ecore_permission_retry_after.len() < MAX_ECORE_PERMISSION_COOLDOWNS
+            && !self.ecore_permission_cooling_down(browser, now)
+        {
+            self.ecore_permission_retry_after
+                .insert(browser.to_owned(), now + ECORE_PERMISSION_COOLDOWN);
+        }
+    }
+
     /// Remove an optimistically queued purge from causal attribution when the
     /// World Model suppressed it or the kernel reported a no-op. The cadence
     /// marker intentionally remains: repeatedly walking the same renderer's VM
@@ -1580,24 +1624,18 @@ impl ChromiumManager {
     }
 
     /// Send SIGCONT to a renderer process. Returns true if signal was delivered.
-    pub fn thaw_renderer(pid: u32) -> bool {
+    pub fn thaw_renderer(identity: &crate::engine::process_identity::ProcessIdentity) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let rc = unsafe { libc::kill(pid as i32, libc::SIGCONT) };
-            rc == 0
+            identity.is_still_valid()
+                && unsafe { libc::kill(identity.pid as i32, libc::SIGCONT) == 0 }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = pid;
+            let _ = identity;
             false
         }
     }
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct ChromiumShutdownCleanupOutcome {
-    pub applied_pids: Vec<u32>,
-    pub failed_pids: Vec<u32>,
 }
 
 // ── Unit Tests ─────────────────────────────────────────────────────────────────
@@ -1843,6 +1881,7 @@ mod tests {
     #[test]
     fn renderer_with_assertion_not_frozen() {
         let mut mgr = ChromiumManager::new();
+        mgr.set_freeze_globally_disabled(false);
         mgr.set_pressure_context(0.80); // most aggressive
 
         let pid = 200u32;
@@ -1853,7 +1892,7 @@ mod tests {
             vec![(pid, "Brave Browser Helper (Renderer)", 0.0, 50_000_000)];
 
         let none_set = HashSet::new();
-        for _ in 0..5 {
+        for _ in 0..12 {
             mgr.update(&procs, None, None, &assertion_pids, &none_set);
         }
 
@@ -1862,6 +1901,49 @@ mod tests {
             !info.frozen,
             "renderer with power assertion must never be frozen"
         );
+    }
+
+    #[test]
+    fn missing_assertions_cannot_admit_freeze_or_jetsam_but_keep_soft_hints() {
+        let mut mgr = ChromiumManager::new();
+        // Even if a future caller lifts the policy veto, None is not Some(empty).
+        mgr.set_freeze_globally_disabled(false);
+        mgr.set_pressure_context(0.85);
+        mgr.set_visible_pids(HashSet::from([999_990]));
+        let procs = vec![
+            (999_990, "Brave Browser Helper (Renderer)", 0.0, 80_000_000),
+            (999_991, "Brave Browser Helper (Renderer)", 0.0, 80_000_000),
+        ];
+        let none = HashSet::new();
+        let mut soft = false;
+        for _ in 0..12 {
+            let actions = mgr.update_without_freeze(&procs, None, None, &none);
+            assert!(!actions.iter().any(|a| matches!(
+                a,
+                ChromiumAction::FreezeRenderer { .. } | ChromiumAction::DemoteJetsam { .. }
+            )));
+            soft |= actions
+                .iter()
+                .any(|a| matches!(a, ChromiumAction::DemoteToEcores { pid: 999_991, .. }));
+            assert_eq!(mgr.fd_check_cycle, 0);
+        }
+        assert!(soft);
+        assert!(mgr.frozen_pids.is_empty());
+        let actions = mgr.update(&procs, None, None, &none, &none);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ChromiumAction::DemoteJetsam { pid: 999_990, .. })));
+    }
+
+    #[test]
+    fn missing_assertions_keep_predictive_thaw() {
+        let (mut mgr, none) = brave_mgr_with_frozen_renderer(500);
+        mgr.set_markov_context(&[("Brave Browser".to_owned(), 0.80, 50.0)], 42.0);
+        let procs = [(500, "Brave Browser Helper (Renderer)", 0.0, 50_000_000)];
+        let actions = mgr.update_without_freeze(&procs, None, None, &none);
+        assert!(actions
+            .iter()
+            .any(|a| matches!(a, ChromiumAction::ThawRenderer { pid: 500, .. })));
     }
 
     #[test]
@@ -2058,39 +2140,15 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_cleanup_drains_frozen_pids() {
-        let mut mgr = ChromiumManager::new();
-        // Manually inject frozen PIDs to simulate state
-        mgr.frozen_pids.insert(900);
-        mgr.frozen_pids.insert(901);
-        let thawed = mgr.shutdown_cleanup();
-        assert_eq!(
-            thawed.len(),
-            2,
-            "shutdown_cleanup must return all frozen PIDs"
-        );
-        assert!(
-            mgr.frozen_pids.is_empty(),
-            "frozen_pids must be empty after cleanup"
-        );
-    }
-
-    #[test]
-    fn shutdown_cleanup_outcome_accounts_for_every_pid_and_failure() {
-        let mut mgr = ChromiumManager::new();
-        mgr.frozen_pids.insert(9_999_990);
-        mgr.frozen_pids.insert(9_999_991);
-
-        let outcome = mgr.shutdown_cleanup_outcome();
-
-        assert_eq!(outcome.applied_pids.len() + outcome.failed_pids.len(), 2);
-        assert!(
-            outcome.applied_pids.contains(&9_999_990) || outcome.failed_pids.contains(&9_999_990)
-        );
-        assert!(
-            outcome.applied_pids.contains(&9_999_991) || outcome.failed_pids.contains(&9_999_991)
-        );
-        assert!(mgr.frozen_pids.is_empty());
+    fn chromium_signals_reject_a_pid_without_a_birth_stamp() {
+        let identity = crate::engine::process_identity::ProcessIdentity {
+            pid: std::process::id(),
+            start_sec: 0,
+            start_usec: 0,
+            name: String::new(),
+        };
+        assert!(!ChromiumManager::freeze_renderer(&identity));
+        assert!(!ChromiumManager::thaw_renderer(&identity));
     }
 
     // ── ChromiumMetrics ────────────────────────────────────────────────────────
@@ -2119,6 +2177,48 @@ mod tests {
             mgr.ecore_retry_after.get(&42),
             Some(&ECORE_RETRY_COOLDOWN_CYCLES)
         );
+    }
+
+    #[test]
+    fn ecore_permission_cooldown_covers_new_renderers_but_not_other_browsers() {
+        let mut mgr = ChromiumManager::new();
+        let now = std::time::Instant::now();
+        mgr.note_ecore_task_port_denial("Helium Helper (Renderer)", now);
+        assert!(mgr.ecore_permission_cooling_down("Helium", now));
+        assert!(!mgr.ecore_permission_cooling_down("Google Chrome", now));
+        assert!(
+            !mgr.ecore_permission_cooling_down("Helium", now + std::time::Duration::from_secs(60))
+        );
+        let procs = [
+            (42, "Helium Helper (Renderer)", 0.0, 50_000_000),
+            (43, "Google Chrome Helper (Renderer)", 0.0, 50_000_000),
+        ];
+        let empty = HashSet::new();
+        let actions = mgr.update(&procs, None, None, &empty, &empty);
+        let demotions: Vec<_> = actions
+            .iter()
+            .filter_map(|action| match action {
+                ChromiumAction::DemoteToEcores { pid, .. } => Some(*pid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(demotions, vec![43]);
+    }
+
+    #[test]
+    fn ecore_permission_cooldown_is_bounded_and_reclaims_expired_entries() {
+        let mut mgr = ChromiumManager::new();
+        let now = std::time::Instant::now();
+        for id in 0..65 {
+            mgr.note_ecore_task_port_denial(&format!("App{id} Helper (Renderer)"), now);
+        }
+        assert_eq!(mgr.ecore_permission_retry_after.len(), 64);
+        assert!(mgr.ecore_permission_cooling_down("App0", now));
+        assert!(!mgr.ecore_permission_cooling_down("App64", now));
+        let later = now + std::time::Duration::from_secs(60);
+        mgr.note_ecore_task_port_denial("App64 Helper (Renderer)", later);
+        assert_eq!(mgr.ecore_permission_retry_after.len(), 1);
+        assert!(mgr.ecore_permission_cooling_down("App64", later));
     }
 
     #[test]

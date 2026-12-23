@@ -76,8 +76,8 @@ mod scenarios {
     // CATEGORY 2: Q-VALUE CONVERGENCE (observed via behavior)
     // ══════════════════════════════════════════════════════════════════════════
 
-    /// R04: After 50 stable ticks at low pressure, the agent's last Q-value
-    /// must be positive (stability is rewarding).
+    /// R04: After 50 stable ticks at low pressure, environmental ticks must
+    /// not fabricate Q-value updates without an attributable execution receipt.
     #[test]
     fn r04_stable_ticks_positive_q() {
         let mut agent = make_agent();
@@ -86,9 +86,9 @@ mod scenarios {
             agent.tick(calm, false);
         }
         let last_q = agent.last_q_value();
-        assert!(
-            last_q > 0.0,
-            "after 50 stable ticks, last Q must be positive: {last_q}"
+        assert_eq!(
+            last_q, 0.0,
+            "environmental ticks must not train Q without attribution: {last_q}"
         );
     }
 
@@ -241,7 +241,7 @@ mod scenarios {
     // CATEGORY 5: REWARD SHAPING & EXTERNAL INJECTION
     // ══════════════════════════════════════════════════════════════════════════
 
-    /// R12: External negative reward must decrease Q for the last state-action pair.
+    /// R12: Legacy unscoped negative external reward must not mutate Q.
     #[test]
     fn r12_external_reward_decreases_q() {
         let mut agent = make_agent();
@@ -250,13 +250,13 @@ mod scenarios {
         let q_before = agent.last_q_value();
         agent.inject_external_reward(-5.0);
         let q_after = agent.last_q_value();
-        assert!(
-            q_after < q_before,
-            "negative external reward must decrease Q: {q_after} < {q_before}"
+        assert_eq!(
+            q_after, q_before,
+            "unscoped negative external reward must not mutate Q: {q_after} != {q_before}"
         );
     }
 
-    /// R13: External positive reward must increase Q for the last state-action pair.
+    /// R13: Legacy unscoped positive external reward must not mutate Q.
     #[test]
     fn r13_external_reward_increases_q() {
         let mut agent = make_agent();
@@ -265,14 +265,14 @@ mod scenarios {
         let q_before = agent.last_q_value();
         agent.inject_external_reward(5.0);
         let q_after = agent.last_q_value();
-        assert!(
-            q_after > q_before,
-            "positive external reward must increase Q: {q_after} > {q_before}"
+        assert_eq!(
+            q_after, q_before,
+            "unscoped positive external reward must not mutate Q: {q_after} != {q_before}"
         );
     }
 
-    /// R14: After 50 stable ticks with high initial alpha, learning must be
-    /// faster than a hypothetical fixed-alpha agent — Q must exceed 2.0.
+    /// R14: After 50 stable environmental ticks, Q stays untouched while
+    /// Dyna-Q accumulates no unattributed transitions.
     #[test]
     fn r14_ema_converges_fast() {
         let mut agent = make_agent();
@@ -281,9 +281,14 @@ mod scenarios {
             agent.tick(calm, false);
         }
         let last_q = agent.last_q_value();
-        assert!(
-            last_q > 2.0,
-            "EMA agent must learn fast from early data: last_q={last_q}"
+        assert_eq!(
+            last_q, 0.0,
+            "environmental ticks must not train Q without attribution: last_q={last_q}"
+        );
+        assert_eq!(
+            agent.dyna_model_size(),
+            0,
+            "environmental ticks must not populate Dyna model"
         );
     }
 

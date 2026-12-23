@@ -41,6 +41,9 @@ use crate::engine::exploration_pair::{
 };
 use crate::engine::exploration_scheduler::{ActionClass, ExplorationArm, ProbeCorrelation};
 use crate::engine::microexperiment_actions::catalogued_effect_needs_revert;
+use crate::engine::pair_receipt_journal::{
+    witnessed_canary_arm_execution, witnessed_qos_arm_restoration, CanaryArmIssue,
+};
 use crate::engine::telemetry_medallion::ActuatorFamily;
 
 /// Sampled opportunities per thousand eligible. 10 ‰ = 1.0 %, the ceiling for
@@ -99,6 +102,17 @@ pub fn arm_has_comparable_window(decision: &ArmDecision, treatment_mutated: bool
 
 /// Cycles an experiment may stay open before both arms are abandoned.
 pub const EXPERIMENT_HORIZON_CYCLES: u64 = 240;
+
+/// With the daemon's ordering an arm issued in cycle N resolves at its
+/// horizon *after* the next action admission in that cycle. A second
+/// disjoint arm can start no earlier than N+horizon+1, and must still finish
+/// before the original experiment expiry. Neither a shorter synthetic
+/// measurement nor a silently extended TTL is an admissible workaround.
+pub fn serial_arms_fit_declared_window(family: ActuatorFamily, declared_cycles: u64) -> bool {
+    crate::engine::microexperiment_actions::family_horizon_cycles(family)
+        .and_then(|horizon| u64::from(horizon).checked_mul(2)?.checked_add(1))
+        .is_some_and(|minimum| declared_cycles >= minimum)
+}
 
 /// What an experiment is for, said out loud before it may withhold anything.
 ///
@@ -389,6 +403,10 @@ pub struct MicroCanaryMetrics {
     /// Experiments that left the estimator without contributing an effect,
     /// whatever the cause. The denominator for an attrition rate.
     pub pairs_censored: u64,
+    /// A formerly completed comparison lost authenticated issuer provenance
+    /// later. Historical completions remain counted, not active proof.
+    #[serde(default)]
+    pub pairs_revoked: u64,
     #[serde(default)]
     pub censored_blocked: u64,
     #[serde(default)]
@@ -422,6 +440,10 @@ struct OpenExperiment {
     treatment_correlation: ProbeCorrelation,
     control_correlation: ProbeCorrelation,
     opened_cycle: u64,
+    #[serde(default)]
+    treatment_issued_cycle: Option<u64>,
+    #[serde(default)]
+    control_issued_cycle: Option<u64>,
     expires_after_cycle: u64,
     /// Which arm the caller was handed. Without it, the complement is unknown
     /// until something settles — which is exactly when the caller needs it,
@@ -436,6 +458,12 @@ struct OpenExperiment {
     control: Option<ExplorationArmOutcome>,
     #[serde(default)]
     treatment_dispositions: Vec<ExecutionDisposition>,
+    /// The actual first Applied DecisionId from Ledger. A later QoS Reverted
+    /// is a separate CHILD receipt, never inferred from this correlation.
+    #[serde(default)]
+    treatment_parent_decision_id: Option<u64>,
+    #[serde(default)]
+    treatment_restore_decision_id: Option<u64>,
     #[serde(default)]
     control_dispositions: Vec<ExecutionDisposition>,
 }
@@ -450,6 +478,10 @@ impl OpenExperiment {
 /// questions and records what the caller reports back.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MicroCanary {
+    #[serde(skip)]
+    pub boost_trial: crate::engine::boost_trial::BoostTrial,
+    #[serde(skip)]
+    benefit_verifier: crate::engine::sequential_benefit::SequentialBenefitVerifier,
     boot_epoch: u64,
     next_sequence: u64,
     next_correlation: u64,
@@ -462,6 +494,17 @@ pub struct MicroCanary {
     /// Cycle at which an unused burst lapses on its own.
     burst_expires_cycle: u64,
     open: Vec<OpenExperiment>,
+    /// Issuer-owned, same-cycle receipts of assignments. A failed *preaction
+    /// window reservation* cancels the unserved assignment before journal
+    /// publication; an already executed/withheld arm remains immutable.
+    #[serde(skip)]
+    issued_this_cycle: Vec<CanaryArmIssue>,
+    #[serde(skip)]
+    issued_cycle: u64,
+    /// Exact experiment identities of recently completed local pairs.
+    /// Boot-local like the benefit verifier: old epoch receipts cannot reopen.
+    #[serde(skip)]
+    closed_receipt_ids: std::collections::VecDeque<ExperimentId>,
     metrics: MicroCanaryMetrics,
     /// What this producer is testing. `None` is not a default to fall back
     /// from: without it the producer answers `Proceed` to everything.
@@ -487,6 +530,10 @@ impl MicroCanary {
 
     pub fn new(boot_epoch: u64) -> Self {
         Self {
+            boost_trial: crate::engine::boost_trial::BoostTrial::new(boot_epoch),
+            benefit_verifier: crate::engine::sequential_benefit::SequentialBenefitVerifier::new(
+                boot_epoch,
+            ),
             boot_epoch,
             next_sequence: 0,
             next_correlation: 0,
@@ -497,6 +544,9 @@ impl MicroCanary {
             burst_remaining: 0,
             burst_expires_cycle: 0,
             open: Vec::with_capacity(MAX_OPEN_GLOBAL),
+            issued_this_cycle: Vec::with_capacity(MAX_OPEN_GLOBAL * 2),
+            issued_cycle: 0,
+            closed_receipt_ids: std::collections::VecDeque::new(),
             metrics: MicroCanaryMetrics::default(),
             intent: None,
         }
@@ -504,6 +554,23 @@ impl MicroCanary {
 
     pub fn metrics(&self) -> &MicroCanaryMetrics {
         &self.metrics
+    }
+
+    /// A late conflicting Journal receipt revokes only the named closed pair,
+    /// while conservatively disabling the accumulated sequential confidence.
+    /// This is evidence-only: EffectLedger physical undo is not released.
+    pub fn revoke_closed_pair_receipt(&mut self, experiment_id: ExperimentId) -> bool {
+        let Some(position) = self
+            .closed_receipt_ids
+            .iter()
+            .position(|id| *id == experiment_id)
+        else {
+            return false;
+        };
+        self.closed_receipt_ids.remove(position);
+        self.metrics.pairs_revoked = self.metrics.pairs_revoked.saturating_add(1);
+        self.benefit_verifier.invalidate("late-journal-revocation");
+        true
     }
 
     pub fn open_len(&self) -> usize {
@@ -514,6 +581,7 @@ impl MicroCanary {
     /// so an arm already withheld still gets its pair.
     pub fn disable(&mut self) {
         self.enabled = false;
+        self.boost_trial.cancel("canary-disabled");
         // A burst is an intent to sample now. Turning the canary off withdraws
         // that intent; leaving it armed would make the next `on` fire draws
         // nobody asked for at that moment.
@@ -549,12 +617,33 @@ impl MicroCanary {
         self.enabled
     }
 
+    pub fn offer_boost(
+        &mut self,
+        scope: crate::engine::boost_trial::BoostScope,
+        context: crate::engine::boost_trial::TrialContext,
+        cycle: u64,
+    ) -> Option<crate::engine::boost_trial::BoostAssignment> {
+        if !self.enabled
+            || self.intent.is_none()
+            || (!self.boost_trial.is_open() && self.open.len() >= MAX_OPEN_GLOBAL)
+        {
+            return None;
+        }
+        let first = ProbeCorrelation(self.mint_correlation()).ledger_correlation_id();
+        let second = ProbeCorrelation(self.mint_correlation()).ledger_correlation_id();
+        self.boost_trial.offer(scope, context, cycle, first, second)
+    }
+
     /// Say what this producer is testing. Until it does, it draws nothing.
     ///
     /// Separate from `enable` because they answer different questions and were
     /// conflated once already: enabling is the operator permitting an
     /// experiment here, declaring is the experiment stating what it is for.
     pub fn declare_intent(&mut self, intent: ExperimentIntent) {
+        if self.intent.as_ref().is_some_and(|old| old != &intent) {
+            self.benefit_verifier
+                .invalidate("experiment-intent-changed");
+        }
         self.intent = Some(intent);
     }
 
@@ -591,7 +680,7 @@ impl MicroCanary {
     }
 
     fn budget_allows(&self, family: ActuatorFamily) -> bool {
-        if self.open.len() >= MAX_OPEN_GLOBAL {
+        if self.open.len() + usize::from(self.boost_trial.is_open()) >= MAX_OPEN_GLOBAL {
             return false;
         }
         self.open.iter().filter(|e| e.family == family).count() < MAX_OPEN_PER_FAMILY
@@ -676,6 +765,7 @@ impl MicroCanary {
             policy_version,
             cycle,
         ) {
+            self.remember_issue(&pending, cycle);
             return pending;
         }
         // Draw first, budget second: a budget-refused draw must still consume
@@ -719,6 +809,8 @@ impl MicroCanary {
             treatment_correlation,
             control_correlation,
             opened_cycle: cycle,
+            treatment_issued_cycle: treatment_first.then_some(cycle),
+            control_issued_cycle: (!treatment_first).then_some(cycle),
             // The horizon the experiment declared, not a constant the
             // experiment never saw.
             expires_after_cycle: cycle.saturating_add(observation_window),
@@ -727,6 +819,8 @@ impl MicroCanary {
             treatment: None,
             control: None,
             treatment_dispositions: Vec::new(),
+            treatment_parent_decision_id: None,
+            treatment_restore_decision_id: None,
             control_dispositions: Vec::new(),
         });
         self.metrics.sampled = self.metrics.sampled.saturating_add(1);
@@ -736,7 +830,7 @@ impl MicroCanary {
             self.metrics.open_high_watermark = open_len;
         }
 
-        if treatment_first {
+        let decision = if treatment_first {
             self.metrics.treatment_issued = self.metrics.treatment_issued.saturating_add(1);
             ArmDecision::Treatment {
                 experiment_id,
@@ -748,7 +842,9 @@ impl MicroCanary {
                 experiment_id,
                 correlation: control_correlation,
             }
-        }
+        };
+        self.remember_issue(&decision, cycle);
+        decision
     }
 
     /// The caller confirms it actually withheld the action it was asked to
@@ -757,6 +853,38 @@ impl MicroCanary {
     /// not a control, and no other counter would show it.
     pub fn confirm_control_honoured(&mut self) {
         self.metrics.control_honoured = self.metrics.control_honoured.saturating_add(1);
+    }
+
+    /// A lottery assignment is provisional until its exact preaction window
+    /// has been accepted. A refused window did not withhold or apply anything:
+    /// remove only THAT unserved same-cycle issuer from the journal handoff,
+    /// count the abandoned experiment, and restore the issued-arm accounting.
+    /// A successfully served earlier complement is never revoked or rewritten.
+    pub fn cancel_unserved_arm(&mut self, decision: &ArmDecision, cycle: u64) -> bool {
+        let Some(witness) = self.issued_for_arm(decision, cycle) else {
+            return false;
+        };
+        if self.issued_cycle != cycle || !self.issued_this_cycle.contains(&witness) {
+            return false;
+        }
+        self.issued_this_cycle.retain(|issued| issued != &witness);
+        if !self.abandon_not_comparable(witness.experiment_id) {
+            return false;
+        }
+        if witness.treatment {
+            self.metrics.treatment_issued = self.metrics.treatment_issued.saturating_sub(1);
+        } else {
+            self.metrics.control_issued = self.metrics.control_issued.saturating_sub(1);
+        }
+        true
+    }
+
+    /// Pair feasibility is an immutable property of the declared policy and
+    /// family observation horizon, not a grant of permission to experiment.
+    pub fn can_measure_serial_pair(&self, family: ActuatorFamily) -> bool {
+        self.intent.as_ref().is_some_and(|intent| {
+            serial_arms_fit_declared_window(family, intent.observation_window_cycles())
+        })
     }
 
     fn mint_correlation(&mut self) -> u64 {
@@ -808,6 +936,11 @@ impl MicroCanary {
         let decision = self.complementary_arm(id)?;
         if let Some(e) = self.open.iter_mut().find(|e| e.experiment_id == id) {
             e.complement_served = true;
+            match decision {
+                ArmDecision::Treatment { .. } => e.treatment_issued_cycle = Some(cycle),
+                ArmDecision::WithholdAsControl { .. } => e.control_issued_cycle = Some(cycle),
+                ArmDecision::Proceed => {}
+            }
         }
         match decision {
             ArmDecision::Treatment { .. } => {
@@ -866,13 +999,114 @@ impl MicroCanary {
         })
     }
 
+    /// Immutable assignment witnessed by the issuer before Ledger resolution.
+    /// A future receipt must carry this same token; action/time alone cannot
+    /// authenticate an arm or its intentional control withholding.
+    pub fn issued_for_arm(&self, decision: &ArmDecision, cycle: u64) -> Option<CanaryArmIssue> {
+        let (experiment_id, correlation, treatment) = match decision {
+            ArmDecision::Treatment {
+                experiment_id,
+                correlation,
+            } => (*experiment_id, *correlation, true),
+            ArmDecision::WithholdAsControl {
+                experiment_id,
+                correlation,
+            } => (*experiment_id, *correlation, false),
+            ArmDecision::Proceed => return None,
+        };
+        let entry = self
+            .open
+            .iter()
+            .find(|entry| entry.experiment_id == experiment_id)?;
+        let declared_cycle = if treatment {
+            entry.treatment_issued_cycle
+        } else {
+            entry.control_issued_cycle
+        };
+        if declared_cycle != Some(cycle) {
+            return None;
+        }
+        let expected_correlation = if treatment {
+            entry.treatment_correlation
+        } else {
+            entry.control_correlation
+        };
+        if correlation != expected_correlation {
+            return None;
+        }
+        Some(CanaryArmIssue {
+            experiment_id,
+            correlation,
+            treatment,
+            family: entry.family,
+            action_key: entry.canonical_key.clone(),
+            stratum_hash: entry.stratum_hash,
+            policy_version: entry.policy_version,
+            issued_cycle: cycle,
+            horizon_cycles: u64::from(
+                crate::engine::microexperiment_actions::family_horizon_cycles(entry.family)?,
+            ),
+            opened_cycle: entry.opened_cycle,
+            expires_cycle: entry.expires_after_cycle,
+        })
+    }
+
+    /// Recover the exact issuer-owned witness of an already served arm.
+    /// This is an identity lookup, not authorization to infer a new arm from
+    /// a correlation; the original issued cycle must be present in the open
+    /// experiment. Restored or unissued complements return no witness.
+    pub fn issued_for_ledger_id(&self, ledger_id: u64) -> Option<CanaryArmIssue> {
+        let entry = self.open.iter().find(|e| {
+            e.treatment_correlation.ledger_correlation_id() == ledger_id
+                || e.control_correlation.ledger_correlation_id() == ledger_id
+        })?;
+        let treatment = entry.treatment_correlation.ledger_correlation_id() == ledger_id;
+        let cycle = if treatment {
+            entry.treatment_issued_cycle
+        } else {
+            entry.control_issued_cycle
+        }?;
+        let decision = if treatment {
+            ArmDecision::Treatment {
+                experiment_id: entry.experiment_id,
+                correlation: entry.treatment_correlation,
+            }
+        } else {
+            ArmDecision::WithholdAsControl {
+                experiment_id: entry.experiment_id,
+                correlation: entry.control_correlation,
+            }
+        };
+        self.issued_for_arm(&decision, cycle)
+    }
+
+    fn remember_issue(&mut self, decision: &ArmDecision, cycle: u64) {
+        if self.issued_cycle != cycle {
+            self.issued_this_cycle.clear();
+            self.issued_cycle = cycle;
+        }
+        if self.issued_this_cycle.len() < MAX_OPEN_GLOBAL * 2 {
+            if let Some(issue) = self.issued_for_arm(decision, cycle) {
+                self.issued_this_cycle.push(issue);
+            }
+        }
+    }
+
+    /// Existing live producer owns these assignments. Called once at the tail
+    /// before its action receipts are joined, never reconstructed from a
+    /// settled DecisionId or independently guessed from action/time.
+    pub fn issued_at_cycle(&self, cycle: u64) -> Vec<CanaryArmIssue> {
+        if self.issued_cycle == cycle {
+            self.issued_this_cycle.clone()
+        } else {
+            Vec::new()
+        }
+    }
+
     /// Remember receipts that belong to an open arm. The utility sample that
     /// later closes the arm arrives tens of cycles after `recent` has rotated
     /// the episode out, so the observation has to live on the experiment.
     pub fn observe_resolved_episode(&mut self, episode: &ResolvedDecisionEpisode) {
-        let Some(receipt) = episode.envelope.receipt.as_ref() else {
-            return;
-        };
         let ledger_id = episode.envelope.ledger_correlation.or_else(|| {
             episode
                 .envelope
@@ -883,12 +1117,130 @@ impl MicroCanary {
         let Some(ledger_id) = ledger_id else {
             return;
         };
+        let Some((experiment_id, is_treatment, _)) = self.arm_for_ledger_id(ledger_id) else {
+            return;
+        };
+        // The correlation is only an index. Require the immutable token from
+        // the actual producer, including epoch, arm, stratum, policy and issue
+        // horizon. A local receipt with an identical number is not sufficient.
+        let expected_issuer = self.issued_for_ledger_id(ledger_id);
+        if expected_issuer.is_none()
+            || episode.envelope.canary_issuer.as_ref() != expected_issuer.as_ref()
+            || expected_issuer
+                .as_ref()
+                .is_some_and(|issuer| episode.envelope.action_key != issuer.action_key)
+        {
+            self.censor(
+                experiment_id,
+                Some(is_treatment),
+                CensorCause::MissingReceipt,
+            );
+            return;
+        }
+        // A correlation is an index, not a receipt or proof of local execution.
+        // Historical conflicting/imported dispositions must not become causal
+        // arm outcomes, even when the utility window itself is unconfounded.
+        let Some(receipt) = episode.envelope.receipt.as_ref() else {
+            self.censor(
+                experiment_id,
+                Some(is_treatment),
+                CensorCause::MissingReceipt,
+            );
+            return;
+        };
+        if !episode.coherent_terminal_receipt()
+            || receipt.receipt_id == 0
+            || !receipt
+                .attribution
+                .as_ref()
+                .is_some_and(|origin| origin.grants_local_authority())
+            || matches!(
+                receipt.disposition,
+                ExecutionDisposition::Applied | ExecutionDisposition::Blocked
+            ) && !receipt.attribution.as_ref().is_some_and(|attribution| {
+                matches!(attribution,
+                    crate::engine::decision_ledger::ReceiptAttribution::Local { source }
+                    if expected_issuer.as_ref().is_some_and(|issuer| {
+                        witnessed_canary_arm_execution(issuer, source, &receipt.detail)
+                    })
+                )
+            })
+        {
+            self.censor(
+                experiment_id,
+                Some(is_treatment),
+                CensorCause::MissingReceipt,
+            );
+            return;
+        }
+        let qos_restoration = is_treatment
+            && expected_issuer
+                .as_ref()
+                .is_some_and(|issued| issued.family == ActuatorFamily::InteractionQos)
+            && matches!(
+                receipt.disposition,
+                ExecutionDisposition::Reverted
+                    | ExecutionDisposition::Failed
+                    | ExecutionDisposition::NoOp
+            );
+        let lineage_valid = self.open.iter().find(|e| e.experiment_id == experiment_id)
+            .is_some_and(|entry| {
+                if qos_restoration {
+                    entry.treatment_parent_decision_id.is_some()
+                        && entry.treatment_parent_decision_id
+                            == episode.envelope.hierarchy.parent.map(|id| id.0)
+                        && entry.treatment_parent_decision_id != Some(episode.id.0)
+                        && entry.treatment_restore_decision_id
+                            .is_none_or(|prior| prior == episode.id.0)
+                        && episode.envelope.proposed_cycle == receipt.observed_cycle
+                        && receipt.observed_cycle > expected_issuer.as_ref().unwrap().issued_cycle
+                        && receipt.observed_cycle <= expected_issuer.as_ref().unwrap().expires_cycle
+                        && receipt.observed_cycle < expected_issuer.as_ref().unwrap()
+                            .issued_cycle.saturating_add(expected_issuer.as_ref().unwrap().horizon_cycles)
+                        && matches!(receipt.attribution.as_ref(),
+                            Some(crate::engine::decision_ledger::ReceiptAttribution::Local { source })
+                            if witnessed_qos_arm_restoration(expected_issuer.as_ref().unwrap(), source,
+                                &receipt.detail, receipt.disposition))
+                } else if is_treatment && receipt.disposition == ExecutionDisposition::Applied {
+                    entry.treatment_parent_decision_id.is_none_or(|prior| prior == episode.id.0)
+                        && episode.envelope.hierarchy.parent.is_none()
+                        && expected_issuer.as_ref().is_some_and(|issuer| {
+                            episode.envelope.proposed_cycle == issuer.issued_cycle
+                                && receipt.observed_cycle == issuer.issued_cycle
+                        })
+                } else {
+                    // A standalone Reverted is never its own Applied parent;
+                    // a control (including genuine withheld) cannot have a
+                    // restorative child or inherit another decision's
+                    // authorization. The independent Journal enforces the
+                    // same ORIGINAL-root invariant on both arm roles.
+                    episode.envelope.hierarchy.parent.is_none()
+                        && receipt.disposition != ExecutionDisposition::Reverted
+                        && expected_issuer.as_ref().is_some_and(|issuer| {
+                            episode.envelope.proposed_cycle == issuer.issued_cycle
+                                && receipt.observed_cycle == issuer.issued_cycle
+                        })
+                }
+            });
+        if !lineage_valid {
+            self.censor(
+                experiment_id,
+                Some(is_treatment),
+                CensorCause::MissingReceipt,
+            );
+            return;
+        }
         let Some(experiment) = self.open.iter_mut().find(|e| {
             e.treatment_correlation.ledger_correlation_id() == ledger_id
                 || e.control_correlation.ledger_correlation_id() == ledger_id
         }) else {
             return;
         };
+        if qos_restoration {
+            experiment.treatment_restore_decision_id = Some(episode.id.0);
+        } else if is_treatment && receipt.disposition == ExecutionDisposition::Applied {
+            experiment.treatment_parent_decision_id = Some(episode.id.0);
+        }
         let slot = if experiment.treatment_correlation.ledger_correlation_id() == ledger_id {
             &mut experiment.treatment_dispositions
         } else {
@@ -939,6 +1291,16 @@ impl MicroCanary {
             self.open[index].action_class,
             self.open[index].arm,
         );
+        // A generic `Reverted` in supplemental dispositions is not a signed
+        // child of the original Applied DecisionId. A QoS treatment needs the
+        // actual owner restore episode, not just a compatible status string.
+        if is_treatment
+            && needs_revert == Some(true)
+            && self.open[index].treatment_restore_decision_id.is_none()
+        {
+            self.censor(experiment_id, Some(true), CensorCause::RevertUnobserved);
+            return None;
+        }
         match close_from_observed_dispositions(is_treatment, &dispositions, needs_revert) {
             ObservedArmClose::Censor(cause) => {
                 let mapped = match cause {
@@ -1008,6 +1370,7 @@ impl MicroCanary {
         if !dropped {
             return false;
         }
+        self.benefit_verifier.invalidate("censored-experiment");
         self.metrics.pairs_censored = self.metrics.pairs_censored.saturating_add(1);
         match (cause, arm_is_treatment) {
             (CensorCause::Confounded, Some(true)) => {
@@ -1093,7 +1456,11 @@ impl MicroCanary {
         let outcome = ExplorationArmOutcome {
             correlation_id: correlation,
             arm: self.open[index].arm,
-            issued_cycle: opened,
+            issued_cycle: if correlation == self.open[index].treatment_correlation {
+                self.open[index].treatment_issued_cycle.unwrap_or(opened)
+            } else {
+                self.open[index].control_issued_cycle.unwrap_or(opened)
+            },
             settled_cycle,
             terminal_state,
             utility_micros,
@@ -1139,6 +1506,38 @@ impl MicroCanary {
         }
 
         let e = self.open.swap_remove(index);
+        let verification = e
+            .treatment_issued_cycle
+            .zip(e.control_issued_cycle)
+            .and_then(|(treatment_start, control_start)| {
+                let treatment = e.treatment.as_ref()?;
+                let control = e.control.as_ref()?;
+                let key = crate::engine::microexperiment_actions::canonical_action_key(
+                    e.family,
+                    e.action_class,
+                    e.arm,
+                )?;
+                if key != e.canonical_key {
+                    return None;
+                }
+                Some(crate::engine::sequential_benefit::BenefitObservation {
+                    boot_epoch: self.boot_epoch,
+                    sequence: e.experiment_id.0 as u64,
+                    action_key: e.canonical_key.clone(),
+                    stratum_hash: e.stratum_hash,
+                    policy_version: e.policy_version,
+                    horizon_cycles: u64::from(
+                        crate::engine::microexperiment_actions::family_horizon_cycles(e.family)?,
+                    ),
+                    deadline_cycles: e.expires_after_cycle.saturating_sub(e.opened_cycle),
+                    treatment_start,
+                    treatment_end: treatment.settled_cycle,
+                    control_start,
+                    control_end: control.settled_cycle,
+                    treatment_utility_micros: treatment.utility_micros,
+                    control_utility_micros: control.utility_micros,
+                })
+            });
         let treatment = e.treatment.expect("complete");
         let control = e.control.expect("complete");
         match CompletedExplorationPair::assemble(
@@ -1154,10 +1553,30 @@ impl MicroCanary {
             expires,
         ) {
             Ok(pair) => {
+                if self.metrics.control_honoured < self.metrics.control_issued {
+                    self.benefit_verifier.invalidate("control-not-honoured");
+                }
+                if let Some(observation) = verification {
+                    self.benefit_verifier.record(observation);
+                } else {
+                    self.benefit_verifier
+                        .invalidate("missing-assignment-metadata");
+                }
                 self.metrics.pairs_completed = self.metrics.pairs_completed.saturating_add(1);
+                if self.closed_receipt_ids.len()
+                    >= crate::engine::microexperiment_lab::MAX_CONSUMED_EXPERIMENTS
+                {
+                    // A forgotten exact witness must never lend confidence to
+                    // a later contradictory receipt. Do not widen bounds.
+                    self.closed_receipt_ids.pop_front();
+                    self.benefit_verifier
+                        .invalidate("closed-receipt-history-exhausted");
+                }
+                self.closed_receipt_ids.push_back(pair.experiment_id);
                 Some(pair)
             }
             Err(error) => {
+                self.benefit_verifier.invalidate("assembly-refused");
                 // The contract refused something this producer built. That is a
                 // defect here, and it is counted rather than retried, because a
                 // retry would only produce the same refusal.
@@ -1170,6 +1589,7 @@ impl MicroCanary {
 
     /// Abandon experiments past their horizon. Call once per cycle.
     pub fn expire(&mut self, cycle: u64) -> u64 {
+        self.boost_trial.expire(cycle);
         // Attribute the loss to the arm that never reported, so attrition can
         // be shown non-differential rather than merely counted.
         let missing: Vec<Option<bool>> = self
@@ -1185,6 +1605,9 @@ impl MicroCanary {
         let before = self.open.len();
         self.open.retain(|e| cycle <= e.expires_after_cycle);
         let dropped = (before - self.open.len()) as u64;
+        if dropped > 0 {
+            self.benefit_verifier.invalidate("expired-experiment");
+        }
         self.metrics.pairs_expired = self.metrics.pairs_expired.saturating_add(dropped);
         self.metrics.pairs_censored = self.metrics.pairs_censored.saturating_add(dropped);
         for arm in missing {
@@ -1209,6 +1632,11 @@ impl MicroCanary {
     /// the lab and never reached that struct, each time because the mapping sat
     /// inline where no test could walk it.
     pub fn publish(&self, out: &mut crate::engine::types::RuntimeMetrics) {
+        out.boost_trial = self.boost_trial.status();
+        if out.boost_trial.enabled && !self.enabled {
+            out.boost_trial.state = "canary-off".into();
+        }
+        out.benefit_verification = self.benefit_verifier.snapshot();
         let m = &self.metrics;
         out.canary_enabled = self.enabled;
         out.canary_eligible_seen = m.eligible_seen;
@@ -1233,6 +1661,7 @@ impl MicroCanary {
         out.canary_arms_applied_no_revert = m.arms_applied_no_revert;
         out.canary_arms_withheld = m.arms_withheld;
         out.canary_pairs_completed = m.pairs_completed;
+        out.canary_pairs_revoked = m.pairs_revoked;
         out.canary_pairs_expired = m.pairs_expired;
         out.canary_endpoints_late = m.endpoints_late;
         out.canary_endpoints_duplicate = m.endpoints_duplicate;
@@ -1267,12 +1696,310 @@ impl MicroCanary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn randomized_pair_publishes_incremental_utility_with_real_arm_starts() {
+        let mut c = MicroCanary::new(7);
+        c.declare_intent(intent_with_window(500));
+        let key = "markov_prewarm:predicted_app";
+        let offer = |c: &mut MicroCanary, cycle| {
+            c.offer_with_stratum(
+                ActuatorFamily::MarkovPrewarm,
+                ActionClass::MarkovPredictedApp,
+                ExplorationArm::MarkovCacheOnly,
+                key,
+                77,
+                3,
+                cycle,
+            )
+        };
+        let first = (0..100_000)
+            .map(|_| offer(&mut c, 10))
+            .find(|decision| !matches!(decision, ArmDecision::Proceed))
+            .unwrap();
+        let (id, correlation) = ids(&first);
+        let first_treatment = matches!(first, ArmDecision::Treatment { .. });
+        if !first_treatment {
+            c.confirm_control_honoured();
+        }
+        assert!(c
+            .record_arm(
+                id,
+                correlation,
+                130,
+                if first_treatment {
+                    ArmTerminalState::AppliedNoRevertNeeded
+                } else {
+                    ArmTerminalState::WithheldByHoldout
+                },
+                if first_treatment { 100_000 } else { 0 },
+            )
+            .is_none());
+        let second = offer(&mut c, 131);
+        let (second_id, second_correlation) = ids(&second);
+        assert_eq!(id, second_id);
+        if first_treatment {
+            c.confirm_control_honoured();
+        }
+        let pair = c
+            .record_arm(
+                id,
+                second_correlation,
+                251,
+                if first_treatment {
+                    ArmTerminalState::WithheldByHoldout
+                } else {
+                    ArmTerminalState::AppliedNoRevertNeeded
+                },
+                if first_treatment { 0 } else { 100_000 },
+            )
+            .unwrap();
+        assert_ne!(pair.treatment.issued_cycle, pair.control.issued_cycle);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        let status = &out.benefit_verification;
+        assert_eq!(status.accepted_pairs, 1);
+        assert!(status.blocker.is_empty(), "{status:?}");
+        assert_eq!(status.latest.as_ref().unwrap().key.stratum_hash, 77);
+        assert!(!status.user_benefit_verified);
+        let mut restored: MicroCanary =
+            serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        restored.publish(&mut out);
+        assert_eq!(out.benefit_verification.blocker, "restored-run-unverified");
+        assert_eq!(out.benefit_verification.accepted_pairs, 0);
+        restored.disable();
+    }
+
+    #[test]
+    fn expired_randomized_arm_invalidates_incremental_verification() {
+        let mut c = declared(7);
+        let first = offer_until_sampled(&mut c, 10).unwrap();
+        assert!(!matches!(first, ArmDecision::Proceed));
+        c.expire(10 + EXPERIMENT_HORIZON_CYCLES + 1);
+        let mut out = crate::engine::types::RuntimeMetrics::default();
+        c.publish(&mut out);
+        assert_eq!(out.benefit_verification.blocker, "expired-experiment");
+        assert!(!out.benefit_verification.user_benefit_verified);
+    }
+
     use super::*;
 
     const BOOT: u64 = 0x5EED;
 
     fn canary() -> MicroCanary {
         declared(BOOT)
+    }
+
+    #[test]
+    fn qos_producer_will_not_settle_a_reversible_treatment_without_exact_restore_parent() {
+        use crate::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId,
+            DecisionLedger,
+        };
+        let (mut c, issued) = (1..=100)
+            .find_map(|boot| {
+                let mut c = declared(boot);
+                c.arm_burst(1, 10);
+                let decision = c.offer_with_stratum(
+                    ActuatorFamily::InteractionQos,
+                    ActionClass::InteractionForeground,
+                    ExplorationArm::InteractionQosStandard,
+                    "interaction_qos:foreground@standard",
+                    77,
+                    1,
+                    10,
+                );
+                matches!(decision, ArmDecision::Treatment { .. })
+                    .then(|| (issued_for_test(&c, &decision), c))
+                    .and_then(|(issued, c)| issued.map(|issued| (c, issued)))
+            })
+            .expect("a seeded prospective treatment is deterministically reachable");
+        let mut ledger = DecisionLedger::new();
+        let mut applied = CycleDecisionEvents::default();
+        applied.push(
+            ActuatorDecisionEvent::local(
+                issued.action_key.clone(),
+                "pid:42",
+                10,
+                ActuatorDecisionOutcome::Applied,
+                "acceleration-lease",
+                "micro-canary treatment: acceleration attempted",
+            )
+            .with_correlation(issued.correlation.ledger_correlation_id())
+            .with_canary_issuer(Some(issued.clone())),
+        );
+        let parent = ledger.ingest_cycle_events(&mut applied).remove(0);
+        c.observe_resolved_episode(&parent);
+        let mut no_real_restore = c.clone();
+        assert!(no_real_restore
+            .settle_from_observed_receipt(
+                issued.correlation.ledger_correlation_id(),
+                40,
+                -350,
+                &[ExecutionDisposition::Reverted],
+            )
+            .is_none());
+        assert_eq!(no_real_restore.open_len(), 0);
+        assert_eq!(no_real_restore.metrics().censored_revert_unobserved, 1);
+
+        let make_restore = |parent: DecisionId, detail: &str, outcome| {
+            ActuatorDecisionEvent::local(
+                issued.action_key.clone(),
+                "pid:42",
+                20,
+                outcome,
+                "acceleration-lease",
+                detail,
+            )
+            .with_correlation(issued.correlation.ledger_correlation_id())
+            .with_canary_restoration(Some(issued.clone()), Some(parent))
+        };
+        let mut restore_bus = CycleDecisionEvents::default();
+        restore_bus.push(make_restore(
+            parent.id,
+            "micro-canary treatment: rollback 2/2 effects; identity_skips=0",
+            ActuatorDecisionOutcome::Reverted,
+        ));
+        let child = ledger.ingest_cycle_events(&mut restore_bus).remove(0);
+        assert_ne!(child.id, parent.id);
+        let mut unorderable = c.clone();
+        let mut same_cycle_as_close = child.clone();
+        let closing_cycle = issued.issued_cycle + issued.horizon_cycles;
+        same_cycle_as_close.envelope.proposed_cycle = closing_cycle;
+        same_cycle_as_close
+            .envelope
+            .receipt
+            .as_mut()
+            .unwrap()
+            .observed_cycle = closing_cycle;
+        unorderable.observe_resolved_episode(&same_cycle_as_close);
+        assert_eq!(unorderable.open_len(), 0);
+        assert_eq!(unorderable.metrics().pairs_censored, 1);
+        let mut forged = c.clone();
+        let mut wrong_parent = child.clone();
+        wrong_parent.envelope.hierarchy.parent = Some(DecisionId(parent.id.0 + 777));
+        forged.observe_resolved_episode(&wrong_parent);
+        assert_eq!(
+            forged.open_len(),
+            0,
+            "foreign restoration parent cannot teach"
+        );
+
+        c.observe_resolved_episode(&child);
+        assert_eq!(c.open_len(), 1);
+        assert_eq!(c.open[0].treatment_parent_decision_id, Some(parent.id.0));
+        assert_eq!(c.open[0].treatment_restore_decision_id, Some(child.id.0));
+        assert_eq!(
+            c.open[0].treatment_dispositions,
+            [
+                ExecutionDisposition::Applied,
+                ExecutionDisposition::Reverted
+            ]
+        );
+        assert!(
+            c.settle_from_observed_receipt(
+                issued.correlation.ledger_correlation_id(),
+                40,
+                -250,
+                &[],
+            )
+            .is_none(),
+            "one genuinely restored treatment is not an A/B pair"
+        );
+        assert_eq!(c.metrics().pairs_censored, 0);
+        assert_eq!(
+            c.open[0].treatment.as_ref().map(|o| o.utility_micros),
+            Some(-250)
+        );
+    }
+
+    fn issued_for_test(c: &MicroCanary, decision: &ArmDecision) -> Option<CanaryArmIssue> {
+        c.issued_for_arm(decision, 10)
+    }
+
+    #[test]
+    fn frozen_markov_pair_window_cannot_fit_two_disjoint_prospective_horizons() {
+        let c = canary();
+        assert!(!serial_arms_fit_declared_window(
+            ActuatorFamily::MarkovPrewarm,
+            EXPERIMENT_HORIZON_CYCLES,
+        ));
+        assert!(!c.can_measure_serial_pair(ActuatorFamily::MarkovPrewarm));
+        assert!(serial_arms_fit_declared_window(
+            ActuatorFamily::MarkovPrewarm,
+            241
+        ));
+        assert!(c.can_measure_serial_pair(ActuatorFamily::InteractionQos));
+        // With actual ordering first closes N+120 at observe tail. The
+        // complementary admission at N+120 is too early, N+121 finishes
+        // N+241, past the unchanged policy's N+240 deadline.
+        let first = 100_u64;
+        let horizon = 120_u64;
+        assert_eq!(first + horizon + 1 + horizon, first + 241);
+        assert!(first + 241 > first + EXPERIMENT_HORIZON_CYCLES);
+    }
+
+    #[test]
+    fn refused_preaction_reservation_cancels_only_unserved_issuer_and_control_count() {
+        let mut c = canary();
+        c.arm_burst(3, 10);
+        let first = c.offer_with_stratum(
+            ActuatorFamily::InteractionQos,
+            ActionClass::InteractionForeground,
+            ExplorationArm::InteractionQosStandard,
+            "interaction_qos:foreground@standard",
+            91,
+            1,
+            10,
+        );
+        assert!(!matches!(first, ArmDecision::Proceed));
+        assert_eq!(c.issued_at_cycle(10).len(), 1);
+        assert!(c.cancel_unserved_arm(&first, 10));
+        assert!(c.issued_at_cycle(10).is_empty());
+        assert!(!c.cancel_unserved_arm(&first, 10));
+        assert_eq!(c.open_len(), 0);
+        assert_eq!(c.metrics().control_issued, 0);
+        assert_eq!(c.metrics().control_honoured, 0);
+        assert_eq!(c.metrics().treatment_issued, 0);
+        assert_eq!(c.metrics().pairs_censored, 1);
+        assert_eq!(c.metrics().abandoned_not_comparable, 1);
+
+        // A successful first arm is historical after cycle 11; cancellation
+        // of only its new complement cannot retract that original issuance.
+        let accepted = c.offer_with_stratum(
+            ActuatorFamily::InteractionQos,
+            ActionClass::InteractionForeground,
+            ExplorationArm::InteractionQosStandard,
+            "interaction_qos:foreground@standard",
+            91,
+            1,
+            11,
+        );
+        assert!(!matches!(accepted, ArmDecision::Proceed));
+        let original = c.issued_for_arm(&accepted, 11).unwrap();
+        if !original.treatment {
+            c.confirm_control_honoured();
+        }
+        let complement = c.offer_with_stratum(
+            ActuatorFamily::InteractionQos,
+            ActionClass::InteractionForeground,
+            ExplorationArm::InteractionQosStandard,
+            "interaction_qos:foreground@standard",
+            91,
+            1,
+            12,
+        );
+        assert_ne!(
+            original.treatment,
+            matches!(complement, ArmDecision::Treatment { .. })
+        );
+        assert!(c.cancel_unserved_arm(&complement, 12));
+        assert!(c.issued_at_cycle(12).is_empty());
+        assert_eq!(c.metrics().control_issued, c.metrics().control_honoured);
+        assert_eq!(
+            c.metrics().treatment_issued + c.metrics().control_issued,
+            1,
+            "only the originally served arm counts as issued"
+        );
     }
 
     /// An enabled producer that has said what it tests. Every test below one
@@ -2403,6 +3130,21 @@ mod tests {
     }
 
     #[test]
+    fn issuance_survives_abandoned_experiment_until_cycle_tail_without_reconstruction() {
+        let mut c = canary();
+        c.arm_burst(1, 10);
+        let first = offer_qos(&mut c, 10);
+        assert_ne!(first, ArmDecision::Proceed);
+        let witness = c.issued_for_arm(&first, 10).expect("issued witness");
+        assert_eq!(c.issued_at_cycle(10), vec![witness.clone()]);
+        let (id, _) = ids(&first);
+        assert!(c.abandon_not_comparable(id));
+        assert!(c.issued_for_arm(&first, 10).is_none());
+        assert_eq!(c.issued_at_cycle(10), vec![witness]);
+        assert!(c.issued_at_cycle(11).is_empty());
+    }
+
+    #[test]
     fn a_pending_complement_outranks_a_new_draw_but_not_the_kill_switch() {
         let mut c = canary();
         c.arm_burst(1, 0);
@@ -2734,20 +3476,21 @@ mod tests {
     fn ingest_applied(
         ledger: &mut crate::engine::decision_ledger::DecisionLedger,
         correlation: ProbeCorrelation,
-        family_key: &str,
         metadata: crate::engine::exploration_scheduler::ExplorationMetadata,
+        issued: CanaryArmIssue,
     ) -> crate::engine::decision_ledger::ResolvedDecisionEpisode {
         let mut events = crate::engine::decision_ledger::CycleDecisionEvents::default();
         events.push(
             crate::engine::decision_ledger::ActuatorDecisionEvent::local(
-                family_key,
+                issued.action_key.clone(),
                 "target",
-                9,
+                issued.issued_cycle,
                 crate::engine::decision_ledger::ActuatorDecisionOutcome::Applied,
-                "test",
-                "applied",
+                "focus-markov",
+                "coalition_members=1 cache_bytes=4096 conflict_skips=0",
             )
-            .with_exploration(metadata),
+            .with_exploration(metadata)
+            .with_canary_issuer(Some(issued)),
         );
         let mut episodes = ledger.ingest_cycle_events(&mut events);
         assert_eq!(episodes.len(), 1, "{correlation:?} must settle");
@@ -2765,7 +3508,7 @@ mod tests {
                 ActuatorFamily::MarkovPrewarm,
                 ActionClass::MarkovPredictedApp,
                 ExplorationArm::MarkovCacheOnly,
-                "markov_prewarm:predicted_app@cache_only",
+                "markov_prewarm:predicted_app",
                 3,
                 cycle,
             ) {
@@ -2780,13 +3523,48 @@ mod tests {
             }
         }
         let (_id, correlation) = decision.expect("treatment sampled");
+        let issued = c
+            .issued_for_ledger_id(correlation.ledger_correlation_id())
+            .unwrap();
         let mut ledger = crate::engine::decision_ledger::DecisionLedger::new();
         let episode = ingest_applied(
             &mut ledger,
             correlation,
-            "markov_prewarm:predicted_app",
             markov_treatment_meta(correlation),
+            issued,
         );
+        assert_eq!(
+            episode.envelope.canary_issuer.as_ref(),
+            c.issued_for_ledger_id(correlation.ledger_correlation_id())
+                .as_ref(),
+            "the fixture must transport the original typed witness: {episode:?}"
+        );
+        assert_eq!(
+            episode.envelope.action_key,
+            c.issued_for_ledger_id(correlation.ledger_correlation_id())
+                .unwrap()
+                .action_key,
+            "the fixture must preserve the exact issuer action key"
+        );
+        let mut conflicting = c.clone();
+        let mut contradictory = episode.clone();
+        contradictory.envelope.id = crate::engine::decision_ledger::DecisionId(episode.id.0 + 41);
+        conflicting.observe_resolved_episode(&contradictory);
+        assert_eq!(conflicting.metrics().pairs_censored, 1);
+        assert_eq!(conflicting.metrics().arms_applied_no_revert, 0);
+        let mut wrong_terminal = c.clone();
+        let mut forged_lifecycle = episode.clone();
+        forged_lifecycle.envelope.lifecycle =
+            crate::engine::decision_ledger::DecisionLifecycle::Failed;
+        wrong_terminal.observe_resolved_episode(&forged_lifecycle);
+        assert_eq!(wrong_terminal.metrics().pairs_censored, 1);
+        assert_eq!(wrong_terminal.metrics().arms_applied_no_revert, 0);
+        let mut premature = c.clone();
+        let mut premature_settlement = episode.clone();
+        premature_settlement.settled_cycle =
+            episode.envelope.receipt.as_ref().unwrap().observed_cycle - 1;
+        premature.observe_resolved_episode(&premature_settlement);
+        assert_eq!(premature.metrics().pairs_censored, 1);
         c.observe_resolved_episode(&episode);
         let pair = c.settle_from_observed_receipt(
             correlation.ledger_correlation_id(),
@@ -2807,6 +3585,226 @@ mod tests {
         c.publish(&mut out);
         assert_eq!(out.canary_arms_applied_no_revert, 1);
         assert_eq!(out.canary_censored_revert_unobserved, 0);
+    }
+
+    #[test]
+    fn safety_blocked_with_matching_typed_control_issuer_is_not_a_withheld_arm() {
+        let mut canary = canary();
+        canary.arm_burst(8, 1);
+        let control = (1..200_u64)
+            .find_map(|cycle| {
+                match canary.offer(
+                    ActuatorFamily::MarkovPrewarm,
+                    ActionClass::MarkovPredictedApp,
+                    ExplorationArm::MarkovCacheOnly,
+                    "markov_prewarm:predicted_app",
+                    3,
+                    cycle,
+                ) {
+                    ArmDecision::WithholdAsControl { correlation, .. } => Some(correlation),
+                    _ => None,
+                }
+            })
+            .expect("the independent control opportunity exists");
+        let issued = canary
+            .issued_for_ledger_id(control.ledger_correlation_id())
+            .unwrap();
+        let mut decisions = crate::engine::decision_ledger::DecisionLedger::new();
+        let mut events = crate::engine::decision_ledger::CycleDecisionEvents::default();
+        events.push(
+            crate::engine::decision_ledger::ActuatorDecisionEvent::local(
+                issued.action_key.clone(),
+                "target",
+                issued.issued_cycle,
+                crate::engine::decision_ledger::ActuatorDecisionOutcome::Blocked,
+                "focus-markov",
+                "protected process: safety blocked",
+            )
+            .with_correlation(control.ledger_correlation_id())
+            .with_canary_issuer(Some(issued)),
+        );
+        let episode = decisions.ingest_cycle_events(&mut events).remove(0);
+        assert!(
+            episode.envelope.receipt.is_some(),
+            "a local Blocked receipt exists"
+        );
+        canary.observe_resolved_episode(&episode);
+        assert_eq!(canary.metrics().pairs_censored, 1);
+        assert!(canary
+            .settle_from_observed_receipt(
+                control.ledger_correlation_id(),
+                episode.settled_cycle,
+                -20_000,
+                &[],
+            )
+            .is_none());
+        assert_eq!(canary.metrics().pairs_completed, 0);
+        assert_eq!(
+            canary.metrics().arms_withheld,
+            0,
+            "matching token and Blocked are not a deliberately retained control"
+        );
+    }
+
+    #[test]
+    fn genuinely_withheld_control_with_a_foreign_parent_is_not_a_root_arm() {
+        use crate::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, DecisionId,
+            DecisionLedger,
+        };
+        let mut canary = canary();
+        canary.arm_burst(8, 1);
+        let correlation = (1..200_u64)
+            .find_map(|cycle| {
+                match canary.offer(
+                    ActuatorFamily::MarkovPrewarm,
+                    ActionClass::MarkovPredictedApp,
+                    ExplorationArm::MarkovCacheOnly,
+                    "markov_prewarm:predicted_app",
+                    3,
+                    cycle,
+                ) {
+                    ArmDecision::WithholdAsControl { correlation, .. } => Some(correlation),
+                    _ => None,
+                }
+            })
+            .expect("issued deliberate withheld control");
+        let issued = canary
+            .issued_for_ledger_id(correlation.ledger_correlation_id())
+            .unwrap();
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                issued.action_key.clone(),
+                "app:opaque",
+                issued.issued_cycle,
+                ActuatorDecisionOutcome::Blocked,
+                "focus-markov",
+                "micro-canary deliberate control: admitted prewarm withheld",
+            )
+            .with_correlation(correlation.ledger_correlation_id())
+            .with_canary_issuer(Some(issued)),
+        );
+        let mut episode = ledger.ingest_cycle_events(&mut events).remove(0);
+        assert!(episode.envelope.receipt.is_some());
+        episode.envelope.hierarchy.parent = Some(DecisionId(1_234));
+        canary.observe_resolved_episode(&episode);
+        assert_eq!(canary.metrics().pairs_censored, 1);
+        assert_eq!(canary.metrics().arms_withheld, 0);
+        assert!(canary
+            .settle_from_observed_receipt(
+                correlation.ledger_correlation_id(),
+                episode.settled_cycle,
+                100,
+                &[],
+            )
+            .is_none());
+        assert_eq!(canary.metrics().pairs_completed, 0);
+    }
+
+    #[test]
+    fn coincident_local_correlation_never_substitutes_for_exact_issuer() {
+        for wrong_issuer in [false, true] {
+            let mut c = canary();
+            c.arm_burst(8, 1);
+            let correlation = (1..200)
+                .find_map(|cycle| {
+                    match c.offer(
+                        ActuatorFamily::MarkovPrewarm,
+                        ActionClass::MarkovPredictedApp,
+                        ExplorationArm::MarkovCacheOnly,
+                        "markov_prewarm:predicted_app",
+                        3,
+                        cycle,
+                    ) {
+                        ArmDecision::Treatment { correlation, .. } => Some(correlation),
+                        _ => None,
+                    }
+                })
+                .expect("authorized treatment");
+            let issuer = c
+                .issued_for_ledger_id(correlation.ledger_correlation_id())
+                .unwrap();
+            let mut ledger = crate::engine::decision_ledger::DecisionLedger::new();
+            let mut episode = ingest_applied(
+                &mut ledger,
+                correlation,
+                markov_treatment_meta(correlation),
+                issuer.clone(),
+            );
+            assert_eq!(episode.envelope.canary_issuer.as_ref(), Some(&issuer));
+            if wrong_issuer {
+                let mut altered = issuer.clone();
+                altered.stratum_hash += 1;
+                episode.envelope.canary_issuer = Some(altered);
+            } else {
+                episode.envelope.canary_issuer = None;
+            }
+            c.observe_resolved_episode(&episode);
+            assert!(c
+                .settle_from_observed_receipt(
+                    correlation.ledger_correlation_id(),
+                    episode.settled_cycle,
+                    -80_000,
+                    &[],
+                )
+                .is_none());
+            assert_eq!(c.metrics().pairs_censored, 1);
+            assert_eq!(c.metrics().arms_applied_no_revert, 0);
+            assert_eq!(c.metrics().pairs_completed, 0);
+        }
+    }
+
+    #[test]
+    fn conflicting_and_imported_correlated_receipts_censor_before_legacy_pair_closure() {
+        for conflict in [false, true] {
+            let mut c = canary();
+            c.arm_burst(8, 1);
+            let correlation = (1..200)
+                .find_map(|cycle| {
+                    match c.offer(
+                        ActuatorFamily::MarkovPrewarm,
+                        ActionClass::MarkovPredictedApp,
+                        ExplorationArm::MarkovCacheOnly,
+                        "markov_prewarm:predicted_app",
+                        3,
+                        cycle,
+                    ) {
+                        ArmDecision::Treatment { correlation, .. } => Some(correlation),
+                        _ => None,
+                    }
+                })
+                .expect("sampled treatment");
+            let mut ledger = crate::engine::decision_ledger::DecisionLedger::new();
+            let issued = c
+                .issued_for_ledger_id(correlation.ledger_correlation_id())
+                .unwrap();
+            let mut episode = ingest_applied(
+                &mut ledger,
+                correlation,
+                markov_treatment_meta(correlation),
+                issued,
+            );
+            if conflict {
+                episode.envelope.empirical_conflict = true;
+            } else {
+                episode.envelope.receipt.as_mut().unwrap().attribution =
+                    Some(crate::engine::decision_ledger::ReceiptAttribution::Imported);
+            }
+            c.observe_resolved_episode(&episode);
+            assert!(c
+                .settle_from_observed_receipt(
+                    correlation.ledger_correlation_id(),
+                    episode.settled_cycle,
+                    10,
+                    &[],
+                )
+                .is_none());
+            assert_eq!(c.metrics().pairs_censored, 1);
+            assert_eq!(c.metrics().pairs_completed, 0);
+            assert_eq!(c.metrics().arms_applied_no_revert, 0);
+        }
     }
 
     #[test]
@@ -2989,6 +3987,27 @@ mod tests {
         assert!(
             !c.censor(id, Some(true), CensorCause::Blocked),
             "already gone; censoring is not a second penalty"
+        );
+    }
+
+    #[test]
+    fn closed_journal_revocation_poison_sequential_verifier_exactly_once() {
+        let mut canary = MicroCanary::new(778);
+        let revoked = ExperimentId::new(778, 21).unwrap();
+        let unrelated = ExperimentId::new(778, 22).unwrap();
+        canary.closed_receipt_ids.push_back(revoked);
+        canary.closed_receipt_ids.push_back(unrelated);
+        assert!(canary.revoke_closed_pair_receipt(revoked));
+        assert!(!canary.revoke_closed_pair_receipt(revoked));
+        assert_eq!(canary.closed_receipt_ids.len(), 1);
+        assert_eq!(canary.closed_receipt_ids.front(), Some(&unrelated));
+        assert_eq!(canary.metrics().pairs_revoked, 1);
+        let mut runtime = crate::engine::types::RuntimeMetrics::default();
+        canary.publish(&mut runtime);
+        assert_eq!(runtime.canary_pairs_revoked, 1);
+        assert_eq!(
+            canary.benefit_verifier.blocker(),
+            Some("late-journal-revocation")
         );
     }
 }

@@ -73,7 +73,7 @@ fn peer_uid(stream: &UnixStream) -> Option<libc::uid_t> {
     }
 }
 
-fn active_console_uid() -> Option<libc::uid_t> {
+pub(super) fn active_console_uid() -> Option<libc::uid_t> {
     fs::metadata("/dev/console")
         .ok()
         .map(|metadata| metadata.uid() as libc::uid_t)
@@ -233,6 +233,34 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
         return;
     }
 
+    if let DaemonRequest::SubmitForegroundActivation { activation } = &req {
+        let path = peer_executable_path(&stream);
+        let console = active_console_uid();
+        let allowed = peer_uid.is_some()
+            && peer_uid == console
+            && context_request_allowed(
+                peer_uid,
+                path.as_deref(),
+                path.as_deref().is_some_and(trusted_context_agent_binary),
+                unsafe { libc::geteuid() },
+                console,
+                request_bytes,
+            );
+        let response = if allowed
+            && super::native_focus::offer(state, peer_uid.unwrap_or_default(), *activation)
+        {
+            DaemonResponse::Ok
+        } else {
+            DaemonResponse::Error {
+                message: "foreground activation rejected".to_string(),
+            }
+        };
+        if let Ok(text) = serde_json::to_string(&response) {
+            let _ = writeln!(stream, "{text}");
+        }
+        return;
+    }
+
     if let DaemonRequest::SubmitWebFlow { event } = &req {
         let peer_executable = peer_executable_path(&stream);
         let trusted_agent_binary = peer_executable
@@ -252,6 +280,9 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
                 message: "WebFlow submission requires the active console agent".to_string(),
             }
         } else if accept_process_webflow(event.clone()).is_accepted() {
+            if let Some(uid) = peer_uid {
+                super::native_focus::notify_navigation(state, uid, event);
+            }
             DaemonResponse::Ok
         } else {
             DaemonResponse::Error {
@@ -304,8 +335,7 @@ pub fn handle_client(mut stream: UnixStream, state: &SharedState) {
 /// Broadcast del estado actual a todos los suscriptores.
 /// Los streams que fallen (cliente desconectado) se eliminan automaticamente.
 pub fn broadcast_current_status(state: &SharedState) {
-    let mut subs = state.subscribers.lock_recover();
-    if subs.is_empty() {
+    if state.subscribers.lock_recover().is_empty() {
         return;
     }
     let DaemonResponse::Status(status) = process_request(DaemonRequest::GetStatus, state) else {
@@ -314,7 +344,17 @@ pub fn broadcast_current_status(state: &SharedState) {
     let Ok(text) = serde_json::to_string(&DaemonResponse::StatusPush(status)) else {
         return;
     };
-    subs.retain_mut(|stream| writeln!(stream, "{text}").is_ok());
+    // Single writer. Readers can still register while a socket is backpressured.
+    let mut sending = std::mem::take(&mut *state.subscribers.lock_recover());
+    sending.retain_mut(|stream| {
+        if writeln!(stream, "{text}").is_ok() {
+            return true;
+        }
+        // A partial JSON line cannot be followed by a new frame.
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        false
+    });
+    state.subscribers.lock_recover().append(&mut sending);
 }
 
 // ── Request Dispatcher ─────────────────────────────────────────────────────
@@ -458,6 +498,14 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
         }
         DaemonRequest::GetMetrics => {
             DaemonResponse::Metrics(state.metrics.lock_recover().metrics.clone())
+        }
+        DaemonRequest::GetUnderstanding { query } => {
+            match apollo_engine::engine::machine_understanding::query_published(query) {
+                Some(reply) => DaemonResponse::Understanding(reply),
+                None => DaemonResponse::Error {
+                    message: "machine-understanding-unavailable".to_string(),
+                },
+            }
         }
         DaemonRequest::GetTopBlockers => {
             DaemonResponse::TopBlockers(state.process.lock_recover().last_blockers.clone())
@@ -704,6 +752,24 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             append_jsonl(&feedback_path, &entry);
             DaemonResponse::Ok
         }
+        DaemonRequest::SetBoostTrialEnabled { enabled } => {
+            // Persist first: a failed write must not silently start a new
+            // experiment that the operator cannot reliably stop across boots.
+            if let Err(error) = apollo_engine::engine::canary_intent::store_boost_enabled(
+                std::path::Path::new(apollo_engine::engine::daemon_helpers::canary_intent_path()),
+                enabled,
+            ) {
+                return DaemonResponse::Error {
+                    message: format!("boost trial intent not stored: {error}"),
+                };
+            }
+            state
+                .micro_canary
+                .lock_recover()
+                .boost_trial
+                .set_enabled(enabled);
+            DaemonResponse::Ok
+        }
         DaemonRequest::SetCanaryEnabled { enabled } => {
             // Enabling starts B: from the next eligible opportunity the daemon
             // may withhold a real pre-warm. Disabling stops the sampling and
@@ -895,9 +961,11 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             protocol: apollo_engine::engine::protocol::PROTOCOL_VERSION,
             build: env!("CARGO_PKG_VERSION").to_string(),
         },
-        DaemonRequest::SubmitContext { .. } => DaemonResponse::Error {
-            message: "context requires authenticated socket transport".to_string(),
-        },
+        DaemonRequest::SubmitContext { .. } | DaemonRequest::SubmitForegroundActivation { .. } => {
+            DaemonResponse::Error {
+                message: "context requires authenticated socket transport".to_string(),
+            }
+        }
         DaemonRequest::SubmitWebFlow { .. } => DaemonResponse::Error {
             message: "WebFlow requires authenticated context-agent transport".to_string(),
         },

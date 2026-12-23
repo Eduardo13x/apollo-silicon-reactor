@@ -24,7 +24,7 @@ use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
 };
 use apollo_engine::engine::lock_ext::LockRecover;
-use apollo_engine::engine::mach_qos::SchedulingTier;
+use apollo_engine::engine::mach_qos::{QoSAuditDisposition, SchedulingTier};
 
 /// Maximum PIDs to SIGCONT per cycle under normal conditions.
 const WAKE_UNFREEZE_BATCH: usize = 5;
@@ -53,25 +53,26 @@ fn wake_recovery_event(
 fn wake_qos_restore_event(
     pid: u32,
     cycle: u64,
-    success: bool,
-    mutated: bool,
+    disposition: QoSAuditDisposition,
     error: Option<&str>,
 ) -> ActuatorDecisionEvent {
-    let (outcome, detail) = if mutated {
-        (
+    let (outcome, detail) = match disposition {
+        QoSAuditDisposition::Applied => (
             ActuatorDecisionOutcome::Reverted,
             "wake recovery restored normal Mach tier".to_string(),
-        )
-    } else if success {
-        (
+        ),
+        QoSAuditDisposition::NoOp => (
             ActuatorDecisionOutcome::NoOp,
             "wake recovery Mach tier already normal".to_string(),
-        )
-    } else {
-        (
+        ),
+        QoSAuditDisposition::Blocked => (
+            ActuatorDecisionOutcome::Blocked,
+            "protected process".to_string(),
+        ),
+        QoSAuditDisposition::Failed => (
             ActuatorDecisionOutcome::Failed,
             error.unwrap_or("Mach tier restore failed").to_string(),
-        )
+        ),
     };
     ActuatorDecisionEvent::local(
         "thread_qos:wake_recovery",
@@ -149,7 +150,7 @@ pub fn run_wake_unfreeze(
         // thaw prevents CPU surge from simultaneous reactivation.
         // [Nygard 2018 §4.3 — bulkhead limits blast radius under resource stress]
         let thermal_str = state.metrics.lock_recover().thermal_level_real.clone();
-        if thermal_str == "serious" || thermal_str == "critical" {
+        if !matches!(thermal_str.as_str(), "nominal" | "moderate") {
             1_usize
         } else {
             // dM/dt proxy: swap_delta_bps > 0 = swap growing.
@@ -171,7 +172,7 @@ pub fn run_wake_unfreeze(
     // (start_sec) before signalling. Crash before SIGCONT leaves
     // PIDs in frozen_state for recovery on restart (WAL semantics).
     // [Saltzer & Kaashoek 2009] §3.3 Complete Mediation.
-    let outcome = {
+    let (outcome, entries) = {
         let mut frozen_guard = state.frozen_state.lock_recover();
         let entries: std::collections::HashMap<u32, apollo_engine::engine::types::FrozenEntry> =
             batch
@@ -183,7 +184,7 @@ pub fn run_wake_unfreeze(
             frozen_guard.remove(&pid);
         }
         write_frozen_state(frozen_state_path, &frozen_guard);
-        outcome
+        (outcome, entries)
     };
     for pid in outcome.failed_pids.iter().rev() {
         wake_unfreeze_queue.push_front(*pid);
@@ -252,12 +253,17 @@ pub fn run_wake_unfreeze(
     {
         let mut qos = state.mach_qos.lock_recover();
         for pid in &outcome.applied_pids {
-            let qos_outcome = qos.set_tier(*pid, SchedulingTier::Normal);
+            let Some(identity) = entries.get(pid).and_then(|entry| {
+                apollo_engine::engine::daemon_helpers::frozen_process_identity(*pid, entry)
+            }) else {
+                continue;
+            };
+            let (qos_outcome, disposition) =
+                qos.set_tier_audited_if(*pid, SchedulingTier::Normal, || identity.is_still_valid());
             output.decision_events.push(wake_qos_restore_event(
                 *pid,
                 cycle,
-                qos_outcome.success,
-                qos_outcome.mutated,
+                disposition,
                 qos_outcome.error.as_deref(),
             ));
         }
@@ -284,15 +290,19 @@ mod tests {
 
     #[test]
     fn wake_qos_restore_has_an_independent_exact_disposition() {
-        let reverted = wake_qos_restore_event(42, 8, true, true, None);
-        let noop = wake_qos_restore_event(43, 8, true, false, None);
-        let failed = wake_qos_restore_event(44, 8, false, false, Some("mach denied"));
+        let reverted = wake_qos_restore_event(42, 8, QoSAuditDisposition::Applied, None);
+        let noop = wake_qos_restore_event(43, 8, QoSAuditDisposition::NoOp, None);
+        let failed =
+            wake_qos_restore_event(44, 8, QoSAuditDisposition::Failed, Some("mach denied"));
+        let blocked = wake_qos_restore_event(45, 8, QoSAuditDisposition::Blocked, None);
 
         assert_eq!(reverted.proposal.action_key, "thread_qos:wake_recovery");
         assert_eq!(reverted.outcome, ActuatorDecisionOutcome::Reverted);
         assert_eq!(noop.outcome, ActuatorDecisionOutcome::NoOp);
         assert_eq!(failed.outcome, ActuatorDecisionOutcome::Failed);
         assert_eq!(failed.proposal.target, "pid:44");
+        assert_eq!(blocked.outcome, ActuatorDecisionOutcome::Blocked);
+        assert_eq!(blocked.detail, "protected process");
     }
 
     #[test]
@@ -301,6 +311,7 @@ mod tests {
             applied_pids: vec![1],
             stale_pids: vec![2],
             failed_pids: vec![3],
+            ..apollo_engine::engine::daemon_helpers::UnfreezeOutcome::default()
         };
 
         let events = recovery_unfreeze_events(

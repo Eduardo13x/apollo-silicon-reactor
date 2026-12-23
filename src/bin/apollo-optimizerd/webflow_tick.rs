@@ -1,14 +1,17 @@
 use std::collections::VecDeque;
 
+use apollo_engine::engine::webflow_types::BrowserNavigationTiming;
+
 use apollo_engine::engine::webflow_controller::{
-    WebFlowController, WebFlowCounters, WebFlowIntent, WebFlowRolloutPhase, WebFlowTickInput,
-    WebWorldObservation, MAX_WEBFLOW_EVENT_AGE_MS,
+    WebFlowController, WebFlowCounters, WebFlowIntent, WebFlowReason, WebFlowRolloutPhase,
+    WebFlowTickInput, WebWorldObservation, MAX_WEBFLOW_EVENT_AGE_MS,
 };
 use apollo_engine::engine::webflow_types::{
-    ExtensionStatus, FeatureCapabilities, OpaqueId, ReceivedWebFlowEvent, WebFlowEvent,
-    WebFlowMetrics, WebFlowPhase, WebFlowSource, WebFlowTransport, WebVitalsDelta,
-    WebVitalsNavigationKey, WebVitalsSnapshotResult, WebVitalsSnapshotTracker,
-    MAX_WEB_VITALS_NAVIGATIONS, WEBFLOW_SCHEMA_VERSION,
+    BrowserInteractionDistribution, ExtensionStatus, FeatureCapabilities, OpaqueId,
+    ReceivedWebFlowEvent, WebFlowEvent, WebFlowMetrics, WebFlowPhase, WebFlowSource,
+    WebFlowTransport, WebVitalsDelta, WebVitalsNavigationKey, WebVitalsSnapshotResult,
+    WebVitalsSnapshotTracker, MAX_WEB_VITALS_NAVIGATIONS, WEBFLOW_SCHEMA_VERSION,
+    WEB_INTERACTION_UPPER_MS,
 };
 
 /// Bounded per-metric sample ring for browser Web Vitals. The extension is an
@@ -19,6 +22,66 @@ use apollo_engine::engine::webflow_types::{
 /// entries above the collector's threshold.
 const MAX_VITALS_SAMPLES: usize = 64;
 const MAX_BROWSER_SEQUENCE_BASELINES: usize = 64;
+const MAX_INTERACTION_DISTRIBUTIONS: usize = 16;
+const INTERACTION_DISTRIBUTION_FRESH_MS: u64 = 60_000;
+
+#[derive(Default)]
+struct InteractionDistributions {
+    // Stores only validated numeric snapshots and the existing opaque keys.
+    records: VecDeque<(WebVitalsNavigationKey, [u16; 10], u64)>,
+}
+
+impl InteractionDistributions {
+    fn record(&mut self, event: &WebFlowEvent, received_ms: u64, reset: bool) {
+        let key = WebVitalsNavigationKey::from_event(event);
+        let existing = self.records.iter().position(|entry| entry.0 == key);
+        let bins = event.metrics.interaction_latency_histogram.filter(|bins| {
+            !reset && event.metrics.interactions_dropped == Some(0) && bins.iter().any(|&n| n > 0)
+        });
+        if let Some(index) = existing {
+            if bins == Some(self.records[index].1) || received_ms < self.records[index].2 {
+                return;
+            }
+            self.records.remove(index);
+        }
+        if let Some(bins) = bins {
+            if self.records.len() == MAX_INTERACTION_DISTRIBUTIONS {
+                self.records.pop_front();
+            }
+            self.records.push_back((key, bins, received_ms));
+        }
+    }
+
+    fn latest(&self, now_ms: u64) -> Option<BrowserInteractionDistribution> {
+        let (_, bins, _) = self
+            .records
+            .iter()
+            .filter(|(_, _, received_ms)| {
+                now_ms
+                    .checked_sub(*received_ms)
+                    .is_some_and(|age| age <= INTERACTION_DISTRIBUTION_FRESH_MS)
+            })
+            .max_by_key(|(_, _, received_ms)| *received_ms)?;
+        let count: u16 = bins.iter().sum();
+        let mut result = BrowserInteractionDistribution {
+            observed_interactions: count,
+            ..Default::default()
+        };
+        if count >= 20 {
+            let rank = (u32::from(count) * 95).div_ceil(100);
+            let mut cumulative = 0u32;
+            for (i, &bin) in bins.iter().enumerate() {
+                cumulative += u32::from(bin);
+                if cumulative >= rank {
+                    result.p95_upper_ms = WEB_INTERACTION_UPPER_MS.get(i).copied();
+                    result.p95_above_2048_ms = result.p95_upper_ms.is_none();
+                    break;
+                }
+            }
+        }
+        Some(result)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SequenceAdmission {
@@ -64,7 +127,6 @@ impl BrowserSequenceAdmission {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct WebVitalsPresentation {
     metrics: WebFlowMetrics,
-    transport: WebFlowTransport,
     schema_version: u16,
     extension_version: Option<String>,
     bridge_version: Option<String>,
@@ -81,7 +143,6 @@ impl WebVitalsPresentation {
         metrics.presentation_total_ms = None;
         Self {
             metrics,
-            transport: event.transport,
             schema_version: event.schema_version,
             extension_version: event.extension_version.clone(),
             bridge_version: event.bridge_version.clone(),
@@ -134,13 +195,15 @@ fn vitals_p95(samples: impl IntoIterator<Item = u32>) -> Option<f64> {
     Some(f64::from(*percentile))
 }
 
+type NavigationGauge = VecDeque<(WebVitalsNavigationKey, u32)>;
+
 #[derive(Debug, Default)]
 struct VitalsWindow {
-    lcp_ms: VecDeque<u32>,
-    event_duration_ms: VecDeque<u32>,
+    lcp_ms: NavigationGauge,
+    event_duration_ms: NavigationGauge,
     /// Corrected per-interaction series. Kept apart from the entry-duration
     /// ring above so the two can never be folded into one reading.
-    inp_estimate_ms: VecDeque<u32>,
+    inp_estimate_ms: NavigationGauge,
     interaction_count: u64,
     interactions_dropped: u64,
     input_delay_total_ms: u64,
@@ -162,19 +225,25 @@ struct VitalsWindow {
 }
 
 impl VitalsWindow {
-    fn record_gauges(&mut self, metrics: &WebFlowMetrics) {
-        for (value, ring) in [
-            (metrics.lcp_ms, &mut self.lcp_ms),
-            (metrics.event_duration_ms, &mut self.event_duration_ms),
-            (metrics.inp_estimate_ms, &mut self.inp_estimate_ms),
+    fn record_gauges(&mut self, key: WebVitalsNavigationKey, metrics: &mut WebFlowMetrics) {
+        for (metric, ring) in [
+            (&mut metrics.lcp_ms, &mut self.lcp_ms),
+            (&mut metrics.event_duration_ms, &mut self.event_duration_ms),
+            (&mut metrics.inp_estimate_ms, &mut self.inp_estimate_ms),
         ] {
-            let Some(value) = value else {
+            let Some(value) = *metric else {
                 continue;
             };
-            if ring.len() >= MAX_VITALS_SAMPLES {
+            if let Some(index) = ring.iter().position(|(existing, _)| *existing == key) {
+                if ring[index].1 == value {
+                    *metric = None;
+                    continue;
+                }
+                ring.remove(index);
+            } else if ring.len() >= MAX_VITALS_SAMPLES {
                 ring.pop_front();
             }
-            ring.push_back(value);
+            ring.push_back((key, value));
         }
     }
 
@@ -266,15 +335,15 @@ impl VitalsWindow {
     }
 
     fn inp_estimate_p95_ms(&self) -> Option<f64> {
-        vitals_p95(self.inp_estimate_ms.iter().copied())
+        vitals_p95(self.inp_estimate_ms.iter().map(|&(_, value)| value))
     }
 
     fn lcp_p95_ms(&self) -> Option<f64> {
-        vitals_p95(self.lcp_ms.iter().copied())
+        vitals_p95(self.lcp_ms.iter().map(|&(_, value)| value))
     }
 
     fn event_duration_tail_ms(&self) -> Option<f64> {
-        vitals_p95(self.event_duration_ms.iter().copied())
+        vitals_p95(self.event_duration_ms.iter().map(|&(_, value)| value))
     }
 
     /// Widest sample count backing the published p95s, so a reader can tell a
@@ -312,6 +381,21 @@ pub fn is_supported_browser(name: &str) -> bool {
     })
 }
 
+pub fn is_supported_foreground(app: &apollo_engine::engine::foreground::ForegroundApp) -> bool {
+    app.bundle_id.as_deref() == Some("net.imput.helium") || is_supported_browser(&app.name)
+}
+
+pub fn owns_exact_flow(effect_owned: bool, admitted: bool, intent: Option<WebFlowIntent>) -> bool {
+    effect_owned
+        && admitted
+        && intent.is_some_and(|intent| {
+            matches!(
+                intent.reason,
+                WebFlowReason::NavigationLifecycle | WebFlowReason::NavigationVitals
+            )
+        })
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WebFlowCycleInput<'a> {
     pub now_ms: u64,
@@ -347,8 +431,11 @@ pub struct WebFlowCycleOutput {
     /// p95 over the bounded Web Vitals window, `None` until the extension has
     /// reported at least one sample of that metric.
     pub lcp_p95_ms: Option<f64>,
+    pub lcp_samples: u64,
+    pub navigation_timing: Option<BrowserNavigationTiming>,
     pub event_duration_tail_ms: Option<f64>,
     pub inp_estimate_ms: Option<f64>,
+    pub interaction_distribution: Option<BrowserInteractionDistribution>,
     pub interaction_count: u64,
     pub interactions_dropped: u64,
     pub input_delay_total_ms: u64,
@@ -387,9 +474,12 @@ pub struct WebFlowRuntime {
     vitals: VitalsWindow,
     vitals_tracker: WebVitalsSnapshotTracker,
     presentation_tracker: WebVitalsPresentationTracker,
+    navigation_timing: Option<(WebVitalsNavigationKey, BrowserNavigationTiming, u64)>,
+    interaction_distributions: InteractionDistributions,
     sequence_admission: BrowserSequenceAdmission,
     vitals_session_revision: u64,
     vitals_capability_revision: u64,
+    vitals_suspended: bool,
     /// Payloads refused because their schema cannot be interpreted. Counted
     /// apart from accepted events so a mismatch never presents as silence.
     schema_rejected_total: u64,
@@ -413,11 +503,34 @@ impl WebFlowRuntime {
             },
             vitals: VitalsWindow::default(),
             vitals_tracker: WebVitalsSnapshotTracker::new(),
+            interaction_distributions: InteractionDistributions::default(),
             presentation_tracker: WebVitalsPresentationTracker::default(),
+            navigation_timing: None,
             sequence_admission: BrowserSequenceAdmission::default(),
             vitals_session_revision: 0,
             vitals_capability_revision: 0,
+            vitals_suspended: false,
         }
+    }
+
+    fn record_navigation_timing(&mut self, event: &WebFlowEvent, at: u64) {
+        let key = WebVitalsNavigationKey::from_event(event);
+        let measured = BrowserNavigationTiming {
+            ttfb_ms: event.metrics.ttfb_ms.filter(|&v| v > 0),
+            fcp_ms: event.metrics.first_contentful_paint_ms.filter(|&v| v > 0),
+            lcp_ms: event.metrics.lcp_ms.filter(|&v| v > 0),
+            load_ms: event.metrics.load_ms.filter(|&v| v > 0),
+        };
+        if measured == BrowserNavigationTiming::default()
+            || self
+                .navigation_timing
+                .is_some_and(|(last_key, last, last_at)| {
+                    at < last_at || (last_key == key && last == measured)
+                })
+        {
+            return;
+        }
+        self.navigation_timing = Some((key, measured, at));
     }
 
     pub fn needs_daemon_inference_probe(&self, now_ms: u64) -> bool {
@@ -425,27 +538,49 @@ impl WebFlowRuntime {
             .is_none_or(|last| now_ms.saturating_sub(last) > 10_000)
     }
 
+    pub const fn is_suspended(&self) -> bool {
+        self.vitals_suspended
+    }
+
+    pub fn pause(&mut self, now_ms: u64) -> bool {
+        if self.is_suspended() {
+            return false;
+        }
+        self.invalidate_observations();
+        self.controller.suspend(now_ms, &mut Vec::new());
+        self.vitals_suspended = true;
+        true
+    }
+
+    fn invalidate_observations(&mut self) {
+        self.vitals.clear();
+        self.vitals_tracker.clear();
+        self.presentation_tracker.clear();
+        self.navigation_timing = None;
+        self.interaction_distributions.records.clear();
+        self.sequence_admission.clear();
+        self.last_exact_at_ms = None;
+        self.inference_active = false;
+    }
+
     pub fn tick(&mut self, input: WebFlowCycleInput<'_>) -> WebFlowCycleOutput {
         self.observe_health(input);
+        let suspended = input.sleeping || input.kill_switch;
         // Lifecycle invalidation precedes sequence admission and snapshot
         // normalization. No consumer can observe an event under a baseline
         // that the controller is about to discard.
-        if input.sleeping
-            || input.kill_switch
+        if self.vitals_suspended != suspended
             || input.session_revision != self.vitals_session_revision
             || input.capability_revision != self.vitals_capability_revision
         {
-            self.vitals.clear();
-            self.vitals_tracker.clear();
-            self.presentation_tracker.clear();
-            self.sequence_admission.clear();
-            self.last_exact_at_ms = None;
-            self.inference_active = false;
+            self.invalidate_observations();
             self.vitals_session_revision = input.session_revision;
             self.vitals_capability_revision = input.capability_revision;
         }
-        let mut events = Vec::with_capacity(input.events.len().saturating_add(1));
-        for received in input.events {
+        self.vitals_suspended = suspended;
+        let input_events = if suspended { &[] } else { input.events };
+        let mut events = Vec::with_capacity(input_events.len().saturating_add(1));
+        for received in input_events {
             let fresh = received.event.validate().is_ok()
                 && received.received_at_ms != 0
                 && received.received_at_ms <= input.now_ms
@@ -488,6 +623,9 @@ impl WebFlowRuntime {
                 continue;
             }
             if received.event.source == WebFlowSource::ExtensionVitals {
+                self.vitals.record_transport(&received.event.transport);
+                self.vitals
+                    .record_producer(&received.event, received.received_at_ms);
                 let normalized = self.vitals_tracker.record_event(&received.event);
                 if matches!(
                     normalized,
@@ -498,12 +636,20 @@ impl WebFlowRuntime {
                 ) {
                     continue;
                 }
+                self.record_navigation_timing(&received.event, received.received_at_ms);
+                self.interaction_distributions.record(
+                    &received.event,
+                    received.received_at_ms,
+                    matches!(normalized, WebVitalsSnapshotResult::Reset),
+                );
                 let presentation_changed = self.presentation_tracker.changed(&received.event);
                 if matches!(normalized, WebVitalsSnapshotResult::NoChange) && !presentation_changed
                 {
                     continue;
                 }
                 let mut event = received.event.clone();
+                // The normalized mesh carries increments, not cumulative populations.
+                event.metrics.interaction_latency_histogram = None;
                 event.metrics.interaction_count = None;
                 event.metrics.interactions_dropped = None;
                 event.metrics.input_delay_total_ms = None;
@@ -519,9 +665,10 @@ impl WebFlowRuntime {
                     event.metrics.presentation_total_ms = metrics.presentation_total_ms;
                 }
                 if presentation_changed {
-                    self.vitals.record_gauges(&received.event.metrics);
-                    self.vitals.record_transport(&received.event.transport);
-                    self.vitals.record_producer(&received.event, input.now_ms);
+                    self.vitals.record_gauges(
+                        WebVitalsNavigationKey::from_event(&received.event),
+                        &mut event.metrics,
+                    );
                 } else {
                     event.metrics.ttfb_ms = None;
                     event.metrics.dom_ready_ms = None;
@@ -617,8 +764,19 @@ impl WebFlowRuntime {
             valid_health_cycles: self.valid_health_cycles,
             rollout_blocker: self.rollout_blocker,
             lcp_p95_ms: self.vitals.lcp_p95_ms(),
+            lcp_samples: self.vitals.lcp_ms.len() as u64,
+            navigation_timing: self
+                .navigation_timing
+                .filter(|(_, _, at)| {
+                    input
+                        .now_ms
+                        .checked_sub(*at)
+                        .is_some_and(|age| age <= 60_000)
+                })
+                .map(|(_, timings, _)| timings),
             event_duration_tail_ms: self.vitals.event_duration_tail_ms(),
             inp_estimate_ms: self.vitals.inp_estimate_p95_ms(),
+            interaction_distribution: self.interaction_distributions.latest(input.now_ms),
             interaction_count: self.vitals.interaction_count,
             interactions_dropped: self.vitals.interactions_dropped,
             input_delay_total_ms: self.vitals.input_delay_total_ms,
@@ -861,6 +1019,42 @@ mod tests {
         received
     }
 
+    fn with_distinct_navigation(sequence: u64, lcp_ms: u32) -> ReceivedWebFlowEvent {
+        let mut event = with_vitals(sequence, Some(lcp_ms), None);
+        let mut key = [0; 16];
+        key[..8].copy_from_slice(&sequence.to_le_bytes());
+        event.event.navigation_id = OpaqueId::new(key).unwrap();
+        event
+    }
+
+    #[test]
+    fn navigation_checkpoint_expires_without_refresh_from_identical_observations() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
+        let mut event = with_vitals(1, Some(1850), None);
+        event.event.metrics.ttfb_ms = Some(200);
+        event.event.metrics.first_contentful_paint_ms = Some(650);
+        let first = runtime
+            .tick(input(&[event.clone()]))
+            .navigation_timing
+            .unwrap();
+        assert_eq!(first.ttfb_ms, Some(200));
+        assert_eq!(first.lcp_ms, Some(1850));
+        assert_eq!(first.load_ms, None);
+
+        event.event.sequence = 2;
+        event.received_at_ms = 50_000;
+        let second = runtime.tick(WebFlowCycleInput {
+            now_ms: 50_000,
+            ..input(&[event])
+        });
+        assert_eq!(second.navigation_timing, Some(first));
+        let expired = runtime.tick(WebFlowCycleInput {
+            now_ms: 60_500,
+            ..input(&[])
+        });
+        assert_eq!(expired.navigation_timing, None);
+    }
+
     #[test]
     fn reported_vitals_reach_the_published_p95_instead_of_being_dropped() {
         let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
@@ -870,6 +1064,46 @@ mod tests {
 
         assert_eq!(output.lcp_p95_ms, Some(1_200.0));
         assert_eq!(output.event_duration_tail_ms, Some(180.0));
+    }
+
+    #[test]
+    fn interaction_distribution_replaces_bins_without_recounting_or_refreshing_repeats() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
+        let mut event = with_vitals(1, None, None);
+        event.event.metrics.interaction_count = Some(20);
+        event.event.metrics.interactions_dropped = Some(0);
+        event.event.metrics.interaction_latency_histogram = Some([0, 20, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let first = runtime.tick(input(&[event.clone()]));
+        let dist = first.interaction_distribution.unwrap();
+        assert_eq!(dist.observed_interactions, 20);
+        assert_eq!(dist.p95_upper_ms, Some(32));
+
+        event.event.sequence = 2;
+        event.event.metrics.interaction_latency_histogram = Some([0, 18, 0, 2, 0, 0, 0, 0, 0, 0]);
+        let revised = runtime.tick(input(&[event.clone()]));
+        let dist = revised.interaction_distribution.unwrap();
+        assert_eq!(dist.observed_interactions, 20);
+        assert_eq!(dist.p95_upper_ms, Some(96));
+        assert!(revised
+            .mesh_events
+            .iter()
+            .all(|e| e.metrics.interaction_latency_histogram.is_none()));
+
+        event.event.sequence = 3;
+        event.received_at_ms = 18_000;
+        let repeated = runtime.tick(WebFlowCycleInput {
+            now_ms: 18_000,
+            ..input(&[event])
+        });
+        assert_eq!(
+            repeated.interaction_distribution,
+            revised.interaction_distribution
+        );
+        let expired = runtime.tick(WebFlowCycleInput {
+            now_ms: 65_000,
+            ..input(&[])
+        });
+        assert!(expired.interaction_distribution.is_none());
     }
 
     #[test]
@@ -958,20 +1192,18 @@ mod tests {
         assert_eq!(output.lcp_p95_ms, Some(1_200.0));
 
         for sequence in 2..=10 {
-            runtime.tick(input(&[with_vitals(
+            runtime.tick(input(&[with_distinct_navigation(
                 sequence,
-                Some(1_200 + sequence as u32),
-                Some(180),
+                1_200 + sequence as u32,
             )]));
         }
         assert_eq!(runtime.vitals.samples(), 10);
 
         // Never exceeds the window, and drops with it on invalidation.
         for sequence in 11..=(MAX_VITALS_SAMPLES as u64 * 2) {
-            runtime.tick(input(&[with_vitals(
+            runtime.tick(input(&[with_distinct_navigation(
                 sequence,
-                Some(1_200 + sequence as u32),
-                None,
+                1_200 + sequence as u32,
             )]));
         }
         assert_eq!(runtime.vitals.samples(), MAX_VITALS_SAMPLES as u64);
@@ -990,6 +1222,65 @@ mod tests {
 
         assert_eq!(output.lcp_p95_ms, Some(900.0));
         assert_eq!(output.event_duration_tail_ms, None);
+    }
+
+    #[test]
+    fn transport_changes_do_not_duplicate_or_relay_a_navigation_gauge() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Active);
+        let mut event = with_vitals(1, Some(1450), Some(80));
+        event.event.phase = WebFlowPhase::Vitals;
+        for sequence in 1..=3 {
+            event.event.sequence = sequence;
+            event.event.transport.content_send_started_at_ms = Some(1000 + sequence);
+            event.event.transport.native_message_started_at_ms = Some(1002 + sequence);
+            let output = runtime.tick(input(&[event.clone()]));
+            assert_eq!(output.lcp_samples, 1);
+            assert_eq!(output.transport_samples, sequence);
+            assert_eq!(output.mesh_events.len(), usize::from(sequence == 1));
+        }
+        event.event.sequence = 4;
+        event.event.metrics.lcp_ms = Some(1650);
+        let output = runtime.tick(input(&[event]));
+        assert_eq!(output.lcp_p95_ms, Some(1650.0));
+        assert_eq!(output.lcp_samples, 1);
+    }
+
+    #[test]
+    fn suspended_ingress_is_not_published_or_counted() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Active);
+        for (sequence, sleeping, kill_switch) in [(1, true, false), (2, false, true)] {
+            let reports = [with_vitals(sequence, Some(999), None), exact(sequence + 3)];
+            let output = runtime.tick(WebFlowCycleInput {
+                sleeping,
+                kill_switch,
+                ..input(&reports)
+            });
+            assert!(output.mesh_events.is_empty());
+            assert_eq!(output.lcp_p95_ms, None);
+            assert_eq!(output.accepted_v2_total, 0);
+            assert!(output.intent.is_none());
+        }
+        assert_eq!(
+            runtime
+                .tick(input(&[with_vitals(1, Some(875), None)]))
+                .lcp_p95_ms,
+            Some(875.0)
+        );
+    }
+
+    #[test]
+    fn pause_entry_invalidates_existing_navigation_and_gauges_only_once() {
+        let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Active);
+        let first = runtime.tick(input(&[exact(1), with_vitals(2, Some(900), None)]));
+        assert_eq!(first.observation.active_navigations, 1);
+        assert_eq!(first.lcp_samples, 1);
+        assert!(runtime.pause(120));
+        assert!(!runtime.pause(121));
+        assert!(runtime.is_suspended());
+        let resumed = runtime.tick(input(&[]));
+        assert!(!runtime.is_suspended());
+        assert_eq!(resumed.observation.active_navigations, 0);
+        assert_eq!(resumed.lcp_samples, 0);
     }
 
     #[test]
@@ -1028,7 +1319,7 @@ mod tests {
         let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
         // Feed far more samples than the window holds.
         for sequence in 1..=(MAX_VITALS_SAMPLES as u64 * 3) {
-            let events = [with_vitals(sequence, Some(100 + sequence as u32), None)];
+            let events = [with_distinct_navigation(sequence, 100 + sequence as u32)];
             runtime.tick(input(&events));
         }
         assert_eq!(runtime.vitals.lcp_ms.len(), MAX_VITALS_SAMPLES);
@@ -1036,10 +1327,9 @@ mod tests {
         // Refill the window entirely with slow samples: the fast ones must all
         // have been evicted, so p95 follows the new regime.
         for sequence in (MAX_VITALS_SAMPLES as u64 * 3 + 1)..=(MAX_VITALS_SAMPLES as u64 * 4) {
-            let events = [with_vitals(
+            let events = [with_distinct_navigation(
                 sequence,
-                Some(4_000 + (sequence % 2) as u32),
-                None,
+                4_000 + (sequence % 2) as u32,
             )];
             runtime.tick(input(&events));
         }
@@ -1068,24 +1358,22 @@ mod tests {
         let mut runtime = WebFlowRuntime::new(WebFlowRolloutPhase::Shadow);
         for sequence in 1..=(MAX_VITALS_SAMPLES as u64 - 1) {
             let healthy_jitter_ms = 90 + (sequence % 11) as u32;
-            runtime.tick(input(&[with_vitals(
+            runtime.tick(input(&[with_distinct_navigation(
                 sequence,
-                Some(healthy_jitter_ms),
-                None,
+                healthy_jitter_ms,
             )]));
         }
 
         // A single outlier in a 64-sample window sits above the 95th
         // percentile rank and must not move the reported value.
-        let output = runtime.tick(input(&[with_vitals(9_999, Some(4_000), None)]));
+        let output = runtime.tick(input(&[with_distinct_navigation(9_999, 4_000)]));
         assert_eq!(output.lcp_p95_ms, Some(100.0));
 
         // A sustained tail does move it.
         for sequence in 10_000..10_008 {
-            runtime.tick(input(&[with_vitals(
+            runtime.tick(input(&[with_distinct_navigation(
                 sequence,
-                Some(4_000 + (sequence - 10_000) as u32),
-                None,
+                4_000 + (sequence - 10_000) as u32,
             )]));
         }
         assert!(runtime
@@ -1161,6 +1449,39 @@ mod tests {
         for name in ["Slack", "Code", "Discord", "Notion", "Safari"] {
             assert!(!is_supported_browser(name), "{name}");
         }
+    }
+
+    #[test]
+    fn helium_requires_bundle_identity_not_its_display_name() {
+        use apollo_engine::engine::foreground::ForegroundApp;
+
+        let mut app = ForegroundApp {
+            pid: 70,
+            name: "Helium".into(),
+            bundle_id: None,
+        };
+        assert!(!is_supported_foreground(&app));
+        app.bundle_id = Some("net.imput.helium".into());
+        assert!(is_supported_foreground(&app));
+        app.bundle_id = Some("net.imput.helium.preview-spoof".into());
+        assert!(!is_supported_foreground(&app));
+    }
+
+    #[test]
+    fn only_admitted_exact_navigation_displaces_generic_flow() {
+        let mut intent = WebFlowIntent {
+            navigation_id: Some(OpaqueId::new([8; 16]).unwrap()),
+            confidence_q: 9000,
+            intensity_q: 5000,
+            ttl_ms: 1200,
+            reason: WebFlowReason::NavigationLifecycle,
+        };
+        assert!(!owns_exact_flow(false, true, Some(intent)));
+        assert!(!owns_exact_flow(true, false, Some(intent)));
+        assert!(!owns_exact_flow(true, true, None));
+        assert!(owns_exact_flow(true, true, Some(intent)));
+        intent.reason = WebFlowReason::InferredNavigation;
+        assert!(!owns_exact_flow(true, true, Some(intent)));
     }
 
     #[test]

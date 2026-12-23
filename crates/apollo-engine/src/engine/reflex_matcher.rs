@@ -135,15 +135,17 @@ impl Default for ReflexContextFingerprint {
 
 impl ReflexContextFingerprint {
     pub fn from_observation(observation: &JepaObservation) -> Self {
+        // observe() must see missing inputs before compose_context normalizes
+        // the measured coordinates. Unknown latency is not zero latency.
         Self {
-            pressure: unit(observation.pressure),
-            stutter: unit(observation.stutter),
-            foreground: unit(observation.foreground),
-            qos: unit(observation.qos),
-            cpu: unit(observation.cpu),
-            memory: unit(observation.memory),
-            thermal: unit(observation.thermal),
-            latency: unit(observation.latency),
+            pressure: observation.pressure,
+            stutter: observation.stutter,
+            foreground: observation.foreground,
+            qos: observation.qos,
+            cpu: observation.cpu,
+            memory: observation.memory,
+            thermal: observation.thermal,
+            latency: observation.latency,
         }
     }
 
@@ -960,6 +962,14 @@ mod tests {
 
     fn production_half(src: &str) -> &str {
         src.split("#[cfg(test)]").next().unwrap_or(src)
+    }
+
+    #[test]
+    fn missing_measurement_survives_until_the_matcher_gate() {
+        let mut obs = JepaObservation::default();
+        assert!(ReflexContextFingerprint::from_observation(&obs).is_finite());
+        obs.latency = f64::NAN;
+        assert!(!ReflexContextFingerprint::from_observation(&obs).is_finite());
     }
 
     fn stutter_input<'a>(latent: Option<&'a [f64; LATENT_DIM]>) -> ReflexMatchInput<'a> {

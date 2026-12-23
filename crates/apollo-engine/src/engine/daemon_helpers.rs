@@ -677,15 +677,8 @@ pub fn system_uptime_secs() -> u64 {
 /// forward when the clock is adjusted.
 #[cfg(target_os = "macos")]
 pub fn system_boot_session() -> Option<(u64, u64)> {
-    #[repr(C)]
-    struct MachTimebaseInfo {
-        numer: u32,
-        denom: u32,
-    }
-
     extern "C" {
         fn mach_continuous_time() -> u64;
-        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
     }
 
     let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
@@ -703,19 +696,46 @@ pub fn system_boot_session() -> Option<(u64, u64)> {
         return None;
     }
 
-    let mut timebase = MachTimebaseInfo { numer: 0, denom: 0 };
-    if unsafe { mach_timebase_info(&mut timebase) } != 0
-        || timebase.numer == 0
-        || timebase.denom == 0
+    let (numer, denom) = mach_timebase_ratio()?;
+    let ticks = unsafe { mach_continuous_time() };
+    let monotonic_secs =
+        (u128::from(ticks) * u128::from(numer) / u128::from(denom) / 1_000_000_000) as u64;
+    let boot_id = (tv.tv_sec as u64).rotate_left(21) ^ tv.tv_usec as u64;
+    (boot_id != 0).then_some((boot_id, monotonic_secs))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn mach_timebase_ratio() -> Option<(u32, u32)> {
+    #[repr(C)]
+    struct MachTimebaseInfo {
+        numer: u32,
+        denom: u32,
+    }
+
+    extern "C" {
+        fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    }
+
+    let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+    (unsafe { mach_timebase_info(&mut info) } == 0 && info.numer != 0 && info.denom != 0)
+        .then_some((info.numer, info.denom))
+}
+
+/// OS-wide monotonic nanoseconds from POSIX, comparable across processes.
+/// Individual event producers may use this clock only when they actually
+/// timestamp both boundaries with the same CLOCK_MONOTONIC domain.
+pub fn shared_host_monotonic_ns() -> Option<u64> {
+    let mut time: libc::timespec = unsafe { std::mem::zeroed() };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut time) } != 0
+        || time.tv_sec < 0
+        || !(0..1_000_000_000).contains(&time.tv_nsec)
     {
         return None;
     }
-    let ticks = unsafe { mach_continuous_time() };
-    let monotonic_secs = (u128::from(ticks) * u128::from(timebase.numer)
-        / u128::from(timebase.denom)
-        / 1_000_000_000) as u64;
-    let boot_id = (tv.tv_sec as u64).rotate_left(21) ^ tv.tv_usec as u64;
-    (boot_id != 0).then_some((boot_id, monotonic_secs))
+    (u64::try_from(time.tv_sec).ok()?)
+        .checked_mul(1_000_000_000)?
+        .checked_add(u64::try_from(time.tv_nsec).ok()?)
+        .filter(|ns| *ns != 0)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -977,18 +997,29 @@ fn frozen_state_writer(
     })
 }
 
-pub fn write_frozen_state(path: &Path, frozen_state: &HashMap<u32, FrozenEntry>) {
-    // Build snapshot inline (cheap: names are small Option<String>).
-    let persisted = FrozenStatePersisted {
+fn frozen_snapshot(
+    frozen_state: &HashMap<u32, FrozenEntry>,
+    boot_id: Option<u64>,
+) -> FrozenStatePersisted {
+    FrozenStatePersisted {
+        boot_id,
         frozen: frozen_state
             .iter()
+            .filter(|(pid, entry)| valid_frozen_birth(**pid, entry.start_sec, entry.start_usec))
             .map(|(pid, entry)| FrozenPidEntry {
                 pid: *pid,
                 since: entry.frozen_at,
                 name: entry.process_name.clone(),
+                start_sec: entry.start_sec,
+                start_usec: entry.start_usec,
+                original_jetsam_priority: entry.original_jetsam_priority,
             })
             .collect(),
-    };
+    }
+}
+
+pub fn write_frozen_state(path: &Path, frozen_state: &HashMap<u32, FrozenEntry>) {
+    let persisted = frozen_snapshot(frozen_state, system_boot_session().map(|(id, _)| id));
     // Hand off to writer thread; caller may still hold the frozen_state lock
     // but that's fine because we don't need it after the snapshot is built.
     let _ = frozen_state_writer().send((path.to_path_buf(), persisted));
@@ -997,29 +1028,87 @@ pub fn write_frozen_state(path: &Path, frozen_state: &HashMap<u32, FrozenEntry>)
 pub fn load_frozen_state(path: &Path) -> HashMap<u32, FrozenEntry> {
     if let Ok(data) = HardPath::read_to_string_limited(path, 10 * 1024 * 1024) {
         if let Ok(state) = serde_json::from_str::<FrozenStatePersisted>(&data) {
-            return state
-                .frozen
-                .into_iter()
-                .map(|e| {
-                    (
-                        e.pid,
-                        FrozenEntry {
-                            frozen_at: e.since,
-                            source: FreezeSource::MainLoop,
-                            pressure_at_freeze: 1.0,
-                            process_name: e.name,
-                            // Legacy persisted entries: start_sec unknown and
-                            // original jetsam priority unknown. Callers fall
-                            // back to name-only check when start_sec == 0.
-                            start_sec: 0,
-                            original_jetsam_priority: None,
-                        },
-                    )
-                })
-                .collect();
+            return recover_frozen_snapshot(state, system_boot_session().map(|(id, _)| id));
         }
     }
     HashMap::new()
+}
+
+fn valid_frozen_birth(pid: u32, start_sec: u64, start_usec: Option<u64>) -> bool {
+    pid > 0
+        && pid <= i32::MAX as u32
+        && start_sec > 0
+        && start_usec.is_some_and(|us| us < 1_000_000)
+}
+
+fn recover_frozen_snapshot(
+    state: FrozenStatePersisted,
+    boot_id: Option<u64>,
+) -> HashMap<u32, FrozenEntry> {
+    if boot_id.is_none_or(|id| id == 0) || state.boot_id != boot_id {
+        if !state.frozen.is_empty() {
+            tracing::warn!("frozen-state recovery skipped: missing or foreign boot identity");
+        }
+        return HashMap::new();
+    }
+    let mut entries = HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in state.frozen {
+        if !seen.insert(e.pid) {
+            entries.remove(&e.pid);
+            continue;
+        }
+        if valid_frozen_birth(e.pid, e.start_sec, e.start_usec) {
+            entries.insert(
+                e.pid,
+                FrozenEntry {
+                    frozen_at: e.since,
+                    source: FreezeSource::MainLoop,
+                    pressure_at_freeze: 1.0,
+                    process_name: e.name,
+                    start_sec: e.start_sec,
+                    start_usec: e.start_usec,
+                    original_jetsam_priority: e
+                        .original_jetsam_priority
+                        .filter(|prior| *prior >= 0),
+                },
+            );
+        }
+    }
+    entries
+}
+
+/// A fresh kernel lookup must match the birth that Apollo actually stopped.
+pub fn frozen_process_identity(pid: u32, entry: &FrozenEntry) -> Option<ProcessIdentity> {
+    if !valid_frozen_birth(pid, entry.start_sec, entry.start_usec) {
+        return None;
+    }
+    ProcessIdentity::from_pid(pid).filter(|current| {
+        current.start_sec == entry.start_sec && Some(current.start_usec) == entry.start_usec
+    })
+}
+
+/// Loss of visibility is not proof that an owned stop can be forgotten.
+pub fn frozen_birth_definitively_stale(pid: u32, sec: u64, usec: Option<u64>) -> bool {
+    if !valid_frozen_birth(pid, sec, usec) {
+        return true;
+    }
+    birth_proven_stale(sec, usec, ProcessIdentity::birth_for_pid(pid), || {
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+    })
+}
+
+fn birth_proven_stale(
+    sec: u64,
+    usec: Option<u64>,
+    observed: Option<(u64, u64)>,
+    confirmed_absent: impl FnOnce() -> bool,
+) -> bool {
+    match observed {
+        Some((s, u)) => s != sec || Some(u) != usec,
+        None => confirmed_absent(),
+    }
 }
 
 // ── Freeze Logic ────────────────────────────────────────────────────────────
@@ -1029,6 +1118,10 @@ pub struct UnfreezeOutcome {
     pub applied_pids: Vec<u32>,
     pub stale_pids: Vec<u32>,
     pub failed_pids: Vec<u32>,
+    /// SIGCONT succeeded, but restoring the captured jetsam band was refused.
+    pub jetsam_blocked: Vec<(u32, String)>,
+    /// SIGCONT succeeded, but restoring the captured jetsam band failed.
+    pub jetsam_failed: Vec<(u32, String)>,
 }
 
 impl UnfreezeOutcome {
@@ -1081,7 +1174,56 @@ pub fn unfreeze_outcome_events(
             "SIGCONT failed",
         ));
     }
+    for (pid, error) in &outcome.jetsam_blocked {
+        events.push(ActuatorDecisionEvent::local(
+            action_key,
+            format!("pid:{pid}"),
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            source,
+            format!("protected process: jetsam restore refused: {error}"),
+        ));
+    }
+    for (pid, error) in &outcome.jetsam_failed {
+        events.push(ActuatorDecisionEvent::local(
+            action_key,
+            format!("pid:{pid}"),
+            cycle,
+            ActuatorDecisionOutcome::Failed,
+            source,
+            format!("jetsam restore failed: {error}"),
+        ));
+    }
     events
+}
+
+fn jetsam_restore_can_be_retried(start_sec: u64, prior: i32) -> bool {
+    start_sec > 0 && prior >= 0
+}
+
+fn retain_failed_jetsam_restore(pid: u32, entry: &FrozenEntry, prior: i32) {
+    let Some(start_usec) = entry.start_usec else {
+        return;
+    };
+    if !jetsam_restore_can_be_retried(entry.start_sec, prior) {
+        return;
+    }
+    crate::engine::effect_ledger::record_global(
+        crate::engine::effect_ledger::AppliedEffect::JetsamPriority { pid, prior },
+        std::time::Duration::ZERO,
+        (entry.start_sec, start_usec),
+        "unfreeze: retry jetsam restore",
+    );
+}
+
+pub fn record_jetsam_restore(outcome: &mut UnfreezeOutcome, pid: u32, result: Result<(), String>) {
+    if let Err(error) = result {
+        if crate::engine::effect_ledger::memorystatus_permission_refusal(&error) {
+            outcome.jetsam_blocked.push((pid, error));
+        } else {
+            outcome.jetsam_failed.push((pid, error));
+        }
+    }
 }
 
 fn send_sigcont_if(pid: u32, outcome: &mut UnfreezeOutcome, authorized: &mut impl FnMut() -> bool) {
@@ -1103,43 +1245,7 @@ fn send_sigcont_if(pid: u32, outcome: &mut UnfreezeOutcome, authorized: &mut imp
     }
 }
 
-pub fn unfreeze_pids_outcome(pids: impl Iterator<Item = u32>) -> UnfreezeOutcome {
-    unfreeze_pids_outcome_if(pids, || true)
-}
-
-/// Unfreeze with a revocable authority callback checked immediately before
-/// every SIGCONT. Authority denial leaves the PID unresolved for its owner.
-pub fn unfreeze_pids_outcome_if(
-    pids: impl Iterator<Item = u32>,
-    mut authorized: impl FnMut() -> bool,
-) -> UnfreezeOutcome {
-    let mut outcome = UnfreezeOutcome::default();
-    for pid in pids {
-        // A2 fix (round-3): skip zombies — SIGCONT to a zombie is a no-op
-        // that still burns a syscall. The old frozen-state entry is stale.
-        if crate::engine::proc_taskinfo::is_zombie_pid(pid) {
-            outcome.stale_pids.push(pid);
-            continue;
-        }
-        send_sigcont_if(pid, &mut outcome, &mut authorized);
-    }
-    outcome
-}
-
-pub fn unfreeze_pids(pids: impl Iterator<Item = u32>) -> u64 {
-    unfreeze_pids_outcome(pids).applied_count()
-}
-
-/// Unfreeze variant that verifies kernel start-time before signalling.
-///
-/// A3 fix (round-3): when a `FrozenEntry::start_sec > 0` is known, this
-/// helper checks that the current process at `pid` still has the same
-/// start-time.  If the PID was recycled between freeze and unfreeze, we
-/// skip SIGCONT — otherwise we'd be resuming an unrelated process that
-/// was never stopped by us.
-///
-/// Entries without `start_sec` (legacy, or capture failed) fall through
-/// to the plain name-based behaviour.
+/// Resume only the process instance that Apollo originally froze.
 pub fn unfreeze_pids_verified_outcome(entries: &HashMap<u32, FrozenEntry>) -> UnfreezeOutcome {
     unfreeze_pids_verified_outcome_if(entries, || true)
 }
@@ -1157,18 +1263,16 @@ pub fn unfreeze_pids_verified_outcome_if(
             continue;
         }
 
-        // Legacy entries may lack start_sec, but usually retain the process
-        // name. Validate whichever identity fields are available so PID reuse
-        // cannot resume an unrelated process.
-        if entry.start_sec > 0 || entry.process_name.is_some() {
-            let Some(current) = ProcessIdentity::from_pid(pid) else {
+        if !authorized() {
+            continue;
+        }
+        if frozen_process_identity(pid, entry).is_none() {
+            if frozen_birth_definitively_stale(pid, entry.start_sec, entry.start_usec) {
                 outcome.stale_pids.push(pid);
-                continue;
-            };
-            if !current.matches(entry.process_name.as_deref(), entry.start_sec, 0) {
-                outcome.stale_pids.push(pid);
-                continue;
+            } else {
+                outcome.failed_pids.push(pid);
             }
+            continue;
         }
 
         let applied_before = outcome.applied_pids.len();
@@ -1178,8 +1282,19 @@ pub fn unfreeze_pids_verified_outcome_if(
         // it with a blanket FOREGROUND.
         if outcome.applied_pids.len() > applied_before {
             if let Some(prio) = entry.original_jetsam_priority {
-                if authorized() {
-                    let _ = crate::engine::jetsam_control::set_priority(pid, prio);
+                let failed = if authorized() && frozen_process_identity(pid, entry).is_some() {
+                    let result = crate::engine::jetsam_control::set_priority(pid, prio);
+                    let failed = result.is_err();
+                    record_jetsam_restore(&mut outcome, pid, result);
+                    failed
+                } else {
+                    outcome
+                        .jetsam_blocked
+                        .push((pid, "jetsam restore authority denied".to_string()));
+                    true
+                };
+                if failed && frozen_process_identity(pid, entry).is_some() {
+                    retain_failed_jetsam_restore(pid, entry, prio);
                 }
             }
         }
@@ -1265,9 +1380,7 @@ pub fn merge_seed_into(policy: &mut LearnedPolicy) {
 }
 
 pub fn pid_start_time(pid: u32) -> (u64, u64) {
-    ProcessIdentity::from_pid(pid)
-        .map(|id| (id.start_sec, id.start_usec))
-        .unwrap_or((0, 0))
+    ProcessIdentity::birth_for_pid(pid).unwrap_or((0, 0))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1298,7 +1411,7 @@ pub fn apply_reversible_background_jetsam(
     let Some(identity) = ProcessIdentity::from_pid(pid) else {
         return Ok(ReversibleJetsamOutcome::Stale);
     };
-    if !identity.matches(expected_name, identity.start_sec, identity.start_usec) {
+    if !identity.matches_exact(expected_name, identity.start_sec, identity.start_usec) {
         return Ok(ReversibleJetsamOutcome::Stale);
     }
     continuity_guardian
@@ -1322,7 +1435,12 @@ pub fn apply_reversible_background_jetsam(
     let effect_key = AppliedEffect::JetsamPriority { pid, prior: 0 };
     if prior == priority::BACKGROUND {
         return Ok(
-            if refresh_global_if_justification(&effect_key, ttl, identity.start_sec, owner) {
+            if refresh_global_if_justification(
+                &effect_key,
+                ttl,
+                (identity.start_sec, identity.start_usec),
+                owner,
+            ) {
                 ReversibleJetsamOutcome::Refreshed
             } else {
                 ReversibleJetsamOutcome::Unchanged
@@ -1336,7 +1454,7 @@ pub fn apply_reversible_background_jetsam(
         tier: JetsamTierKind::Background,
     };
     let precondition = PreCondition {
-        pid_identity: Some((pid, identity.start_sec)),
+        pid_identity: Some((pid, identity.start_sec, identity.start_usec)),
         ..Default::default()
     };
     match mediate(&effect, &precondition, &JetsamEffector) {
@@ -1344,7 +1462,7 @@ pub fn apply_reversible_background_jetsam(
             record_global(
                 AppliedEffect::JetsamPriority { pid, prior },
                 ttl,
-                identity.start_sec,
+                (identity.start_sec, identity.start_usec),
                 owner,
             );
             Ok(ReversibleJetsamOutcome::Applied)
@@ -1401,6 +1519,7 @@ impl AsyncCommandSubmission {
             "command queued; completion pending",
         )
         .with_correlation(self.correlation_id)
+        .with_async_command()
     }
 }
 
@@ -1692,7 +1811,8 @@ impl AsyncCommandQueue {
                     completion.submission.source,
                     completion.detail,
                 )
-                .with_correlation(completion.submission.correlation_id),
+                .with_correlation(completion.submission.correlation_id)
+                .with_async_command(),
             );
         }
         stats
@@ -1727,7 +1847,8 @@ impl AsyncCommandQueue {
                     submission.source,
                     "command unresolved at graceful shutdown; authority cancelled",
                 )
-                .with_correlation(submission.correlation_id),
+                .with_correlation(submission.correlation_id)
+                .with_async_command(),
             );
         }
         stats
@@ -1957,6 +2078,10 @@ mod tests {
         let pending = submission.pending_event(5);
         assert_eq!(pending.outcome, ActuatorDecisionOutcome::Pending);
         assert_eq!(pending.correlation_id, Some(submission.correlation_id));
+        assert!(
+            pending.asynchronous_command,
+            "real async launch must be typed"
+        );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let completion = loop {
@@ -1970,6 +2095,10 @@ mod tests {
         };
 
         assert_eq!(completion.outcome, ActuatorDecisionOutcome::Failed);
+        assert!(
+            completion.asynchronous_command,
+            "worker's real completion must be typed"
+        );
         assert_eq!(completion.correlation_id, pending.correlation_id);
         assert_eq!(completion.proposal.action_key, pending.proposal.action_key);
         assert_eq!(completion.proposal.target, pending.proposal.target);
@@ -2085,6 +2214,7 @@ mod tests {
             applied_pids: vec![11],
             stale_pids: vec![12],
             failed_pids: vec![13],
+            ..UnfreezeOutcome::default()
         };
 
         let events =
@@ -2106,6 +2236,48 @@ mod tests {
             events.as_slice()[2].outcome,
             ActuatorDecisionOutcome::Failed
         );
+    }
+
+    #[test]
+    fn a_jetsam_restore_refusal_is_not_hidden_by_sigcont() {
+        let mut outcome = UnfreezeOutcome {
+            applied_pids: vec![7],
+            ..UnfreezeOutcome::default()
+        };
+        record_jetsam_restore(
+            &mut outcome,
+            7,
+            Err("memorystatus_control SET_PRIORITY pid=7 priority=9: errno=1".to_string()),
+        );
+        record_jetsam_restore(
+            &mut outcome,
+            8,
+            Err("memorystatus_control SET_PRIORITY pid=8 priority=9: errno=10".to_string()),
+        );
+        outcome.applied_pids.push(8);
+        record_jetsam_restore(&mut outcome, 9, Ok(()));
+
+        let events = unfreeze_outcome_events("unfreeze:app", "unfreeze", 3, &outcome);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events.as_slice()[0].outcome,
+            ActuatorDecisionOutcome::Reverted
+        );
+        assert_eq!(
+            events.as_slice()[2].outcome,
+            ActuatorDecisionOutcome::Blocked
+        );
+        assert!(events.as_slice()[2].detail.contains("protected process"));
+        assert!(events.as_slice()[2].detail.contains("errno=1"));
+        assert_eq!(
+            events.as_slice()[3].outcome,
+            ActuatorDecisionOutcome::Failed
+        );
+        assert!(events.as_slice()[3].detail.contains("errno=10"));
+        assert_eq!(outcome.applied_pids, vec![7, 8]);
+        assert!(jetsam_restore_can_be_retried(42, 9));
+        assert!(!jetsam_restore_can_be_retried(0, 9));
+        assert!(!jetsam_restore_can_be_retried(42, -1));
     }
 
     #[test]
@@ -2151,6 +2323,24 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_birth_keeps_recovery_ownership() {
+        assert!(!birth_proven_stale(10, Some(0), None, || false));
+        assert!(birth_proven_stale(10, Some(0), None, || true));
+        assert!(!birth_proven_stale(
+            10,
+            Some(0),
+            Some((10, 0)),
+            || unreachable!()
+        ));
+        assert!(birth_proven_stale(
+            10,
+            Some(0),
+            Some((10, 1)),
+            || unreachable!()
+        ));
+    }
+
+    #[test]
     fn test_should_rotate_oldest() {
         assert!(should_rotate_oldest(60, 2));
         assert!(should_rotate_oldest(200, 5));
@@ -2177,6 +2367,7 @@ mod tests {
                 pressure_at_freeze: 0.8,
                 process_name: Some("ghost-process".to_string()),
                 start_sec: 1_u64,
+                start_usec: Some(0),
                 original_jetsam_priority: None,
             },
         );
@@ -2191,7 +2382,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_unfreeze_entry_rejects_recycled_pid_by_name() {
+    #[cfg(target_os = "macos")]
+    fn frozen_recovery_rejects_legacy_even_with_same_name() {
         use crate::engine::types::{FreezeSource, FrozenEntry};
         let pid = std::process::id();
         let mut entries = HashMap::new();
@@ -2201,8 +2393,9 @@ mod tests {
                 frozen_at: chrono::Utc::now(),
                 source: FreezeSource::MainLoop,
                 pressure_at_freeze: 0.8,
-                process_name: Some("definitely-not-this-test-process".to_string()),
+                process_name: Some(ProcessIdentity::from_pid(pid).unwrap().name),
                 start_sec: 0,
+                start_usec: None,
                 original_jetsam_priority: None,
             },
         );
@@ -2213,12 +2406,74 @@ mod tests {
     }
 
     #[test]
-    fn unfreeze_outcome_counts_only_successful_signal() {
+    fn frozen_recovery_same_boot_roundtrip_and_legacy_rejection() {
+        let entries = HashMap::from([(
+            42,
+            FrozenEntry {
+                frozen_at: chrono::Utc::now(),
+                source: FreezeSource::MainLoop,
+                pressure_at_freeze: 0.8,
+                process_name: Some("Editor".into()),
+                start_sec: 500,
+                start_usec: Some(0),
+                original_jetsam_priority: Some(9),
+            },
+        )]);
+        let snapshot = frozen_snapshot(&entries, Some(7));
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let decode = || serde_json::from_str::<FrozenStatePersisted>(&json).unwrap();
+        let restored = recover_frozen_snapshot(decode(), Some(7));
+        assert_eq!(restored[&42].start_sec, 500);
+        assert_eq!(restored[&42].start_usec, Some(0));
+        assert_eq!(restored[&42].original_jetsam_priority, Some(9));
+        assert!(recover_frozen_snapshot(decode(), Some(8)).is_empty());
+        assert!(recover_frozen_snapshot(decode(), None).is_empty());
+
+        let mut malformed = decode();
+        malformed.frozen[0].start_usec = Some(1_000_000);
+        assert!(recover_frozen_snapshot(malformed, Some(7)).is_empty());
+        let mut duplicated = decode();
+        duplicated.frozen.push(duplicated.frozen[0].clone());
+        assert!(recover_frozen_snapshot(duplicated, Some(7)).is_empty());
+
+        let legacy = serde_json::from_str(
+            r#"{"frozen":[{"pid":42,"since":"2026-01-01T00:00:00Z","name":"Editor"}]}"#,
+        )
+        .unwrap();
+        assert!(recover_frozen_snapshot(legacy, Some(7)).is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn frozen_recovery_exact_birth_and_authority() {
         let pid = std::process::id();
-        let outcome = unfreeze_pids_outcome(std::iter::once(pid));
-        assert_eq!(outcome.applied_pids, vec![pid]);
-        assert!(outcome.stale_pids.is_empty());
-        assert!(outcome.failed_pids.is_empty());
+        let current = ProcessIdentity::from_pid(pid).unwrap();
+        let mut entry = FrozenEntry {
+            frozen_at: chrono::Utc::now(),
+            source: FreezeSource::MainLoop,
+            pressure_at_freeze: 0.8,
+            process_name: Some(current.name),
+            start_sec: current.start_sec,
+            start_usec: Some((current.start_usec + 1) % 1_000_000),
+            original_jetsam_priority: None,
+        };
+        let outcome = unfreeze_pids_verified_outcome(&HashMap::from([(pid, entry.clone())]));
+        assert_eq!(outcome.stale_pids, vec![pid]);
+        assert_eq!(outcome.applied_count(), 0);
+
+        entry.start_usec = Some(current.start_usec);
+        let restored = recover_frozen_snapshot(
+            frozen_snapshot(&HashMap::from([(pid, entry)]), Some(7)),
+            Some(7),
+        );
+        assert_eq!(
+            unfreeze_pids_verified_outcome_if(&restored, || false).applied_count(),
+            0
+        );
+        assert_eq!(
+            unfreeze_pids_verified_outcome(&restored).applied_pids,
+            vec![pid]
+        );
     }
 
     #[test]

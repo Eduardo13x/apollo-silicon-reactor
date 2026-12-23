@@ -24,6 +24,42 @@ use crate::engine::action_policy::{ActionContext, Contribution, PolicyFeature};
 use crate::engine::outcome_tracker::PatternWeight;
 use crate::engine::types::RootAction;
 
+// Only immutable, name-only classifiers belong here. A hash collision can
+// evict an answer but never supply one for a different process name.
+pub(crate) struct ExactNameCache<T, const N: usize> {
+    slots: Vec<Option<(Box<str>, T)>>,
+    classify_direct: fn(&str) -> T,
+}
+
+impl<T: Copy, const N: usize> ExactNameCache<T, N> {
+    pub(crate) const fn new(classify_direct: fn(&str) -> T) -> Self {
+        Self {
+            slots: Vec::new(),
+            classify_direct,
+        }
+    }
+
+    pub(crate) fn classify(&mut self, name: &str) -> T {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        if name.len() > 128 {
+            return (self.classify_direct)(name);
+        }
+        if self.slots.is_empty() {
+            self.slots.resize_with(N, || None);
+        }
+        let index = BuildHasherDefault::<DefaultHasher>::default().hash_one(name) as usize % N;
+        let slot = &mut self.slots[index];
+        if let Some((key, value)) = slot {
+            if key.as_ref() == name {
+                return *value;
+            }
+        }
+        let value = (self.classify_direct)(name);
+        *slot = Some((name.into(), value));
+        value
+    }
+}
+
 pub const TIER_EXACT_CONF: f64 = 1.00;
 pub const TIER_WORDBOUND_CONF: f64 = 0.85;
 /// Substring is *weak* evidence. 0.30 < MIN_FREEZE_CONFIDENCE (0.35) by design
@@ -235,6 +271,45 @@ impl PolicyFeature for IdentityUncertaintyFeature {
             hard_veto: false,
             ..Contribution::zero()
         }
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) const fn name_indexes_enabled() -> bool {
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn name_indexes_enabled() -> bool {
+    !REPLAY_DIRECT.get()
+}
+
+#[cfg(test)]
+thread_local! {
+    // The original predicates remain the reference in the paired replay.
+    pub(crate) static REPLAY_DIRECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn exact_name_cache_checks_keys_even_when_every_hash_collides() {
+    use crate::engine::safety::ProcessInterventionClass as Class;
+    let mut cache = ExactNameCache::<_, 1>::new(Class::for_name);
+    let long = "x".repeat(129);
+    for name in [
+        "cargo",
+        "launchd",
+        "LAUNCHD",
+        "coreaudiod",
+        "Brave",
+        "ä",
+        "",
+        &long,
+        "rustc",
+    ] {
+        assert_eq!(cache.classify(name), Class::for_name(name));
+        assert_eq!(cache.classify(name), Class::for_name(name));
+        assert_eq!(cache.slots.len(), 1);
+        assert!(cache.slots[0].as_ref().unwrap().0.len() <= 128);
     }
 }
 

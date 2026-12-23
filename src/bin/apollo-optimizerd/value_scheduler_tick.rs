@@ -8,9 +8,10 @@ use apollo_engine::engine::cycle_snapshot::{CycleContextSnapshot, SnapshotId, So
 use apollo_engine::engine::event_mesh::{EventEnvelope, EventMesh, EventSource, LifecycleEvent};
 use apollo_engine::engine::network_flow::NetworkWorldObservation;
 use apollo_engine::engine::value_scheduler::{
+    CognitiveBudgetSnapshot, CognitiveTierBudget, CognitiveTierUsageWindow, CognitiveWorkTier,
     CompletionDisposition, JobCompletion, JobCompletionStatus, JobId, JobPermit,
     SchedulerHandoffBatch, SchedulerInputs, SchedulerLevel, SchedulerPhase, ValueScheduler,
-    MAX_JOBS,
+    ValueSchedulerMetrics, MAX_JOBS,
 };
 use apollo_engine::engine::webflow_controller::WebWorldObservation;
 use apollo_engine::engine::webflow_types::WebFlowEvent;
@@ -109,6 +110,7 @@ impl SampleHealth {
 pub struct ValueSchedulerTickInput<'a> {
     pub cycle: u64,
     pub overhead_level: OverheadLevel,
+    pub optional_admissions: apollo_engine::engine::optional_admission::OptionalAdmissions,
     pub allow_speculation: bool,
     pub continuity_budget: ContinuityBudget,
     pub holt_cadence: u64,
@@ -124,6 +126,10 @@ pub struct ValueSchedulerTickInput<'a> {
     pub context_permissions_bits: u16,
     pub workload: &'a str,
     pub capability_revision: u64,
+    /// Active decision-model generation consumed by the hardware prediction lane.
+    pub cognitive_model_revision: u64,
+    /// Gate/context revision consumed by GPU imagination.
+    pub gpu_context_revision: u64,
     pub kill_switch: bool,
     pub sleeping: bool,
     pub profile_matches: bool,
@@ -151,6 +157,7 @@ pub struct ValueSchedulerTickInput<'a> {
 
 #[derive(Debug, Clone, Default)]
 pub struct ValueSchedulerTickMetrics {
+    pub pressure_freshness: Option<apollo_engine::engine::unified_cognitive_state::SignalFreshness>,
     pub phase: String,
     pub blocker: String,
     pub valid_cycles: u64,
@@ -167,6 +174,7 @@ pub struct ValueSchedulerTickMetrics {
     pub max_selection_latency_us: u64,
     pub budget_skips_total: u64,
     pub capacity_skips_total: u64,
+    pub cognitive_budget: CognitiveBudgetSnapshot,
     pub invalid_samples_total: u64,
     /// Breakdown of `invalid_samples_total`, which previously conflated an
     /// unhealthy control sample with three distinct world-publication faults.
@@ -196,6 +204,23 @@ pub struct ValueSchedulerTickMetrics {
     pub world_snapshot: Option<Arc<WorldStateSnapshot>>,
 }
 
+impl ValueSchedulerTickMetrics {
+    pub fn memory_region(
+        freshness: Option<apollo_engine::engine::unified_cognitive_state::SignalFreshness>,
+        values: Vec<f32>,
+    ) -> apollo_engine::engine::unified_cognitive_state::RegionInput {
+        use apollo_engine::engine::unified_cognitive_state::{RegionInput, SignalFreshness};
+        if values.is_empty() || values.iter().any(|value| !value.is_finite()) {
+            return RegionInput::unavailable();
+        }
+        match freshness {
+            Some(SignalFreshness::Fresh) => RegionInput::fresh(values),
+            Some(SignalFreshness::Stale) => RegionInput::stale(values),
+            _ => RegionInput::unavailable(),
+        }
+    }
+}
+
 pub struct ValueSchedulerRuntime {
     world_publisher: WorldStatePublisher,
     event_mesh: EventMesh,
@@ -220,6 +245,9 @@ pub struct ValueSchedulerRuntime {
     handoff_connected: bool,
     handoff_jobs: [bool; MAX_JOBS],
     pending_handoff: Option<SchedulerHandoffBatch>,
+    /// Planning reserved this job's actual budget, but issued NO executable
+    /// deadline. It can be consumed once at the real Survival dispatch seam.
+    deferred_survival: Option<JobPermit>,
     survival_prearm_would_apply_total: u64,
     survival_prearm_applied_total: u64,
     survival_prearm_rejected_total: u64,
@@ -274,6 +302,7 @@ impl ValueSchedulerRuntime {
             handoff_connected: false,
             handoff_jobs: [false; MAX_JOBS],
             pending_handoff: None,
+            deferred_survival: None,
             survival_prearm_would_apply_total: 0,
             survival_prearm_applied_total: 0,
             survival_prearm_rejected_total: 0,
@@ -301,8 +330,46 @@ impl ValueSchedulerRuntime {
 
     pub fn take_handoff(&mut self) -> Option<SchedulerHandoffBatch> {
         let batch = self.pending_handoff.take()?;
+        let (reservation, immediate) = batch.partition_deferred_survival();
+        // A pending reservation is neither an issued permit nor a callback.
+        self.deferred_survival = reservation;
         let claimed_mono_us = self.started_at.elapsed().as_micros() as u64;
-        self.scheduler.claim_handoff(batch, claimed_mono_us)
+        immediate.and_then(|batch| self.scheduler.claim_handoff(batch, claimed_mono_us))
+    }
+
+    /// Re-check the original plan on a current, same-scope world and issue a
+    /// brand NEW executable Survival permit, *after* every long-lived daemon
+    /// stage has finished. No new budget is granted: the planner already
+    /// reserved exactly this job's predicted cost and in-flight capacity.
+    /// Any refusal consumes the reservation. No retry/renewal is possible.
+    pub fn issue_survival_near_dispatch(
+        &mut self,
+        world: Option<&WorldStateSnapshot>,
+        current_model_generation: u64,
+        safe_now: bool,
+    ) -> Option<JobPermit> {
+        let reservation = self.deferred_survival.take()?;
+        let world_current = world.is_some_and(|world| {
+            self.world_publisher.latest().identity == world.identity
+                && apollo_engine::engine::optional_admission::permit_matches(
+                    world.identity,
+                    reservation.identity(),
+                )
+                && !world.identity.kill_switch
+                && !world.identity.sleeping
+        });
+        let now = self
+            .started_at
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64;
+        self.scheduler.issue_deferred_survival(
+            reservation.clone(),
+            now,
+            reservation.identity(),
+            current_model_generation,
+            safe_now && world_current,
+        )
     }
 
     pub fn acknowledge(
@@ -322,12 +389,51 @@ impl ValueSchedulerRuntime {
         self.scheduler.complete(completion)
     }
 
+    /// Survival is asynchronous and may sit queued for an arbitrary part of a
+    /// daemon cycle. Unlike the short inline jobs, its completion cannot be
+    /// reconstructed as permit issue + worker CPU time. Use the scheduler's
+    /// actual monotonic clock, even when the result is a legitimate timeout.
+    pub fn acknowledge_survival_actual(
+        &mut self,
+        permit: &JobPermit,
+        elapsed_us: u32,
+        status: JobCompletionStatus,
+        completed_at: Instant,
+    ) -> CompletionDisposition {
+        // A worker may complete within 6ms and be polled on a later cycle.
+        // Stamp the worker's original physical completion, never its late
+        // delivery or a fabricated submitted+CPU timestamp.
+        let actual_completed_us = completed_at
+            .checked_duration_since(self.started_at)
+            .map(|delta| delta.as_micros().min(u128::from(u64::MAX)) as u64)
+            .unwrap_or(u64::MAX);
+        let completion =
+            JobCompletion::from_permit(permit, actual_completed_us, elapsed_us, status);
+        self.scheduler.complete(completion)
+    }
+
+    pub fn survival_permit_deadline_at(&self, permit: &JobPermit) -> Option<Instant> {
+        (permit.job_id() == JobId::SurvivalSimulation)
+            .then(|| {
+                self.started_at
+                    .checked_add(Duration::from_micros(permit.deadline_mono_us))
+            })
+            .flatten()
+    }
+
     pub fn tick(&mut self, input: ValueSchedulerTickInput<'_>) -> ValueSchedulerTickMetrics {
+        // A reservation is single-cut and cannot cross cycles even if the
+        // daemon never reached the consumer. The next plan may select afresh,
+        // but never from an old budget or stale epoch.
+        if let Some(reservation) = self.deferred_survival.take() {
+            self.scheduler.discard_deferred_survival(reservation);
+        }
         if let Some(unclaimed) = self.pending_handoff.take() {
             self.scheduler.discard_handoff(unclaimed);
         }
         let cut_started_us = self.started_at.elapsed().as_micros() as u64;
         let pressure_q = finite_unit_q(input.pressure);
+        let fresh_pressure_q = pressure_q.filter(|_| input.pressure_age <= Duration::from_secs(10));
         let pressure = match pressure_q {
             Some(value) if input.pressure_age <= Duration::from_secs(10) => {
                 SourceObservation::fresh(
@@ -379,7 +485,7 @@ impl ValueSchedulerRuntime {
         self.ingest_cycle_events(
             input.cycle,
             cut_completed_us,
-            pressure_q,
+            fresh_pressure_q,
             thermal_q,
             input.interaction_active,
             input.context_visual_q,
@@ -420,7 +526,7 @@ impl ValueSchedulerRuntime {
         let features = match FeatureStore::try_new(
             1,
             world_features(
-                pressure_q,
+                fresh_pressure_q,
                 thermal_q,
                 input.interaction_active,
                 input.context_visual_q,
@@ -538,7 +644,18 @@ impl ValueSchedulerRuntime {
             ..Default::default()
         };
         set_due_jobs(&mut scheduler_inputs, &input);
+        scheduler_inputs
+            .set_model_revision(JobId::HardwarePrediction, input.cognitive_model_revision);
+        scheduler_inputs.set_model_revision(JobId::GpuImagination, input.gpu_context_revision);
+        scheduler_inputs
+            .set_model_revision(JobId::SurvivalSimulation, input.survival_prearm_generation);
         apply_continuity_restrictions(&mut scheduler_inputs, &input.continuity_budget);
+        let requested_due = due_counts(&scheduler_inputs);
+        let unwired_due = unwired_due_counts(&scheduler_inputs, &self.handoff_jobs);
+        let unwired_due_job_ids = JobId::ALL
+            .into_iter()
+            .filter(|job| scheduler_inputs.due[job.index()] && !self.handoff_jobs[job.index()])
+            .collect();
         if accepted_survival_advice.is_some() {
             // Survival Evolution is a teacher/oracle for the unified runtime.
             // Keep the legacy scheduler comparison for parity telemetry, but
@@ -587,6 +704,7 @@ impl ValueSchedulerRuntime {
             },
         );
 
+        let usage_window = self.scheduler.take_completed_tier_usage_window();
         let plan = self.scheduler.plan(&snapshot, scheduler_inputs);
         let health = classify_sample(
             snapshot.pressure_q().is_some(),
@@ -631,7 +749,33 @@ impl ValueSchedulerRuntime {
             ""
         };
         let scheduler_metrics = self.scheduler.metrics();
+        let mut cognitive_budget = shadow_budget_snapshot(
+            plan.budget_us,
+            input.continuity_budget.reason_budget_ms,
+            input.p95_cycle_ms,
+            requested_due,
+            &plan.permits,
+            scheduler_metrics,
+            usage_window,
+            !health.is_healthy(),
+            matches!(
+                input.continuity_budget.state,
+                ContinuityState::Protected | ContinuityState::Emergency | ContinuityState::Recovery
+            ) || input.continuity_budget.deep_models_parked,
+        );
+        cognitive_budget.unwired_due_by_tier = unwired_due;
+        cognitive_budget.unwired_due_jobs = unwired_due.into_iter().sum();
+        cognitive_budget.unwired_due_job_ids = unwired_due_job_ids;
         ValueSchedulerTickMetrics {
+            pressure_freshness: Some(match pressure_q {
+                None => {
+                    apollo_engine::engine::unified_cognitive_state::SignalFreshness::Unavailable
+                }
+                Some(_) if input.pressure_age <= Duration::from_secs(10) => {
+                    apollo_engine::engine::unified_cognitive_state::SignalFreshness::Fresh
+                }
+                Some(_) => apollo_engine::engine::unified_cognitive_state::SignalFreshness::Stale,
+            }),
             phase: match self.scheduler.phase() {
                 SchedulerPhase::Active => "active",
                 SchedulerPhase::Shadow => "shadow",
@@ -653,6 +797,7 @@ impl ValueSchedulerRuntime {
             max_selection_latency_us: scheduler_metrics.max_selection_latency_us,
             budget_skips_total: scheduler_metrics.budget_skipped_total,
             capacity_skips_total: scheduler_metrics.capacity_skipped_total,
+            cognitive_budget,
             invalid_samples_total: self.invalid_samples_total,
             invalid_unhealthy_total: self.invalid_unhealthy_total,
             invalid_sequence_total: self.invalid_sequence_total,
@@ -788,6 +933,102 @@ impl ValueSchedulerRuntime {
     }
 }
 
+fn due_counts(inputs: &SchedulerInputs) -> [u64; 3] {
+    let mut due = [0_u64; 3];
+    for job in JobId::ALL {
+        if inputs.due[job.index()] {
+            let tier = job.descriptor().tier.index();
+            due[tier] = due[tier].saturating_add(1);
+        }
+    }
+    due
+}
+
+fn unwired_due_counts(inputs: &SchedulerInputs, connected: &[bool; MAX_JOBS]) -> [u64; 3] {
+    let mut due = [0_u64; 3];
+    for job in JobId::ALL {
+        let index = job.index();
+        if inputs.due[index] && !connected[index] {
+            let tier = job.descriptor().tier.index();
+            due[tier] = due[tier].saturating_add(1);
+        }
+    }
+    due
+}
+
+fn shadow_budget_snapshot(
+    scheduler_budget_us: u64,
+    continuity_budget_ms: u64,
+    p95_cycle_ms: f64,
+    due: [u64; 3],
+    permits: &[JobPermit],
+    scheduler: &ValueSchedulerMetrics,
+    usage_window: CognitiveTierUsageWindow,
+    health_blocked: bool,
+    continuity_blocked: bool,
+) -> CognitiveBudgetSnapshot {
+    let continuity_limit_us = continuity_budget_ms.saturating_mul(1_000);
+    let total_optional_budget_us = scheduler_budget_us.min(continuity_limit_us);
+    let decision_quota = total_optional_budget_us / 2;
+    let research_quota = total_optional_budget_us.saturating_sub(decision_quota);
+    let mut selected = [0_u64; 3];
+    let mut predicted = [0_u64; 3];
+    for permit in permits {
+        let tier = permit.job.descriptor().tier.index();
+        selected[tier] = selected[tier].saturating_add(1);
+        predicted[tier] = predicted[tier].saturating_add(permit.predicted_us);
+    }
+    let mut tiers = [CognitiveTierBudget::default(); 3];
+    for tier in [CognitiveWorkTier::Decision, CognitiveWorkTier::Research] {
+        let index = tier.index();
+        tiers[index] = CognitiveTierBudget {
+            quota_us: if tier == CognitiveWorkTier::Decision {
+                decision_quota
+            } else {
+                research_quota
+            },
+            due_jobs: due[index],
+            selected_jobs: selected[index],
+            deferred_jobs: due[index].saturating_sub(selected[index]),
+            predicted_us: predicted[index],
+            actual_us_total: scheduler.completed_actual_us_total_by_tier[index],
+            actual_us_window: usage_window.actual_us_by_tier[index],
+            cancelled_jobs_total: scheduler.cancelled_total_by_tier[index],
+            cancelled_jobs_window: usage_window.cancelled_by_tier[index],
+        };
+    }
+    let blocker = if health_blocked {
+        "sample-health-shadow"
+    } else if continuity_blocked {
+        "continuity-shadow"
+    } else if tiers[CognitiveWorkTier::Decision.index()].deferred_jobs > 0
+        || tiers[CognitiveWorkTier::Research.index()].deferred_jobs > 0
+    {
+        "budget-or-in-flight-shadow"
+    } else {
+        "tier-budget-shadow"
+    };
+    CognitiveBudgetSnapshot {
+        shadow: true,
+        total_optional_budget_us,
+        control_p95_us: if p95_cycle_ms.is_finite() && p95_cycle_ms >= 0.0 {
+            (p95_cycle_ms * 1_000.0).min(u64::MAX as f64) as u64
+        } else {
+            0
+        },
+        unwired_due_jobs: 0,
+        unwired_due_by_tier: [0; 3],
+        unwired_due_job_ids: Vec::new(),
+        control: CognitiveTierBudget {
+            quota_us: 75_000,
+            ..CognitiveTierBudget::default()
+        },
+        decision: tiers[CognitiveWorkTier::Decision.index()],
+        research: tiers[CognitiveWorkTier::Research.index()],
+        blocker: blocker.to_string(),
+    }
+}
+
 fn world_features(
     pressure_q: Option<u16>,
     thermal_q: Option<u16>,
@@ -801,6 +1042,8 @@ fn world_features(
     webflow: Option<WebWorldObservation>,
     network: Option<NetworkWorldObservation>,
 ) -> Vec<f32> {
+    let context_visual_q = context_visual_q.filter(|value| value.is_finite());
+    let context_interaction_q = context_interaction_q.filter(|value| value.is_finite());
     vec![
         pressure_q.map_or(0.0, |value| f32::from(value) / 10_000.0),
         if pressure_q.is_some() { 1.0 } else { 0.0 },
@@ -849,14 +1092,20 @@ fn world_features(
 }
 
 fn set_due_jobs(inputs: &mut SchedulerInputs, tick: &ValueSchedulerTickInput<'_>) {
-    inputs.set_due(JobId::ReflexReasoningRefresh, true);
+    // The lease-only reasoner is retired on the Unified Core path. Its
+    // descriptor remains compatible, but there is no real request to emit.
     inputs.set_due(JobId::WorldModelRefresh, true);
     inputs.set_due(
         JobId::GpuImagination,
-        tick.allow_speculation && tick.cycle.is_multiple_of(20),
+        tick.optional_admissions.imagination.eligible()
+            && tick.allow_speculation
+            && tick.cycle.is_multiple_of(20),
     );
     inputs.set_due(JobId::AisRuntimeRefresh, tick.cycle.is_multiple_of(20));
-    inputs.set_due(JobId::HardwarePrediction, tick.cycle.is_multiple_of(10));
+    inputs.set_due(
+        JobId::HardwarePrediction,
+        tick.optional_admissions.hardware.eligible() && tick.cycle.is_multiple_of(10),
+    );
     inputs.set_due(
         JobId::HoltWintersRefresh,
         tick.cycle.is_multiple_of(tick.holt_cadence.max(1)),
@@ -908,9 +1157,15 @@ fn survival_simulation_allowed(tick: &ValueSchedulerTickInput<'_>) -> bool {
         && tick.pressure.is_finite()
         && tick.pressure_age <= Duration::from_secs(10)
         && tick.pressure < SURVIVAL_SIMULATION_MAX_PRESSURE
-        && tick.p95_cycle_ms.is_finite()
-        && tick.p95_cycle_ms < 75.0
+        && survival_cycle_p95_safe(tick.p95_cycle_ms)
         && thermal_q(tick.thermal_level).is_some_and(|level| level < 6_667)
+}
+
+/// The same protective Survival-only p95 gate applies both to budget
+/// reservation and to physical dispatch. This is NOT an RSI promotion
+/// prefilter: MutationAuthority must still receive its independent p95 guard.
+pub fn survival_cycle_p95_safe(p95_ms: f64) -> bool {
+    p95_ms.is_finite() && p95_ms < 75.0
 }
 
 fn set_cost(inputs: &mut SchedulerInputs, job: JobId, milliseconds: f64) {
@@ -925,14 +1180,6 @@ fn map_level(level: OverheadLevel) -> SchedulerLevel {
         OverheadLevel::Guarded => SchedulerLevel::Guarded,
         OverheadLevel::Constrained => SchedulerLevel::Constrained,
     }
-}
-
-pub fn optional_job_allowed(
-    scheduler_active: bool,
-    legacy_allowed: bool,
-    permit_present: bool,
-) -> bool {
-    legacy_allowed && (!scheduler_active || permit_present)
 }
 
 fn finite_unit_q(value: f64) -> Option<u16> {
@@ -1184,6 +1431,8 @@ mod tests {
         ValueSchedulerTickInput {
             cycle,
             overhead_level: OverheadLevel::Nominal,
+            optional_admissions:
+                apollo_engine::engine::optional_admission::OptionalAdmissions::ELIGIBLE,
             allow_speculation: true,
             continuity_budget: ContinuityBudget {
                 state: ContinuityState::Nominal,
@@ -1212,6 +1461,8 @@ mod tests {
             context_permissions_bits: 0,
             workload: "interactive",
             capability_revision: 1,
+            cognitive_model_revision: 1,
+            gpu_context_revision: 1,
             kill_switch: false,
             sleeping: false,
             profile_matches: true,
@@ -1239,6 +1490,101 @@ mod tests {
         assert!(metrics.selected_jobs > 0);
         assert_eq!(runtime.scheduler.phase(), SchedulerPhase::Shadow);
         assert_eq!(runtime.scheduler.metrics().in_flight_jobs, 0);
+    }
+
+    #[test]
+    fn retired_lease_reasoner_is_not_advertised_as_pending_work() {
+        let mut inputs = SchedulerInputs::default();
+        set_due_jobs(&mut inputs, &input(20));
+        assert!(!inputs.due[JobId::ReflexReasoningRefresh.index()]);
+    }
+
+    #[test]
+    fn reports_due_jobs_without_a_connected_consumer() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::HardwarePrediction, JobId::SurvivalSimulation]);
+
+        let metrics = runtime.tick(input(20));
+
+        assert_eq!(metrics.cognitive_budget.unwired_due_jobs, 6);
+        assert_eq!(metrics.cognitive_budget.unwired_due_by_tier[1], 4);
+        assert_eq!(metrics.cognitive_budget.unwired_due_by_tier[2], 2);
+        assert_eq!(metrics.cognitive_budget.unwired_due_job_ids.len(), 6);
+        assert!(metrics
+            .cognitive_budget
+            .unwired_due_job_ids
+            .contains(&JobId::WorldModelRefresh));
+        assert!(!metrics
+            .cognitive_budget
+            .unwired_due_job_ids
+            .contains(&JobId::ReflexReasoningRefresh));
+    }
+
+    #[test]
+    fn tiered_budget_is_bounded_shadow_only_and_keeps_control_out_of_optional_work() {
+        use apollo_engine::engine::value_scheduler::{
+            CognitiveWorkTier, SchedulerInputs, ValueScheduler,
+        };
+
+        let mut scheduler = ValueScheduler::new(SchedulerPhase::Shadow);
+        let snapshot =
+            CycleContextSnapshot::new(SnapshotId::new(7, 1), 1, 1, 1).with_cut_times(100, 200);
+        let mut inputs = SchedulerInputs::with_due_jobs(
+            SchedulerLevel::Nominal,
+            &[JobId::HardwarePrediction, JobId::SurvivalSimulation],
+        );
+        inputs.set_cost_estimate_us(JobId::HardwarePrediction, 10_000.0);
+        inputs.set_cost_estimate_us(JobId::SurvivalSimulation, 10_000.0);
+        let plan = scheduler.plan(&snapshot, inputs);
+        let report = shadow_budget_snapshot(
+            plan.budget_us,
+            100,
+            35.0,
+            [0, 1, 1],
+            &plan.permits,
+            scheduler.metrics(),
+            CognitiveTierUsageWindow::default(),
+            false,
+            false,
+        );
+
+        assert!(report.shadow);
+        assert_eq!(report.total_optional_budget_us, 100_000);
+        assert_eq!(
+            report.decision.quota_us + report.research.quota_us,
+            report.total_optional_budget_us
+        );
+        assert_eq!(report.control.quota_us, 75_000);
+        assert_eq!(report.control_p95_us, 35_000);
+        assert_eq!(report.control.due_jobs, 0);
+        assert_eq!(report.decision.due_jobs, 1);
+        assert_eq!(report.research.due_jobs, 1);
+        assert!(report.decision.selected_jobs <= report.decision.due_jobs);
+        assert!(report.research.selected_jobs <= report.research.due_jobs);
+        assert_eq!(
+            report.tier(CognitiveWorkTier::Decision).quota_us,
+            report.decision.quota_us
+        );
+        let encoded = serde_json::to_string(&report).unwrap();
+        let restored: CognitiveBudgetSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored, report);
+        assert!(
+            !plan.should_execute,
+            "shadow accounting cannot grant a permit"
+        );
+        let protected = shadow_budget_snapshot(
+            plan.budget_us,
+            20,
+            35.0,
+            [0, 1, 1],
+            &plan.permits,
+            scheduler.metrics(),
+            CognitiveTierUsageWindow::default(),
+            false,
+            true,
+        );
+        assert_eq!(protected.total_optional_budget_us, 20_000);
+        assert_eq!(protected.blocker, "continuity-shadow");
     }
 
     #[test]
@@ -1372,15 +1718,150 @@ mod tests {
         let mut active = input(SHADOW_CYCLES_REQUIRED + 1);
         active.survival_simulation_pending = true;
         let metrics = runtime.tick(active);
-        let handoff = runtime.take_handoff().expect("survival handoff");
+        let world = metrics.world_snapshot.clone().expect("published world");
+        let handoff = runtime.take_handoff();
         assert_eq!(metrics.phase, "active");
-        assert_eq!(handoff.len(), 1);
-        assert_eq!(handoff.permits()[0].job_id(), JobId::SurvivalSimulation);
+        assert!(
+            handoff.is_none(),
+            "Survival has a non-executable reservation"
+        );
+        let permit = runtime
+            .issue_survival_near_dispatch(Some(&world), 1, true)
+            .expect("fresh near-dispatch permit");
+        assert_eq!(permit.job_id(), JobId::SurvivalSimulation);
+        assert!(runtime
+            .issue_survival_near_dispatch(Some(&world), 1, true)
+            .is_none());
+        assert_eq!(
+            runtime.acknowledge_survival_actual(
+                &permit,
+                0,
+                JobCompletionStatus::Cancelled,
+                Instant::now(),
+            ),
+            CompletionDisposition::Accepted,
+        );
 
         let mut pressured = input(SHADOW_CYCLES_REQUIRED + 2);
         pressured.survival_simulation_pending = true;
         pressured.pressure = 0.9;
         runtime.tick(pressured);
+        assert!(runtime.take_handoff().is_none());
+    }
+
+    #[test]
+    fn survival_ack_uses_real_scheduler_clock_not_issue_plus_worker_cpu() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::SurvivalSimulation]);
+        tick_until_shadow_complete_with(&mut runtime, |tick| {
+            tick.survival_simulation_pending = true;
+        });
+        let mut active = input(SHADOW_CYCLES_REQUIRED + 1);
+        active.survival_simulation_pending = true;
+        let world = runtime
+            .tick(active)
+            .world_snapshot
+            .expect("published world");
+        assert!(runtime.take_handoff().is_none());
+        let permit = runtime
+            .issue_survival_near_dispatch(Some(&world), 1, true)
+            .expect("fresh permit");
+        assert_eq!(permit.job_id(), JobId::SurvivalSimulation);
+        // Simulate the many daemon stages between scheduling and receiving
+        // the async worker without sleeping or consuming live CPU budget.
+        runtime.started_at = Instant::now() - Duration::from_millis(50);
+        assert_ne!(
+            runtime.acknowledge_survival_actual(
+                &permit,
+                2_000,
+                JobCompletionStatus::Succeeded,
+                Instant::now(),
+            ),
+            CompletionDisposition::Accepted,
+            "a 50ms physical delay cannot pass a 6ms absolute grant"
+        );
+        assert_eq!(runtime.scheduler.metrics().in_flight_jobs, 0);
+
+        // A worker can finish inside the grant even when the daemon drains
+        // the channel much later; its original completion Instant MUST pass.
+        let mut resumed = ValueSchedulerRuntime::with_epoch(7);
+        resumed.connect_handoff_jobs(&[JobId::SurvivalSimulation]);
+        tick_until_shadow_complete_with(&mut resumed, |tick| {
+            tick.survival_simulation_pending = true;
+        });
+        let mut active = input(SHADOW_CYCLES_REQUIRED + 1);
+        active.survival_simulation_pending = true;
+        let world = resumed
+            .tick(active)
+            .world_snapshot
+            .expect("published world");
+        assert!(resumed.take_handoff().is_none());
+        let valid = resumed
+            .issue_survival_near_dispatch(Some(&world), 1, true)
+            .expect("near-dispatch grant");
+        resumed.started_at = Instant::now() - Duration::from_millis(50);
+        let actual_worker_completion = resumed
+            .started_at
+            .checked_add(Duration::from_micros(valid.submitted_mono_us + 2_000))
+            .unwrap();
+        assert_eq!(
+            resumed.acknowledge_survival_actual(
+                &valid,
+                2_000,
+                JobCompletionStatus::Succeeded,
+                actual_worker_completion
+            ),
+            CompletionDisposition::Accepted,
+            "polling late must not invalidate a physically on-time completion"
+        );
+    }
+
+    #[test]
+    fn healthy_window_hands_off_all_three_live_consumers_and_protection_parks_them() {
+        let jobs = [
+            JobId::HardwarePrediction,
+            JobId::SurvivalSimulation,
+            JobId::GpuImagination,
+        ];
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&jobs);
+        tick_until_shadow_complete_with(&mut runtime, |tick| {
+            tick.survival_simulation_pending = true;
+        });
+        let mut active = input(520);
+        active.survival_simulation_pending = true;
+        runtime.tick(active);
+        let handoff = runtime.take_handoff().expect("healthy real handoff");
+        assert_eq!(handoff.len(), jobs.len() - 1);
+        for job in [JobId::HardwarePrediction, JobId::GpuImagination] {
+            let permit = handoff
+                .permits()
+                .iter()
+                .find(|permit| permit.job_id() == job)
+                .unwrap();
+            assert_eq!(
+                runtime.acknowledge(permit, 100, JobCompletionStatus::Succeeded),
+                CompletionDisposition::Accepted
+            );
+        }
+        let world = runtime.world_publisher.latest();
+        let survival = runtime
+            .issue_survival_near_dispatch(Some(&world), 1, true)
+            .expect("deferred Survival grant remains budgeted");
+        assert_eq!(survival.job_id(), JobId::SurvivalSimulation);
+        assert_eq!(
+            runtime.acknowledge_survival_actual(
+                &survival,
+                0,
+                JobCompletionStatus::Cancelled,
+                Instant::now(),
+            ),
+            CompletionDisposition::Accepted
+        );
+        let mut protected = input(540);
+        protected.survival_simulation_pending = true;
+        protected.continuity_budget.state = ContinuityState::Protected;
+        runtime.tick(protected);
         assert!(runtime.take_handoff().is_none());
     }
 
@@ -1427,6 +1908,16 @@ mod tests {
         assert_eq!(metrics.blocker, "pressure-stale");
         assert_eq!(metrics.valid_cycles, 0);
         assert_eq!(metrics.invalid_samples_total, 1);
+        let world = metrics.world_snapshot.as_ref().unwrap();
+        assert_eq!(
+            world.features.values()[1],
+            0.0,
+            "stale is not a fresh feature"
+        );
+        assert_eq!(
+            ValueSchedulerTickMetrics::memory_region(metrics.pressure_freshness, vec![0.42]),
+            apollo_engine::engine::unified_cognitive_state::RegionInput::stale(vec![0.42])
+        );
     }
 
     #[test]
@@ -1470,11 +1961,72 @@ mod tests {
     }
 
     #[test]
-    fn active_scheduler_requires_a_permit_while_shadow_preserves_legacy_execution() {
-        assert!(optional_job_allowed(false, true, false));
-        assert!(!optional_job_allowed(true, true, false));
-        assert!(optional_job_allowed(true, true, true));
-        assert!(!optional_job_allowed(true, false, true));
+    fn gpu_handoff_carries_the_producer_context_revision() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::GpuImagination]);
+        tick_until_shadow_complete(&mut runtime);
+
+        let mut active = input(520);
+        active.gpu_context_revision = 0xA55A;
+        let metrics = runtime.tick(active);
+        let handoff = runtime.take_handoff().expect("GPU handoff");
+        let permit = handoff
+            .permits()
+            .iter()
+            .find(|permit| permit.job_id() == JobId::GpuImagination)
+            .expect("GPU permit");
+
+        assert_eq!(metrics.phase, "active");
+        assert_eq!(permit.model_revision, 0xA55A);
+    }
+
+    #[test]
+    fn changed_gpu_context_revision_invalidates_the_prior_permit() {
+        let mut runtime = ValueSchedulerRuntime::with_epoch(7);
+        runtime.connect_handoff_jobs(&[JobId::GpuImagination]);
+        tick_until_shadow_complete(&mut runtime);
+
+        let mut first = input(520);
+        first.gpu_context_revision = 10;
+        runtime.tick(first);
+        let first_handoff = runtime.take_handoff().expect("first GPU handoff");
+        let first_permit = first_handoff.permits()[0].clone();
+
+        let mut changed = input(540);
+        changed.gpu_context_revision = 11;
+        runtime.tick(changed);
+        let _next_handoff = runtime.take_handoff().expect("replacement GPU handoff");
+
+        assert_eq!(
+            runtime.acknowledge(&first_permit, 10, JobCompletionStatus::Succeeded),
+            CompletionDisposition::Stale
+        );
+    }
+
+    #[test]
+    fn media_deferral_never_requests_permits_or_suppresses_mandatory_jobs() {
+        use apollo_engine::engine::optional_admission::{LaneDecision, OptionalAdmissions};
+        let mut sample = input(20);
+        sample.continuity_budget.state = ContinuityState::Protected;
+        sample.continuity_budget.reason = "media-active".into();
+        sample.optional_admissions = OptionalAdmissions::preflight(
+            &sample.continuity_budget,
+            LaneDecision::Eligible,
+            LaneDecision::Eligible,
+            Default::default(),
+            false,
+            false,
+            true,
+        );
+        assert_eq!(sample.optional_admissions.hardware, LaneDecision::Media);
+        assert_eq!(sample.optional_admissions.imagination, LaneDecision::Media);
+        let mut inputs = SchedulerInputs::default();
+        set_due_jobs(&mut inputs, &sample);
+        assert!(
+            !inputs.due[JobId::GpuImagination.index()]
+                && !inputs.due[JobId::HardwarePrediction.index()]
+        );
+        assert!(inputs.due[JobId::TelemetryFlush.index()]);
     }
 
     #[test]

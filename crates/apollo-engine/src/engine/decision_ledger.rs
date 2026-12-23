@@ -204,6 +204,123 @@ pub struct PredictionRecord {
     pub binary_target: Option<BinaryPredictionTarget>,
 }
 
+/// Pre-actuation host telemetry captured from the already sampled Mach CPU
+/// feed. It is a *host* observation, never a measurement of the target app or
+/// evidence that a subsequent syscall improved user-visible performance.
+/// The paired-forecast candidate is recorded only when prospectively selected.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq)]
+#[serde(default)]
+pub struct NativeHostPrediction {
+    pub daemon_epoch: u64,
+    pub source_cycle: u64,
+    pub capability_revision: u64,
+    /// World workload revision/horizon identity, not a text app category.
+    pub workload_id: u64,
+    pub cpu_sample_age_ms: u64,
+    pub observed_cpu_fraction: f64,
+    pub max_core_cpu_fraction: Option<f64>,
+    pub pegged_core_fraction: Option<f64>,
+    pub selected_cpu_forecast_5s: Option<f64>,
+    /// Kalman memory estimate is descriptive; it is not paired-gate-qualified.
+    pub descriptive_pressure_5s: Option<f64>,
+}
+
+impl NativeHostPrediction {
+    pub fn bounded(self) -> Option<Self> {
+        if self.daemon_epoch == 0
+            || self.source_cycle == 0
+            || self.capability_revision == 0
+            || self.cpu_sample_age_ms > 3_000
+            || !(0.0..=1.0).contains(&self.observed_cpu_fraction)
+            || ![
+                self.max_core_cpu_fraction,
+                self.pegged_core_fraction,
+                self.selected_cpu_forecast_5s,
+                self.descriptive_pressure_5s,
+            ]
+            .into_iter()
+            .flatten()
+            .all(|value| (0.0..=1.0).contains(&value))
+        {
+            return None;
+        }
+        Some(self)
+    }
+}
+
+/// Native technical response of one exact process incarnation, sampled across
+/// a future elapsed window. CPU is accumulated process time; RSS is resident
+/// bytes. Neither measures user-visible latency nor proves a causal benefit.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct NativeProcessResponse {
+    pub daemon_epoch: u64,
+    pub capability_revision: u64,
+    pub workload_id: u64,
+    pub source_cycle: u64,
+    pub observed_cycle: u64,
+    pub pid: u32,
+    pub start_sec: u64,
+    pub start_usec: u64,
+    pub elapsed_ms: u32,
+    pub cpu_time_delta_ns: u64,
+    pub rss_before_bytes: u64,
+    pub rss_after_bytes: u64,
+}
+
+impl NativeProcessResponse {
+    pub fn bounded(self) -> Option<Self> {
+        let max_cpu_ns = u64::from(self.elapsed_ms)
+            .checked_mul(1_000_000)?
+            .checked_mul(128)?;
+        (self.daemon_epoch != 0
+            && self.capability_revision != 0
+            && self.workload_id != 0
+            && self.source_cycle != 0
+            && self.observed_cycle > self.source_cycle
+            && self.pid != 0
+            && self.start_sec != 0
+            && (5_000..=10_000).contains(&self.elapsed_ms)
+            && self.cpu_time_delta_ns <= max_cpu_ns
+            && self.rss_before_bytes <= (1_u64 << 53)
+            && self.rss_after_bytes <= (1_u64 << 53))
+            .then_some(self)
+    }
+
+    fn matches_applied(&self, envelope: &DecisionEnvelope) -> bool {
+        !envelope.empirical_conflict
+            && self.source_cycle == envelope.proposed_cycle
+            && envelope.lifecycle == DecisionLifecycle::Applied
+            && envelope.action_key.starts_with("boost:")
+            && envelope
+                .target
+                .rsplit_once(":pid:")
+                .is_some_and(|(_, pid)| pid.parse::<u32>().ok() == Some(self.pid))
+            && envelope.native_host_prediction.is_some_and(|host| {
+                host.daemon_epoch == self.daemon_epoch
+                    && host.capability_revision == self.capability_revision
+                    && host.workload_id == self.workload_id
+                    && host.source_cycle == self.source_cycle
+            })
+            && matches!(
+                envelope.unified_intent.as_ref(),
+                Some(crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(intent))
+                    if intent.target.pid == self.pid
+                        && intent.target.start_sec == self.start_sec
+                        && intent.target.start_usec == self.start_usec
+                        && intent.rationale.decision_reason
+                            == crate::engine::audit_types::DecisionReason::CausalInference
+            )
+            && envelope.receipt.as_ref().is_some_and(|receipt| {
+                receipt.disposition == ExecutionDisposition::Applied
+                    && matches!(
+                        receipt.attribution.as_ref(),
+                        Some(ReceiptAttribution::Local { source }) if source == "actuation-broker"
+                    )
+            })
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum BinaryPredictionTarget {
@@ -294,6 +411,18 @@ pub struct ExecutionReceipt {
     pub observed_cycle: u64,
     pub attribution: Option<ReceiptAttribution>,
     pub detail: String,
+    pub reversion_reason: ReversionReason,
+}
+
+/// Provenance of an undo, not a judgment that the original effect was harmful.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReversionReason {
+    TtlExpired,
+    JustificationExpired,
+    #[default]
+    #[serde(other)]
+    Unknown,
 }
 
 /// The span an outcome was measured over, in the cycles the producer opened
@@ -415,8 +544,8 @@ pub use crate::engine::telemetry_medallion::TelemetryOutcomeSample;
 /// no outcome rather than an outcome of zero — a measurement that was not
 /// taken is not a measurement of nothing. For the same reason there is no
 /// `Default`: a zeroed outcome is an effect claim nobody measured, and
-/// `attach_observed_outcome` trusts that only `measured` and the sanitized
-/// restore path can produce one.
+/// `attach_observed_outcome` independently validates even deserialized or
+/// external records, not just values produced by `measured`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct ObservedOutcome {
@@ -433,6 +562,9 @@ pub struct ObservedOutcome {
     observed_metrics: ObservedMetrics,
     external_context: ExternalContext,
     measurement_window: MeasurementWindow,
+    /// Physical overlap known at the producer before rival outcomes close.
+    #[serde(default)]
+    intervention_overlap: bool,
     /// Copied from the pending window. C3–C7 decide whether this is an
     /// intervention they may believe; C2 only records how the window was
     /// sourced. A missing field deserialises as `LegacyUnknown`, never as
@@ -447,6 +579,22 @@ pub struct ObservedOutcome {
 }
 
 impl ObservedOutcome {
+    pub(crate) fn with_intervention_overlap(mut self, overlap: bool) -> Self {
+        self.intervention_overlap |= overlap;
+        self
+    }
+
+    pub(crate) fn intervention_overlap(&self) -> bool {
+        self.intervention_overlap
+    }
+
+    pub(crate) fn without_causal_authority(mut self) -> Self {
+        if self.tier == EvidenceTier::Gold {
+            self.tier = EvidenceTier::Silver;
+        }
+        self
+    }
+
     /// Record what telemetry measured across one closed window.
     ///
     /// Takes a telemetry sample and returns `None` when that sample is not a
@@ -514,6 +662,7 @@ impl ObservedOutcome {
             },
             external_context: ExternalContext::between(pre_state, post_state),
             measurement_window: window,
+            intervention_overlap: false,
             provenance,
             tier: quarantine_experimental_tier(provenance, proposed_tier),
         };
@@ -641,6 +790,9 @@ pub struct DecisionProposal {
     pub alternatives: Vec<CandidateAlternative>,
     pub hierarchy: HierarchyCoordinates,
     pub predictions: Vec<PredictionRecord>,
+    /// Descriptive pre-actuation host source; never creates execution authority.
+    #[serde(default)]
+    pub native_host_prediction: Option<NativeHostPrediction>,
     pub adviser_contributions: Vec<AdviserContribution>,
     #[serde(default)]
     pub causal_influence: Option<CausalDecisionInfluence>,
@@ -658,6 +810,18 @@ pub struct DecisionProposal {
     /// typed descriptive intent without receiving cognitive learning authority.
     #[serde(default)]
     pub cognitive_context: Option<CognitiveDecisionContext>,
+    /// Typed per-arm issuer witness from the pre-execution MicroCanary
+    /// assignment. Advisory to the Ledger; never grants action authority.
+    #[serde(default)]
+    pub canary_issuer: Option<crate::engine::pair_receipt_journal::CanaryArmIssue>,
+    /// Exact Lab-issued pair arm identity, advisory only. Absent on all legacy
+    /// and ordinary action/time-matched receipts.
+    #[serde(default)]
+    pub lab_issuer: Option<crate::engine::lab_pair_proof::LabArmIssue>,
+    /// Confirmed ONLY by the local owner after an intentional holdout. A
+    /// safety veto, protected action or Shadow observation is never control.
+    #[serde(default)]
+    pub lab_holdout_honoured: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -671,6 +835,11 @@ pub struct DecisionEnvelope {
     pub alternatives: Vec<CandidateAlternative>,
     pub hierarchy: HierarchyCoordinates,
     pub predictions: Vec<PredictionRecord>,
+    #[serde(default)]
+    pub native_host_prediction: Option<NativeHostPrediction>,
+    /// Per-app native CPU/RSS follow-through. Descriptive and optional.
+    #[serde(default)]
+    pub native_process_response: Option<NativeProcessResponse>,
     pub adviser_contributions: Vec<AdviserContribution>,
     #[serde(default)]
     pub causal_influence: Option<CausalDecisionInfluence>,
@@ -681,6 +850,12 @@ pub struct DecisionEnvelope {
     pub unified_intent: Option<UnifiedIntent>,
     #[serde(default)]
     pub cognitive_context: Option<CognitiveDecisionContext>,
+    #[serde(default)]
+    pub canary_issuer: Option<crate::engine::pair_receipt_journal::CanaryArmIssue>,
+    #[serde(default)]
+    pub lab_issuer: Option<crate::engine::lab_pair_proof::LabArmIssue>,
+    #[serde(default)]
+    pub lab_holdout_honoured: bool,
     pub lifecycle: DecisionLifecycle,
     pub terminal_reason: String,
     /// Provenance for terminal outcomes that do not carry an execution
@@ -701,11 +876,27 @@ pub struct DecisionEnvelope {
     pub attributed_outcome: Option<AttributedOutcome>,
     #[serde(default)]
     pub empirical_closure: EmpiricalClosure,
+    /// Durable fail-closed finality for inconsistent restored views of this
+    /// DecisionId. Unlike an ordinary missing/expired observation, a
+    /// contradictory owner can never be repaired by a later unsolicited
+    /// measurement after restart.
+    #[serde(default)]
+    pub empirical_conflict: bool,
     /// Namespaced probe correlation from the originating event, when one was
     /// supplied. Survives settle so a later utility sample keyed by
     /// `ProbeCorrelation::ledger_correlation_id` can still find this envelope.
     #[serde(default)]
     pub ledger_correlation: Option<u64>,
+    /// A typed asynchronous command is not an ordinary same-cycle correlated
+    /// receipt. After expiry/restart, a late completion MUST NOT become a
+    /// newly proposed Applied action merely because its lookup disappeared.
+    #[serde(default)]
+    pub asynchronous_launch: bool,
+    /// Original Pending launch attribution, recorded before an asynchronous
+    /// terminal event. Old checkpoints omitted it and cannot independently
+    /// authenticate a later local completion.
+    #[serde(default)]
+    pub pending_attribution: Option<ReceiptAttribution>,
     /// What the Janelia shadow specialist predicted about this decision, when
     /// the decision was in its scope. Advisory only, and structurally so: the
     /// record carries [`JaneliaAuthority::Shadow`], the one authority level
@@ -727,6 +918,31 @@ pub struct ResolvedDecisionEpisode {
 }
 
 impl ResolvedDecisionEpisode {
+    /// A settled record is not execution evidence unless its immutable
+    /// terminal lifecycle, envelope identity and original receipt agree.
+    /// Importantly, Reverted is its own terminal, never an Applied receipt
+    /// that an older checkpoint or competing consumer may reinterpret.
+    /// This is a consistency check, NOT permission to actuate or causal proof.
+    pub fn coherent_terminal_receipt(&self) -> bool {
+        self.id.0 != 0
+            && self.id == self.envelope.id
+            && self.lifecycle == DecisionLifecycle::Settled
+            && !self.envelope.empirical_conflict
+            && self.envelope.receipt.as_ref().is_some_and(|receipt| {
+                receipt.receipt_id > 0
+                    && receipt.observed_cycle >= self.envelope.proposed_cycle
+                    && receipt.observed_cycle <= self.settled_cycle
+                    && matches!(
+                        (self.envelope.lifecycle, receipt.disposition),
+                        (DecisionLifecycle::Applied, ExecutionDisposition::Applied)
+                            | (DecisionLifecycle::Reverted, ExecutionDisposition::Reverted)
+                            | (DecisionLifecycle::Blocked, ExecutionDisposition::Blocked)
+                            | (DecisionLifecycle::Failed, ExecutionDisposition::Failed)
+                            | (DecisionLifecycle::NoOp, ExecutionDisposition::NoOp)
+                    )
+            })
+    }
+
     /// True when this settled episode represents a real local intervention
     /// whose measured window may teach bounded state/performance learners.
     ///
@@ -734,19 +950,7 @@ impl ResolvedDecisionEpisode {
     /// rollback/recovery is empirical intervention evidence, but it is not an
     /// Applied success and must never inherit Applied action authority.
     pub fn empirical_intervention_eligible(&self) -> bool {
-        self.envelope.receipt.as_ref().is_some_and(|receipt| {
-            matches!(
-                receipt.disposition,
-                ExecutionDisposition::Applied | ExecutionDisposition::Reverted
-            ) && receipt
-                .attribution
-                .as_ref()
-                .is_some_and(ReceiptAttribution::grants_local_authority)
-        }) && self
-            .envelope
-            .exploration
-            .as_ref()
-            .is_none_or(ExplorationMetadata::clean_treatment)
+        self.coherent_terminal_receipt() && confirmed_local_empirical_action(&self.envelope)
     }
 
     /// Canonical handoff from external empirical truth to the Unified model.
@@ -797,12 +1001,17 @@ pub struct ActuatorDecisionEvent {
     /// completion carry the same correlation so the ledger reuses one
     /// `DecisionId` across control-loop cycles.
     pub correlation_id: Option<u64>,
+    /// Witness supplied by the real asynchronous command owner on BOTH launch
+    /// and completion. Never inferred from an arbitrary correlation number.
+    #[serde(default)]
+    pub asynchronous_command: bool,
     /// Cycle in which the terminal result became observable. This differs
     /// from `proposal.proposed_cycle` for asynchronous completions.
     pub observed_cycle: u64,
     pub outcome: ActuatorDecisionOutcome,
     pub attribution: ReceiptAttribution,
     pub detail: String,
+    pub reversion_reason: ReversionReason,
 }
 
 impl ActuatorDecisionEvent {
@@ -822,10 +1031,12 @@ impl ActuatorDecisionEvent {
                 ..DecisionProposal::default()
             },
             correlation_id: None,
+            asynchronous_command: false,
             observed_cycle: cycle,
             outcome,
             attribution: ReceiptAttribution::local(source),
             detail: bounded_text(&detail.into(), MAX_REASON_CHARS),
+            reversion_reason: ReversionReason::Unknown,
         }
     }
 
@@ -844,10 +1055,12 @@ impl ActuatorDecisionEvent {
                 ..DecisionProposal::default()
             },
             correlation_id: None,
+            asynchronous_command: false,
             observed_cycle: cycle,
             outcome,
             attribution: ReceiptAttribution::Imported,
             detail: bounded_text(&detail.into(), MAX_REASON_CHARS),
+            reversion_reason: ReversionReason::Unknown,
         }
     }
 
@@ -866,6 +1079,11 @@ impl ActuatorDecisionEvent {
         self
     }
 
+    pub fn with_async_command(mut self) -> Self {
+        self.asynchronous_command = true;
+        self
+    }
+
     pub fn with_prediction(mut self, prediction: PredictionRecord) -> Self {
         if self.proposal.predictions.len() < MAX_PREDICTIONS {
             self.proposal.predictions.push(prediction.bounded());
@@ -873,10 +1091,101 @@ impl ActuatorDecisionEvent {
         self
     }
 
+    pub fn with_native_host_prediction(mut self, evidence: NativeHostPrediction) -> Self {
+        self.proposal.native_host_prediction = evidence.bounded();
+        self
+    }
+
     pub fn with_exploration(mut self, metadata: ExplorationMetadata) -> Self {
         if metadata.valid() {
             self.correlation_id = Some(metadata.correlation.ledger_correlation_id());
             self.proposal.exploration = Some(metadata);
+        }
+        self
+    }
+
+    /// Carries a pre-issued arm identity alongside an existing real receipt.
+    /// The independent issuer snapshot must still match it before evidence
+    /// can be credited; injecting this field grants neither action nor Gold.
+    pub fn with_canary_issuer(
+        mut self,
+        issued: Option<crate::engine::pair_receipt_journal::CanaryArmIssue>,
+    ) -> Self {
+        if let Some(issued) = issued.filter(|issued| issued.structurally_valid()) {
+            if self.correlation_id == Some(issued.correlation.ledger_correlation_id())
+                && self.proposal.proposed_cycle == issued.issued_cycle
+            {
+                self.proposal.canary_issuer = Some(issued);
+            }
+        }
+        self
+    }
+
+    /// A subsequent QoS rollback is a distinct Ledger decision, not a second
+    /// Applied arm and never a RootAction broker ACK. Only the original local
+    /// owner can attach the exact preissued witness AND the Ledger-generated
+    /// Applied parent ID; a same-PID/correlation or timestamp alone cannot.
+    /// This metadata does not grant causal credit: Journal and MicroCanary
+    /// independently check the parent and effect-level rollback receipt.
+    pub fn with_canary_restoration(
+        mut self,
+        issue: Option<crate::engine::pair_receipt_journal::CanaryArmIssue>,
+        parent: Option<DecisionId>,
+    ) -> Self {
+        if let (Some(issue), Some(parent)) = (issue, parent) {
+            if issue.structurally_valid()
+                && issue.treatment
+                && issue.family
+                    == crate::engine::telemetry_medallion::ActuatorFamily::InteractionQos
+                && parent.0 != 0
+                && self.correlation_id == Some(issue.correlation.ledger_correlation_id())
+                && self.proposal.action_key == issue.action_key
+                && self.proposal.proposed_cycle > issue.issued_cycle
+                && self.proposal.proposed_cycle <= issue.expires_cycle
+                && self.proposal.hierarchy.parent.is_none()
+                && matches!(
+                    self.outcome,
+                    ActuatorDecisionOutcome::Reverted
+                        | ActuatorDecisionOutcome::Failed
+                        | ActuatorDecisionOutcome::NoOp
+                )
+                && matches!(&self.attribution,
+                    ReceiptAttribution::Local { source } if source == "acceleration-lease")
+                && self.detail.starts_with("micro-canary treatment: rollback ")
+            {
+                self.proposal.hierarchy.parent = Some(parent);
+                self.proposal.canary_issuer = Some(issue);
+            }
+        }
+        self
+    }
+
+    /// A future Lab actuator owner may attach this ONLY to the exact locally
+    /// executed/withheld directive. Merely possessing the witness does not
+    /// authorize any mutation or lift the daemon's Lab Gold safety gate.
+    pub fn with_lab_issuer(
+        mut self,
+        issued: Option<crate::engine::lab_pair_proof::LabArmIssue>,
+        holdout_honoured: bool,
+    ) -> Self {
+        if let Some(issued) = issued.filter(|issue| issue.valid()) {
+            let correct_outcome = match issued.arm {
+                crate::engine::microexperiment_lab::ArmKind::Control => {
+                    holdout_honoured && self.outcome == ActuatorDecisionOutcome::Blocked
+                }
+                crate::engine::microexperiment_lab::ArmKind::Treatment => {
+                    !holdout_honoured && self.outcome == ActuatorDecisionOutcome::Applied
+                }
+            };
+            if correct_outcome
+                && self.attribution.grants_local_authority()
+                && self.correlation_id == Some(issued.correlation.ledger_correlation_id())
+                && self.proposal.proposed_cycle == issued.issued_cycle
+                && self.proposal.action_key == issued.action_key
+            {
+                self.proposal.lab_holdout_honoured = holdout_honoured;
+                self.proposal.lab_issuer = Some(issued);
+            }
         }
         self
     }
@@ -933,7 +1242,90 @@ impl Default for CycleDecisionEvents {
     }
 }
 
+/// A selected Apply that the rollout will not project.
+///
+/// The key prefix keeps it out of the broker's applied/failed counters. The
+/// cognitive context keeps a proposal identity. There is no materialization
+/// id, so this is not an execution and not an effect.
+pub fn rollout_withheld_event(
+    cycle: u64,
+    sequence: u32,
+    context: CognitiveDecisionContext,
+) -> ActuatorDecisionEvent {
+    ActuatorDecisionEvent::local(
+        "decision_events:rollout-withheld",
+        format!("proposal:{sequence}"),
+        cycle,
+        ActuatorDecisionOutcome::Blocked,
+        "cognitive-rollout",
+        "rollout-withheld",
+    )
+    .with_cognitive_context(context)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShadowWithholdAccounting {
+    pub recorded: u64,
+    pub unreceipted: u64,
+}
+
+/// One withheld receipt per Apply that still has a context and fits in the
+/// cycle buffer. A missing context or a refused push is unreceipted: it must
+/// not be reported as a withheld decision the ledger can join.
+pub fn record_shadow_withholds(
+    events: &mut CycleDecisionEvents,
+    cycle: u64,
+    decisions: impl IntoIterator<Item = Option<(u32, CognitiveDecisionContext)>>,
+) -> ShadowWithholdAccounting {
+    let mut recorded = 0_u64;
+    let mut unreceipted = 0_u64;
+    for decision in decisions {
+        let Some((sequence, context)) = decision else {
+            unreceipted = unreceipted.saturating_add(1);
+            continue;
+        };
+        if events.push(rollout_withheld_event(cycle, sequence, context)) {
+            recorded = recorded.saturating_add(1);
+        } else {
+            unreceipted = unreceipted.saturating_add(1);
+        }
+    }
+    ShadowWithholdAccounting {
+        recorded,
+        unreceipted,
+    }
+}
+
+// Execution stamps can change after queue admission. They do not create a
+// different decision; a different world, target, or proposal does.
+fn same_cognitive_decision(
+    left: &CognitiveDecisionContext,
+    right: &CognitiveDecisionContext,
+) -> bool {
+    if left.identity != right.identity || left.intent != right.intent {
+        return false;
+    }
+    match (left.proposal_id(), right.proposal_id()) {
+        (Some(left), Some(right)) => left == right,
+        (None, None) => match (left.admission_id(), right.admission_id()) {
+            (Some(left), Some(right)) => left == right,
+            _ => left == right,
+        },
+        _ => false,
+    }
+}
+
 impl CycleDecisionEvents {
+    pub fn contains_cognitive_context(&self, context: &CognitiveDecisionContext) -> bool {
+        self.events.iter().any(|event| {
+            event
+                .proposal
+                .cognitive_context
+                .as_ref()
+                .is_some_and(|existing| same_cognitive_decision(existing, context))
+        })
+    }
+
     pub fn push(&mut self, event: ActuatorDecisionEvent) -> bool {
         if self.events.len() >= MAX_CYCLE_DECISION_EVENTS {
             self.dropped_total = self.dropped_total.saturating_add(1);
@@ -1090,11 +1482,33 @@ impl CycleDecisionEvents {
         attached
     }
 
+    /// Attach a single current host source to existing process-action events,
+    /// regardless of whether the broker later applied or blocked the action.
+    /// It is never entered into action-utility predictions or causal credit.
+    pub fn attach_native_host_prediction(&mut self, host: NativeHostPrediction) -> usize {
+        let Some(host) = host.bounded() else {
+            return 0;
+        };
+        let mut attached = 0;
+        for event in &mut self.events {
+            if event.proposal.action_key.starts_with("boost:")
+                || event.proposal.action_key.starts_with("thread_qos:")
+            {
+                event.proposal.native_host_prediction = Some(host);
+                attached += 1;
+            }
+        }
+        attached
+    }
+
     /// Attach each admitted Unified decision context to at most one concrete
     /// terminal event. Matching uses the already-typed intent carried by the
     /// actuator event; strings never recreate cognitive identity.
     pub fn attach_cognitive_contexts(&mut self, contexts: &[CognitiveDecisionContext]) -> usize {
-        let mut used = vec![false; contexts.len()];
+        let mut used: Vec<bool> = contexts
+            .iter()
+            .map(|context| self.contains_cognitive_context(context))
+            .collect();
         let mut attached = 0;
         for event in &mut self.events {
             if event.proposal.cognitive_context.is_some() {
@@ -1103,15 +1517,17 @@ impl CycleDecisionEvents {
             let Some(intent) = event.proposal.unified_intent.as_ref() else {
                 continue;
             };
-            let Some((index, context)) = contexts
-                .iter()
-                .enumerate()
-                .find(|(index, context)| !used[*index] && &context.intent == intent)
-            else {
+            let Some((_, context)) = contexts.iter().enumerate().find(|(index, context)| {
+                !used[*index] && context.intent.same_materialized_actuator(intent)
+            }) else {
                 continue;
             };
             event.proposal.cognitive_context = Some(context.clone());
-            used[index] = true;
+            // Duplicate inputs must not grant the same proposal a second
+            // receipt. Distinct proposals for the same actuator remain free.
+            for (index, candidate) in contexts.iter().enumerate() {
+                used[index] |= same_cognitive_decision(candidate, context);
+            }
             attached += 1;
         }
         attached
@@ -1140,17 +1556,39 @@ impl CycleDecisionEvents {
     }
 }
 
-/// Build one cohort-level receipt when multiple actuator families applied in
-/// the same bounded cycle batch. Deterministic bounded sets avoid pairwise
-/// action comparisons.
+/// Build one cohort-level receipt when multiple *locally* applied actuator
+/// families settled inside the same bounded cycle batch. Imported RSI canary
+/// overlays, async completions and child undo never constitute a second
+/// native treatment or supply a same-cycle preaction baseline.
+/// Deterministic bounded sets avoid pairwise action comparisons.
+pub(crate) fn coordinated_member_signature(action_key: &str, physical_target: &str) -> String {
+    // Both fields are length-prefixed: a separator inside a process name or
+    // target must never alias a different collection of physical members.
+    // The bundle remains bounded by MAX_TARGET_CHARS at its caller.
+    format!(
+        "{}:{}{}:{}",
+        action_key.len(),
+        action_key,
+        physical_target.len(),
+        physical_target,
+    )
+}
+
 pub fn coordinated_action_event(
     events: &CycleDecisionEvents,
     cycle: u64,
 ) -> Option<ActuatorDecisionEvent> {
     let mut families = BTreeSet::new();
+    let mut seen_keys = BTreeSet::new();
     let mut action_keys = BTreeSet::new();
     for event in events.as_slice() {
-        if event.outcome != ActuatorDecisionOutcome::Applied {
+        if event.outcome != ActuatorDecisionOutcome::Applied
+            || !event.attribution.grants_local_authority()
+            || event.asynchronous_command
+            || event.proposal.proposed_cycle != cycle
+            || event.observed_cycle != cycle
+            || event.proposal.hierarchy.parent.is_some()
+        {
             continue;
         }
         let family = event
@@ -1161,8 +1599,20 @@ pub fn coordinated_action_event(
         if family == "coordinated" {
             continue;
         }
+        // Distinct physical PIDs can have the same human-readable action key
+        // (for example two Editor Boosts). Even though this summary now
+        // carries a bounded physical target for every member, it does not
+        // carry each original kernel birth or individual terminal receipt.
+        // Collapsing a duplicate action key would still be ambiguous. The
+        // individual local Applied receipts remain in DecisionLedger.
+        if !seen_keys.insert(event.proposal.action_key.clone()) {
+            return None;
+        }
+        action_keys.insert((
+            event.proposal.action_key.clone(),
+            event.proposal.target.clone(),
+        ));
         families.insert(family.to_string());
-        action_keys.insert(event.proposal.action_key.clone());
     }
     if families.len() < 2 {
         return None;
@@ -1172,20 +1622,16 @@ pub fn coordinated_action_event(
         families.into_iter().collect::<Vec<_>>().join("+")
     );
     let mut target = String::new();
-    for key in action_keys {
-        let separator_len = usize::from(!target.is_empty());
-        if target
-            .len()
-            .saturating_add(separator_len)
-            .saturating_add(key.len())
-            > MAX_TARGET_CHARS
-        {
-            break;
+    for (key, physical_target) in action_keys {
+        let member = coordinated_member_signature(&key, &physical_target);
+        if target.len().saturating_add(member.len()) > MAX_TARGET_CHARS {
+            // An incomplete list would present a multi-member physical
+            // action as a different, smaller treatment in TelemetryMedallion.
+            // Refuse only the unprovable composite, preserving every original
+            // local Applied receipt and its independent XNU undo obligation.
+            return None;
         }
-        if !target.is_empty() {
-            target.push('|');
-        }
-        target.push_str(&key);
+        target.push_str(&member);
     }
     Some(
         ActuatorDecisionEvent::local(
@@ -1216,6 +1662,9 @@ struct LearningAckFinality {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionLedger {
+    /// Preparation diagnostics are session-only, never actuator or learning evidence.
+    #[serde(skip)]
+    optional_admission: Option<super::optional_admission::OptionalAdmissionReceipt>,
     next_id: u64,
     pending_correlations: HashMap<u64, DecisionId>,
     pending: HashMap<DecisionId, DecisionEnvelope>,
@@ -1224,9 +1673,11 @@ pub struct DecisionLedger {
     episodic: VecDeque<ResolvedDecisionEpisode>,
     learning_pending: VecDeque<ResolvedDecisionEpisode>,
     learning_pending_lost_decisions: VecDeque<DecisionId>,
-    /// Decisions whose learning handoff reached a terminal ACK. Conflicting
-    /// measurements may replace truth before this point; afterward the episode
-    /// is immutable because downstream state has already consumed it.
+    /// Decisions whose learning handoff reached a terminal ACK. A corrected
+    /// measurement of the same actuation may replace truth before this point;
+    /// afterward the episode is immutable because downstream state has already
+    /// consumed it. A later actuation, such as a rollback window, never replaces
+    /// the first measurement.
     learning_acks: VecDeque<LearningAckFinality>,
     duplicate_receipts_total: u64,
     expired_total: u64,
@@ -1235,6 +1686,10 @@ pub struct DecisionLedger {
     learning_pending_dropped_total: u64,
     learning_abandoned_total: u64,
     post_learning_replacement_rejected_total: u64,
+    /// A closed window from a different actuation arrived while the first
+    /// measurement was still the learning truth. The first one stays.
+    #[serde(default)]
+    later_actuation_measurement_retained_total: u64,
     outcome_revision: u64,
     /// Admitted cognitive actions still sitting in the action queue. Restart
     /// expires them instead of executing a target whose identity is no longer
@@ -1265,6 +1720,8 @@ struct DecisionLedgerPersisted {
     learning_pending_dropped_total: u64,
     learning_abandoned_total: u64,
     post_learning_replacement_rejected_total: u64,
+    #[serde(default)]
+    later_actuation_measurement_retained_total: u64,
     outcome_revision: u64,
     #[serde(default)]
     pending_execution: Vec<CognitiveDecisionContext>,
@@ -1385,6 +1842,7 @@ where
 impl Default for DecisionLedger {
     fn default() -> Self {
         Self {
+            optional_admission: None,
             next_id: 0,
             pending_correlations: HashMap::with_capacity(MAX_PENDING_DECISIONS),
             pending: HashMap::with_capacity(MAX_PENDING_DECISIONS),
@@ -1401,6 +1859,7 @@ impl Default for DecisionLedger {
             learning_pending_dropped_total: 0,
             learning_abandoned_total: 0,
             post_learning_replacement_rejected_total: 0,
+            later_actuation_measurement_retained_total: 0,
             outcome_revision: 0,
             pending_execution: Vec::new(),
         }
@@ -1414,6 +1873,7 @@ impl<'de> Deserialize<'de> for DecisionLedger {
     {
         let persisted = DecisionLedgerPersisted::deserialize(deserializer)?;
         let mut ledger = Self {
+            optional_admission: None,
             next_id: persisted.next_id,
             pending_correlations: persisted.pending_correlations,
             pending: persisted.pending,
@@ -1431,6 +1891,8 @@ impl<'de> Deserialize<'de> for DecisionLedger {
             learning_abandoned_total: persisted.learning_abandoned_total,
             post_learning_replacement_rejected_total: persisted
                 .post_learning_replacement_rejected_total,
+            later_actuation_measurement_retained_total: persisted
+                .later_actuation_measurement_retained_total,
             outcome_revision: persisted.outcome_revision,
             pending_execution: persisted.pending_execution,
         };
@@ -1442,6 +1904,36 @@ impl<'de> Deserialize<'de> for DecisionLedger {
 impl DecisionLedger {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn record_optional_admission(
+        &mut self,
+        receipt: super::optional_admission::OptionalAdmissionReceipt,
+    ) {
+        // Synchronously published once per daemon cycle; do not create a DecisionId.
+        self.optional_admission = Some(receipt);
+    }
+
+    pub fn optional_admission(
+        &self,
+    ) -> Option<super::optional_admission::OptionalAdmissionReceipt> {
+        self.optional_admission
+    }
+
+    pub fn effect_verification_snapshot(
+        &self,
+        cycle: u64,
+        epoch: u64,
+    ) -> crate::engine::effect_verification::EffectVerificationStatus {
+        crate::engine::effect_verification::EffectVerificationStatus::from_envelopes(
+            cycle,
+            epoch,
+            self.pending
+                .values()
+                .chain(self.recent.iter().map(|e| &e.envelope))
+                .chain(self.episodic.iter().map(|e| &e.envelope))
+                .chain(self.learning_pending.iter().map(|e| &e.envelope)),
+        )
     }
 
     /// Replace the admitted actions that are still waiting in the action queue.
@@ -1490,31 +1982,69 @@ impl DecisionLedger {
             event.proposal.proposed_cycle
         };
         if event.outcome == ActuatorDecisionOutcome::Pending {
+            // Correlations are one-owner asynchronous identities, not lookup
+            // hints. A second launch, even for the same target, makes the
+            // receipt channel ambiguous. Keep a bounded poison tombstone so
+            // neither completion can later impersonate the other.
+            if let Some(correlation_id) = event.correlation_id {
+                if self.pending_correlations.contains_key(&correlation_id) {
+                    self.poison_async_correlation(correlation_id);
+                    let id = self.propose(event.proposal);
+                    self.reject(id, "duplicate pending correlation");
+                    return self.settle(id, settled_cycle);
+                }
+            }
             let id = self.propose(event.proposal);
             if let Some(correlation_id) = event.correlation_id {
+                if !event.attribution.grants_local_authority()
+                    || self.pending_correlations.len() >= MAX_PENDING_DECISIONS
+                {
+                    self.reject(id, "untrusted or saturated pending correlation");
+                    return self.settle(id, settled_cycle);
+                }
                 self.pending_correlations.insert(correlation_id, id);
                 if let Some(envelope) = self.pending.get_mut(&id) {
                     envelope.ledger_correlation = Some(correlation_id);
+                    envelope.pending_attribution = Some(event.attribution.bounded());
+                    envelope.asynchronous_launch = event.asynchronous_command;
                 }
                 self.begin_execution(id);
                 return None;
             }
-            if let Some(envelope) = self.pending.get_mut(&id) {
-                envelope.terminal_attribution = Some(event.attribution.clone().bounded());
-            }
-            self.record_execution(
-                id,
-                ExecutionReceipt {
-                    receipt_id: id.0,
-                    disposition: ExecutionDisposition::Failed,
-                    observed_cycle: settled_cycle,
-                    attribution: Some(event.attribution),
-                    detail: "pending event missing correlation".to_string(),
-                },
-            );
+            // A pending receipt that cannot be joined is not an actuator
+            // failure. Recording one used to increment execution failures
+            // for a command that had not run.
+            self.reject(id, "pending event missing correlation");
             return self.settle(id, settled_cycle);
         }
         let terminal_exploration = event.proposal.exploration.clone();
+        if event.asynchronous_command
+            && event
+                .correlation_id
+                .and_then(|correlation| self.pending_correlations.get(&correlation).copied())
+                .is_none()
+        {
+            // The command's worker completion is authenticated only by its
+            // earlier exact Pending. Expiry, capacity eviction or restart
+            // never turns an orphaned worker report into a fresh Applied.
+            let id = self.propose(event.proposal);
+            self.reject(id, "orphaned asynchronous completion");
+            return self.settle(id, settled_cycle);
+        }
+        if let Some(correlation_id) = event.correlation_id {
+            if let Some(owner) = self.pending_correlations.get(&correlation_id).copied() {
+                let matched = owner.0 != 0
+                    && self.pending.get(&owner).is_some_and(|pending| {
+                        Self::matches_async_completion(pending, &event, settled_cycle)
+                    });
+                if !matched {
+                    self.poison_async_correlation(correlation_id);
+                    let id = self.propose(event.proposal);
+                    self.reject(id, "unmatched asynchronous correlation");
+                    return self.settle(id, settled_cycle);
+                }
+            }
+        }
         let id = event
             .correlation_id
             .and_then(|correlation_id| self.pending_correlations.get(&correlation_id).copied())
@@ -1567,6 +2097,7 @@ impl DecisionLedger {
                         observed_cycle: settled_cycle,
                         attribution: Some(event.attribution),
                         detail: event.detail,
+                        reversion_reason: event.reversion_reason,
                     },
                 )
             }
@@ -1580,10 +2111,64 @@ impl DecisionLedger {
         settled
     }
 
+    fn matches_async_completion(
+        pending: &DecisionEnvelope,
+        event: &ActuatorDecisionEvent,
+        observed_cycle: u64,
+    ) -> bool {
+        let proposal = &event.proposal;
+        let exploration_matches = match (&pending.exploration, &proposal.exploration) {
+            (None, None) => true,
+            (Some(original), Some(terminal)) => {
+                original.correlation == terminal.correlation
+                    && original.family == terminal.family
+                    && original.key == terminal.key
+            }
+            _ => false,
+        };
+        pending.lifecycle == DecisionLifecycle::Executing
+            && !pending.empirical_conflict
+            && pending.asynchronous_launch == event.asynchronous_command
+            && event.observed_cycle > 0
+            && observed_cycle >= pending.proposed_cycle
+            && (pending.expires_cycle == 0 || observed_cycle <= pending.expires_cycle)
+            && pending.action_key == bounded_text(&proposal.action_key, MAX_ACTION_KEY_CHARS)
+            && pending.target == bounded_text(&proposal.target, MAX_TARGET_CHARS)
+            && pending.hierarchy == proposal.hierarchy
+            && pending.canary_issuer == proposal.canary_issuer
+            && pending.lab_issuer == proposal.lab_issuer
+            && pending.lab_holdout_honoured == proposal.lab_holdout_honoured
+            && pending.unified_intent == proposal.unified_intent
+            && pending.cognitive_context == proposal.cognitive_context
+            && exploration_matches
+            && pending
+                .pending_attribution
+                .as_ref()
+                .is_some_and(ReceiptAttribution::grants_local_authority)
+            && (!pending.asynchronous_launch
+                || pending.pending_attribution.as_ref() == Some(&event.attribution))
+            && event.attribution.grants_local_authority()
+    }
+
+    fn poison_async_correlation(&mut self, correlation_id: u64) {
+        if let Some(owner) = self.pending_correlations.get(&correlation_id).copied() {
+            if let Some(envelope) = self.pending.get_mut(&owner) {
+                envelope.empirical_conflict = true;
+                envelope.revoke_unsupported_empirical();
+                self.outcome_revision = self.outcome_revision.wrapping_add(1);
+            }
+        }
+        // DecisionId(0) can never be allocated. It is a durable tombstone
+        // within the existing bounded correlation index, not an execution.
+        self.pending_correlations
+            .insert(correlation_id, DecisionId(0));
+    }
+
     pub fn propose(&mut self, proposal: DecisionProposal) -> DecisionId {
         if self.pending.len() >= MAX_PENDING_DECISIONS {
             if let Some(evicted_id) = self.pending_order.pop_front() {
                 if let Some(mut evicted) = self.pending.remove(&evicted_id) {
+                    self.retire_typed_async_poison(&evicted);
                     self.pending_correlations
                         .retain(|_, pending_id| *pending_id != evicted_id);
                     evicted.lifecycle = DecisionLifecycle::Expired;
@@ -1620,6 +2205,11 @@ impl DecisionLedger {
                 .map(PredictionRecord::bounded)
                 .take(MAX_PREDICTIONS)
                 .collect(),
+            native_host_prediction: proposal
+                .native_host_prediction
+                .and_then(NativeHostPrediction::bounded)
+                .filter(|host| host.source_cycle == proposal.proposed_cycle),
+            native_process_response: None,
             adviser_contributions: proposal
                 .adviser_contributions
                 .into_iter()
@@ -1635,6 +2225,9 @@ impl DecisionLedger {
                 .and_then(SurvivalSupportTag::sanitized),
             unified_intent,
             cognitive_context,
+            canary_issuer: proposal.canary_issuer,
+            lab_issuer: proposal.lab_issuer,
+            lab_holdout_honoured: proposal.lab_holdout_honoured,
             lifecycle: DecisionLifecycle::Proposed,
             terminal_attribution: None,
             terminal_reason: String::new(),
@@ -1642,7 +2235,10 @@ impl DecisionLedger {
             observed_outcome: None,
             attributed_outcome: None,
             empirical_closure: EmpiricalClosure::Pending,
+            empirical_conflict: false,
             ledger_correlation: None,
+            asynchronous_launch: false,
+            pending_attribution: None,
             janelia_shadow_proposal: None,
         };
         self.pending.insert(id, envelope);
@@ -1676,7 +2272,13 @@ impl DecisionLedger {
             ExecutionDisposition::NoOp => DecisionLifecycle::NoOp,
             ExecutionDisposition::Reverted => DecisionLifecycle::Reverted,
         };
+        if envelope.terminal_reason.is_empty() && !receipt.detail.is_empty() {
+            envelope.terminal_reason = receipt.detail.clone();
+        }
         envelope.receipt = Some(receipt);
+        if envelope.revoke_unsupported_empirical() {
+            self.outcome_revision = self.outcome_revision.wrapping_add(1);
+        }
         true
     }
 
@@ -1694,6 +2296,49 @@ impl DecisionLedger {
     /// loss is countable rather than silent.
     pub fn attach_observed_outcome(&mut self, outcome: ObservedOutcome) -> bool {
         let id = outcome.decision_id();
+        if outcome.validate().is_err() {
+            return false;
+        }
+        if self
+            .pending
+            .values()
+            .chain(self.recent.iter().map(|episode| &episode.envelope))
+            .chain(self.episodic.iter().map(|episode| &episode.envelope))
+            .chain(
+                self.learning_pending
+                    .iter()
+                    .map(|episode| &episode.envelope),
+            )
+            .any(|envelope| envelope.id == id && envelope.empirical_conflict)
+        {
+            // A restored disagreement is a durable terminal rejection even
+            // when there was no Learning ACK at the moment of restart.
+            return false;
+        }
+        // A DecisionId does not prove an action ran. No local measurement can
+        // be attached to a withheld, failed, no-op or merely proposed action.
+        // A receipted imported Apply may still be a conservative external
+        // *rival*, but cannot receive local causal attribution itself.
+        // Preserve unmatched accounting for unknown IDs below.
+        if outcome.provenance() == EvidenceProvenance::ObservedLocal {
+            let owners = self
+                .pending
+                .values()
+                .chain(self.recent.iter().map(|episode| &episode.envelope))
+                .chain(self.episodic.iter().map(|episode| &episode.envelope))
+                .chain(
+                    self.learning_pending
+                        .iter()
+                        .map(|episode| &episode.envelope),
+                )
+                .filter(|envelope| envelope.id == id);
+            if owners
+                .into_iter()
+                .any(|envelope| !receipted_empirical_observation(envelope))
+            {
+                return false;
+            }
+        }
         if let Some(finality) = self
             .learning_acks
             .iter()
@@ -1713,9 +2358,21 @@ impl DecisionLedger {
         }
         let mut attached = false;
         let mut changed = false;
+        let mut retained_later_actuation = false;
         let mut attach = |envelope: &mut DecisionEnvelope| {
             attached = true;
             if envelope.observed_outcome.as_ref() == Some(&outcome) {
+                return;
+            }
+            // Same actuation may correct its own window. A rollback window has
+            // a new action id and must not erase the measurement learning still
+            // has to consume.
+            if envelope
+                .observed_outcome
+                .as_ref()
+                .is_some_and(|existing| existing.action_id() != outcome.action_id())
+            {
+                retained_later_actuation = true;
                 return;
             }
             envelope.observed_outcome = Some(outcome.clone());
@@ -1736,6 +2393,11 @@ impl DecisionLedger {
                 attach(&mut episode.envelope);
             }
         }
+        if retained_later_actuation {
+            self.later_actuation_measurement_retained_total = self
+                .later_actuation_measurement_retained_total
+                .saturating_add(1);
+        }
         if !attached {
             self.observed_outcomes_unmatched_total =
                 self.observed_outcomes_unmatched_total.saturating_add(1);
@@ -1743,6 +2405,59 @@ impl DecisionLedger {
             self.outcome_revision = self.outcome_revision.wrapping_add(1);
         }
         attached
+    }
+
+    /// Attaches a later CPU/RSS response only to a locally applied process
+    /// boost with exact pre-existing host scope. No Gold, utility training,
+    /// execution receipt or attributed outcome is created by this channel.
+    pub fn attach_native_process_response(
+        &mut self,
+        id: DecisionId,
+        response: NativeProcessResponse,
+    ) -> bool {
+        let Some(response) = response.bounded() else {
+            return false;
+        };
+        // All copies must agree before any mutation. Otherwise a conflicting
+        // restored/late copy could make one ledger view show a measurement
+        // that another refused, even while this method returns false.
+        let matching = self
+            .recent
+            .iter()
+            .chain(self.episodic.iter())
+            .chain(self.learning_pending.iter())
+            .filter(|episode| episode.id == id)
+            .collect::<Vec<_>>();
+        if matching.is_empty()
+            || matching.iter().any(|episode| {
+                !response.matches_applied(&episode.envelope)
+                    || episode
+                        .envelope
+                        .native_process_response
+                        .is_some_and(|old| old != response)
+            })
+        {
+            return false;
+        }
+        let mut changed = false;
+        for episode in self
+            .recent
+            .iter_mut()
+            .chain(self.episodic.iter_mut())
+            .chain(self.learning_pending.iter_mut())
+        {
+            if episode.id != id {
+                continue;
+            }
+            if episode.envelope.native_process_response.is_none() {
+                episode.envelope.native_process_response = Some(response);
+                changed = true;
+            }
+        }
+        if changed {
+            self.outcome_revision = self.outcome_revision.wrapping_add(1);
+        }
+        true
     }
 
     /// Explicitly close an Applied decision whose causal observation cannot be
@@ -1893,7 +2608,8 @@ impl DecisionLedger {
         }
         let mut changed = false;
         let mut assign = |envelope: &mut DecisionEnvelope| {
-            if envelope.attributed_outcome.is_some() {
+            if envelope.attributed_outcome.is_some() || !confirmed_local_empirical_action(envelope)
+            {
                 return;
             }
             if let Some(observed) = envelope.observed_outcome.as_ref() {
@@ -1930,7 +2646,9 @@ impl DecisionLedger {
                     .map(|episode| &episode.envelope),
             )
             .any(|envelope| {
-                envelope.observed_outcome.is_some() && envelope.attributed_outcome.is_none()
+                confirmed_local_empirical_action(envelope)
+                    && envelope.observed_outcome.is_some()
+                    && envelope.attributed_outcome.is_none()
             })
     }
 
@@ -1952,6 +2670,21 @@ impl DecisionLedger {
             .and_then(|episode| episode.envelope.attributed_outcome.as_ref())
     }
 
+    /// Only the exact local handoff about to be consumed, never a replay
+    /// from the episodic archive or another action on the same target.
+    pub fn learning_outcome(&self, id: DecisionId) -> Option<&ObservedOutcome> {
+        let row = self.learning_pending.iter().find(|r| r.id == id)?;
+        if row.envelope.empirical_closure != EmpiricalClosure::Measured
+            || !row.empirical_intervention_eligible()
+        {
+            return None;
+        }
+        row.envelope
+            .observed_outcome
+            .as_ref()
+            .filter(|o| o.decision_id() == id)
+    }
+
     pub fn empirical_closure(&self, id: DecisionId) -> Option<EmpiricalClosure> {
         if let Some(envelope) = self.pending.get(&id) {
             return Some(envelope.empirical_closure);
@@ -1966,25 +2699,25 @@ impl DecisionLedger {
 
     fn attached_observed_outcomes(&self) -> Vec<ObservedOutcome> {
         let mut by_decision = BTreeMap::new();
-        let mut push = |outcome: &ObservedOutcome| {
+        let mut push = |envelope: &DecisionEnvelope| {
+            if !receipted_empirical_observation(envelope) {
+                return;
+            }
+            let Some(outcome) = envelope.observed_outcome.as_ref() else {
+                return;
+            };
             by_decision
                 .entry(outcome.decision_id())
                 .or_insert_with(|| outcome.clone());
         };
         for envelope in self.pending.values() {
-            if let Some(outcome) = envelope.observed_outcome.as_ref() {
-                push(outcome);
-            }
+            push(envelope);
         }
         for episode in self.recent.iter().chain(self.episodic.iter()) {
-            if let Some(outcome) = episode.envelope.observed_outcome.as_ref() {
-                push(outcome);
-            }
+            push(&episode.envelope);
         }
         for episode in &self.learning_pending {
-            if let Some(outcome) = episode.envelope.observed_outcome.as_ref() {
-                push(outcome);
-            }
+            push(&episode.envelope);
         }
         by_decision.into_values().collect()
     }
@@ -2021,7 +2754,10 @@ impl DecisionLedger {
     }
 
     pub fn pending_for_correlation(&self, correlation_id: u64) -> Option<DecisionId> {
-        self.pending_correlations.get(&correlation_id).copied()
+        self.pending_correlations
+            .get(&correlation_id)
+            .copied()
+            .filter(|id| id.0 != 0)
     }
 
     pub fn high_water(&self) -> u64 {
@@ -2045,6 +2781,9 @@ impl DecisionLedger {
             ^ self.duplicate_receipts_total.rotate_left(7)
             ^ self.expired_total.rotate_left(13)
             ^ self.observed_outcomes_unmatched_total.rotate_left(3)
+            ^ self
+                .later_actuation_measurement_retained_total
+                .rotate_left(5)
             ^ self.outcome_revision.rotate_left(47)
             ^ (self
                 .pending
@@ -2218,30 +2957,43 @@ impl DecisionLedger {
     /// delayed rollback/recovery child can preserve causal lineage without
     /// re-running selection or fabricating a new proposal.
     pub fn cognitive_context_for(&self, id: DecisionId) -> Option<CognitiveDecisionContext> {
-        self.pending
-            .get(&id)
-            .and_then(|envelope| envelope.cognitive_context.clone())
-            .or_else(|| {
-                self.recent
-                    .iter()
-                    .rev()
-                    .find(|episode| episode.id == id)
-                    .and_then(|episode| episode.envelope.cognitive_context.clone())
-            })
-            .or_else(|| {
-                self.episodic
-                    .iter()
-                    .rev()
-                    .find(|episode| episode.id == id)
-                    .and_then(|episode| episode.envelope.cognitive_context.clone())
-            })
-            .or_else(|| {
-                self.learning_pending
-                    .iter()
-                    .rev()
-                    .find(|episode| episode.id == id)
-                    .and_then(|episode| episode.envelope.cognitive_context.clone())
-            })
+        // This lookup is used by physical-undo children. An in-flight or
+        // restart-abandoned proposal must NEVER impersonate its Applied parent,
+        // even when its map key was the parent's DecisionId in a bad checkpoint.
+        if id.0 == 0 || self.pending.contains_key(&id) {
+            return None;
+        }
+        let mut context: Option<CognitiveDecisionContext> = None;
+        for episode in self
+            .recent
+            .iter()
+            .chain(self.episodic.iter())
+            .chain(self.learning_pending.iter())
+            .filter(|episode| episode.id == id)
+        {
+            let valid_parent = episode.coherent_terminal_receipt()
+                && episode.envelope.lifecycle == DecisionLifecycle::Applied
+                && episode.envelope.hierarchy.parent.is_none()
+                && episode.envelope.receipt.as_ref().is_some_and(|receipt| {
+                    receipt
+                        .attribution
+                        .as_ref()
+                        .is_some_and(ReceiptAttribution::grants_local_authority)
+                });
+            if !valid_parent {
+                return None;
+            }
+            let candidate = episode.envelope.cognitive_context.as_ref()?;
+            if context
+                .as_ref()
+                .is_some_and(|existing| existing != candidate)
+            {
+                // No arbitrary recent-vs-episodic precedence for split owners.
+                return None;
+            }
+            context = Some(candidate.clone());
+        }
+        context
     }
 
     fn envelope_matches_ledger_correlation(
@@ -2257,7 +3009,8 @@ impl DecisionLedger {
             })
     }
 
-    /// Receipts observed for one namespaced canary correlation, oldest first.
+    /// Locally authenticated, non-conflicting receipts observed for a canary
+    /// correlation, oldest first. A bare correlation is not causal authority.
     ///
     /// Walks pending then recent. Episodic is a clone of the authority-eligible
     /// recent subset, so it is not consulted — that would double-count Applied.
@@ -2267,10 +3020,18 @@ impl DecisionLedger {
     ) -> Vec<ExecutionDisposition> {
         let mut out = Vec::new();
         let mut push = |envelope: &DecisionEnvelope| {
-            if !Self::envelope_matches_ledger_correlation(envelope, ledger_correlation_id) {
+            if envelope.empirical_conflict
+                || !Self::envelope_matches_ledger_correlation(envelope, ledger_correlation_id)
+            {
                 return;
             }
-            if let Some(receipt) = envelope.receipt.as_ref() {
+            if let Some(receipt) = envelope.receipt.as_ref().filter(|receipt| {
+                receipt.receipt_id > 0
+                    && receipt
+                        .attribution
+                        .as_ref()
+                        .is_some_and(ReceiptAttribution::grants_local_authority)
+            }) {
                 out.push(receipt.disposition);
             }
         };
@@ -2300,6 +3061,12 @@ impl DecisionLedger {
         self.observed_outcomes_unmatched_total
     }
 
+    /// Rollback windows that arrived after the original measurement and were
+    /// refused as replacements.
+    pub fn later_actuation_measurement_retained_total(&self) -> u64 {
+        self.later_actuation_measurement_retained_total
+    }
+
     /// Expire decisions that reached their declared cycle. The pass is bounded
     /// by `MAX_PENDING_DECISIONS` and performs no ordering or global work.
     pub fn expire(&mut self, cycle: u64) -> usize {
@@ -2316,6 +3083,7 @@ impl DecisionLedger {
                 continue;
             }
             if let Some(mut envelope) = self.pending.remove(&id) {
+                self.retire_typed_async_poison(&envelope);
                 self.pending_correlations
                     .retain(|_, pending_id| *pending_id != id);
                 envelope.lifecycle = DecisionLifecycle::Expired;
@@ -2340,6 +3108,7 @@ impl DecisionLedger {
             let Some(mut envelope) = self.pending.remove(&id) else {
                 continue;
             };
+            self.retire_typed_async_poison(&envelope);
             self.pending_correlations
                 .retain(|_, pending_id| *pending_id != id);
             if !envelope.lifecycle.is_terminal() {
@@ -2366,28 +3135,35 @@ impl DecisionLedger {
             return None;
         }
         let envelope = self.pending.remove(&id)?;
+        self.retire_typed_async_poison(&envelope);
         remove_pending_id(&mut self.pending_order, id);
         self.pending_correlations
             .retain(|_, pending_id| *pending_id != id);
         Some(self.archive(envelope, settled_cycle))
     }
 
+    fn retire_typed_async_poison(&mut self, envelope: &DecisionEnvelope) {
+        // Every real async-command worker completion is explicitly tagged.
+        // It is rejected as orphaned if the old Pending is gone, even after
+        // this zero-ID tombstone is reclaimed. Legacy/untagged ambiguous
+        // channels retain their poison until restart (fail closed).
+        if envelope.asynchronous_launch && envelope.empirical_conflict {
+            if let Some(correlation) = envelope.ledger_correlation {
+                if self.pending_correlations.get(&correlation) == Some(&DecisionId(0)) {
+                    self.pending_correlations.remove(&correlation);
+                }
+            }
+        }
+    }
+
     fn archive(
         &mut self,
-        envelope: DecisionEnvelope,
+        mut envelope: DecisionEnvelope,
         settled_cycle: u64,
     ) -> ResolvedDecisionEpisode {
+        envelope.revoke_unsupported_empirical();
         let id = envelope.id;
-        let authority_eligible = envelope.receipt.as_ref().is_some_and(|receipt| {
-            receipt.disposition == ExecutionDisposition::Applied
-                && receipt
-                    .attribution
-                    .as_ref()
-                    .is_some_and(ReceiptAttribution::grants_local_authority)
-        }) && envelope
-            .exploration
-            .as_ref()
-            .is_none_or(ExplorationMetadata::clean_treatment);
+        let authority_eligible = episode_authority_eligible(&envelope);
         let episode = ResolvedDecisionEpisode {
             id,
             lifecycle: DecisionLifecycle::Settled,
@@ -2405,6 +3181,23 @@ impl DecisionLedger {
 
     fn enqueue_learning_episode(&mut self, episode: ResolvedDecisionEpisode) {
         if episode.envelope.cognitive_context.is_none() {
+            return;
+        }
+        // A projection that never materialized already has its terminal. It is
+        // not an admission rejection and must not occupy a learning handoff.
+        if let Some(context) = episode.envelope.cognitive_context.as_ref() {
+            if context.materialization_id().is_some()
+                && context.materialization_reason() != "materialized"
+                && context.admission_id().is_none()
+            {
+                return;
+            }
+        }
+        // Effect-ledger expiry is a child of the decision that applied the
+        // effect. Its context is copied for lineage. Reverted, failed,
+        // blocked, and no-op receipts are not a second lesson for that
+        // nomination, and they do not wait on a learning join.
+        if episode.envelope.hierarchy.parent.is_some() {
             return;
         }
         if self.learning_pending.len() >= MAX_LEARNING_PENDING {
@@ -2447,7 +3240,10 @@ impl DecisionLedger {
     /// DecisionId with two different measurements. If two distinct valid
     /// measurements survived, fail closed to Censored instead of choosing one
     /// as truth after the fact.
-    fn reconcile_restored_measurement_copies(&mut self) {
+    fn reconcile_restored_measurement_copies(&mut self, owners: &BTreeMap<DecisionId, u8>) {
+        // A single DecisionId may have several independently persisted views.
+        // An Applied/local claim in one view never repairs an invalid receipt
+        // in another view: all copies must agree on empirical ownership.
         let acked: BTreeMap<DecisionId, LearningAckFinality> = self
             .learning_acks
             .iter()
@@ -2480,6 +3276,36 @@ impl DecisionLedger {
 
         let mut changed = false;
         let mut reconcile = |envelope: &mut DecisionEnvelope| {
+            let owner_class = owners.get(&envelope.id).copied().unwrap_or(0);
+            let trusted_across_copies = owner_class == 1 || owner_class == 2;
+            let incoming_local =
+                envelope.observed_outcome.as_ref().is_some_and(|outcome| {
+                    outcome.provenance() == EvidenceProvenance::ObservedLocal
+                }) || acked
+                    .get(&envelope.id)
+                    .and_then(|ack| ack.observed_outcome.as_ref())
+                    .is_some_and(|outcome| {
+                        outcome.provenance() == EvidenceProvenance::ObservedLocal
+                    })
+                    || truth
+                        .get(&envelope.id)
+                        .and_then(|(observed, _, _)| observed.as_ref())
+                        .is_some_and(|outcome| {
+                            outcome.provenance() == EvidenceProvenance::ObservedLocal
+                        });
+            if owner_class == 3 || (!trusted_across_copies && incoming_local) {
+                envelope.empirical_conflict = true;
+                let had_outcome = envelope.observed_outcome.take().is_some();
+                let had_attribution = envelope.attributed_outcome.take().is_some();
+                if had_outcome
+                    || had_attribution
+                    || envelope.empirical_closure != EmpiricalClosure::Censored
+                {
+                    changed = true;
+                }
+                envelope.empirical_closure = EmpiricalClosure::Censored;
+                return;
+            }
             if let Some(finality) = acked.get(&envelope.id) {
                 match finality.observed_outcome.as_ref() {
                     Some(canonical) => {
@@ -2518,6 +3344,7 @@ impl DecisionLedger {
                 return;
             };
             if *conflict {
+                envelope.empirical_conflict = true;
                 let had_outcome = envelope.observed_outcome.take().is_some();
                 let had_attribution = envelope.attributed_outcome.take().is_some();
                 if had_outcome
@@ -2567,12 +3394,110 @@ impl DecisionLedger {
         {
             reconcile(&mut episode.envelope);
         }
+        // The invariant is also checked *after* ACK/canonical reconciliation,
+        // not only by the earlier deserialization sanitizer.
+        for envelope in self.pending.values_mut().chain(
+            self.recent
+                .iter_mut()
+                .chain(self.episodic.iter_mut())
+                .chain(self.learning_pending.iter_mut())
+                .map(|episode| &mut episode.envelope),
+        ) {
+            if envelope.revoke_unsupported_empirical() {
+                changed = true;
+            }
+        }
+        // Normalization computed this cached authority before the raw owner
+        // copies were reconciled. A contradictory local/imported receipt must
+        // not retain its earlier Applied authority after empirical_conflict.
+        for episode in self
+            .recent
+            .iter_mut()
+            .chain(self.episodic.iter_mut())
+            .chain(self.learning_pending.iter_mut())
+        {
+            let eligible = episode_authority_eligible(&episode.envelope);
+            if episode.authority_eligible != eligible {
+                episode.authority_eligible = eligible;
+                changed = true;
+            }
+        }
         if changed {
             self.outcome_revision = self.outcome_revision.wrapping_add(1);
         }
     }
 
+    /// 0 = nonreceipted, 1 = imported Applied/Reverted descriptor,
+    /// 2 = local Applied/Reverted, 3 = permanently inconsistent owners.
+    /// Mixed ownership *must not* carry a canonical
+    /// local measurement from an imported view into a locally eligible view.
+    fn restored_empirical_ownership(&self) -> BTreeMap<DecisionId, u8> {
+        let mut owners = BTreeMap::new();
+        // Same DecisionId must also mean the *same* target, process birth,
+        // provenance and receipt. Matching only disposition/locality would
+        // let a copied measurement attach to a different application's view.
+        let mut stamps = BTreeMap::new();
+        let mut record = |owner_id: DecisionId, envelope: &DecisionEnvelope| {
+            let authority: u8 = if owner_id != envelope.id || envelope.empirical_conflict {
+                3
+            } else if !receipted_empirical_observation(envelope) {
+                0
+            } else if confirmed_local_empirical_action(envelope) {
+                2
+            } else {
+                1
+            };
+            let stamp = (
+                envelope.action_key.clone(),
+                envelope.target.clone(),
+                envelope.proposed_cycle,
+                envelope.receipt.clone(),
+                // The same local receipt cannot be reused to impersonate a
+                // different randomized arm (or an admitted Lab holdout) on
+                // another restored copy of the same DecisionId.
+                envelope.ledger_correlation,
+                envelope.exploration.clone(),
+                envelope.canary_issuer.clone(),
+                envelope.lab_issuer.clone(),
+                envelope.lab_holdout_honoured,
+                envelope.unified_intent.clone(),
+                envelope.native_host_prediction,
+            );
+            let matching_identity = match stamps.get(&owner_id) {
+                Some(existing) => existing == &stamp,
+                None => {
+                    stamps.insert(owner_id, stamp);
+                    true
+                }
+            };
+            owners
+                .entry(owner_id)
+                .and_modify(|consensus: &mut u8| {
+                    if *consensus != authority || !matching_identity {
+                        *consensus = 3;
+                    }
+                })
+                .or_insert(authority);
+        };
+        for (id, envelope) in &self.pending {
+            record(*id, envelope);
+        }
+        for episode in self
+            .recent
+            .iter()
+            .chain(self.episodic.iter())
+            .chain(self.learning_pending.iter())
+        {
+            record(episode.id, &episode.envelope);
+        }
+        owners
+    }
+
     fn normalize_restored_state(&mut self) {
+        // Capture ownership *before* rejecting ineligible episodic copies.
+        // Dropping a forged Blocked/Imported copy must not silently make the
+        // remaining Applied copy appear to have unanimous local authority.
+        let raw_empirical_owner = self.restored_empirical_ownership();
         self.pending_execution.truncate(MAX_PENDING_EXECUTION);
         let mut restored = std::mem::take(&mut self.pending);
         let mut pending = HashMap::with_capacity(MAX_PENDING_DECISIONS);
@@ -2595,8 +3520,43 @@ impl DecisionLedger {
         }
         self.pending = pending;
         self.pending_order = order;
-        self.pending_correlations
-            .retain(|correlation, id| *correlation > 0 && self.pending.contains_key(id));
+        // Persisted legacy indexes can point to another Pending envelope or
+        // omit a competing owner. They are untrusted after recovery. Preserve
+        // poison tombstones and turn every mismatch/duplicate into one rather
+        // than reconstructing a positive asynchronous join from a guessed ID.
+        let mut recovered_owners: HashMap<u64, DecisionId> = HashMap::new();
+        for (id, envelope) in &self.pending {
+            if let Some(correlation_id) = envelope.ledger_correlation.filter(|c| *c > 0) {
+                recovered_owners
+                    .entry(correlation_id)
+                    .and_modify(|owner| {
+                        if *owner != *id {
+                            *owner = DecisionId(0);
+                        }
+                    })
+                    .or_insert(*id);
+            }
+        }
+        self.pending_correlations.retain(|correlation, id| {
+            if *correlation == 0 {
+                return false;
+            }
+            if id.0 != 0 && recovered_owners.get(correlation) != Some(id) {
+                *id = DecisionId(0);
+            }
+            true
+        });
+        for (correlation, owner) in recovered_owners {
+            if let Some(indexed) = self.pending_correlations.get_mut(&correlation) {
+                if *indexed != owner {
+                    *indexed = DecisionId(0);
+                }
+            } else if self.pending_correlations.len() < MAX_PENDING_DECISIONS {
+                // A missing index cannot make an old in-flight action a fresh
+                // terminal receipt. Keep a negative witness for this epoch.
+                self.pending_correlations.insert(correlation, DecisionId(0));
+            }
+        }
 
         self.recent = normalize_episodes(std::mem::take(&mut self.recent), MAX_RECENT_DECISIONS);
         self.episodic = normalize_episodes(
@@ -2633,15 +3593,40 @@ impl DecisionLedger {
             .chain(self.episodic.iter())
             .map(|episode| episode.id)
             .collect();
+        let mut empirical_owner = self.restored_empirical_ownership();
+        for (id, raw_authority) in raw_empirical_owner {
+            if let Some(normalized_authority) = empirical_owner.get_mut(&id) {
+                if *normalized_authority != raw_authority {
+                    *normalized_authority = 3;
+                }
+            }
+        }
         let mut seen_acked = HashSet::with_capacity(self.learning_acks.len());
         self.learning_acks.retain_mut(|finality| {
             let id = finality.decision_id;
             if id.0 == 0 || !live_archived.contains(&id) || !seen_acked.insert(id) {
                 return false;
             }
+            // A split-identity checkpoint has no common empirical truth,
+            // even if its ACK happens to contain a nonlocal Bronze control.
+            // Otherwise ACK stays Measured while all envelopes are censored.
+            if empirical_owner.get(&id) == Some(&3) {
+                finality.observed_outcome = None;
+                finality.empirical_closure = EmpiricalClosure::Censored;
+                return true;
+            }
+            let eligible = matches!(empirical_owner.get(&id), Some(1 | 2));
+            let invalid_local = finality.observed_outcome.as_ref().is_some_and(|outcome| {
+                outcome.provenance() == EvidenceProvenance::ObservedLocal && !eligible
+            });
             finality.observed_outcome =
-                sanitized_observed_outcome(finality.observed_outcome.take(), finality.decision_id);
-            finality.empirical_closure = if finality.observed_outcome.is_some() {
+                sanitized_observed_outcome(finality.observed_outcome.take(), finality.decision_id)
+                    .filter(|outcome| {
+                        outcome.provenance() != EvidenceProvenance::ObservedLocal || eligible
+                    });
+            finality.empirical_closure = if invalid_local {
+                EmpiricalClosure::Censored
+            } else if finality.observed_outcome.is_some() {
                 EmpiricalClosure::Measured
             } else if finality.empirical_closure == EmpiricalClosure::Censored {
                 EmpiricalClosure::Censored
@@ -2653,7 +3638,7 @@ impl DecisionLedger {
         while self.learning_acks.len() > MAX_LEARNING_PENDING {
             self.learning_acks.pop_front();
         }
-        self.reconcile_restored_measurement_copies();
+        self.reconcile_restored_measurement_copies(&empirical_owner);
         self.attribute_attached_outcomes();
     }
 
@@ -2682,6 +3667,9 @@ impl DecisionLedger {
         }
         envelope.lifecycle = lifecycle;
         envelope.terminal_reason = bounded_text(reason, MAX_REASON_CHARS);
+        if envelope.revoke_unsupported_empirical() {
+            self.outcome_revision = self.outcome_revision.wrapping_add(1);
+        }
         true
     }
 }
@@ -2739,6 +3727,37 @@ impl ExecutionReceipt {
 }
 
 impl DecisionEnvelope {
+    /// Historical/late windows may be useful as descriptive controls, but
+    /// only an exact local Applied/Reverted receipt owns causal evidence.
+    fn revoke_unsupported_empirical(&mut self) -> bool {
+        if self.empirical_conflict {
+            let had_observed = self.observed_outcome.take().is_some();
+            let had_attributed = self.attributed_outcome.take().is_some();
+            let had_native = self.native_process_response.take().is_some();
+            let changed = had_observed
+                || had_attributed
+                || had_native
+                || self.empirical_closure != EmpiricalClosure::Censored;
+            self.empirical_closure = EmpiricalClosure::Censored;
+            return changed;
+        }
+        if confirmed_local_empirical_action(self) {
+            return false;
+        }
+        let mut changed = self.attributed_outcome.take().is_some();
+        if !receipted_empirical_observation(self)
+            && self
+                .observed_outcome
+                .as_ref()
+                .is_some_and(|outcome| outcome.provenance() == EvidenceProvenance::ObservedLocal)
+        {
+            self.observed_outcome = None;
+            self.empirical_closure = EmpiricalClosure::Censored;
+            changed = true;
+        }
+        changed
+    }
+
     fn bounded(mut self, id: DecisionId) -> Self {
         self.id = id;
         self.action_key = bounded_text(&self.action_key, MAX_ACTION_KEY_CHARS);
@@ -2755,6 +3774,10 @@ impl DecisionEnvelope {
             .map(PredictionRecord::bounded)
             .take(MAX_PREDICTIONS)
             .collect();
+        self.native_host_prediction = self
+            .native_host_prediction
+            .and_then(NativeHostPrediction::bounded)
+            .filter(|host| host.source_cycle == self.proposed_cycle);
         self.adviser_contributions = self
             .adviser_contributions
             .into_iter()
@@ -2780,6 +3803,7 @@ impl DecisionEnvelope {
                 });
         self.receipt = self.receipt.map(ExecutionReceipt::bounded);
         self.observed_outcome = sanitized_observed_outcome(self.observed_outcome, id);
+        self.revoke_unsupported_empirical();
         self.attributed_outcome = self.attributed_outcome.filter(|attributed| {
             self.observed_outcome
                 .as_ref()
@@ -2801,6 +3825,12 @@ impl DecisionEnvelope {
         self.janelia_shadow_proposal = self
             .janelia_shadow_proposal
             .filter(|proposal| proposal.decision_id() == id);
+        // Validate against the *sanitized* receipt and unified process
+        // identity, after all restore-time overrides/normalization.
+        self.native_process_response = self
+            .native_process_response
+            .and_then(NativeProcessResponse::bounded)
+            .filter(|response| response.matches_applied(&self));
         self
     }
 }
@@ -3105,21 +4135,17 @@ fn learning_episode_ready(episode: &ResolvedDecisionEpisode, _cycle: u64) -> boo
         EmpiricalClosure::Pending => false,
     };
     match episode.envelope.lifecycle {
+        // Descriptive/imported/unattributed Applies never receive Apollo's
+        // causal result. They can be ACKed as no-effect handoffs; waiting for
+        // an attribution that is forbidden would orphan their learning outbox.
+        DecisionLifecycle::Applied if !confirmed_local_empirical_action(&episode.envelope) => true,
         DecisionLifecycle::Applied => empirical_ready(),
         // A successful EffectLedger rollback is a second intervention, not a
         // gate outcome about the original action. When it carries local receipt
         // provenance TelemetryMedallion opens a Recovery window for it, so the
         // learning outbox must obey the same measured/censored closure contract
         // as Applied instead of ACKing the syscall immediately.
-        DecisionLifecycle::Reverted
-            if episode.envelope.receipt.as_ref().is_some_and(|receipt| {
-                receipt.disposition == ExecutionDisposition::Reverted
-                    && receipt
-                        .attribution
-                        .as_ref()
-                        .is_some_and(ReceiptAttribution::grants_local_authority)
-            }) =>
-        {
+        DecisionLifecycle::Reverted if confirmed_local_empirical_action(&episode.envelope) => {
             empirical_ready()
         }
         DecisionLifecycle::Rejected
@@ -3136,16 +4162,48 @@ fn learning_episode_ready(episode: &ResolvedDecisionEpisode, _cycle: u64) -> boo
 }
 
 fn episode_authority_eligible(envelope: &DecisionEnvelope) -> bool {
-    envelope.receipt.as_ref().is_some_and(|receipt| {
-        receipt.disposition == ExecutionDisposition::Applied
-            && receipt
-                .attribution
-                .as_ref()
-                .is_some_and(ReceiptAttribution::grants_local_authority)
-    }) && envelope
-        .exploration
-        .as_ref()
-        .is_none_or(ExplorationMetadata::clean_treatment)
+    !envelope.empirical_conflict
+        && envelope.lifecycle == DecisionLifecycle::Applied
+        && envelope.receipt.as_ref().is_some_and(|receipt| {
+            receipt.disposition == ExecutionDisposition::Applied
+                && receipt
+                    .attribution
+                    .as_ref()
+                    .is_some_and(ReceiptAttribution::grants_local_authority)
+        })
+        && envelope
+            .exploration
+            .as_ref()
+            .is_none_or(ExplorationMetadata::clean_treatment)
+}
+
+/// One source of empirical action ownership for live, replay and restart.
+/// This intentionally includes *local Reverted* recovery but not Blocked
+/// control, NoOp, Failed, proposed, imported or contaminated experiments.
+fn receipted_empirical_observation(envelope: &DecisionEnvelope) -> bool {
+    !envelope.empirical_conflict
+        && envelope.receipt.as_ref().is_some_and(|receipt| {
+            matches!(
+                (envelope.lifecycle, receipt.disposition),
+                (DecisionLifecycle::Applied, ExecutionDisposition::Applied)
+                    | (DecisionLifecycle::Reverted, ExecutionDisposition::Reverted)
+            ) && receipt.attribution.is_some()
+        })
+        && envelope
+            .exploration
+            .as_ref()
+            .is_none_or(ExplorationMetadata::clean_treatment)
+}
+
+/// Local receipt is the extra permission needed for *causal attribution*.
+/// Imported-but-receipted external actions are only conservative confounders.
+fn confirmed_local_empirical_action(envelope: &DecisionEnvelope) -> bool {
+    receipted_empirical_observation(envelope)
+        && envelope
+            .receipt
+            .as_ref()
+            .and_then(|receipt| receipt.attribution.as_ref())
+            .is_some_and(ReceiptAttribution::grants_local_authority)
 }
 
 #[cfg(test)]
@@ -3155,10 +4213,11 @@ mod tests {
         ActuatorDecisionEvent, ActuatorDecisionOutcome, AdviserContribution,
         BinaryPredictionTarget, CandidateAlternative, CycleDecisionEvents, DecisionEnvelope,
         DecisionId, DecisionLedger, DecisionLifecycle, DecisionProposal, EmpiricalClosure,
-        ExecutionDisposition, ExecutionReceipt, MeasurementWindow, ObservedOutcome,
-        PredictionRecord, ReceiptAttribution, ResolvedDecisionEpisode, SurvivalSupportTag,
-        TelemetryOutcomeSample, MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES,
-        MAX_CYCLE_DECISION_EVENTS, MAX_PENDING_DECISIONS, MAX_PREDICTIONS, MAX_RECENT_DECISIONS,
+        ExecutionDisposition, ExecutionReceipt, MeasurementWindow, NativeHostPrediction,
+        NativeProcessResponse, ObservedOutcome, PredictionRecord, ReceiptAttribution,
+        ResolvedDecisionEpisode, ReversionReason, SurvivalSupportTag, TelemetryOutcomeSample,
+        MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS,
+        MAX_PENDING_DECISIONS, MAX_PREDICTIONS, MAX_RECENT_DECISIONS,
     };
     use crate::engine::credit_assignment::{attribute, AttributionConfidence};
     use crate::engine::exploration_scheduler::ProbeCorrelation;
@@ -3167,6 +4226,266 @@ mod tests {
         ActuatorFamily, ActuatorObjective, EvidenceProvenance, EvidenceTier,
         TelemetryContextSummary, WorldStateDelta,
     };
+
+    #[test]
+    fn native_process_response_attaches_only_to_original_locally_applied_decision() {
+        let host = NativeHostPrediction {
+            daemon_epoch: 77,
+            source_cycle: 15,
+            capability_revision: 3,
+            workload_id: 64,
+            observed_cpu_fraction: 0.75,
+            ..NativeHostPrediction::default()
+        };
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        for (pid, outcome) in [
+            (123, ActuatorDecisionOutcome::Applied),
+            (124, ActuatorDecisionOutcome::Blocked),
+        ] {
+            let action = crate::engine::types::RootAction::BoostProcess {
+                pid,
+                name: "Editor".to_string(),
+                reason: "native-response-test".to_string(),
+                decision_reason: crate::engine::audit_types::DecisionReason::CausalInference,
+                start_sec: 1024,
+                start_usec: 12,
+            };
+            let mut event = crate::engine::execute_actions::decision_event_for_root_action_from(
+                &action,
+                outcome,
+                "actuation-broker",
+                "actual result".to_string(),
+            )
+            .with_native_host_prediction(host);
+            event.set_cycle(15);
+            events.push(event);
+        }
+        let resolved = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(resolved.len(), 2);
+        let response = NativeProcessResponse {
+            daemon_epoch: 77,
+            capability_revision: 3,
+            workload_id: 64,
+            source_cycle: 15,
+            observed_cycle: 19,
+            pid: 123,
+            start_sec: 1024,
+            start_usec: 12,
+            elapsed_ms: 5_001,
+            cpu_time_delta_ns: 1_500_000_000,
+            rss_before_bytes: 100_000_000,
+            rss_after_bytes: 110_000_000,
+        };
+        let applied = resolved[0].id;
+        let blocked = resolved[1].id;
+        assert!(!ledger.attach_native_process_response(
+            blocked,
+            NativeProcessResponse {
+                pid: 124,
+                ..response
+            },
+        ));
+        assert!(!ledger.attach_native_process_response(
+            applied,
+            NativeProcessResponse {
+                pid: 124,
+                ..response
+            },
+        ));
+        assert!(!ledger.attach_native_process_response(
+            applied,
+            NativeProcessResponse {
+                elapsed_ms: 4_999,
+                ..response
+            },
+        ));
+        assert!(!ledger.attach_native_process_response(
+            applied,
+            NativeProcessResponse {
+                cpu_time_delta_ns: u64::MAX,
+                ..response
+            },
+        ));
+        assert!(!ledger.attach_native_process_response(
+            applied,
+            NativeProcessResponse {
+                daemon_epoch: 80,
+                ..response
+            },
+        ));
+        assert!(ledger.attach_native_process_response(applied, response));
+        assert!(ledger.attach_native_process_response(applied, response));
+        assert!(!ledger.attach_native_process_response(
+            applied,
+            NativeProcessResponse {
+                rss_after_bytes: 140_000_000,
+                ..response
+            },
+        ));
+        let applied_episode = ledger
+            .recent()
+            .iter()
+            .find(|entry| entry.id == applied)
+            .unwrap();
+        assert_eq!(
+            applied_episode.envelope.native_process_response,
+            Some(response)
+        );
+        assert!(applied_episode.envelope.observed_outcome.is_none());
+        assert_eq!(
+            applied_episode.envelope.empirical_closure,
+            EmpiricalClosure::Pending
+        );
+
+        let json = serde_json::to_vec(&ledger).unwrap();
+        let restored: DecisionLedger = serde_json::from_slice(&json).unwrap();
+        assert_eq!(
+            restored
+                .recent()
+                .iter()
+                .find(|entry| entry.id == applied)
+                .unwrap()
+                .envelope
+                .native_process_response,
+            Some(response),
+        );
+        let mut conflicting: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        conflicting["recent"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|entry| entry["id"] == applied.0)
+            .unwrap()["envelope"]["receipt"]["attribution"] = serde_json::json!("imported");
+        let mut censored: DecisionLedger = serde_json::from_value(conflicting).unwrap();
+        assert!(censored
+            .recent()
+            .iter()
+            .chain(censored.episodic().iter())
+            .filter(|episode| episode.id == applied)
+            .all(|episode| episode.envelope.empirical_conflict
+                && episode.envelope.native_process_response.is_none()));
+        assert!(
+            !censored.attach_native_process_response(applied, response),
+            "descriptive native follow-through must not survive split ownership"
+        );
+        let mut forged: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        let recent = forged["recent"].as_array_mut().unwrap();
+        let forged_response = serde_json::to_value(NativeProcessResponse {
+            pid: 999,
+            ..response
+        })
+        .unwrap();
+        let target = recent
+            .iter_mut()
+            .find(|entry| entry["id"] == applied.0)
+            .unwrap();
+        target["envelope"]["native_process_response"] = forged_response;
+        let sanitized: DecisionLedger = serde_json::from_value(forged).unwrap();
+        assert_eq!(
+            sanitized
+                .recent()
+                .iter()
+                .find(|entry| entry.id == applied)
+                .unwrap()
+                .envelope
+                .native_process_response,
+            None,
+        );
+    }
+
+    #[test]
+    fn native_host_forecast_is_bounded_and_retained_only_for_original_cycle() {
+        let host = NativeHostPrediction {
+            daemon_epoch: 57,
+            source_cycle: 83,
+            capability_revision: 6,
+            workload_id: 67,
+            cpu_sample_age_ms: 225,
+            observed_cpu_fraction: 0.92,
+            max_core_cpu_fraction: Some(1.0),
+            pegged_core_fraction: Some(0.4),
+            selected_cpu_forecast_5s: Some(0.95),
+            descriptive_pressure_5s: Some(0.3),
+        };
+        let mut ledger = DecisionLedger::new();
+        let first = ledger.propose(DecisionProposal {
+            action_key: "boost:example".into(),
+            proposed_cycle: 83,
+            native_host_prediction: Some(host),
+            ..DecisionProposal::default()
+        });
+        assert_eq!(
+            ledger.pending(first).unwrap().native_host_prediction,
+            Some(host)
+        );
+        let json = serde_json::to_string(ledger.pending(first).unwrap()).unwrap();
+        let restored: DecisionEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.native_host_prediction, Some(host));
+        let older: DecisionEnvelope =
+            serde_json::from_str(r#"{"proposed_cycle":83,"action_key":"boost:example"}"#).unwrap();
+        assert_eq!(older.native_host_prediction, None);
+        let mismatch = ledger.propose(DecisionProposal {
+            proposed_cycle: 84,
+            native_host_prediction: Some(host),
+            ..DecisionProposal::default()
+        });
+        assert_eq!(
+            ledger.pending(mismatch).unwrap().native_host_prediction,
+            None
+        );
+        for broken in [
+            NativeHostPrediction {
+                cpu_sample_age_ms: 3_001,
+                ..host
+            },
+            NativeHostPrediction {
+                observed_cpu_fraction: f64::NAN,
+                ..host
+            },
+            NativeHostPrediction {
+                max_core_cpu_fraction: Some(1.2),
+                ..host
+            },
+            NativeHostPrediction {
+                selected_cpu_forecast_5s: Some(-0.1),
+                ..host
+            },
+            NativeHostPrediction {
+                capability_revision: 0,
+                ..host
+            },
+            NativeHostPrediction {
+                daemon_epoch: 0,
+                ..host
+            },
+        ] {
+            assert!(broken.bounded().is_none());
+        }
+        let mut batch = CycleDecisionEvents::default();
+        batch.push(ActuatorDecisionEvent::local(
+            "boost:example",
+            "pid:123",
+            83,
+            ActuatorDecisionOutcome::Blocked,
+            "native-predictive-gate",
+            "withheld",
+        ));
+        batch.push(ActuatorDecisionEvent::local(
+            "freeze:example",
+            "pid:124",
+            83,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "applied",
+        ));
+        assert_eq!(batch.attach_native_host_prediction(host), 1);
+        assert_eq!(
+            batch.as_slice()[0].proposal.native_host_prediction,
+            Some(host)
+        );
+        assert_eq!(batch.as_slice()[1].proposal.native_host_prediction, None);
+    }
 
     fn valid_survival_support() -> SurvivalSupportTag {
         SurvivalSupportTag {
@@ -3184,6 +4503,831 @@ mod tests {
             context_match_q: 8_500,
             strategy_uncertainty_q: 1_500,
         }
+    }
+
+    #[test]
+    fn reversion_provenance_survives_ledger_ingestion_and_legacy_defaults() {
+        let mut events = CycleDecisionEvents::default();
+        let mut event = ActuatorDecisionEvent::local(
+            "boost:effect_reconcile",
+            "pid:42",
+            2,
+            ActuatorDecisionOutcome::Reverted,
+            "effect-ledger-reconcile",
+            "TTL release",
+        );
+        event.reversion_reason = ReversionReason::TtlExpired;
+        event.proposal.hierarchy.parent = Some(DecisionId(17));
+        events.push(event);
+        let mut ledger = DecisionLedger::new();
+        let resolved = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].envelope.hierarchy.parent, Some(DecisionId(17)));
+        let receipt = resolved[0].envelope.receipt.as_ref().unwrap();
+        assert_eq!(receipt.reversion_reason, ReversionReason::TtlExpired);
+        let mut legacy = serde_json::to_value(receipt).unwrap();
+        legacy.as_object_mut().unwrap().remove("reversion_reason");
+        assert_eq!(
+            serde_json::from_value::<ExecutionReceipt>(legacy)
+                .unwrap()
+                .reversion_reason,
+            ReversionReason::Unknown
+        );
+    }
+
+    #[test]
+    fn rollout_withhold_is_a_receipt_and_not_an_execution() {
+        use crate::engine::actuation_metrics::ActuationMetrics;
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, CognitiveProcessTarget,
+            ExpectedOutcome, IntentRationale, OutcomeDirection, ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::ActuatorObjective;
+        use crate::engine::unified_cognitive_learning::{
+            GateOutcome, UnifiedLearner, UnifiedLearningState,
+        };
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let context = CognitiveDecisionContext::try_new(
+            identity,
+            UnifiedIntent::ProcessBoost(ProcessIntent {
+                target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+                rationale: IntentRationale {
+                    reason: "interactive".into(),
+                    decision_reason: DecisionReason::InteractiveFocus,
+                },
+            }),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap();
+        assert!(context.materialization_id().is_none());
+        let mut events = CycleDecisionEvents::default();
+        events.push(super::rollout_withheld_event(4, 1, context));
+
+        let mut metrics = ActuationMetrics::default();
+        metrics.record_cycle(4, &events);
+        assert_eq!(metrics.applied, 0);
+        assert_eq!(metrics.failed, 0);
+        assert_eq!(metrics.blocked, 0);
+        assert_eq!(metrics.cognitive_receipts.blocked, 1);
+
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].envelope.lifecycle, DecisionLifecycle::Blocked);
+        assert!(settled[0]
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .is_some_and(|context| {
+                context.materialization_id().is_none() && context.execution_id().is_none()
+            }));
+        let ready = ledger.learning_ready(4);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].gate, GateOutcome::Blocked);
+        assert!(ready[0].effect.is_none());
+        assert!(ready[0].rlcd_feedback.is_none());
+        let mut learning = UnifiedLearningState::default();
+        UnifiedLearner
+            .apply(&mut learning, ready[0].clone())
+            .unwrap();
+        assert_eq!(learning.action_authority(), 0.5);
+        assert_eq!(learning.rlcd_summary().record_count, 0);
+    }
+
+    #[test]
+    fn a_shadow_apply_without_a_receipt_is_not_counted_as_withheld() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, CognitiveProcessTarget,
+            ExpectedOutcome, IntentRationale, OutcomeDirection, ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::ActuatorObjective;
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let context = CognitiveDecisionContext::try_new(
+            identity,
+            UnifiedIntent::ProcessBoost(ProcessIntent {
+                target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+                rationale: IntentRationale {
+                    reason: "interactive".into(),
+                    decision_reason: DecisionReason::InteractiveFocus,
+                },
+            }),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap();
+        let mut events = CycleDecisionEvents::default();
+        let missing = super::record_shadow_withholds(&mut events, 4, [None]);
+        assert_eq!(missing.recorded, 0);
+        assert_eq!(missing.unreceipted, 1);
+        assert!(events.as_slice().is_empty());
+
+        let recorded =
+            super::record_shadow_withholds(&mut events, 4, [Some((1, context.clone())), None]);
+        assert_eq!(recorded.recorded, 1);
+        assert_eq!(recorded.unreceipted, 1);
+        assert_eq!(events.len(), 1);
+
+        while events.len() < MAX_CYCLE_DECISION_EVENTS {
+            assert!(events.push(super::rollout_withheld_event(
+                4,
+                events.len() as u32,
+                context.clone(),
+            )));
+        }
+        assert_eq!(events.dropped_total(), 0);
+        let refused = super::record_shadow_withholds(&mut events, 4, [Some((9, context))]);
+        assert_eq!(refused.recorded, 0);
+        assert_eq!(refused.unreceipted, 1);
+        assert_eq!(events.dropped_total(), 1);
+        assert_eq!(
+            recorded.recorded + recorded.unreceipted,
+            2,
+            "every shadow Apply is either a receipt or an explicit miss"
+        );
+    }
+
+    #[test]
+    fn execution_failure_keeps_its_reason_and_does_not_train() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, CognitiveProcessTarget,
+            ExpectedOutcome, IntentRationale, OutcomeDirection, ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::ActuatorObjective;
+        use crate::engine::unified_cognitive_learning::{
+            GateOutcome, UnifiedLearner, UnifiedLearningState,
+        };
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let context = CognitiveDecisionContext::try_new(
+            identity,
+            UnifiedIntent::ProcessBoost(ProcessIntent {
+                target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+                rationale: IntentRationale {
+                    reason: "interactive".into(),
+                    decision_reason: DecisionReason::InteractiveFocus,
+                },
+            }),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap();
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "Editor",
+                4,
+                ActuatorDecisionOutcome::Failed,
+                "test-actuator",
+                "process-missing",
+            )
+            .with_cognitive_context(context),
+        );
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0].envelope.lifecycle, DecisionLifecycle::Failed);
+        assert_eq!(settled[0].envelope.terminal_reason, "process-missing");
+        let ready = ledger.learning_ready(4);
+        assert_eq!(ready[0].gate, GateOutcome::Failed);
+        assert_eq!(ready[0].terminal_reason, "process-missing");
+        assert!(ready[0].effect.is_none());
+        assert!(ready[0].rlcd_feedback.is_none());
+        let mut learning = UnifiedLearningState::default();
+        UnifiedLearner
+            .apply(&mut learning, ready[0].clone())
+            .unwrap();
+        assert_eq!(learning.action_authority(), 0.5);
+        assert_eq!(learning.rlcd_summary().record_count, 0);
+    }
+
+    /// The broker receipt is Applied. The objective window is +0.20. The Apollo
+    /// lesson is −0.40. RLCD and the next nomination follow the lesson, and
+    /// the floors stay 0.60 and 0.75.
+    #[test]
+    fn broker_positive_window_with_apollo_harm_caps_the_same_family() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::capability_graph::CapabilityGraph;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, execution_id_for, ActionNomination, BoundedProbability,
+            BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity, CognitiveProcessTarget,
+            EvidenceOrigin, ExpectedOutcome, ExpertId, IntentRationale, NominationSource,
+            OutcomeDirection, ProcessIntent, ProposalId, SignalFamily, UnifiedIntent,
+        };
+        use crate::engine::cognitive_generation::CognitiveGeneration;
+        use crate::engine::cognitive_model::CognitiveCore;
+        use crate::engine::cognitive_runtime::{
+            CognitiveRequest, CognitiveRollout, CognitiveRuntime,
+        };
+        use crate::engine::installation_identity::InstallationId;
+        use crate::engine::model_calibration::CalibrationProvenance;
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::{
+            ActuatorEpisodeContext, ActuatorFamily, DecisionAttribution, HardwareRegime,
+            ResolvedActuatorEvidence, UtilityDecomposition,
+        };
+        use crate::engine::unified_cognitive_heads::{
+            DISRUPTIVE_APPLY_CONFIDENCE_FLOOR, DISRUPTIVE_APPLY_PROBABILITY_FLOOR,
+            SOFT_APPLY_CONFIDENCE_FLOOR, SOFT_APPLY_PROBABILITY_FLOOR,
+        };
+        use crate::engine::unified_cognitive_learning::{
+            AttributionQuality, GateOutcome, RlcdOutcomeFeedback, UnifiedLearner,
+            UnifiedLearningState,
+        };
+        use crate::engine::unified_cognitive_state::{
+            LegacyCoreSignals, RegionInput, UnifiedState, UnifiedStateInputs,
+        };
+        use crate::engine::world_state::WorldIdentity;
+        use crate::engine::world_state::{FeatureStore, WorldStateSnapshot};
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 4,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let mut ledger = DecisionLedger::new();
+        let mut learning = UnifiedLearningState::default();
+        for index in 0..8_u64 {
+            let opened = 10 + index * 10;
+            let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
+                identity,
+                intent.clone(),
+                BoundedSupportSet::new(),
+                ExpectedOutcome {
+                    objective: ActuatorObjective::Responsiveness,
+                    direction: OutcomeDirection::Improve,
+                    horizon_cycles: 2,
+                },
+                BoundedProbability::try_new(0.80).unwrap(),
+                BoundedProbability::try_new(0.80).unwrap(),
+                Some(ProposalId::new(identity, index as u32)),
+            )
+            .unwrap();
+            let materialization_id = 80 + index;
+            context.stamp_materialization(materialization_id, "materialized");
+            let admission_id = admission_id_for(materialization_id, "admitted");
+            context.stamp_admission(admission_id, "admitted");
+            let crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(process) = &intent
+            else {
+                panic!("the measured family is a boost");
+            };
+            let action = crate::engine::action_types::RootAction::BoostProcess {
+                pid: process.target.pid,
+                name: process.target.name.clone(),
+                reason: process.rationale.reason.clone(),
+                decision_reason: process.rationale.decision_reason.clone(),
+                start_sec: process.target.start_sec,
+                start_usec: process.target.start_usec,
+            };
+            let mut event = crate::engine::execute_actions::decision_event_for_root_action(
+                &action,
+                ActuatorDecisionOutcome::Applied,
+                "applied".into(),
+            );
+            event.set_cycle(opened);
+            let mut events = CycleDecisionEvents::default();
+            events.push(event.with_cognitive_context(context));
+            events.stamp_execution_lineage();
+            let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+            assert!(
+                settled.envelope.action_key.starts_with("boost:"),
+                "the broker constructor names the boost family, got {}",
+                settled.envelope.action_key
+            );
+            assert_eq!(settled.envelope.lifecycle, DecisionLifecycle::Applied);
+            assert!(
+                ledger.learning_ready(opened).is_empty(),
+                "an applied syscall is not a measured effect"
+            );
+            let pre = context_at(opened, 0.20);
+            let post = context_at(opened + 3, 0.46);
+            let outcome = ObservedOutcome::measured(
+                100 + index,
+                settled.id,
+                TelemetryOutcomeSample::for_test(
+                    &pre,
+                    &post,
+                    MeasurementWindow {
+                        opened_cycle: opened,
+                        closed_cycle: opened + 3,
+                        horizon_cycles: 3,
+                    },
+                    0.20,
+                    0.93,
+                    EvidenceProvenance::ObservedLocal,
+                    EvidenceTier::Gold,
+                ),
+            )
+            .expect("both ends of the window are measurements");
+            assert!(ledger.attach_observed_outcome(outcome));
+            ledger.attribute_attached_outcomes();
+            let mut episode = ledger
+                .learning_ready(opened + 3)
+                .into_iter()
+                .find(|episode| episode.decision_id == settled.id)
+                .expect("the measured decision is ready to learn");
+            assert_eq!(episode.gate, GateOutcome::Admitted);
+            assert_eq!(episode.tier, EvidenceTier::Bronze);
+            assert!(
+                episode.effect.as_ref().unwrap().utility_delta > 0.0,
+                "the ledger effect keeps the positive objective window"
+            );
+            assert_eq!(episode.materialization_id, Some(materialization_id));
+            assert_eq!(episode.admission_id, Some(admission_id));
+            assert_eq!(
+                episode.execution_id,
+                Some(execution_id_for(admission_id, "applied"))
+            );
+            assert_eq!(episode.attribution, AttributionQuality::Local);
+            let evidence = ResolvedActuatorEvidence {
+                id: 500 + index,
+                decision_id: Some(settled.id),
+                family: ActuatorFamily::Boost,
+                objective: ActuatorObjective::Responsiveness,
+                action_key: "boost:Editor".to_string(),
+                target: "Editor".to_string(),
+                workload: "idle".to_string(),
+                issued_cycle: opened,
+                resolved_cycle: opened + 3,
+                resolved_timestamp_unix: post.timestamp_unix,
+                hardware_regime: HardwareRegime::default(),
+                installation_id: InstallationId::default(),
+                horizon_cycles: 2,
+                tier: EvidenceTier::Gold,
+                provenance: EvidenceProvenance::ObservedLocal,
+                quality: 0.93,
+                raw_utility_delta: 0.20,
+                counterfactual_delta: 0.0,
+                net_utility_delta: 0.20,
+                attribution: DecisionAttribution::default(),
+                calibration_provenance: CalibrationProvenance::default(),
+                world_model_bellman_target: None,
+
+                world_model_state_prediction_error: None,
+                learning_details: None,
+                utility: UtilityDecomposition {
+                    apollo_utility: -0.40,
+                    ..UtilityDecomposition::default()
+                },
+                perceptual_latency_improvement: 0.0,
+                net_state_delta: WorldStateDelta::default(),
+                context_before: ActuatorEpisodeContext {
+                    valid: true,
+                    memory_pressure: 0.20,
+                    ..ActuatorEpisodeContext::default()
+                },
+                effective: true,
+                confounder_count: 0,
+                target_present_after: Some(true),
+                gold_distill: None,
+            };
+            episode
+                .finalize_with_actuator_evidence(&evidence, true)
+                .unwrap();
+            episode
+                .attach_rlcd_feedback(RlcdOutcomeFeedback {
+                    objective: ActuatorObjective::Responsiveness,
+                    horizon_cycles: 2,
+                    pressure_before: 0.20,
+                    effective: evidence.effective,
+                    utility: evidence.utility.apollo_utility as f32,
+                    quality: 0.93,
+                })
+                .unwrap();
+            UnifiedLearner
+                .apply(&mut learning, episode)
+                .expect("lineage-complete negative gold trains");
+            assert!(ledger.acknowledge_learning(settled.id));
+        }
+        let summary = learning.rlcd_summary();
+        assert_eq!(summary.harmful_observations, 8);
+        assert_eq!(summary.useful_observations, 0);
+        assert!(learning.action_authority() < 0.5);
+        let mut nomination = ActionNomination::try_new_scored(
+            identity,
+            NominationSource::NativeTargeting,
+            EvidenceOrigin::try_new(1, SignalFamily::Planning, ExpertId::Native, 1).unwrap(),
+            intent.clone(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+            BoundedProbability::try_new(0.80).unwrap(),
+            BoundedProbability::try_new(0.80).unwrap(),
+            BoundedProbability::try_new(0.20).unwrap(),
+            EvidenceTier::Bronze,
+        )
+        .unwrap();
+        assert!(learning.calibrate_nomination(&mut nomination, Some(0.20)));
+        assert!(nomination.probability.get() < 0.50);
+        assert!(nomination.probability.get() < SOFT_APPLY_PROBABILITY_FLOOR);
+        assert_eq!(SOFT_APPLY_PROBABILITY_FLOOR, 0.60);
+        assert_eq!(SOFT_APPLY_CONFIDENCE_FLOOR, 0.60);
+        assert_eq!(DISRUPTIVE_APPLY_PROBABILITY_FLOOR, 0.75);
+        assert_eq!(DISRUPTIVE_APPLY_CONFIDENCE_FLOOR, 0.75);
+
+        let generation = CognitiveGeneration::new(GenerationId(1), Some(GenerationId(0)), 1)
+            .with_learning(learning);
+        let mut runtime =
+            CognitiveRuntime::from_generation(CognitiveRollout::Active, generation).unwrap();
+        let world = identity.world;
+        let snapshot =
+            WorldStateSnapshot::new(world, 1, FeatureStore::try_new(1, vec![0.2]).unwrap())
+                .unwrap();
+        let capabilities =
+            CapabilityGraph::try_new(world.capability_revision, "test", vec![]).unwrap();
+        let state = UnifiedState::encode(
+            &snapshot,
+            &capabilities,
+            UnifiedStateInputs {
+                generation: GenerationId(1),
+                workload: RegionInput::fresh(vec![0.1]),
+                memory: RegionInput::fresh(vec![0.20]),
+                scheduling: RegionInput::fresh(vec![0.1]),
+                visual: RegionInput::fresh(vec![0.1]),
+                io_network: RegionInput::fresh(vec![0.1]),
+                media: RegionInput::fresh(vec![0.1]),
+                energy_thermal: RegionInput::fresh(vec![0.1]),
+                survival: RegionInput::fresh(vec![0.1]),
+                temporal_causal: RegionInput::fresh(vec![0.1]),
+                legacy: LegacyCoreSignals {
+                    pressure: Some(0.20),
+                    ..LegacyCoreSignals::default()
+                },
+                ..UnifiedStateInputs::default()
+            },
+        )
+        .unwrap();
+        let output = runtime.decide(CognitiveRequest {
+            state: Some(state),
+            nominations: vec![ActionNomination::try_new_scored(
+                identity,
+                NominationSource::NativeTargeting,
+                EvidenceOrigin::try_new(2, SignalFamily::Planning, ExpertId::Native, 2).unwrap(),
+                intent,
+                ExpectedOutcome {
+                    objective: ActuatorObjective::Responsiveness,
+                    direction: OutcomeDirection::Improve,
+                    horizon_cycles: 2,
+                },
+                BoundedProbability::try_new(0.80).unwrap(),
+                BoundedProbability::try_new(0.80).unwrap(),
+                BoundedProbability::try_new(0.20).unwrap(),
+                EvidenceTier::Bronze,
+            )
+            .unwrap()],
+            ..CognitiveRequest::default()
+        });
+        let plan = output
+            .plan
+            .expect("the measured family still receives a plan");
+        assert!(plan.decisions.is_empty());
+        assert_eq!(
+            CognitiveCore::materialize_unified_report(&plan).materialized_count(),
+            0
+        );
+        assert_eq!(output.status.apply_selected, 0);
+        assert!(runtime.learning().action_authority() < 0.5);
+    }
+
+    #[test]
+    fn measured_negative_lineage_survives_restart_and_still_trains_once() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, execution_id_for, BoundedProbability, BoundedSupportSet,
+            CognitiveDecisionContext, CognitiveIdentity, CognitiveProcessTarget, ExpectedOutcome,
+            IntentRationale, OutcomeDirection, ProcessIntent, ProposalId, UnifiedIntent,
+        };
+        use crate::engine::installation_identity::InstallationId;
+        use crate::engine::model_calibration::CalibrationProvenance;
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::{
+            ActuatorEpisodeContext, ActuatorFamily, DecisionAttribution, HardwareRegime,
+            ResolvedActuatorEvidence, UtilityDecomposition,
+        };
+        use crate::engine::unified_cognitive_learning::{
+            GateOutcome, RlcdOutcomeFeedback, UnifiedLearner, UnifiedLearningState,
+        };
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 4,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
+            identity,
+            UnifiedIntent::ProcessBoost(ProcessIntent {
+                target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+                rationale: IntentRationale {
+                    reason: "interactive".into(),
+                    decision_reason: DecisionReason::InteractiveFocus,
+                },
+            }),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+            BoundedProbability::try_new(0.80).unwrap(),
+            BoundedProbability::try_new(0.80).unwrap(),
+            Some(ProposalId::new(identity, 1)),
+        )
+        .unwrap();
+        context.stamp_materialization(91, "materialized");
+        let admission_id = admission_id_for(91, "admitted");
+        context.stamp_admission(admission_id, "admitted");
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "Editor",
+                10,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "applied",
+            )
+            .with_cognitive_context(context),
+        );
+        events.stamp_execution_lineage();
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+        let pre = context_at(10, 0.20);
+        let post = context_at(13, 0.46);
+        let outcome = ObservedOutcome::measured(
+            140,
+            settled.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                -0.40,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Gold,
+            ),
+        )
+        .unwrap();
+        assert!(ledger.attach_observed_outcome(outcome));
+        ledger.attribute_attached_outcomes();
+
+        let encoded = serde_json::to_vec(&ledger).unwrap();
+        let restored: DecisionLedger = serde_json::from_slice(&encoded).unwrap();
+        let mut episode = restored
+            .learning_ready(13)
+            .into_iter()
+            .find(|episode| episode.decision_id == settled.id)
+            .expect("restart keeps the measured handoff");
+        assert_eq!(episode.gate, GateOutcome::Admitted);
+        assert!(episode.effect.as_ref().unwrap().utility_delta < 0.0);
+        assert_eq!(episode.materialization_id, Some(91));
+        assert_eq!(episode.admission_id, Some(admission_id));
+        assert_eq!(
+            episode.execution_id,
+            Some(execution_id_for(admission_id, "applied"))
+        );
+        let evidence = ResolvedActuatorEvidence {
+            id: 540,
+            decision_id: Some(settled.id),
+            family: ActuatorFamily::Boost,
+            objective: ActuatorObjective::Responsiveness,
+            action_key: "boost:Editor".to_string(),
+            target: "Editor".to_string(),
+            workload: "idle".to_string(),
+            issued_cycle: 10,
+            resolved_cycle: 13,
+            resolved_timestamp_unix: post.timestamp_unix,
+            hardware_regime: HardwareRegime::default(),
+            installation_id: InstallationId::default(),
+            horizon_cycles: 2,
+            tier: EvidenceTier::Gold,
+            provenance: EvidenceProvenance::ObservedLocal,
+            quality: 0.93,
+            raw_utility_delta: -0.40,
+            counterfactual_delta: 0.0,
+            net_utility_delta: -0.40,
+            attribution: DecisionAttribution::default(),
+            calibration_provenance: CalibrationProvenance::default(),
+            world_model_bellman_target: None,
+
+            world_model_state_prediction_error: None,
+            learning_details: None,
+            utility: UtilityDecomposition {
+                apollo_utility: -0.40,
+                ..UtilityDecomposition::default()
+            },
+            perceptual_latency_improvement: 0.0,
+            net_state_delta: WorldStateDelta::default(),
+            context_before: ActuatorEpisodeContext {
+                valid: true,
+                memory_pressure: 0.20,
+                ..ActuatorEpisodeContext::default()
+            },
+            effective: false,
+            confounder_count: 0,
+            target_present_after: Some(true),
+            gold_distill: None,
+        };
+        episode
+            .finalize_with_actuator_evidence(&evidence, true)
+            .unwrap();
+        episode
+            .attach_rlcd_feedback(RlcdOutcomeFeedback {
+                objective: ActuatorObjective::Responsiveness,
+                horizon_cycles: 2,
+                pressure_before: 0.20,
+                effective: false,
+                utility: -0.40,
+                quality: 0.93,
+            })
+            .unwrap();
+        let mut learning = UnifiedLearningState::default();
+        UnifiedLearner.apply(&mut learning, episode).unwrap();
+        assert_eq!(learning.rlcd_summary().harmful_observations, 1);
+        assert!(learning.action_authority() < 0.5);
+
+        let mut consumed = restored;
+        assert!(consumed.acknowledge_learning(settled.id));
+        let again = serde_json::to_vec(&consumed).unwrap();
+        let after_ack: DecisionLedger = serde_json::from_slice(&again).unwrap();
+        assert!(
+            after_ack.learning_ready(13).is_empty(),
+            "an acknowledged measurement must not train a second time after restart"
+        );
+    }
+
+    fn context_at(cycle: u64, memory_pressure: f64) -> TelemetryContextSummary {
+        TelemetryContextSummary {
+            cycle,
+            timestamp_unix: 1_760_000_000 + cycle as i64,
+            workload: "idle".to_string(),
+            memory_pressure,
+            fluidity_score: 1.0,
+            ..TelemetryContextSummary::default()
+        }
+    }
+
+    #[test]
+    fn native_prediction_execution_future_host_measurement_and_ttl_undo_keep_distinct_provenance() {
+        let host = NativeHostPrediction {
+            daemon_epoch: 98,
+            source_cycle: 10,
+            capability_revision: 2,
+            cpu_sample_age_ms: 200,
+            observed_cpu_fraction: 0.78,
+            selected_cpu_forecast_5s: Some(0.91),
+            ..NativeHostPrediction::default()
+        };
+        let mut ledger = DecisionLedger::new();
+        let mut applied = CycleDecisionEvents::default();
+        applied.push(
+            ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "Editor:pid:123",
+                10,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "task policy and nice applied",
+            )
+            .with_native_host_prediction(host),
+        );
+        let applied_id = ledger.ingest_cycle_events(&mut applied).remove(0).id;
+        let recorded = ledger
+            .recent()
+            .iter()
+            .find(|row| row.id == applied_id)
+            .unwrap();
+        assert_eq!(recorded.envelope.native_host_prediction, Some(host));
+        assert!(recorded.envelope.observed_outcome.is_none());
+        let pre = context_at(10, 0.22);
+        let post = context_at(13, 0.24);
+        let future = ObservedOutcome::measured(
+            181,
+            applied_id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                -0.15,
+                0.80,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Silver,
+            ),
+        )
+        .unwrap();
+        assert!(ledger.attach_observed_outcome(future));
+        let measured = ledger
+            .recent()
+            .iter()
+            .find(|row| row.id == applied_id)
+            .unwrap();
+        assert!(measured.envelope.observed_outcome.is_some());
+        assert_eq!(measured.envelope.native_host_prediction, Some(host));
+
+        let mut restore = CycleDecisionEvents::default();
+        let mut rollback = ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:123",
+            14,
+            ActuatorDecisionOutcome::Reverted,
+            "effect-ledger-reconcile",
+            "exact-birth-checked boost TTL undo",
+        );
+        rollback.proposal.hierarchy.parent = Some(applied_id);
+        rollback.reversion_reason = ReversionReason::TtlExpired;
+        restore.push(rollback);
+        let reverted = ledger.ingest_cycle_events(&mut restore).remove(0);
+        assert_eq!(reverted.envelope.hierarchy.parent, Some(applied_id));
+        assert_eq!(
+            reverted.envelope.receipt.unwrap().reversion_reason,
+            ReversionReason::TtlExpired,
+        );
+        assert!(ledger
+            .recent()
+            .iter()
+            .find(|row| row.id == applied_id)
+            .unwrap()
+            .envelope
+            .observed_outcome
+            .is_some());
     }
 
     #[test]
@@ -3218,6 +5362,57 @@ mod tests {
         assert!(ledger.pending(id).is_none());
         assert_eq!(ledger.recent().len(), 1);
         assert_eq!(ledger.episodic().len(), 1);
+    }
+
+    #[test]
+    fn terminal_receipt_lifecycle_and_settlement_must_agree_before_issuer_credit() {
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            action_key: "interaction_qos:foreground@standard".into(),
+            proposed_cycle: 10,
+            ..DecisionProposal::default()
+        });
+        assert!(ledger.record_execution(
+            id,
+            ExecutionReceipt {
+                receipt_id: 91,
+                disposition: ExecutionDisposition::Applied,
+                observed_cycle: 10,
+                attribution: Some(ReceiptAttribution::local("acceleration-lease")),
+                ..ExecutionReceipt::default()
+            }
+        ));
+        let original = ledger.settle(id, 11).unwrap();
+        assert!(original.coherent_terminal_receipt());
+        assert!(super::episode_authority_eligible(&original.envelope));
+
+        let mut wrong_lifecycle = original.clone();
+        wrong_lifecycle.envelope.lifecycle = DecisionLifecycle::Blocked;
+        assert!(!wrong_lifecycle.coherent_terminal_receipt());
+        assert!(!super::episode_authority_eligible(
+            &wrong_lifecycle.envelope
+        ));
+
+        let mut fake_revert = original.clone();
+        fake_revert.envelope.receipt.as_mut().unwrap().disposition = ExecutionDisposition::Reverted;
+        assert!(!fake_revert.coherent_terminal_receipt());
+        assert!(!super::episode_authority_eligible(&fake_revert.envelope));
+
+        let mut arrived_after_settlement = original.clone();
+        arrived_after_settlement.settled_cycle = 9;
+        assert!(!arrived_after_settlement.coherent_terminal_receipt());
+
+        let mut envelope_mismatch = original.clone();
+        envelope_mismatch.envelope.id = DecisionId(id.0 + 1);
+        assert!(!envelope_mismatch.coherent_terminal_receipt());
+
+        let mut archived_as_pending = original.clone();
+        archived_as_pending.lifecycle = DecisionLifecycle::Executing;
+        assert!(!archived_as_pending.coherent_terminal_receipt());
+
+        let mut conflicted = original;
+        conflicted.envelope.empirical_conflict = true;
+        assert!(!conflicted.coherent_terminal_receipt());
     }
 
     #[test]
@@ -3272,6 +5467,7 @@ mod tests {
                 observed_cycle: 4,
                 attribution: Some(ReceiptAttribution::local("lease")),
                 detail: "ttl released".to_string(),
+                reversion_reason: ReversionReason::TtlExpired,
             },
         ));
         let envelope = ledger.pending(id).unwrap();
@@ -3281,6 +5477,399 @@ mod tests {
             ExecutionDisposition::Reverted
         );
         assert_eq!(ledger.duplicate_receipts_total(), 0);
+    }
+
+    #[test]
+    fn admitted_apply_has_no_execution_lineage_until_the_buffer_is_stamped() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, execution_id_for, BoundedSupportSet, CognitiveDecisionContext,
+            CognitiveIdentity, CognitiveProcessTarget, ExpectedOutcome, IntentRationale,
+            OutcomeDirection, ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::{ActuatorObjective, EvidenceTier};
+        use crate::engine::unified_cognitive_learning::{
+            AttributionQuality, LearningEpisode, MeasuredEffect, RlcdOutcomeFeedback,
+            UnifiedLearner, UnifiedLearningState,
+        };
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 8, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let admitted = |sequence: u32| {
+            let mut context = CognitiveDecisionContext::try_new(
+                identity,
+                intent.clone(),
+                BoundedSupportSet::new(),
+                ExpectedOutcome {
+                    objective: ActuatorObjective::Responsiveness,
+                    direction: OutcomeDirection::Improve,
+                    horizon_cycles: 2,
+                },
+            )
+            .unwrap();
+            context.stamp_materialization(40 + u64::from(sequence), "materialized");
+            let materialization_id = context.materialization_id().unwrap();
+            context.stamp_admission(admission_id_for(materialization_id, "admitted"), "admitted");
+            context
+        };
+        let applied = |context: CognitiveDecisionContext, cycle: u64| {
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                cycle,
+                ActuatorDecisionOutcome::Applied,
+                "side-bridge",
+                "applied",
+            )
+            .with_cognitive_context(context)
+        };
+
+        let mut ledger = DecisionLedger::new();
+        let mut bare = CycleDecisionEvents::default();
+        bare.push(applied(admitted(1), 3));
+        let settled = ledger.ingest_cycle_events(&mut bare).remove(0);
+        assert!(settled
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .execution_id()
+            .is_none());
+        let mut untrained = LearningEpisode::from_resolved(
+            identity,
+            intent.clone(),
+            BoundedSupportSet::new(),
+            &settled,
+        )
+        .unwrap();
+        untrained.tier = EvidenceTier::Gold;
+        untrained.attribution = AttributionQuality::Local;
+        untrained.effect = Some(MeasuredEffect {
+            utility_delta: 0.20,
+            confidence: 0.90,
+        });
+        untrained.rlcd_feedback = Some(RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 2,
+            pressure_before: 0.20,
+            effective: true,
+            utility: 0.20,
+            quality: 0.90,
+        });
+        let mut learning = UnifiedLearningState::default();
+        assert_eq!(
+            UnifiedLearner.apply(&mut learning, untrained).unwrap_err(),
+            "actuator learning requires materialization, admission, and execution lineage"
+        );
+        assert_eq!(learning.action_authority(), 0.5);
+        assert_eq!(learning.rlcd_summary().useful_observations, 0);
+
+        let mut stamped = CycleDecisionEvents::default();
+        let context = admitted(2);
+        let admission_id = context.admission_id().unwrap();
+        stamped.push(applied(context, 4));
+        let mut blocked = CycleDecisionEvents::default();
+        blocked.push(
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                4,
+                ActuatorDecisionOutcome::Blocked,
+                "admission",
+                "admission-unattributed",
+            )
+            .with_cognitive_context(admitted(3)),
+        );
+        stamped.stamp_execution_lineage();
+        blocked.stamp_execution_lineage();
+        let trained = ledger.ingest_cycle_events(&mut stamped).remove(0);
+        let execution_id = trained
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .execution_id()
+            .unwrap();
+        assert_eq!(execution_id, execution_id_for(admission_id, "applied"));
+        assert_eq!(
+            trained
+                .envelope
+                .cognitive_context
+                .as_ref()
+                .unwrap()
+                .execution_result(),
+            "applied"
+        );
+        let refused = ledger.ingest_cycle_events(&mut blocked).remove(0);
+        assert!(refused
+            .envelope
+            .cognitive_context
+            .as_ref()
+            .unwrap()
+            .execution_id()
+            .is_none());
+        let mut episode =
+            LearningEpisode::from_resolved(identity, intent, BoundedSupportSet::new(), &trained)
+                .unwrap();
+        episode.tier = EvidenceTier::Gold;
+        episode.attribution = AttributionQuality::Local;
+        episode.effect = Some(MeasuredEffect {
+            utility_delta: 0.20,
+            confidence: 0.90,
+        });
+        episode.rlcd_feedback = Some(RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 2,
+            pressure_before: 0.20,
+            effective: true,
+            utility: 0.20,
+            quality: 0.90,
+        });
+        UnifiedLearner.apply(&mut learning, episode).unwrap();
+        assert_eq!(learning.rlcd_summary().useful_observations, 1);
+        assert_eq!(learning.action_authority(), 0.5);
+    }
+
+    #[test]
+    fn a_measured_window_reaches_the_applied_candidate_and_stays_bronze() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity,
+            CognitiveProcessTarget, ExpectedOutcome, IntentRationale, OutcomeDirection,
+            ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::telemetry_medallion::{
+            EvidenceProvenance, EvidenceTier, TelemetryContextSummary, TelemetryOutcomeSample,
+        };
+        use crate::engine::unified_cognitive_learning::{UnifiedLearner, UnifiedLearningState};
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 8, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let mut context = CognitiveDecisionContext::try_new(
+            identity,
+            intent,
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: crate::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap();
+        context.stamp_materialization(91, "materialized");
+        let materialization_id = context.materialization_id().unwrap();
+        context.stamp_admission(admission_id_for(materialization_id, "admitted"), "admitted");
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                4,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "applied",
+            )
+            .with_cognitive_context(context),
+        );
+        events.stamp_execution_lineage();
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+        assert!(ledger.learning_ready(4).is_empty());
+
+        let pre = TelemetryContextSummary {
+            cycle: 4,
+            timestamp_unix: 1_760_000_004,
+            workload: "idle".to_string(),
+            memory_pressure: 0.40,
+            fluidity_score: 0.90,
+            ..TelemetryContextSummary::default()
+        };
+        let post = TelemetryContextSummary {
+            cycle: 7,
+            timestamp_unix: 1_760_000_007,
+            workload: "idle".to_string(),
+            memory_pressure: 0.30,
+            fluidity_score: 0.90,
+            ..TelemetryContextSummary::default()
+        };
+        let outcome = ObservedOutcome::measured(
+            7,
+            settled.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 4,
+                    closed_cycle: 7,
+                    horizon_cycles: 3,
+                },
+                0.20,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Gold,
+            ),
+        )
+        .expect("measured window");
+        assert!(ledger.attach_observed_outcome(outcome));
+        ledger.attribute_attached_outcomes();
+        let original = ledger.learning_pending.back().unwrap().clone();
+        assert!(original.empirical_intervention_eligible());
+        for case in 0..7 {
+            let mut bad = original.clone();
+            match case {
+                0 => bad.envelope.id = DecisionId(original.id.0 + 1),
+                1 => {
+                    bad.settled_cycle =
+                        original.envelope.receipt.as_ref().unwrap().observed_cycle - 1
+                }
+                2 => bad.lifecycle = DecisionLifecycle::Executing,
+                3 => bad.envelope.lifecycle = DecisionLifecycle::Failed,
+                4 => {
+                    bad.envelope.receipt.as_mut().unwrap().disposition =
+                        ExecutionDisposition::Reverted
+                }
+                5 => bad.envelope.empirical_conflict = true,
+                _ => bad.envelope.receipt.as_mut().unwrap().receipt_id = 0,
+            }
+            assert!(!bad.empirical_intervention_eligible());
+            let descriptive = bad.to_unified_learning_episode().unwrap();
+            assert_eq!(
+                descriptive.attribution,
+                crate::engine::unified_cognitive_learning::AttributionQuality::ImportedOrUnknown
+            );
+            assert!(descriptive.effect.is_none(), "forged case {case}");
+            assert_eq!(
+                descriptive.gate,
+                crate::engine::unified_cognitive_learning::GateOutcome::Failed,
+                "an impossible Applied terminal cannot train an admitted actuator gate"
+            );
+        }
+        let mut ready = ledger.learning_ready(7);
+        assert_eq!(ready.len(), 1);
+        let episode = ready.remove(0);
+        assert_eq!(episode.materialization_id, Some(materialization_id));
+        assert!(episode.admission_id.is_some());
+        assert_eq!(episode.execution_result, "applied");
+        assert!(episode.execution_id.is_some());
+        assert_eq!(episode.tier, EvidenceTier::Bronze);
+        assert!(episode.effect.is_some());
+        let mut learning = UnifiedLearningState::default();
+        UnifiedLearner.apply(&mut learning, episode).unwrap();
+        assert_eq!(learning.rlcd_summary().useful_observations, 0);
+        assert_eq!(learning.action_authority(), 0.5);
+    }
+
+    #[test]
+    fn a_materialization_terminal_does_not_enter_the_learning_handoff() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity,
+            CognitiveProcessTarget, ExpectedOutcome, IntentRationale, OutcomeDirection,
+            ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 8, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let expected = ExpectedOutcome {
+            objective: crate::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 2,
+        };
+        let mut expired = CognitiveDecisionContext::try_new(
+            identity,
+            intent.clone(),
+            BoundedSupportSet::new(),
+            expected.clone(),
+        )
+        .unwrap();
+        expired.stamp_materialization(91, "expired");
+        let mut blocked =
+            CognitiveDecisionContext::try_new(identity, intent, BoundedSupportSet::new(), expected)
+                .unwrap();
+        blocked.stamp_materialization(92, "materialized");
+        blocked.stamp_admission(admission_id_for(92, "not-a-known-gate"), "not-a-known-gate");
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "unified:materialization",
+                "cognitive-core",
+                4,
+                ActuatorDecisionOutcome::Rejected,
+                "materialization",
+                "expired",
+            )
+            .with_cognitive_context(expired),
+        );
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                4,
+                ActuatorDecisionOutcome::Blocked,
+                "admission",
+                "not-a-known-gate",
+            )
+            .with_cognitive_context(blocked),
+        );
+        let mut ledger = DecisionLedger::new();
+        ledger.ingest_cycle_events(&mut events);
+        let ready = ledger.learning_ready(4);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].materialization_id, Some(92));
+        assert!(ready[0].admission_id.is_some());
+        assert!(ready[0].execution_id.is_none());
+        assert_eq!(ledger.learning_pending_len(), 1);
     }
 
     #[test]
@@ -3459,6 +6048,35 @@ mod tests {
     }
 
     #[test]
+    fn staggered_rival_discounts_the_first_window_before_the_rival_closes() {
+        let mut ledger = DecisionLedger::new();
+        let a = applied_episode(&mut ledger, 10);
+        let b = applied_episode(&mut ledger, 11);
+        let pre = context(10, 0.50);
+        let post = context(13, 0.38);
+        let a_outcome = measured(71, a.id, &pre, &post, 3).with_intervention_overlap(true);
+        assert!(ledger.attach_observed_outcome(a_outcome));
+        ledger.attribute_attached_outcomes();
+        let first = ledger.attributed_outcome(a.id).unwrap().clone();
+        assert!(
+            matches!(first.attribution_confidence(), AttributionConfidence::Known(c) if c < 0.93)
+        );
+
+        assert!(ledger.attach_observed_outcome(measured(
+            72,
+            b.id,
+            &context(11, 0.50),
+            &context(14, 0.38),
+            3,
+        )));
+        ledger.attribute_attached_outcomes();
+        assert_eq!(ledger.attributed_outcome(a.id), Some(&first));
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert_eq!(restored.attributed_outcome(a.id), Some(&first));
+    }
+
+    #[test]
     fn rollback_parent_lookup_matches_the_same_pid_across_target_renderings() {
         let mut ledger = DecisionLedger::new();
         let applied = applied_episode(&mut ledger, 10);
@@ -3621,6 +6239,35 @@ mod tests {
             .expect("replacement measurement is re-attributed")
             .effect();
         assert_ne!(second_effect, first_effect);
+    }
+
+    #[test]
+    fn a_later_actuation_does_not_replace_the_measurement_learning_still_owns() {
+        let mut ledger = DecisionLedger::new();
+        let episode = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.62);
+        let first_post = context(13, 0.80);
+        let original = measured(9, episode.id, &pre, &first_post, 3);
+        assert!(ledger.attach_observed_outcome(original.clone()));
+
+        let recovery_post = context(16, 0.40);
+        assert!(ledger.attach_observed_outcome(measured(
+            10,
+            episode.id,
+            &first_post,
+            &recovery_post,
+            3,
+        )));
+        assert_eq!(ledger.later_actuation_measurement_retained_total(), 1);
+        assert_eq!(
+            ledger
+                .recent()
+                .back()
+                .and_then(|episode| episode.envelope.observed_outcome.as_ref()),
+            Some(&original),
+            "the rollback window is a second actuation and keeps the first measurement"
+        );
+        assert_eq!(ledger.observed_outcomes_unmatched_total(), 0);
     }
 
     #[test]
@@ -4031,15 +6678,661 @@ mod tests {
         let before = ledger.revision();
         let pre = context(10, 0.62);
         let post = context(13, 0.41);
+        assert!(!ledger.attach_observed_outcome(measured(9, id, &pre, &post, 3)));
+        assert!(
+            ledger.pending(id).unwrap().observed_outcome.is_none(),
+            "a proposal alone has no authority to claim a real local measurement"
+        );
+        assert!(ledger.record_execution(
+            id,
+            ExecutionReceipt {
+                receipt_id: 99,
+                disposition: ExecutionDisposition::Applied,
+                observed_cycle: 10,
+                attribution: Some(ReceiptAttribution::local("actuation-broker")),
+                ..ExecutionReceipt::default()
+            }
+        ));
         assert!(ledger.attach_observed_outcome(measured(9, id, &pre, &post, 3)));
         assert_ne!(
             ledger.revision(),
             before,
-            "a measurement can arrive before settle; the token must still move"
+            "a locally receipted measurement can arrive before settle"
         );
         assert!(ledger
             .pending(id)
             .is_some_and(|envelope| envelope.observed_outcome.is_some()));
+    }
+
+    #[test]
+    fn blocked_and_other_nonapplied_receipts_cannot_own_local_causality_or_rival_discount() {
+        let mut ledger = DecisionLedger::new();
+        let pre = context(10, 0.50);
+        let post = context(13, 0.30);
+        let mut applied = CycleDecisionEvents::default();
+        applied.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:123",
+            10,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "kernel write confirmed",
+        ));
+        let actual = ledger.ingest_cycle_events(&mut applied).remove(0);
+        let local = measured(100, actual.id, &pre, &post, 3);
+        assert!(ledger.attach_observed_outcome(local));
+
+        for outcome in [
+            ActuatorDecisionOutcome::Blocked,
+            ActuatorDecisionOutcome::NoOp,
+            ActuatorDecisionOutcome::Failed,
+            ActuatorDecisionOutcome::Rejected,
+            ActuatorDecisionOutcome::Vetoed,
+        ] {
+            let mut events = CycleDecisionEvents::default();
+            events.push(ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "Editor:pid:123",
+                10,
+                outcome,
+                "actuation-broker",
+                "not applied",
+            ));
+            let refused = ledger.ingest_cycle_events(&mut events).remove(0);
+            let fake = measured(1000 + refused.id.0, refused.id, &pre, &post, 3);
+            assert!(!ledger.attach_observed_outcome(fake));
+            assert!(ledger
+                .recent()
+                .iter()
+                .find(|episode| episode.id == refused.id)
+                .unwrap()
+                .envelope
+                .observed_outcome
+                .is_none());
+            assert!(ledger.attributed_outcome(refused.id).is_none());
+        }
+        ledger.attribute_attached_outcomes();
+        let attributed = ledger
+            .attributed_outcome(actual.id)
+            .expect("local applied authority");
+        assert!(
+            attributed.competing_actions().is_empty(),
+            "withheld/no-op/failed actions cannot discount a real cohort"
+        );
+
+        // An external *Applied* action can be a conservative competitor,
+        // unlike a Blocked/no-op, but cannot receive Apollo's causal credit.
+        let imported = ledger.propose(DecisionProposal {
+            action_key: "boost:Editor".into(),
+            proposed_cycle: 10,
+            ..DecisionProposal::default()
+        });
+        assert!(ledger.record_execution(
+            imported,
+            ExecutionReceipt {
+                receipt_id: 10,
+                disposition: ExecutionDisposition::Applied,
+                attribution: Some(ReceiptAttribution::Imported),
+                observed_cycle: 10,
+                ..ExecutionReceipt::default()
+            }
+        ));
+        ledger.settle(imported, 10).unwrap();
+        assert!(ledger.attach_observed_outcome(measured(222, imported, &pre, &post, 3)));
+        ledger.attribute_attached_outcomes();
+        assert!(ledger.attributed_outcome(imported).is_none());
+    }
+
+    #[test]
+    fn nonlocal_blocked_control_remains_descriptive_and_reverted_local_remains_measurable() {
+        let pre = context(20, 0.50);
+        let post = context(23, 0.40);
+        let mut ledger = DecisionLedger::new();
+        let mut blocked = CycleDecisionEvents::default();
+        blocked.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:123",
+            20,
+            ActuatorDecisionOutcome::Blocked,
+            "native-predictive-gate",
+            "withheld",
+        ));
+        let control = ledger.ingest_cycle_events(&mut blocked).remove(0);
+        let synthetic = ObservedOutcome::measured(
+            50,
+            control.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 20,
+                    closed_cycle: 23,
+                    horizon_cycles: 3,
+                },
+                0.0,
+                0.95,
+                EvidenceProvenance::SyntheticCounter,
+                EvidenceTier::Bronze,
+            ),
+        )
+        .unwrap();
+        assert!(ledger.attach_observed_outcome(synthetic));
+        ledger.attribute_attached_outcomes();
+        assert!(
+            ledger.attributed_outcome(control.id).is_none(),
+            "descriptive no-action control is not a causal result"
+        );
+        assert!(!ledger.recent().back().unwrap().authority_eligible);
+
+        let mut reverted = CycleDecisionEvents::default();
+        reverted.push(ActuatorDecisionEvent::local(
+            "boost:effect_reconcile",
+            "pid:123",
+            20,
+            ActuatorDecisionOutcome::Reverted,
+            "effect-ledger-reconcile",
+            "TTL undo confirmed",
+        ));
+        let recovery = ledger.ingest_cycle_events(&mut reverted).remove(0);
+        assert!(
+            !recovery.authority_eligible,
+            "recovery is not an Applied boost"
+        );
+        assert!(recovery.empirical_intervention_eligible());
+        assert!(ledger.attach_observed_outcome(measured(51, recovery.id, &pre, &post, 3)));
+        ledger.attribute_attached_outcomes();
+        assert!(
+            ledger.attributed_outcome(recovery.id).is_some(),
+            "genuine local reversible recovery still receives a measured window"
+        );
+        assert!(ledger.attributed_outcome(control.id).is_none());
+    }
+
+    #[test]
+    fn restored_blocked_local_window_and_ack_cannot_resurrect_causal_credit() {
+        let pre = context(10, 0.52);
+        let post = context(13, 0.21);
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:123",
+            10,
+            ActuatorDecisionOutcome::Blocked,
+            "native-predictive-gate",
+            "withheld",
+        ));
+        let blocked = ledger.ingest_cycle_events(&mut events).remove(0);
+        let forged = measured(91, blocked.id, &pre, &post, 3);
+        let bogus_attribution =
+            crate::engine::credit_assignment::attribute(&forged, &[forged.clone()]);
+        let recent = ledger.recent.back_mut().unwrap();
+        recent.envelope.observed_outcome = Some(forged.clone());
+        recent.envelope.attributed_outcome = Some(bogus_attribution);
+        recent.envelope.empirical_closure = EmpiricalClosure::Measured;
+        ledger.learning_acks.push_back(super::LearningAckFinality {
+            decision_id: blocked.id,
+            observed_outcome: Some(forged),
+            empirical_closure: EmpiricalClosure::Measured,
+        });
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let envelope = &restored.recent().back().unwrap().envelope;
+        assert_eq!(envelope.lifecycle, DecisionLifecycle::Blocked);
+        assert!(envelope.observed_outcome.is_none());
+        assert!(envelope.attributed_outcome.is_none());
+        assert_eq!(envelope.empirical_closure, EmpiricalClosure::Censored);
+        assert!(restored.attributed_outcome(blocked.id).is_none());
+        assert!(
+            restored
+                .learning_acks
+                .iter()
+                .find(|ack| ack.decision_id == blocked.id)
+                .unwrap()
+                .observed_outcome
+                .is_none(),
+            "invalid ACK cannot revive a blocked measurement"
+        );
+    }
+
+    #[test]
+    fn restored_mixed_owner_views_refuse_valid_looking_local_ack_on_invalid_pending_copy() {
+        let mut ledger = DecisionLedger::new();
+        let actual = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.50);
+        let post = context(13, 0.29);
+        let outcome = measured(181, actual.id, &pre, &post, 3);
+        assert!(ledger.attach_observed_outcome(outcome.clone()));
+        ledger.attribute_attached_outcomes();
+        assert!(ledger.attributed_outcome(actual.id).is_some());
+
+        // Malformed checkpoint: an archived local Applied receipt and ACK,
+        // but an additional same-ID pending copy says Blocked. No copy may
+        // borrow the other copy's authority during restart reconciliation.
+        let mut forged_pending = actual.envelope.clone();
+        forged_pending.lifecycle = DecisionLifecycle::Blocked;
+        forged_pending.receipt.as_mut().unwrap().disposition = ExecutionDisposition::Blocked;
+        forged_pending.observed_outcome = Some(outcome.clone());
+        ledger.pending_order.push_back(actual.id);
+        ledger.pending.insert(actual.id, forged_pending);
+        ledger.learning_acks.push_back(super::LearningAckFinality {
+            decision_id: actual.id,
+            observed_outcome: Some(outcome),
+            empirical_closure: EmpiricalClosure::Measured,
+        });
+
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        for envelope in restored.pending.values().chain(
+            restored
+                .recent
+                .iter()
+                .chain(restored.episodic.iter())
+                .map(|episode| &episode.envelope),
+        ) {
+            if envelope.id == actual.id {
+                assert!(envelope.observed_outcome.is_none());
+                assert!(envelope.attributed_outcome.is_none());
+                assert_eq!(envelope.empirical_closure, EmpiricalClosure::Censored);
+            }
+        }
+        assert!(restored.attributed_outcome(actual.id).is_none());
+        assert!(restored
+            .learning_acks
+            .iter()
+            .find(|ack| ack.decision_id == actual.id)
+            .unwrap()
+            .observed_outcome
+            .is_none());
+    }
+
+    #[test]
+    fn restored_imported_vs_local_or_dropped_blocked_copy_cannot_promote_causal_ack() {
+        for imported_recent in [true, false] {
+            let mut ledger = DecisionLedger::new();
+            let actual = applied_episode(&mut ledger, 10);
+            let pre = context(10, 0.48);
+            let post = context(13, 0.24);
+            let outcome = measured(181, actual.id, &pre, &post, 3);
+
+            // Persist an ObservedLocal outcome in only one of the archived
+            // views. The other same-ID view has contradictory authority.
+            let recent = ledger.recent.back_mut().unwrap();
+            recent.envelope.observed_outcome = Some(outcome.clone());
+            recent.envelope.empirical_closure = EmpiricalClosure::Measured;
+            if imported_recent {
+                recent.envelope.receipt.as_mut().unwrap().attribution =
+                    Some(ReceiptAttribution::Imported);
+            } else {
+                let episodic = ledger.episodic.back_mut().unwrap();
+                episodic.envelope.lifecycle = DecisionLifecycle::Blocked;
+                episodic.envelope.receipt.as_mut().unwrap().disposition =
+                    ExecutionDisposition::Blocked;
+                // The invalid episodic copy will be dropped during restore;
+                // its disagreement must still veto the surviving local ACK.
+            }
+            ledger.learning_acks.push_back(super::LearningAckFinality {
+                decision_id: actual.id,
+                observed_outcome: Some(outcome),
+                empirical_closure: EmpiricalClosure::Measured,
+            });
+            let restored: DecisionLedger =
+                serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+            for episode in restored.recent.iter().chain(restored.episodic.iter()) {
+                if episode.id == actual.id {
+                    assert!(episode.envelope.observed_outcome.is_none());
+                    assert!(episode.envelope.attributed_outcome.is_none());
+                    assert_eq!(
+                        episode.envelope.empirical_closure,
+                        EmpiricalClosure::Censored
+                    );
+                }
+            }
+            let ack = restored
+                .learning_acks
+                .iter()
+                .find(|ack| ack.decision_id == actual.id)
+                .expect("restored finality remains countable");
+            assert!(ack.observed_outcome.is_none());
+            assert_eq!(ack.empirical_closure, EmpiricalClosure::Censored);
+            assert!(restored.attributed_outcome(actual.id).is_none());
+        }
+    }
+
+    #[test]
+    fn restored_same_decision_id_different_target_cannot_steal_local_observation() {
+        let mut ledger = DecisionLedger::new();
+        let actual = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.53);
+        let post = context(13, 0.21);
+        let outcome = measured(345, actual.id, &pre, &post, 3);
+        assert!(ledger.attach_observed_outcome(outcome.clone()));
+        ledger.learning_acks.push_back(super::LearningAckFinality {
+            decision_id: actual.id,
+            observed_outcome: Some(outcome),
+            empirical_closure: EmpiricalClosure::Measured,
+        });
+        ledger.episodic.back_mut().unwrap().envelope.target = "OtherApplication:pid:999".into();
+
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored
+            .recent()
+            .iter()
+            .chain(restored.episodic().iter())
+            .filter(|episode| episode.id == actual.id)
+            .all(|episode| episode.envelope.observed_outcome.is_none()
+                && episode.envelope.attributed_outcome.is_none()
+                && episode.envelope.empirical_closure == EmpiricalClosure::Censored));
+        assert!(restored.attributed_outcome(actual.id).is_none());
+        assert!(restored
+            .learning_acks
+            .iter()
+            .find(|ack| ack.decision_id == actual.id)
+            .unwrap()
+            .observed_outcome
+            .is_none());
+    }
+
+    #[test]
+    fn restored_same_decision_id_conflicting_emitter_must_censor_local_credit() {
+        let mut ledger = DecisionLedger::new();
+        let actual = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.53);
+        let post = context(13, 0.21);
+        let outcome = measured(345, actual.id, &pre, &post, 3);
+        assert!(ledger.attach_observed_outcome(outcome.clone()));
+        ledger.learning_acks.push_back(super::LearningAckFinality {
+            decision_id: actual.id,
+            observed_outcome: Some(outcome),
+            empirical_closure: EmpiricalClosure::Measured,
+        });
+        // The same DecisionId and local execution receipt, but two different
+        // experimental correlation identities, are NOT the same outcome.
+        ledger
+            .episodic
+            .back_mut()
+            .unwrap()
+            .envelope
+            .ledger_correlation = Some(9_223_372_036_854_775_810);
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored
+            .recent()
+            .iter()
+            .chain(restored.episodic().iter())
+            .filter(|episode| episode.id == actual.id)
+            .all(|episode| episode.envelope.empirical_conflict
+                && !episode.authority_eligible
+                && episode.envelope.observed_outcome.is_none()
+                && episode.envelope.attributed_outcome.is_none()));
+        assert!(restored.attributed_outcome(actual.id).is_none());
+    }
+
+    #[test]
+    fn restored_outer_inner_identity_mismatch_cannot_launder_local_measurement() {
+        let mut ledger = DecisionLedger::new();
+        let actual = applied_episode(&mut ledger, 10);
+        let outcome = measured(345, actual.id, &context(10, 0.53), &context(13, 0.21), 3);
+        assert!(ledger.attach_observed_outcome(outcome));
+        let clean: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(clean.attributed_outcome(actual.id).is_some());
+        for episode in ledger
+            .recent
+            .iter_mut()
+            .chain(ledger.episodic.iter_mut())
+            .chain(ledger.learning_pending.iter_mut())
+        {
+            if episode.id == actual.id {
+                episode.envelope.id = DecisionId(actual.id.0 + 100);
+            }
+        }
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored
+            .recent()
+            .iter()
+            .any(|episode| episode.id == actual.id));
+        assert!(restored
+            .recent()
+            .iter()
+            .chain(restored.episodic().iter())
+            .filter(|episode| episode.id == actual.id)
+            .all(|episode| episode.envelope.empirical_conflict
+                && !episode.authority_eligible
+                && episode.envelope.observed_outcome.is_none()));
+        assert!(restored.attributed_outcome(actual.id).is_none());
+    }
+
+    #[test]
+    fn restored_conflicting_nonlocal_ack_is_censored_with_its_envelopes() {
+        let mut ledger = DecisionLedger::new();
+        let local = applied_episode(&mut ledger, 10);
+        ledger
+            .recent
+            .back_mut()
+            .unwrap()
+            .envelope
+            .receipt
+            .as_mut()
+            .unwrap()
+            .attribution = Some(ReceiptAttribution::Imported);
+        let pre = context(10, 0.54);
+        let post = context(13, 0.44);
+        let synthetic = ObservedOutcome::measured(
+            817,
+            local.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                0.0,
+                0.93,
+                EvidenceProvenance::SyntheticCounter,
+                EvidenceTier::Bronze,
+            ),
+        )
+        .unwrap();
+        ledger.learning_acks.push_back(super::LearningAckFinality {
+            decision_id: local.id,
+            observed_outcome: Some(synthetic),
+            empirical_closure: EmpiricalClosure::Measured,
+        });
+        let restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored
+            .recent()
+            .iter()
+            .chain(restored.episodic().iter())
+            .all(|episode| episode.envelope.empirical_conflict
+                && episode.envelope.observed_outcome.is_none()
+                && episode.envelope.empirical_closure == EmpiricalClosure::Censored));
+        let ack = restored
+            .learning_acks
+            .iter()
+            .find(|entry| entry.decision_id == local.id)
+            .unwrap();
+        assert!(ack.observed_outcome.is_none());
+        assert_eq!(ack.empirical_closure, EmpiricalClosure::Censored);
+    }
+
+    #[test]
+    fn restore_conflict_without_ack_remains_censored_after_late_attach_and_second_restart() {
+        let mut ledger = DecisionLedger::new();
+        let local = applied_episode(&mut ledger, 10);
+        // Same DecisionId, both Applied, but one view claims an imported
+        // receipt. This malformed checkpoint does not contain an ACK or an
+        // observation yet, so an ordinary Censored state is insufficient.
+        ledger
+            .recent
+            .back_mut()
+            .unwrap()
+            .envelope
+            .receipt
+            .as_mut()
+            .unwrap()
+            .attribution = Some(ReceiptAttribution::Imported);
+        let mut restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        for episode in restored.recent().iter().chain(restored.episodic().iter()) {
+            assert!(episode.envelope.empirical_conflict);
+            assert!(!episode.authority_eligible);
+            assert_eq!(
+                episode.envelope.empirical_closure,
+                EmpiricalClosure::Censored
+            );
+        }
+        let pre = context(10, 0.55);
+        let post = context(13, 0.31);
+        let valid_late = measured(333, local.id, &pre, &post, 3);
+        assert!(!restored.attach_observed_outcome(valid_late.clone()));
+        restored.attribute_attached_outcomes();
+        assert!(restored.attributed_outcome(local.id).is_none());
+
+        let mut second: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+        assert!(!second.attach_observed_outcome(valid_late));
+        assert!(second
+            .recent()
+            .iter()
+            .chain(second.episodic().iter())
+            .all(|episode| episode.envelope.empirical_conflict
+                && !episode.authority_eligible
+                && episode.envelope.observed_outcome.is_none()));
+    }
+
+    #[test]
+    fn restored_conflicted_pending_applied_never_reenters_episodic_on_settle() {
+        let mut ledger = DecisionLedger::new();
+        let original = applied_episode(&mut ledger, 10);
+        let pending = original.envelope.clone();
+        assert!(pending.lifecycle.is_terminal());
+        ledger.pending.insert(original.id, pending);
+        ledger.pending_order.push_back(original.id);
+        // Two persisted views claim opposite owners of the same DecisionId.
+        ledger
+            .recent
+            .back_mut()
+            .unwrap()
+            .envelope
+            .receipt
+            .as_mut()
+            .unwrap()
+            .attribution = Some(ReceiptAttribution::Imported);
+        let mut restored: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&ledger).unwrap()).unwrap();
+        assert!(restored.pending[&original.id].empirical_conflict);
+        let episodic_before = restored.episodic.len();
+        let terminal = restored.settle(original.id, 13).expect("terminal pending");
+        assert!(terminal.envelope.empirical_conflict);
+        assert!(!terminal.authority_eligible);
+        assert_eq!(
+            terminal.envelope.empirical_closure,
+            EmpiricalClosure::Censored
+        );
+        assert_eq!(restored.episodic.len(), episodic_before);
+        assert!(restored
+            .recent()
+            .back()
+            .is_some_and(|episode| episode.id == original.id && !episode.authority_eligible));
+        let second: DecisionLedger =
+            serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
+        assert!(second
+            .recent()
+            .iter()
+            .filter(|episode| episode.id == original.id)
+            .all(|episode| episode.envelope.empirical_conflict && !episode.authority_eligible));
+    }
+
+    #[test]
+    fn malformed_late_observation_fails_validation_but_ordinary_censor_can_be_corrected() {
+        let mut ledger = DecisionLedger::new();
+        let applied = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.55);
+        let post = context(13, 0.31);
+        let original = measured(333, applied.id, &pre, &post, 3);
+        let mut corrupted = serde_json::to_value(&original).unwrap();
+        corrupted["timestamp-unix"] = serde_json::json!(0);
+        let forged: ObservedOutcome = serde_json::from_value(corrupted).unwrap();
+        assert!(forged.validate().is_err());
+        assert!(!ledger.attach_observed_outcome(forged));
+        assert!(ledger.attributed_outcome(applied.id).is_none());
+        assert!(ledger
+            .recent()
+            .back()
+            .unwrap()
+            .envelope
+            .observed_outcome
+            .is_none());
+
+        // Ordinary missing observation is a censor, not a provenance
+        // contradiction; it may still be corrected before an ACK.
+        assert!(ledger.censor_empirical_outcome(applied.id));
+        assert!(ledger.attach_observed_outcome(original));
+        ledger.attribute_attached_outcomes();
+        assert!(ledger.attributed_outcome(applied.id).is_some());
+    }
+
+    #[test]
+    fn cancelled_local_reverted_hand_off_does_not_wait_for_forbidden_causal_attribution() {
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:effect_reconcile",
+            "pid:123",
+            20,
+            ActuatorDecisionOutcome::Reverted,
+            "effect-ledger-reconcile",
+            "TTL undo observed",
+        ));
+        let mut ledger = DecisionLedger::new();
+        let mut restored_recovery = ledger.ingest_cycle_events(&mut events).remove(0);
+        restored_recovery.envelope.exploration = Some(Default::default());
+        assert!(!restored_recovery.empirical_intervention_eligible());
+        assert!(super::learning_episode_ready(&restored_recovery, 22));
+        assert!(restored_recovery.envelope.observed_outcome.is_none());
+    }
+
+    #[test]
+    fn imported_or_unattributed_applied_handoff_never_waits_for_forbidden_attribution() {
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            action_key: "boost:imported".into(),
+            proposed_cycle: 10,
+            ..DecisionProposal::default()
+        });
+        assert!(ledger.record_execution(
+            id,
+            ExecutionReceipt {
+                receipt_id: 92,
+                disposition: ExecutionDisposition::Applied,
+                attribution: Some(ReceiptAttribution::Imported),
+                observed_cycle: 10,
+                ..ExecutionReceipt::default()
+            }
+        ));
+        let imported = ledger.settle(id, 10).unwrap();
+        assert!(!imported.empirical_intervention_eligible());
+        assert!(super::learning_episode_ready(&imported, 12));
+
+        let pre = context(10, 0.60);
+        let post = context(13, 0.50);
+        assert!(ledger.attach_observed_outcome(measured(92, id, &pre, &post, 3)));
+        ledger.attribute_attached_outcomes();
+        let archived = ledger.recent.back().unwrap();
+        assert_eq!(
+            archived.envelope.empirical_closure,
+            EmpiricalClosure::Measured
+        );
+        assert!(archived.envelope.attributed_outcome.is_none());
+        assert!(
+            super::learning_episode_ready(archived, 13),
+            "descriptive imported window cannot deadlock learning finality"
+        );
     }
 
     #[test]
@@ -4893,6 +8186,214 @@ mod tests {
     }
 
     #[test]
+    fn pass21_coordinated_root_must_not_promote_imported_rsi_overlay_or_late_async_as_physical_pair(
+    ) {
+        // main.rs pushes RSI overlays into this SAME CycleDecisionEvents
+        // before invoking coordinated_action_event. An imported RSI canary
+        // signal is not a second locally executed XNU treatment.
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:321",
+            27,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "native readback",
+        ));
+        events.push(ActuatorDecisionEvent::imported(
+            "rsi:zone_alpha@delta",
+            "candidate:88",
+            27,
+            ActuatorDecisionOutcome::Applied,
+            "canary treatment overlay",
+        ));
+        assert!(
+            coordinated_action_event(&events, 27).is_none(),
+            "imported overlay is observational, never a second native Applied cohort member"
+        );
+
+        // A terminal async delivery from an earlier proposal cannot share
+        // this tick's strict preaction baseline with a new native write.
+        let mut async_late = ActuatorDecisionEvent::local(
+            "predictive_purge:maintenance",
+            "host",
+            26,
+            ActuatorDecisionOutcome::Applied,
+            "async-worker",
+            "completed now",
+        );
+        async_late.observed_cycle = 27;
+        async_late.asynchronous_command = true;
+        let mut late_events = CycleDecisionEvents::default();
+        late_events.push(ActuatorDecisionEvent::local(
+            "boost:Editor",
+            "Editor:pid:321",
+            27,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "native readback",
+        ));
+        late_events.push(async_late);
+        assert!(
+            coordinated_action_event(&late_events, 27).is_none(),
+            "a late async completion has no same-cycle physical preaction baseline"
+        );
+
+        // Conversely, TWO separately locally executed actions in the same
+        // cycle retain a correctly scoped composite observation.
+        late_events.push(ActuatorDecisionEvent::local(
+            "freeze:other",
+            "Worker:pid:999",
+            27,
+            ActuatorDecisionOutcome::Applied,
+            "actuation-broker",
+            "native ACK",
+        ));
+        let valid = coordinated_action_event(&late_events, 27)
+            .expect("two same-cycle native local applications are a valid aggregate");
+        assert_eq!(valid.proposal.action_key, "coordinated:boost+freeze");
+        assert_eq!(valid.proposal.hierarchy.cohort, 27);
+    }
+
+    #[test]
+    fn pass21_coordinated_receipt_must_not_collapse_distinct_pid_treatments_of_same_family() {
+        let mut events = CycleDecisionEvents::default();
+        for (name, target) in [
+            ("boost:Editor", "Editor:pid:100"),
+            ("boost:Editor", "Editor:pid:200"),
+            ("freeze:Worker", "Worker:pid:300"),
+        ] {
+            events.push(ActuatorDecisionEvent::local(
+                name,
+                target,
+                42,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "separately applied native treatment",
+            ));
+        }
+        assert!(coordinated_action_event(&events, 42).is_none(),
+            "two separate PID incarnations of the same Boost family cannot disappear into a fabricated two-member coordinated treatment");
+        // The owner can still give each real root its own exact receipt.
+        // One physical member per family is a legitimate composite.
+        let mut single_per_family = CycleDecisionEvents::default();
+        for event in events
+            .as_slice()
+            .iter()
+            .take(1)
+            .chain(events.as_slice().iter().skip(2))
+        {
+            single_per_family.push(event.clone());
+        }
+        let compound = coordinated_action_event(&single_per_family, 42)
+            .expect("one exact original local applied receipt per actuator family");
+        assert_eq!(compound.proposal.action_key, "coordinated:boost+freeze");
+    }
+
+    #[test]
+    fn pass21_coordinated_composite_must_not_truncate_member_identity_when_target_is_bounded() {
+        let mut events = CycleDecisionEvents::default();
+        for (family, byte) in [("boost", 'B'), ("freeze", 'F'), ("throttle", 'T')] {
+            events.push(ActuatorDecisionEvent::local(
+                format!("{family}:{}", byte.to_string().repeat(120)),
+                format!("process:pid:{}", byte as u32),
+                77,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "real isolated local receipt",
+            ));
+        }
+        let total_member_bytes = events
+            .as_slice()
+            .iter()
+            .map(|event| event.proposal.action_key.len())
+            .sum::<usize>()
+            + events.len()
+            - 1;
+        assert!(total_member_bytes > super::MAX_TARGET_CHARS);
+        assert!(coordinated_action_event(&events, 77).is_none(),
+            "a bounded composite cannot credit three real members while silently omitting an unrepresentable action from its identity");
+
+        let mut short = CycleDecisionEvents::default();
+        for (family, pid) in [("boost", 100), ("freeze", 200)] {
+            short.push(ActuatorDecisionEvent::local(
+                format!("{family}:Editor"),
+                format!("pid:{pid}"),
+                77,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "native ACK",
+            ));
+        }
+        let valid = coordinated_action_event(&short, 77).expect("bounded exact member set");
+        assert_eq!(
+            valid.proposal.target,
+            format!(
+                "{}{}",
+                super::coordinated_member_signature("boost:Editor", "pid:100"),
+                super::coordinated_member_signature("freeze:Editor", "pid:200"),
+            )
+        );
+    }
+
+    #[test]
+    fn pass21_coordinated_physical_membership_must_distinguish_same_action_names_across_pids() {
+        let composite = |pid: u32| {
+            let mut events = CycleDecisionEvents::default();
+            events.push(ActuatorDecisionEvent::local(
+                "boost:Editor",
+                format!("Editor:pid:{pid}"),
+                87,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "native ACK",
+            ));
+            events.push(ActuatorDecisionEvent::local(
+                "freeze:Worker",
+                "Worker:pid:700",
+                87,
+                ActuatorDecisionOutcome::Applied,
+                "actuation-broker",
+                "native ACK",
+            ));
+            coordinated_action_event(&events, 87).expect("valid local two-family cohort")
+        };
+        let original = composite(101);
+        let different_pid = composite(202);
+        assert_eq!(
+            original.proposal.action_key, different_pid.proposal.action_key,
+            "human-readable action families may be identical"
+        );
+        assert_ne!(original.proposal.target, different_pid.proposal.target,
+            "two different physical PID memberships must not be assigned the same composite identity");
+        assert_eq!(original.outcome, ActuatorDecisionOutcome::Applied);
+    }
+
+    #[test]
+    fn pending_without_correlation_is_rejected_without_an_execution_receipt() {
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "markov_prewarm:predicted_app",
+            "Terminal",
+            4,
+            ActuatorDecisionOutcome::Pending,
+            "focus-markov",
+            "teacher evidence",
+        ));
+
+        let episodes = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(episodes.len(), 1);
+        assert!(episodes[0].envelope.receipt.is_none());
+        assert_eq!(episodes[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert_eq!(
+            episodes[0].envelope.terminal_reason,
+            "pending event missing correlation"
+        );
+        assert!(!episodes[0].authority_eligible);
+    }
+
+    #[test]
     fn pending_command_completion_reuses_one_decision_id_across_cycles() {
         let mut ledger = DecisionLedger::new();
         let mut launched = CycleDecisionEvents::default();
@@ -4933,6 +8434,343 @@ mod tests {
         assert_eq!(episodes[0].settled_cycle, 9);
         assert!(episodes[0].authority_eligible);
         assert!(ledger.pending_for_correlation(41).is_none());
+    }
+
+    #[test]
+    fn typed_async_completion_requires_original_pending_after_expiry_restart_and_replay() {
+        fn launch(correlation: u64, cycle: u64) -> ActuatorDecisionEvent {
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                cycle,
+                ActuatorDecisionOutcome::Pending,
+                "test-async-command",
+                "queued",
+            )
+            .with_correlation(correlation)
+            .with_async_command()
+            .with_expiry(cycle + 2)
+        }
+        fn complete(correlation: u64, cycle: u64, source: &str) -> ActuatorDecisionEvent {
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                cycle,
+                ActuatorDecisionOutcome::Applied,
+                source,
+                "physical worker exit 0",
+            )
+            .with_correlation(correlation)
+            .with_async_command()
+        }
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(launch(111, 7));
+        assert!(ledger.ingest_cycle_events(&mut events).is_empty());
+        let id = ledger.pending_for_correlation(111).unwrap();
+        events.push(complete(111, 8, "test-async-command"));
+        let accepted = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0].id, id);
+        assert!(accepted[0].authority_eligible);
+        // Same reported physical completion cannot now create a second action.
+        events.push(complete(111, 9, "test-async-command"));
+        let replay = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(replay[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(replay[0].envelope.receipt.is_none());
+
+        events.push(launch(112, 10));
+        ledger.ingest_cycle_events(&mut events);
+        assert_eq!(ledger.expire(12), 1);
+        events.push(complete(112, 13, "test-async-command"));
+        let expired = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(expired[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(!expired[0].authority_eligible);
+
+        events.push(launch(113, 14));
+        ledger.ingest_cycle_events(&mut events);
+        let persisted = serde_json::to_string(&ledger).unwrap();
+        let mut restored: DecisionLedger = serde_json::from_str(&persisted).unwrap();
+        assert_eq!(restored.abandon_pending_on_restart(15), 1);
+        events.push(complete(113, 16, "test-async-command"));
+        let after_restart = restored.ingest_cycle_events(&mut events);
+        assert_eq!(
+            after_restart[0].envelope.lifecycle,
+            DecisionLifecycle::Rejected
+        );
+        assert!(after_restart[0].envelope.receipt.is_none());
+    }
+
+    #[test]
+    fn typed_async_poison_can_expire_without_starving_unrelated_pending_jobs() {
+        let mut ledger = DecisionLedger::new();
+        for n in 1..=super::MAX_PENDING_DECISIONS as u64 {
+            let correlation = n + 2_000;
+            let mut events = CycleDecisionEvents::default();
+            events.push(
+                ActuatorDecisionEvent::local(
+                    "predictive_purge:test",
+                    "host",
+                    1,
+                    ActuatorDecisionOutcome::Pending,
+                    "test-async-command",
+                    "queued",
+                )
+                .with_correlation(correlation)
+                .with_async_command()
+                .with_expiry(3),
+            );
+            assert!(ledger.ingest_cycle_events(&mut events).is_empty());
+            events.push(
+                ActuatorDecisionEvent::local(
+                    "predictive_purge:test",
+                    "wrong-host",
+                    2,
+                    ActuatorDecisionOutcome::Applied,
+                    "test-async-command",
+                    "mismatched target",
+                )
+                .with_correlation(correlation)
+                .with_async_command(),
+            );
+            let mismatch = ledger.ingest_cycle_events(&mut events);
+            assert_eq!(mismatch[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+            assert_eq!(ledger.pending_for_correlation(correlation), None);
+            assert_eq!(
+                ledger.expire(3),
+                1,
+                "original physical outcome is not proven"
+            );
+            events.push(
+                ActuatorDecisionEvent::local(
+                    "predictive_purge:test",
+                    "host",
+                    4,
+                    ActuatorDecisionOutcome::Applied,
+                    "test-async-command",
+                    "late worker",
+                )
+                .with_correlation(correlation)
+                .with_async_command(),
+            );
+            let late = ledger.ingest_cycle_events(&mut events);
+            assert_eq!(late[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+            assert!(!late[0].authority_eligible);
+        }
+        assert_eq!(ledger.pending_len(), 0);
+        assert!(
+            ledger.pending_correlations.is_empty(),
+            "typed poison index is bounded"
+        );
+        let mut new_events = CycleDecisionEvents::default();
+        new_events.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                5,
+                ActuatorDecisionOutcome::Pending,
+                "test-async-command",
+                "fresh",
+            )
+            .with_correlation(9_999)
+            .with_async_command(),
+        );
+        assert!(ledger.ingest_cycle_events(&mut new_events).is_empty());
+        assert!(ledger.pending_for_correlation(9_999).is_some());
+    }
+
+    #[test]
+    fn typed_async_exact_emitter_is_mandatory_even_with_matching_key_and_target() {
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                1,
+                ActuatorDecisionOutcome::Pending,
+                "test-async-command",
+                "queued",
+            )
+            .with_correlation(999)
+            .with_async_command(),
+        );
+        ledger.ingest_cycle_events(&mut events);
+        events.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                2,
+                ActuatorDecisionOutcome::Applied,
+                "unrelated-local-emitter",
+                "forged",
+            )
+            .with_correlation(999)
+            .with_async_command(),
+        );
+        let rejected = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(rejected[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(rejected[0].envelope.receipt.is_none());
+        assert_eq!(ledger.pending_for_correlation(999), None);
+    }
+
+    #[test]
+    fn old_pending_checkpoint_without_typed_launch_witness_cannot_authenticate_new_completion() {
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                7,
+                ActuatorDecisionOutcome::Pending,
+                "test-async-command",
+                "queued",
+            )
+            .with_correlation(123)
+            .with_async_command(),
+        );
+        assert!(ledger.ingest_cycle_events(&mut events).is_empty());
+        let serialized = serde_json::to_string(&ledger).unwrap();
+        assert!(serialized.contains("\"asynchronous_launch\":true"));
+        let legacy = serialized.replace("\"asynchronous_launch\":true,", "");
+        let mut restored: DecisionLedger = serde_json::from_str(&legacy).unwrap();
+        assert!(restored.pending_for_correlation(123).is_some());
+        events.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:test",
+                "host",
+                8,
+                ActuatorDecisionOutcome::Applied,
+                "test-async-command",
+                "late worker result",
+            )
+            .with_correlation(123)
+            .with_async_command(),
+        );
+        let result = restored.ingest_cycle_events(&mut events);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(result[0].envelope.receipt.is_none());
+        assert!(!result[0].authority_eligible);
+        assert_eq!(restored.pending_for_correlation(123), None);
+    }
+
+    #[test]
+    fn duplicate_pending_correlation_poison_cannot_reassign_an_applied_receipt() {
+        let mut ledger = DecisionLedger::new();
+        let mut launch = CycleDecisionEvents::default();
+        launch.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:maintenance",
+                "host",
+                7,
+                ActuatorDecisionOutcome::Pending,
+                "maintenance-purge",
+                "queued",
+            )
+            .with_correlation(41),
+        );
+        assert!(ledger.ingest_cycle_events(&mut launch).is_empty());
+        let original = ledger.pending_for_correlation(41).unwrap();
+        launch.push(
+            ActuatorDecisionEvent::local(
+                "boost:Editor",
+                "pid:123",
+                8,
+                ActuatorDecisionOutcome::Pending,
+                "boost",
+                "second pending",
+            )
+            .with_correlation(41),
+        );
+        let duplicate = ledger.ingest_cycle_events(&mut launch);
+        assert_eq!(duplicate.len(), 1);
+        assert_eq!(duplicate[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(!duplicate[0].authority_eligible);
+        assert!(duplicate[0].envelope.receipt.is_none());
+        assert_eq!(ledger.pending_for_correlation(41), None);
+        assert!(ledger.pending(original).unwrap().empirical_conflict);
+
+        // The poison witness survives a checkpoint and cannot be rehabilitated
+        // by a terminal that previously might have been bound to the wrong B.
+        let encoded = serde_json::to_string(&ledger).unwrap();
+        let mut restored: DecisionLedger = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(restored.pending_for_correlation(41), None);
+        let mut completion = CycleDecisionEvents::default();
+        completion.push(
+            ActuatorDecisionEvent::local(
+                "predictive_purge:maintenance",
+                "host",
+                9,
+                ActuatorDecisionOutcome::Applied,
+                "async-command-completion",
+                "exit status 0",
+            )
+            .with_correlation(41),
+        );
+        let rejected = restored.ingest_cycle_events(&mut completion);
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+        assert!(rejected[0].envelope.receipt.is_none());
+        assert!(!rejected[0].authority_eligible);
+        assert!(restored.pending(original).unwrap().empirical_conflict);
+        assert_eq!(restored.pending_for_correlation(41), None);
+        assert_eq!(restored.abandon_pending_on_restart(10), 1);
+    }
+
+    #[test]
+    fn changed_async_target_issuer_or_imported_terminal_never_claims_pending_owner() {
+        use super::HierarchyCoordinates;
+        for mismatch in 0..4 {
+            let mut ledger = DecisionLedger::new();
+            let mut launch = CycleDecisionEvents::default();
+            launch.push(
+                ActuatorDecisionEvent::local(
+                    "predictive_purge:maintenance",
+                    "host",
+                    7,
+                    ActuatorDecisionOutcome::Pending,
+                    "maintenance-purge",
+                    "queued",
+                )
+                .with_correlation(71)
+                .with_hierarchy(HierarchyCoordinates {
+                    cohort: 5,
+                    ..HierarchyCoordinates::default()
+                }),
+            );
+            assert!(ledger.ingest_cycle_events(&mut launch).is_empty());
+            let original = ledger.pending_for_correlation(71).unwrap();
+            let mut completion = ActuatorDecisionEvent::local(
+                "predictive_purge:maintenance",
+                "host",
+                9,
+                ActuatorDecisionOutcome::Applied,
+                "async-command-completion",
+                "complete",
+            )
+            .with_correlation(71)
+            .with_hierarchy(HierarchyCoordinates {
+                cohort: 5,
+                ..HierarchyCoordinates::default()
+            });
+            match mismatch {
+                0 => completion.proposal.action_key = "boost:Editor".into(),
+                1 => completion.proposal.target = "pid:123".into(),
+                2 => completion.proposal.hierarchy.parent = Some(DecisionId(999)),
+                _ => completion.attribution = ReceiptAttribution::Imported,
+            }
+            let mut events = CycleDecisionEvents::default();
+            events.push(completion);
+            let rejected = ledger.ingest_cycle_events(&mut events);
+            assert_eq!(rejected.len(), 1, "case {mismatch}");
+            assert_eq!(rejected[0].envelope.lifecycle, DecisionLifecycle::Rejected);
+            assert!(rejected[0].envelope.receipt.is_none());
+            assert!(!rejected[0].authority_eligible);
+            assert!(ledger.pending(original).unwrap().empirical_conflict);
+            assert_eq!(ledger.pending_for_correlation(71), None);
+        }
     }
 
     #[test]

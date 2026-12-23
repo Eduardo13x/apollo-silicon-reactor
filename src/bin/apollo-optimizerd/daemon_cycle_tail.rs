@@ -180,6 +180,35 @@ const LEASE_COOLDOWN: Duration = Duration::from_secs(2);
 const LEDGER_GRACE: Duration = Duration::from_secs(5);
 const TASK_QOS_OWNER: &str = "acceleration lease: interactive task QoS";
 const NICE_OWNER: &str = "acceleration lease: nice fallback";
+// A retained task port does NOT survive daemon crash as an exact preimage.
+// Keep the TaskQoS/IO lanes withheld until per-flavor fsynced undo+replay
+// exists; NICE retains its independent reversible WAL path below.
+pub(super) const ACCEL_NATIVE_TASK_AND_IO_WAL_READY: bool = false;
+
+fn acceleration_native_veto_reason(
+    admitted: bool,
+    undo_ready: bool,
+    policy: &'static str,
+) -> Option<&'static str> {
+    if !admitted {
+        Some(policy)
+    } else if !undo_ready {
+        Some("exact native undo WAL unavailable")
+    } else {
+        None
+    }
+}
+
+/// A live-PID ownership test is not enough: PID B can reuse A's numeric ID
+/// while a checkpoint-restored A undo still owns the exact native slot.
+fn acceleration_native_slot_conflict(
+    effect: &apollo_engine::engine::effect_ledger::AppliedEffect,
+    birth: (u64, u64),
+    live_owned: bool,
+    admit: impl FnOnce(&[apollo_engine::engine::effect_ledger::AppliedEffect], (u64, u64)) -> bool,
+) -> bool {
+    live_owned || !admit(std::slice::from_ref(effect), birth)
+}
 const LEASE_NICE: i32 = -2;
 const REFLEX_REASONING_CADENCE_CYCLES: u64 = 2;
 const COMPANION_ATTENTION_MIN_SCORE: f32 = 0.35;
@@ -407,26 +436,25 @@ fn decide_acceleration_lanes(
 #[derive(Debug, Default)]
 pub struct AccelerationTickOutput {
     pub decision_events: CycleDecisionEvents,
-    /// The utility window for the arm the micro-canary served this cycle.
-    /// Returned rather than opened here, for the same reason as the markov
-    /// path: the Medallion lives in the daemon loop, and the caller opens the
-    /// window before `observe`, so the baseline precedes the intervention.
+    /// The preaction-reserved window for the arm served this cycle. The
+    /// callback already accepted it BEFORE optional lease/withholding.
     pub canary_utility_windows: Option<CanaryWindowRequest>,
 }
 
 /// Mirrors the markov path's request. Duplicated deliberately rather than
 /// shared: the two ticks are independent modules, and a shared type would
 /// couple them for the sake of three fields.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct CanaryWindowRequest {
     pub experiment_id: apollo_engine::engine::exploration_pair::ExperimentId,
     /// Ledger key of the arm that was actually served at this opportunity.
     pub served_ledger_id: u64,
     pub horizon_cycles: u64,
+    pub issue: apollo_engine::engine::pair_receipt_journal::CanaryArmIssue,
 }
 
 /// Utility window length for both arms of a QoS experiment.
-const QOS_CANARY_HORIZON_CYCLES: u64 = 20;
+const QOS_CANARY_HORIZON_CYCLES: u64 = 30;
 /// Policy version stamped on every QoS micro-canary pair.
 const QOS_CANARY_POLICY_VERSION: u32 = 1;
 
@@ -828,7 +856,7 @@ struct LeasedMember {
 
 fn reverify_member_identity(identity: &ProcessIdentity) -> bool {
     ProcessIdentity::from_pid(identity.pid).is_some_and(|current| {
-        current.matches(
+        current.matches_exact(
             Some(&identity.name),
             identity.start_sec,
             identity.start_usec,
@@ -883,6 +911,13 @@ struct ActiveAccelerationLease {
     /// the arm only ever sees its `Applied`, and every QoS treatment closes as
     /// `RevertUnobserved`.
     canary_correlation: Option<u64>,
+    /// Actual pre-action issuer (not a later correlation lookup). A restore
+    /// is a new child DecisionId, never a replacement for its Applied parent.
+    canary_issue: Option<apollo_engine::engine::pair_receipt_journal::CanaryArmIssue>,
+    canary_parent_decision_id: Option<apollo_engine::engine::decision_ledger::DecisionId>,
+    /// Terminal fail-closed scope: a contradicted original Applied cannot be
+    /// reinstated by replaying the previously accepted episode next cycle.
+    canary_parent_conflicted: bool,
 }
 
 /// Short-lived, bounded acceleration ownership for the active application
@@ -911,6 +946,75 @@ impl Default for AccelerationLeaseBroker {
 }
 
 impl AccelerationLeaseBroker {
+    /// Bind the physical QoS owner to the actual, already-settled Applied
+    /// DecisionId. Neither a PID match nor a correlation can stand in for the
+    /// Ledger's typed local receipt. This is called only AFTER the destructive
+    /// main-loop ingestion; a lease released before that point has no parent
+    /// and cannot present an authenticated experimental restoration.
+    pub fn bind_canary_applied_decisions(
+        &mut self,
+        resolved: &[apollo_engine::engine::decision_ledger::ResolvedDecisionEpisode],
+    ) {
+        use apollo_engine::engine::decision_ledger::{ExecutionDisposition, ReceiptAttribution};
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(issue) = active.canary_issue.as_ref() else {
+            return;
+        };
+        if active.canary_parent_conflicted {
+            return;
+        }
+        // Examine ALL events claiming the exact original issuer and cycle,
+        // including contradictory ones. Ignoring invalid episodes would let
+        // a formerly valid parent survive an empirical conflict/replay.
+        let candidates = resolved
+            .iter()
+            .filter(|episode| {
+                episode.envelope.canary_issuer.as_ref() == Some(issue)
+                    && episode.envelope.proposed_cycle == issue.issued_cycle
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return;
+        }
+        let matching = candidates.iter().filter(|episode| {
+            episode.coherent_terminal_receipt()
+                // The Journal and MicroCanary require an original root.
+                // The lease owner must apply the SAME rule before binding a
+                // purported Applied DecisionId as the future restore parent.
+                // Otherwise an imported child can steal the lease's lineage
+                // even though both downstream authenticators reject it.
+                && episode.envelope.hierarchy.parent.is_none()
+                && episode.envelope.canary_issuer.as_ref() == Some(issue)
+                && episode.envelope.ledger_correlation
+                    == Some(issue.correlation.ledger_correlation_id())
+                && episode.envelope.action_key == issue.action_key
+                && episode.envelope.target == format!("pid:{}", active.root_pid)
+                && episode.envelope.proposed_cycle == issue.issued_cycle
+                && episode.envelope.receipt.as_ref().is_some_and(|receipt| {
+                    receipt.receipt_id > 0
+                        && receipt.disposition == ExecutionDisposition::Applied
+                        && receipt.observed_cycle == issue.issued_cycle
+                        && receipt.detail == "micro-canary treatment: acceleration attempted"
+                        && matches!(receipt.attribution.as_ref(), Some(ReceiptAttribution::Local { source }) if source == "acceleration-lease")
+                })
+        }).map(|episode| episode.id).collect::<Vec<_>>();
+        if matching.len() != candidates.len()
+            || matching.len() > 1
+            || active
+                .canary_parent_decision_id
+                .is_some_and(|prior| matching.first().is_some_and(|current| *current != prior))
+        {
+            active.canary_parent_decision_id = None;
+            active.canary_parent_conflicted = true;
+            return;
+        }
+        if active.canary_parent_decision_id.is_none() {
+            active.canary_parent_decision_id = matching.first().copied();
+        }
+    }
+
     pub fn new(enabled: bool, shadow_cycles: u64, build_profile: &str) -> Self {
         let reasoning = LatestReasoningWorker::spawn(
             "apollo-reflex-reasoner",
@@ -1392,7 +1496,7 @@ fn nice_fallback_target(prior: i32) -> Option<i32> {
     (prior >= 0).then_some(LEASE_NICE)
 }
 
-fn apply_nice_fallback(pid: u32) -> std::io::Result<Option<i32>> {
+fn apply_nice_fallback(pid: u32, birth: (u64, u64)) -> std::io::Result<Option<i32>> {
     let prior = read_nice(pid)?;
     // Respect an existing priority boost from macOS, the app, or another
     // Apollo producer. This fallback is intentionally much milder than the
@@ -1400,7 +1504,27 @@ fn apply_nice_fallback(pid: u32) -> std::io::Result<Option<i32>> {
     let Some(target) = nice_fallback_target(prior) else {
         return Ok(None);
     };
+    apollo_engine::engine::effect_ledger::arm_native_undo_prewrite_global(
+        apollo_engine::engine::effect_ledger::AppliedEffect::Nice { pid, prior },
+        birth,
+        NICE_OWNER,
+    )?;
+    if apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth {
+        return Err(std::io::Error::other(
+            "PID birth changed after durable NICE prewrite",
+        ));
+    }
     write_nice(pid, target)?;
+    if apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth
+        || read_nice(pid).ok() != Some(target)
+        || apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth
+    {
+        // A real write may have happened; do NOT cancel prewrite rollback or
+        // publish Applied on an unknown/mismatched independent native read.
+        return Err(std::io::Error::other(
+            "NICE XNU readback unknown; durable undo retained",
+        ));
+    }
     Ok(Some(prior))
 }
 
@@ -1614,7 +1738,7 @@ fn refresh_owned_effects(
             let refreshed = apollo_engine::engine::effect_ledger::refresh_global_if_justification(
                 &apollo_engine::engine::effect_ledger::AppliedEffect::TaskQoS { pid: member.pid },
                 ttl,
-                member.start_sec,
+                (member.start_sec, member.start_usec),
                 TASK_QOS_OWNER,
             );
             decision_events.push(acceleration_member_event(
@@ -1637,7 +1761,7 @@ fn refresh_owned_effects(
                     prior,
                 },
                 ttl,
-                member.start_sec,
+                (member.start_sec, member.start_usec),
                 NICE_OWNER,
             );
             decision_events.push(acceleration_member_event(
@@ -1731,10 +1855,21 @@ fn acquire_acceleration_lease(
                 pid: candidate.pid,
                 prior: 0,
             };
+            let birth = (identity.start_sec, identity.start_usec);
             let task_conflict = selection.family.allows_explicit_task_qos()
-                && apollo_engine::engine::effect_ledger::is_global_tracked(&task_effect);
+                && acceleration_native_slot_conflict(
+                    &task_effect,
+                    birth,
+                    apollo_engine::engine::effect_ledger::is_global_tracked(&task_effect),
+                    apollo_engine::engine::effect_ledger::global_actuator_slots_admit_birth,
+                );
             let nice_conflict = selection.family.allows_explicit_task_qos()
-                && apollo_engine::engine::effect_ledger::is_global_tracked(&nice_effect);
+                && acceleration_native_slot_conflict(
+                    &nice_effect,
+                    birth,
+                    apollo_engine::engine::effect_ledger::is_global_tracked(&nice_effect),
+                    apollo_engine::engine::effect_ledger::global_actuator_slots_admit_birth,
+                );
             conflict_skips = conflict_skips
                 .saturating_add(u64::from(task_conflict))
                 .saturating_add(u64::from(nice_conflict));
@@ -1753,12 +1888,33 @@ fn acquire_acceleration_lease(
     }
 
     let mut members = Vec::with_capacity(prepared.len());
+    // Keep the exact native-slot exclusions alive across BOTH the XNU write
+    // and delayed EffectLedger registration below, after releasing qos.
+    // These in-memory reservations are NOT a durable prewrite undo journal.
+    let mut native_slot_guards = Vec::with_capacity(prepared.len() * 2);
     let selected_names: HashMap<u32, String> = prepared
         .iter()
         .map(|(candidate, _, _, _)| (candidate.pid, candidate.name.clone()))
         .collect();
     let mut qos = state.mach_qos.lock_recover();
-    let io_outcomes = if lane_admission.io_release {
+    let io_veto = acceleration_native_veto_reason(
+        lane_admission.io_release,
+        ACCEL_NATIVE_TASK_AND_IO_WAL_READY,
+        "authoritative contextual utility veto",
+    );
+    let io_outcomes = if let Some(reason) = io_veto {
+        for (candidate, _, _, _) in &prepared {
+            decision_events.push(acceleration_member_event(
+                candidate.pid,
+                &candidate.name,
+                AccelerationMemberEffect::IoPromotion,
+                cycle,
+                ActuatorDecisionOutcome::Vetoed,
+                reason,
+            ));
+        }
+        Vec::new()
+    } else {
         let mut outcomes = Vec::with_capacity(prepared.len());
         for (candidate, identity, _, _) in &prepared {
             if reverify_member_identity(identity) {
@@ -1779,18 +1935,6 @@ fn acquire_acceleration_lease(
             }
         }
         outcomes
-    } else {
-        for (candidate, _, _, _) in &prepared {
-            decision_events.push(acceleration_member_event(
-                candidate.pid,
-                &candidate.name,
-                AccelerationMemberEffect::IoPromotion,
-                cycle,
-                ActuatorDecisionOutcome::Vetoed,
-                "authoritative contextual utility veto",
-            ));
-        }
-        Vec::new()
     };
     let io_promotions = io_outcomes
         .iter()
@@ -1842,16 +1986,34 @@ fn acquire_acceleration_lease(
         }
         let mut policy_lease = None;
         let mut task_qos_mutated = false;
-        if !lane_admission.task_qos {
+        let birth = (identity.start_sec, identity.start_usec);
+        let task_veto = acceleration_native_veto_reason(
+            lane_admission.task_qos,
+            ACCEL_NATIVE_TASK_AND_IO_WAL_READY,
+            "reflex task QoS lane not admitted",
+        );
+        let task_slot_guard = (task_veto.is_none() && !task_conflict)
+            .then(|| {
+                apollo_engine::engine::effect_ledger::try_begin_global_actuator_slots(
+                    &[
+                        apollo_engine::engine::effect_ledger::AppliedEffect::TaskQoS {
+                            pid: candidate.pid,
+                        },
+                    ],
+                    birth,
+                )
+            })
+            .flatten();
+        if let Some(reason) = task_veto {
             decision_events.push(acceleration_member_event(
                 candidate.pid,
                 &candidate.name,
                 AccelerationMemberEffect::TaskQos,
                 cycle,
                 ActuatorDecisionOutcome::Vetoed,
-                "reflex task QoS lane not admitted",
+                reason,
             ));
-        } else if task_conflict {
+        } else if task_conflict || task_slot_guard.is_none() {
             decision_events.push(acceleration_member_event(
                 candidate.pid,
                 &candidate.name,
@@ -1874,12 +2036,30 @@ fn acquire_acceleration_lease(
                 cycle,
                 if outcome.mutated {
                     ActuatorDecisionOutcome::Applied
+                } else if outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("protected"))
+                {
+                    ActuatorDecisionOutcome::Blocked
                 } else if outcome.success {
                     ActuatorDecisionOutcome::NoOp
                 } else {
                     ActuatorDecisionOutcome::Failed
                 },
-                outcome.error.as_deref().unwrap_or("task QoS evaluated"),
+                if outcome.mutated {
+                    outcome.error.as_deref().unwrap_or("task QoS applied")
+                } else if outcome
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("protected"))
+                {
+                    "protected process"
+                } else if outcome.success {
+                    outcome.error.as_deref().unwrap_or("task QoS already set")
+                } else {
+                    outcome.error.as_deref().unwrap_or("task QoS apply failed")
+                },
             ));
             if task_qos_mutated {
                 policy_lease = Some(lease);
@@ -1904,6 +2084,17 @@ fn acquire_acceleration_lease(
                 "task policy lease unavailable",
             ));
         }
+        let nice_slot_guard = (!task_qos_mutated && lane_admission.nice && !nice_conflict)
+            .then(|| {
+                apollo_engine::engine::effect_ledger::try_begin_global_actuator_slots(
+                    &[apollo_engine::engine::effect_ledger::AppliedEffect::Nice {
+                        pid: candidate.pid,
+                        prior: 0,
+                    }],
+                    birth,
+                )
+            })
+            .flatten();
         let prior_nice = if task_qos_mutated {
             None
         } else if !lane_admission.nice {
@@ -1916,7 +2107,7 @@ fn acquire_acceleration_lease(
                 "reflex nice lane not admitted",
             ));
             None
-        } else if nice_conflict {
+        } else if nice_conflict || nice_slot_guard.is_none() {
             decision_events.push(acceleration_member_event(
                 candidate.pid,
                 &candidate.name,
@@ -1927,7 +2118,7 @@ fn acquire_acceleration_lease(
             ));
             None
         } else {
-            match apply_nice_fallback(candidate.pid) {
+            match apply_nice_fallback(candidate.pid, birth) {
                 Ok(prior) => {
                     decision_events.push(acceleration_member_event(
                         candidate.pid,
@@ -1958,6 +2149,12 @@ fn acquire_acceleration_lease(
             }
         };
         nice_fallbacks = nice_fallbacks.saturating_add(u64::from(prior_nice.is_some()));
+        if let Some(guard) = task_slot_guard {
+            native_slot_guards.push(guard);
+        }
+        if let Some(guard) = nice_slot_guard {
+            native_slot_guards.push(guard);
+        }
         if task_qos_mutated || prior_nice.is_some() {
             members.push(LeasedMember {
                 pid: candidate.pid,
@@ -1977,7 +2174,7 @@ fn acquire_acceleration_lease(
             apollo_engine::engine::effect_ledger::record_global(
                 apollo_engine::engine::effect_ledger::AppliedEffect::TaskQoS { pid: member.pid },
                 ledger_ttl,
-                member.start_sec,
+                (member.start_sec, member.start_usec),
                 TASK_QOS_OWNER,
             );
         }
@@ -1988,11 +2185,12 @@ fn acquire_acceleration_lease(
                     prior,
                 },
                 ledger_ttl,
-                member.start_sec,
+                (member.start_sec, member.start_usec),
                 NICE_OWNER,
             );
         }
     }
+    drop(native_slot_guards);
 
     let member_count = members.len() as u32;
     let task_qos_applied = members
@@ -2125,6 +2323,9 @@ fn acquire_acceleration_lease(
                 ttl_exploratory: ttl_decision.exploratory,
                 exploration: None,
                 canary_correlation: None,
+                canary_issue: None,
+                canary_parent_decision_id: None,
+                canary_parent_conflicted: false,
             });
         }
     }
@@ -2163,6 +2364,7 @@ fn update_acceleration_lease_inner(
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
     core_qos_proposed: bool,
+    open_canary_window: &mut dyn FnMut(CanaryWindowRequest) -> bool,
 ) -> (CycleDecisionEvents, Option<CanaryWindowRequest>) {
     let mut canary_utility_windows: Option<CanaryWindowRequest> = None;
     let mut decision_events = CycleDecisionEvents::default();
@@ -2479,7 +2681,7 @@ fn update_acceleration_lease_inner(
                     &metrics.metrics.microexperiment_pair_gate_blocker,
                 )
             };
-            let canary_decision = if pair_gate_ready {
+            let mut canary_decision = if pair_gate_ready {
                 let stratum_hash = apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
                     workload,
                     ttl_decision.band.as_str(),
@@ -2496,8 +2698,15 @@ fn update_acceleration_lease_inner(
             } else {
                 apollo_engine::engine::micro_canary::ArmDecision::Proceed
             };
-            // One window for the arm served here. Its complement gets its own
-            // window at its own opportunity; that is what the pair compares.
+            let mut canary_issuer = state
+                .micro_canary
+                .lock_recover()
+                .issued_for_arm(&canary_decision, cycle);
+            // Reserve the exact typed issuer window BEFORE withholding or
+            // acquiring the lease. The old daemon opened this AFTER the
+            // mutation and was fundamentally incapable of certifying a
+            // preaction baseline. A failed window only cancels the lottery
+            // assignment; the normal authorized lease path remains unchanged.
             canary_utility_windows = match &canary_decision {
                 apollo_engine::engine::micro_canary::ArmDecision::Treatment {
                     experiment_id,
@@ -2506,13 +2715,39 @@ fn update_acceleration_lease_inner(
                 | apollo_engine::engine::micro_canary::ArmDecision::WithholdAsControl {
                     experiment_id,
                     correlation,
-                } => Some(CanaryWindowRequest {
+                } => canary_issuer.as_ref().map(|issue| CanaryWindowRequest {
                     experiment_id: *experiment_id,
                     served_ledger_id: correlation.ledger_correlation_id(),
                     horizon_cycles: QOS_CANARY_HORIZON_CYCLES,
+                    issue: issue.clone(),
                 }),
                 apollo_engine::engine::micro_canary::ArmDecision::Proceed => None,
             };
+            let window_reserved = match canary_utility_windows.clone() {
+                Some(request) => {
+                    request.experiment_id == request.issue.experiment_id
+                        && request.served_ledger_id
+                            == request.issue.correlation.ledger_correlation_id()
+                        && request.issue.issued_cycle == cycle
+                        && request.issue.family == ActuatorFamily::InteractionQos
+                        && request.horizon_cycles == request.issue.horizon_cycles
+                        && open_canary_window(request)
+                }
+                None => false,
+            };
+            if !matches!(
+                canary_decision,
+                apollo_engine::engine::micro_canary::ArmDecision::Proceed
+            ) && !window_reserved
+            {
+                state
+                    .micro_canary
+                    .lock_recover()
+                    .cancel_unserved_arm(&canary_decision, cycle);
+                canary_decision = apollo_engine::engine::micro_canary::ArmDecision::Proceed;
+                canary_issuer = None;
+                canary_utility_windows = None;
+            }
             if matches!(
                 canary_decision,
                 apollo_engine::engine::micro_canary::ArmDecision::WithholdAsControl { .. }
@@ -2534,7 +2769,11 @@ fn update_acceleration_lease_inner(
                 }
                 decision_events.push(
                     acceleration_event(
-                        "interaction_qos:foreground",
+                        canary_issuer
+                            .as_ref()
+                            .map_or("interaction_qos:foreground", |issue| {
+                                issue.action_key.as_str()
+                            }),
                         selection_root_pid,
                         cycle,
                         ActuatorDecisionOutcome::Blocked,
@@ -2546,7 +2785,8 @@ fn update_acceleration_lease_inner(
                             ..
                         } => correlation.ledger_correlation_id(),
                         _ => 0,
-                    }),
+                    })
+                    .with_canary_issuer(canary_issuer.clone()),
                 );
                 return (decision_events, canary_utility_windows);
             }
@@ -2581,10 +2821,17 @@ fn update_acceleration_lease_inner(
                 let correlation_id = correlation.ledger_correlation_id();
                 if let Some(active) = controller.active.as_mut() {
                     active.canary_correlation = Some(correlation_id);
+                    if treatment_mutated {
+                        active.canary_issue = canary_issuer.clone();
+                    }
                 }
                 decision_events.push(
                     acceleration_event(
-                        "interaction_qos:foreground",
+                        canary_issuer
+                            .as_ref()
+                            .map_or("interaction_qos:foreground", |issue| {
+                                issue.action_key.as_str()
+                            }),
                         selection_root_pid,
                         cycle,
                         if treatment_mutated {
@@ -2594,7 +2841,8 @@ fn update_acceleration_lease_inner(
                         },
                         "micro-canary treatment: acceleration attempted",
                     )
-                    .with_correlation(correlation_id),
+                    .with_correlation(correlation_id)
+                    .with_canary_issuer(canary_issuer.clone()),
                 );
             }
             if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
@@ -2695,6 +2943,7 @@ pub fn update_acceleration_lease(
     exploration_scheduler: &mut ExplorationScheduler,
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
     core_qos_proposed: bool,
+    open_canary_window: &mut dyn FnMut(CanaryWindowRequest) -> bool,
 ) -> AccelerationTickOutput {
     let prior_root = controller.active.as_ref().map(|lease| lease.root_pid);
     let expired = controller.active.as_ref().is_some_and(|lease| {
@@ -2722,6 +2971,7 @@ pub fn update_acceleration_lease(
         exploration_scheduler,
         exploration_environment,
         core_qos_proposed,
+        open_canary_window,
     );
     let target = controller
         .active
@@ -2780,6 +3030,11 @@ pub fn release_acceleration_lease(
     let mut reverted_members = 0u64;
     let mut reverted_effects = 0u64;
     let mut identity_skips = 0u64;
+    let required_effects = lease
+        .members
+        .iter()
+        .map(|member| u64::from(member.task_qos_mutated) + u64::from(member.prior_nice.is_some()))
+        .sum::<u64>();
     for member in &lease.members {
         let task_effect =
             apollo_engine::engine::effect_ledger::AppliedEffect::TaskQoS { pid: member.pid };
@@ -2795,16 +3050,8 @@ pub fn release_acceleration_lease(
             member.start_sec,
             member.start_usec,
         ) {
-            apollo_engine::engine::effect_ledger::forget_global_if_justification(
-                &task_effect,
-                TASK_QOS_OWNER,
-            );
-            if let Some(effect) = nice_effect.as_ref() {
-                apollo_engine::engine::effect_ledger::forget_global_if_justification(
-                    effect, NICE_OWNER,
-                );
-            }
-            state.mach_qos.lock_recover().remove(member.pid);
+            // An unreadable or mismatched member is not authority to discard
+            // the rollback or evict QoS state by PID. The ledger resolves birth at TTL.
             identity_skips = identity_skips.saturating_add(1);
             if member.task_qos_mutated {
                 decision_events.push(acceleration_member_event(
@@ -2813,7 +3060,7 @@ pub fn release_acceleration_lease(
                     AccelerationMemberEffect::TaskQos,
                     cycle,
                     ActuatorDecisionOutcome::Blocked,
-                    "process identity changed before task QoS rollback",
+                    "identity unverified; task QoS rollback deferred to ledger",
                 ));
             }
             if member.prior_nice.is_some() {
@@ -2823,17 +3070,26 @@ pub fn release_acceleration_lease(
                     AccelerationMemberEffect::Nice,
                     cycle,
                     ActuatorDecisionOutcome::Blocked,
-                    "process identity changed before nice rollback",
+                    "identity unverified; nice rollback deferred to ledger",
                 ));
             }
             continue;
         }
 
         let mut member_reverted = false;
+        let expected_birth = (member.start_sec, member.start_usec);
         let owns_task_qos = member.task_qos_mutated
-            && apollo_engine::engine::effect_ledger::is_global_owner(&task_effect, TASK_QOS_OWNER);
+            && apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
+                &task_effect,
+                TASK_QOS_OWNER,
+                expected_birth,
+            );
         let owns_nice = nice_effect.as_ref().is_some_and(|effect| {
-            apollo_engine::engine::effect_ledger::is_global_owner(effect, NICE_OWNER)
+            apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
+                effect,
+                NICE_OWNER,
+                expected_birth,
+            )
         });
         let mut qos = state.mach_qos.lock_recover();
         let task_qos_outcome = if owns_task_qos {
@@ -2847,29 +3103,75 @@ pub fn release_acceleration_lease(
         } else {
             None
         };
+        // The lease's retained Mach task port is the exact native readback
+        // target. A prior cache hint or a successful syscall is not an ACK.
+        let task_qos_readback = if task_qos_outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.success)
+        {
+            member
+                .policy_lease
+                .as_ref()
+                .and_then(|lease| qos.task_qos_default_readback_with_lease(lease))
+        } else {
+            None
+        };
         drop(qos);
         let nice_outcome = if owns_nice {
-            member.prior_nice.map(|prior| write_nice(member.pid, prior))
+            member.prior_nice.map(|prior| {
+                apollo_engine::engine::effect_ledger::verified_pid_only_restore_with_readback(
+                    expected_birth,
+                    || {
+                        let birth =
+                            apollo_engine::engine::daemon_helpers::pid_start_time(member.pid);
+                        (birth.0 > 0).then_some(birth)
+                    },
+                    || {
+                        let restored = write_nice(member.pid, prior);
+                        let errno = restored
+                            .as_ref()
+                            .err()
+                            .and_then(|error| error.raw_os_error());
+                        (restored.is_ok(), errno)
+                    },
+                    || read_nice(member.pid).ok().map(|value| value == prior),
+                )
+            })
         } else {
             None
         };
 
         let task_qos_restored = task_qos_outcome
             .as_ref()
-            .is_some_and(|outcome| outcome.mutated);
-        if task_qos_restored {
-            apollo_engine::engine::effect_ledger::forget_global_if_justification(
-                &task_effect,
-                TASK_QOS_OWNER,
+            .is_some_and(|outcome| outcome.mutated)
+            && task_qos_readback == Some(true)
+            && ProcessIdentity::verify(
+                member.pid,
+                Some(&member.name),
+                member.start_sec,
+                member.start_usec,
             );
+        if task_qos_restored {
+            // We have no exact per-application witness that excludes a new
+            // same-birth effect recorded by another tick after this read.
+            // Keep EffectLedger's independent recovery obligation rather
+            // than removing a potential newer physical application.
             reverted_effects = reverted_effects.saturating_add(1);
             member_reverted = true;
         }
         if member.task_qos_mutated {
             let (outcome, detail) = match task_qos_outcome.as_ref() {
-                Some(result) if result.mutated => (
+                Some(result) if result.mutated && task_qos_restored => (
                     ActuatorDecisionOutcome::Reverted,
-                    "owned task QoS effect restored".to_string(),
+                    "owned task QoS effect independently read back on lease port".to_string(),
+                ),
+                Some(result) if result.mutated && task_qos_readback == Some(false) => (
+                    ActuatorDecisionOutcome::Failed,
+                    "task QoS native readback contradicts restoration".to_string(),
+                ),
+                Some(result) if result.mutated => (
+                    ActuatorDecisionOutcome::Blocked,
+                    "task QoS native readback or PID birth unavailable".to_string(),
                 ),
                 Some(result) if result.success => (
                     ActuatorDecisionOutcome::NoOp,
@@ -2896,25 +3198,31 @@ pub fn release_acceleration_lease(
                 detail,
             ));
         }
-        let nice_restored = nice_outcome.as_ref().is_some_and(Result::is_ok);
+        let nice_restored = nice_outcome
+            == Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::Reverted);
         if nice_restored {
-            if let Some(effect) = nice_effect.as_ref() {
-                apollo_engine::engine::effect_ledger::forget_global_if_justification(
-                    effect, NICE_OWNER,
-                );
-            }
+            // No atomically bound application token exists for PID-only nice.
+            // Retain the ledger's backstop even after kernel readback.
             reverted_effects = reverted_effects.saturating_add(1);
             member_reverted = true;
         }
         if member.prior_nice.is_some() {
-            let (outcome, detail) = match nice_outcome.as_ref() {
-                Some(Ok(())) => (
+            let (outcome, detail) = match nice_outcome {
+                Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::Reverted) => (
                     ActuatorDecisionOutcome::Reverted,
-                    "owned nice effect restored".to_string(),
+                    "owned nice effect independently verified by getpriority".to_string(),
                 ),
-                Some(Err(error)) => (
+                Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::Failed) => (
                     ActuatorDecisionOutcome::Failed,
-                    format!("nice rollback failed: {error}"),
+                    "nice rollback failed or native readback contradicted write".to_string(),
+                ),
+                Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::Blocked) => (
+                    ActuatorDecisionOutcome::Blocked,
+                    "nice rollback identity, permission or readback unavailable".to_string(),
+                ),
+                Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::NoOp) => (
+                    ActuatorDecisionOutcome::NoOp,
+                    "nice rollback performed no physical mutation".to_string(),
                 ),
                 None => (
                     ActuatorDecisionOutcome::NoOp,
@@ -2937,19 +3245,27 @@ pub fn release_acceleration_lease(
     // keys and no correlation, so without this the arm sees only its `Applied`
     // and is censored as `RevertUnobserved` forever.
     if let Some(correlation_id) = lease.canary_correlation {
+        let issued = lease
+            .canary_issue
+            .as_ref()
+            .filter(|issue| {
+                issue.treatment
+                    && issue.family == ActuatorFamily::InteractionQos
+                    && issue.correlation.ledger_correlation_id() == correlation_id
+            })
+            .cloned();
         decision_events.push(
             acceleration_event(
-                "interaction_qos:foreground",
+                issued.as_ref().map_or("interaction_qos:foreground", |issue| issue.action_key.as_str()),
                 lease.root_pid,
                 cycle,
-                if reverted_effects > 0 {
-                    ActuatorDecisionOutcome::Reverted
-                } else {
-                    ActuatorDecisionOutcome::NoOp
-                },
-                "micro-canary treatment: acceleration released",
+                completed_canary_rollback(required_effects, reverted_effects, identity_skips),
+                format!(
+                    "micro-canary treatment: rollback {reverted_effects}/{required_effects} effects; identity_skips={identity_skips}"
+                ),
             )
-            .with_correlation(correlation_id),
+            .with_correlation(correlation_id)
+            .with_canary_restoration(issued, lease.canary_parent_decision_id),
         );
     }
     let mut metrics = state.metrics.lock_recover();
@@ -2973,7 +3289,19 @@ pub fn release_acceleration_lease(
         .saturating_add(reverted_effects);
     drop(metrics);
     if let Some(mut metadata) = lease.exploration {
-        let release_failed = reverted_members < lease.members.len() as u64;
+        // A *member* is not a reversible *effect*: one member can hold both
+        // TaskQoS and Nice. Restoring only one used to increment
+        // reverted_members and emit a false `Reverted` exploration ACK for a
+        // still-mutated process. Keep the same effect-level truth as the
+        // canary rollback and additionally require every original member.
+        let terminal = completed_lease_rollback(
+            required_effects,
+            reverted_effects,
+            identity_skips,
+            lease.members.len() as u64,
+            reverted_members,
+        );
+        let release_failed = terminal != ActuatorDecisionOutcome::Reverted;
         if release_failed {
             metadata.cancelled = Some(
                 apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::ReleaseFailed,
@@ -2984,13 +3312,9 @@ pub fn release_acceleration_lease(
                 &format!("interaction_qos:foreground@{}", lease.ttl_band.as_str()),
                 lease.root_pid,
                 cycle,
+                terminal,
                 if release_failed {
-                    ActuatorDecisionOutcome::Failed
-                } else {
-                    ActuatorDecisionOutcome::Reverted
-                },
-                if release_failed {
-                    "bounded exploration lease release incomplete"
+                    "bounded exploration lease release failed"
                 } else {
                     "bounded exploration lease released"
                 },
@@ -3009,6 +3333,42 @@ pub fn release_acceleration_lease(
         "acceleration lease released"
     );
     decision_events
+}
+
+/// A correlated rollback summary is causal evidence. Returning Reverted on
+/// partial recovery would turn a lingering effect into a successful reversible
+/// treatment. Child receipts continue to report the actual partial results.
+fn completed_canary_rollback(
+    required: u64,
+    restored: u64,
+    identity_skips: u64,
+) -> ActuatorDecisionOutcome {
+    if required == 0 {
+        ActuatorDecisionOutcome::NoOp
+    } else if identity_skips == 0 && restored == required {
+        ActuatorDecisionOutcome::Reverted
+    } else {
+        ActuatorDecisionOutcome::Failed
+    }
+}
+
+/// The exploratory lease's terminal is a proof about all original effects,
+/// not an optimistic per-PID count. A zero-effect lease has no physical
+/// reversal to acknowledge, even if its owner closed successfully.
+fn completed_lease_rollback(
+    required: u64,
+    restored: u64,
+    identity_skips: u64,
+    member_count: u64,
+    reverted_members: u64,
+) -> ActuatorDecisionOutcome {
+    if member_count == 0 || required == 0 {
+        ActuatorDecisionOutcome::NoOp
+    } else if reverted_members != member_count {
+        ActuatorDecisionOutcome::Failed
+    } else {
+        completed_canary_rollback(required, restored, identity_skips)
+    }
 }
 
 /// External lifecycle entry point. The cycle-integrated path records the
@@ -3031,6 +3391,11 @@ mod interaction_qos_tests {
     use apollo_engine::engine::build_resource_policy::{
         BuildAccelerationMode, BuildDefenseMode, BuildResourceDecision, BuildResourceReason,
     };
+    use apollo_engine::engine::decision_ledger::{
+        ActuatorDecisionEvent, DecisionId, DecisionLedger,
+    };
+    use apollo_engine::engine::exploration_pair::ExperimentId;
+    use apollo_engine::engine::pair_receipt_journal::CanaryArmIssue;
 
     fn build_resources(mode: BuildAccelerationMode, max_members: u8) -> BuildResourceDecision {
         BuildResourceDecision {
@@ -3049,6 +3414,332 @@ mod interaction_qos_tests {
         }
     }
     use apollo_engine::engine::process_tree::ProcessEntry;
+
+    #[test]
+    fn exploration_rollback_never_credits_a_member_with_one_of_two_effects_restored() {
+        assert_eq!(
+            completed_lease_rollback(2, 1, 0, 1, 1),
+            ActuatorDecisionOutcome::Failed
+        );
+        assert_eq!(
+            completed_lease_rollback(2, 2, 1, 1, 1),
+            ActuatorDecisionOutcome::Failed
+        );
+        assert_eq!(
+            completed_lease_rollback(2, 2, 0, 2, 1),
+            ActuatorDecisionOutcome::Failed
+        );
+        assert_eq!(
+            completed_lease_rollback(0, 0, 0, 1, 0),
+            ActuatorDecisionOutcome::NoOp
+        );
+        assert_eq!(
+            completed_lease_rollback(2, 2, 0, 1, 1),
+            ActuatorDecisionOutcome::Reverted
+        );
+        assert_eq!(
+            completed_lease_rollback(3, 2, 0, 2, 2),
+            ActuatorDecisionOutcome::Failed
+        );
+        assert_eq!(
+            completed_canary_rollback(2, 1, 0),
+            ActuatorDecisionOutcome::Failed
+        );
+    }
+
+    #[test]
+    fn qos_restore_parent_must_be_exact_applied_owner_decision_not_same_pid_or_correlation() {
+        let issue = CanaryArmIssue {
+            experiment_id: ExperimentId::new(18, 1).unwrap(),
+            correlation: ProbeCorrelation(101),
+            treatment: true,
+            family: ActuatorFamily::InteractionQos,
+            action_key: "interaction_qos:foreground@standard".into(),
+            stratum_hash: 77,
+            policy_version: 1,
+            issued_cycle: 10,
+            horizon_cycles: 30,
+            opened_cycle: 10,
+            expires_cycle: 250,
+        };
+        let broker = || {
+            let mut broker = AccelerationLeaseBroker::default();
+            let now = Instant::now();
+            broker.active = Some(ActiveAccelerationLease {
+                root_pid: 42,
+                family: AccelerationFamily::General,
+                members: Vec::new(),
+                acquired_at: now,
+                expires_at: now,
+                hard_deadline: now,
+                reason: InteractionReason::AppLaunch,
+                ttl_band: LeaseTtlBand::Standard,
+                ttl_exploratory: false,
+                exploration: None,
+                canary_correlation: Some(issue.correlation.ledger_correlation_id()),
+                canary_issue: Some(issue.clone()),
+                canary_parent_decision_id: None,
+                canary_parent_conflicted: false,
+            });
+            broker
+        };
+        let applied = |target: &str, source: &str, outcome: ActuatorDecisionOutcome| {
+            let event = ActuatorDecisionEvent::local(
+                issue.action_key.clone(),
+                target,
+                10,
+                outcome,
+                source,
+                "micro-canary treatment: acceleration attempted",
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_canary_issuer(Some(issue.clone()));
+            let mut ledger = DecisionLedger::new();
+            let mut bus = CycleDecisionEvents::default();
+            bus.push(event);
+            ledger.ingest_cycle_events(&mut bus).remove(0)
+        };
+        for (target, source, outcome) in [
+            (
+                "pid:43",
+                "acceleration-lease",
+                ActuatorDecisionOutcome::Applied,
+            ),
+            (
+                "pid:42",
+                "actuation-broker",
+                ActuatorDecisionOutcome::Applied,
+            ),
+            (
+                "pid:42",
+                "acceleration-lease",
+                ActuatorDecisionOutcome::Blocked,
+            ),
+            (
+                "pid:42",
+                "acceleration-lease",
+                ActuatorDecisionOutcome::NoOp,
+            ),
+        ] {
+            let mut owner = broker();
+            owner.bind_canary_applied_decisions(&[applied(target, source, outcome)]);
+            assert_eq!(
+                owner.active.as_ref().unwrap().canary_parent_decision_id,
+                None
+            );
+        }
+        let good = applied(
+            "pid:42",
+            "acceleration-lease",
+            ActuatorDecisionOutcome::Applied,
+        );
+        let mut foreign_child = good.clone();
+        foreign_child.envelope.hierarchy.parent = Some(DecisionId(good.id.0 + 999));
+        let mut child_owner = broker();
+        child_owner.bind_canary_applied_decisions(&[foreign_child]);
+        assert_eq!(
+            child_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_decision_id,
+            None,
+            "a parented Applied must not become the original restoration parent"
+        );
+        let mut contradictory = good.clone();
+        contradictory.envelope.id = DecisionId(good.id.0 + 997);
+        let mut contradictory_owner = broker();
+        contradictory_owner.bind_canary_applied_decisions(&[contradictory]);
+        assert_eq!(
+            contradictory_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_decision_id,
+            None,
+            "conflicting outer and persisted envelope DecisionId cannot bind a lease"
+        );
+        let mut future_settled = good.clone();
+        future_settled.settled_cycle = good.envelope.receipt.as_ref().unwrap().observed_cycle - 1;
+        let mut wrong_time_owner = broker();
+        wrong_time_owner.bind_canary_applied_decisions(&[future_settled]);
+        assert!(
+            wrong_time_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_conflicted
+        );
+        let mut inconsistent_lifecycle = good.clone();
+        inconsistent_lifecycle.envelope.lifecycle =
+            apollo_engine::engine::decision_ledger::DecisionLifecycle::Failed;
+        let mut wrong_lifecycle_owner = broker();
+        wrong_lifecycle_owner.bind_canary_applied_decisions(&[inconsistent_lifecycle]);
+        assert_eq!(
+            wrong_lifecycle_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_decision_id,
+            None
+        );
+        let mut owner = broker();
+        owner.bind_canary_applied_decisions(&[good.clone()]);
+        assert_eq!(
+            owner.active.as_ref().unwrap().canary_parent_decision_id,
+            Some(good.id)
+        );
+        let mut late_conflict = good.clone();
+        late_conflict.envelope.empirical_conflict = true;
+        owner.bind_canary_applied_decisions(&[late_conflict]);
+        assert_eq!(
+            owner.active.as_ref().unwrap().canary_parent_decision_id,
+            None
+        );
+        assert!(owner.active.as_ref().unwrap().canary_parent_conflicted);
+        owner.bind_canary_applied_decisions(&[good.clone()]);
+        assert_eq!(
+            owner.active.as_ref().unwrap().canary_parent_decision_id,
+            None,
+            "an old authentic replay cannot recover a poisoned original parent"
+        );
+        let mut id_conflict_owner = broker();
+        id_conflict_owner.bind_canary_applied_decisions(&[good.clone()]);
+        let mut different_original = good.clone();
+        different_original.id = DecisionId(good.id.0 + 2);
+        different_original.envelope.id = different_original.id;
+        id_conflict_owner.bind_canary_applied_decisions(&[different_original]);
+        assert_eq!(
+            id_conflict_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_decision_id,
+            None
+        );
+        assert!(
+            id_conflict_owner
+                .active
+                .as_ref()
+                .unwrap()
+                .canary_parent_conflicted
+        );
+        let mut ambiguous = broker();
+        let mut other_id = good.clone();
+        other_id.id = DecisionId(good.id.0 + 1);
+        other_id.envelope.id = other_id.id;
+        ambiguous.bind_canary_applied_decisions(&[good, other_id]);
+        assert_eq!(
+            ambiguous.active.as_ref().unwrap().canary_parent_decision_id,
+            None,
+            "ambiguous same-issuer Applied cannot name a unique restore parent"
+        );
+    }
+
+    #[test]
+    fn canary_restoration_summary_cannot_promote_syscall_only_nice_or_unknown_readback() {
+        use apollo_engine::engine::effect_ledger::{
+            verified_pid_only_restore_with_readback, ReconcileDisposition,
+        };
+        let birth = (100, 7);
+        for readback in [Some(false), None] {
+            let physical = verified_pid_only_restore_with_readback(
+                birth,
+                || Some(birth),
+                || (true, None),
+                || readback,
+            );
+            assert_ne!(physical, ReconcileDisposition::Reverted);
+            let restored = u64::from(physical == ReconcileDisposition::Reverted);
+            assert_ne!(
+                completed_canary_rollback(1, restored, 0),
+                ActuatorDecisionOutcome::Reverted,
+                "Journal may never inherit an Applied-only physical restore ACK"
+            );
+        }
+        let verified = verified_pid_only_restore_with_readback(
+            birth,
+            || Some(birth),
+            || (true, None),
+            || Some(true),
+        );
+        assert_eq!(verified, ReconcileDisposition::Reverted);
+        assert_eq!(
+            completed_canary_rollback(2, 1, 0),
+            ActuatorDecisionOutcome::Failed,
+            "independently verified nice alone cannot discharge missing TaskQoS"
+        );
+        assert_eq!(
+            completed_canary_rollback(2, 2, 0),
+            ActuatorDecisionOutcome::Reverted,
+            "only every original effect physically verified can close the arm"
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn unverifiable_lease_member_keeps_both_ledger_backstops() {
+        use apollo_engine::engine::effect_ledger::{self, AppliedEffect};
+        let state = crate::daemon_process_collector::tests::test_state();
+        let mut broker = AccelerationLeaseBroker::default();
+        // A private child with real birth but a mismatched lease name. No syscall
+        // should change its priority; dropping stdin lets it exit even on panic.
+        let mut child = std::process::Command::new("/bin/cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let id = ProcessIdentity::from_pid(pid).unwrap();
+        let effects = [
+            (AppliedEffect::Nice { pid, prior: 0 }, NICE_OWNER),
+            (AppliedEffect::TaskQoS { pid }, TASK_QOS_OWNER),
+        ];
+        for (effect, owner) in effects {
+            effect_ledger::record_global(
+                effect,
+                LEDGER_GRACE,
+                (id.start_sec, id.start_usec),
+                owner,
+            );
+        }
+        let now = Instant::now();
+        broker.active = Some(ActiveAccelerationLease {
+            root_pid: pid,
+            family: AccelerationFamily::General,
+            members: vec![LeasedMember {
+                pid,
+                name: "not-the-recorded-name".into(),
+                start_sec: id.start_sec,
+                start_usec: id.start_usec,
+                task_qos_mutated: true,
+                policy_lease: None,
+                prior_nice: Some(0),
+            }],
+            acquired_at: now,
+            expires_at: now,
+            hard_deadline: now,
+            reason: InteractionReason::AppLaunch,
+            ttl_band: LeaseTtlBand::Standard,
+            ttl_exploratory: false,
+            exploration: None,
+            canary_correlation: None,
+            canary_issue: None,
+            canary_parent_decision_id: None,
+            canary_parent_conflicted: false,
+        });
+        let events = release_acceleration_lease(&mut broker, &state, 1);
+        assert_eq!(events.as_slice().len(), 2);
+        assert!(events
+            .as_slice()
+            .iter()
+            .all(|e| e.outcome == ActuatorDecisionOutcome::Blocked));
+        for (effect, owner) in effects {
+            assert!(effect_ledger::is_global_owner(&effect, owner));
+            effect_ledger::forget_global_if_justification(&effect, owner);
+        }
+        drop(child.stdin.take());
+        child.wait().unwrap();
+    }
 
     #[test]
     fn acceleration_event_preserves_side_channel_family_and_pid() {
@@ -3256,6 +3947,19 @@ mod interaction_qos_tests {
             Some(ActuatorDecisionOutcome::Vetoed)
         );
         assert_eq!(contextual_io_outcome(ContextualActionBias::default()), None);
+    }
+
+    #[test]
+    fn missing_crash_durable_preimage_is_not_a_model_veto() {
+        assert_eq!(
+            acceleration_native_veto_reason(false, false, "policy"),
+            Some("policy")
+        );
+        assert_eq!(
+            acceleration_native_veto_reason(true, false, "policy"),
+            Some("exact native undo WAL unavailable")
+        );
+        assert_eq!(acceleration_native_veto_reason(true, true, "policy"), None);
     }
 
     #[test]
@@ -3795,6 +4499,74 @@ mod interaction_qos_tests {
     }
 }
 
+/// Drain only after Persist and finish_stage_cycle, under the existing
+/// end-of-cycle lock. Earlier drains mixed two cycles and lost the first mean.
+pub(super) fn publish_completed_stages(
+    metrics: &mut apollo_engine::engine::types::RuntimeMetrics,
+    lf: &apollo_engine::engine::lse_counters::LockFreeMetrics,
+) {
+    let sc_window = lf.drain_stage_count_window();
+    let to_avg_ms = |total_window: u64| -> f64 {
+        if sc_window > 0 {
+            (total_window as f64 / sc_window as f64) / 1_000_000.0
+        } else {
+            0.0
+        }
+    };
+    let ns_to_ms = |ns: u64| -> f64 { ns as f64 / 1_000_000.0 };
+    metrics.stage_sense_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Sense));
+    metrics.stage_sense_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Sense));
+    metrics.stage_reason_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Reason));
+    metrics.stage_reason_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Reason));
+    metrics.stage_execute_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Execute));
+    metrics.stage_execute_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Execute));
+    metrics.stage_learn_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Learn));
+    metrics.stage_learn_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Learn));
+    metrics.stage_persist_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Persist));
+    metrics.stage_persist_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Persist));
+    // REASON sub-stages (Phase 0c).
+    metrics.stage_reason_signal_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalTick));
+    metrics.stage_reason_signal_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalTick));
+    metrics.stage_reason_neuro_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonNeuro));
+    metrics.stage_reason_neuro_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonNeuro));
+    metrics.stage_reason_decide_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonDecide));
+    metrics.stage_reason_decide_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonDecide));
+    metrics.stage_reason_usercontext_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonUserContext));
+    metrics.stage_reason_usercontext_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonUserContext));
+    metrics.stage_reason_holtwinters_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonHoltWinters));
+    metrics.stage_reason_holtwinters_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonHoltWinters));
+    metrics.stage_reason_pagereclaim_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonPageReclaim));
+    metrics.stage_reason_pagereclaim_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonPageReclaim));
+    metrics.stage_reason_chromium_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonChromium));
+    metrics.stage_reason_chromium_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonChromium));
+    metrics.stage_reason_enrich_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonEnrich));
+    metrics.stage_reason_enrich_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonEnrich));
+    // Additive instrumentation (2026-06-23): untimed enrich→decide ops.
+    metrics.stage_reason_procscan_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonProcScan));
+    metrics.stage_reason_procscan_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonProcScan));
+    metrics.stage_reason_rusage_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonRusage));
+    metrics.stage_reason_rusage_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonRusage));
+    metrics.stage_reason_signalintel_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalIntel));
+    metrics.stage_reason_signalintel_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalIntel));
+}
+
 /// Context bundle for [`wire_enriched_telemetry`].
 ///
 /// Grouped because the function mutates ~20 fields of `RuntimeMetrics`
@@ -3991,8 +4763,8 @@ pub fn wire_enriched_telemetry(
     }
     // behavior_interactive_pid_count — how many PIDs learned dynamically.
     m.metrics.behavior_interactive_pid_count = inputs.behavior_interactive_pids.len();
-    // rl_threshold_current — absolute threshold (bg_pressure + rl_adj).
-    m.metrics.rl_threshold_current = bg_threshold + m.metrics.rl_adjustment_pp as f64 / 100.0;
+    // The effective threshold already includes the RL offset and final floors.
+    m.metrics.rl_threshold_current = bg_threshold;
     // ── UCHS / Neurocognitive metrics (8 cognitive modules) ──────────
     m.metrics.uchs_composite = inputs.cog_decision.uchs_composite;
     m.metrics.uchs_grade = inputs.cognitive_state.health.grade.clone();
@@ -4022,80 +4794,6 @@ pub fn wire_enriched_telemetry(
         0.0
     };
     m.metrics.metrics_lock_held_max_us = ns_to_ceil_us(hm);
-    // Phase 0b stage split.
-    //
-    // Windowed avg + windowed max — both drained per publish so producer
-    // and consumer agree on the same time horizon. Previously the avg
-    // divided a lifetime cumulative `stage_*_total_ns` by lifetime
-    // `stage_count`, while the max was per-interval drained — this
-    // structurally produced `avg_ms > max_ms` on tail-light stages
-    // (esp. Persist) and leaked stale lifetime values into dashboards.
-    // Sprint 9 `4b13a39` rule: producer + consumer agree on horizon.
-    // [Welford 1962] online statistics windowing.
-    let sc_window = lf.drain_stage_count_window();
-    let to_avg_ms = |total_window: u64| -> f64 {
-        if sc_window > 0 {
-            (total_window as f64 / sc_window as f64) / 1_000_000.0
-        } else {
-            0.0
-        }
-    };
-    let ns_to_ms = |ns: u64| -> f64 { ns as f64 / 1_000_000.0 };
-    m.metrics.stage_sense_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Sense));
-    m.metrics.stage_sense_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Sense));
-    m.metrics.stage_reason_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Reason));
-    m.metrics.stage_reason_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Reason));
-    m.metrics.stage_execute_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Execute));
-    m.metrics.stage_execute_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Execute));
-    m.metrics.stage_learn_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Learn));
-    m.metrics.stage_learn_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Learn));
-    m.metrics.stage_persist_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Persist));
-    m.metrics.stage_persist_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Persist));
-    // REASON sub-stages (Phase 0c).
-    m.metrics.stage_reason_signal_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalTick));
-    m.metrics.stage_reason_signal_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalTick));
-    m.metrics.stage_reason_neuro_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonNeuro));
-    m.metrics.stage_reason_neuro_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonNeuro));
-    m.metrics.stage_reason_decide_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonDecide));
-    m.metrics.stage_reason_decide_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonDecide));
-    m.metrics.stage_reason_usercontext_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonUserContext));
-    m.metrics.stage_reason_usercontext_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonUserContext));
-    m.metrics.stage_reason_holtwinters_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonHoltWinters));
-    m.metrics.stage_reason_holtwinters_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonHoltWinters));
-    m.metrics.stage_reason_pagereclaim_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonPageReclaim));
-    m.metrics.stage_reason_pagereclaim_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonPageReclaim));
-    m.metrics.stage_reason_chromium_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonChromium));
-    m.metrics.stage_reason_chromium_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonChromium));
-    m.metrics.stage_reason_enrich_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonEnrich));
-    m.metrics.stage_reason_enrich_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonEnrich));
-    // Additive instrumentation (2026-06-23): untimed enrich→decide ops.
-    m.metrics.stage_reason_procscan_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonProcScan));
-    m.metrics.stage_reason_procscan_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonProcScan));
-    m.metrics.stage_reason_rusage_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonRusage));
-    m.metrics.stage_reason_rusage_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonRusage));
-    m.metrics.stage_reason_signalintel_avg_ms =
-        to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalIntel));
-    m.metrics.stage_reason_signalintel_max_ms =
-        ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalIntel));
     m.metrics.meta_confidence = inputs.cognitive_state.meta_cognition.meta_confidence;
     m.metrics.meta_total_observations = inputs.cognitive_state.meta_cognition.total_observations();
     m.metrics.meta_calibrated_subsystems = inputs
@@ -4324,6 +5022,11 @@ pub fn drain_effect_decay(
                 // deferred — see banner. Skip.
                 continue;
             }
+            if matches!(obs.kind, ObsKind::JetsamTier)
+                && !obs.can_read_process(ProcessIdentity::birth_for_pid(obs.pid))
+            {
+                continue;
+            }
             let live = read_effect_observation(obs.kind, obs.pid, obs.key.as_deref());
             if let Some(actual) = live {
                 if actual != obs.value_post {
@@ -4349,6 +5052,48 @@ pub fn drain_effect_decay(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pass21_acceleration_lease_cannot_ignore_checkpointed_old_pid_undo() {
+        use super::acceleration_native_slot_conflict;
+        use apollo_engine::engine::effect_ledger::{AppliedEffect, EffectLedger};
+        use std::time::Duration;
+        let pid = 8_018_111;
+        let prior = (56_021, 5);
+        let recycled = (56_022, 5);
+        for effect in [
+            AppliedEffect::TaskQoS { pid },
+            AppliedEffect::Nice { pid, prior: 4 },
+        ] {
+            let mut ledger = EffectLedger::new();
+            ledger.record(
+                effect,
+                Duration::from_secs(22),
+                prior,
+                "acceleration lease: nice fallback",
+            );
+            let (restored, stats) = EffectLedger::restore(ledger.persisted());
+            assert_eq!(stats.restored, 1);
+            assert!(
+                acceleration_native_slot_conflict(&effect, recycled, false, |slots, birth| {
+                    restored.actuator_slots_admit_birth(slots, birth)
+                }),
+                "birth-B cannot call XNU while birth-A owns a replayed rollback"
+            );
+            assert!(
+                !acceleration_native_slot_conflict(&effect, recycled, false, |slots, birth| {
+                    EffectLedger::new().actuator_slots_admit_birth(slots, birth)
+                }),
+                "an empty physical slot stays available"
+            );
+            assert!(
+                acceleration_native_slot_conflict(&effect, prior, true, |slots, birth| {
+                    restored.actuator_slots_admit_birth(slots, birth)
+                }),
+                "live prior owner is still a conflict for a second acceleration lease"
+            );
+            assert_eq!(restored.len(), 1);
+        }
+    }
     use super::{
         acceleration_event, apply_companion_attention, attach_companion_attention,
         companion_attention_advice, decide_acceleration_lanes, evaluate_reflex_reasoning,
@@ -4366,6 +5111,45 @@ mod tests {
     use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
     use std::collections::HashMap;
     use sysinfo::System;
+
+    #[test]
+    fn qos_canary_preaction_reservation_precedes_both_actual_effect_and_control() {
+        // Enforce real owner ordering, not a standalone helper that can pass
+        // while the live path still takes a lease before capturing baseline.
+        let live = include_str!("daemon_cycle_tail.rs");
+        let owner = live
+            .split("fn update_acceleration_lease_inner(")
+            .nth(1)
+            .expect("QoS owner")
+            .split("pub fn update_acceleration_lease(")
+            .next()
+            .expect("owner boundary");
+        let preaction = owner
+            .find("open_canary_window(request)")
+            .expect("preaction reservation must be called inside owner");
+        let withholding = owner
+            .find("confirm_control_honoured()")
+            .expect("control must be deliberate and confirmed after reservation");
+        let lease = owner
+            .find("let (acquired, identity_recheck_failed) = acquire_acceleration_lease(")
+            .expect("lease acquired only after reservation");
+        assert!(preaction < withholding && withholding < lease);
+        assert!(owner[preaction..withholding].contains("cancel_unserved_arm"));
+        assert!(owner[preaction..withholding].contains("window_reserved"));
+        let daemon = include_str!("main.rs");
+        let call = daemon
+            .find("daemon_cycle_tail::update_acceleration_lease(")
+            .expect("real daemon QoS call");
+        let later_events = daemon[call..]
+            .find("cycle_decision_events.extend_buffer(&acceleration_output.decision_events)")
+            .expect("owner events consumed after its callback");
+        assert!(daemon[call..call + later_events].contains("open_lab_utility_window_preaction("));
+        assert!(!daemon[call + later_events..]
+            .split("// Snapshot causal QoS preferences")
+            .next()
+            .unwrap_or_default()
+            .contains("open_lab_utility_window_preaction("));
+    }
 
     /// A stall line has to say *when* it happened, or the log cannot answer
     /// whether the daemon degrades with uptime. 6609 of them could not.

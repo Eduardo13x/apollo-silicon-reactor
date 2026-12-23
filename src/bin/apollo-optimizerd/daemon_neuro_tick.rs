@@ -51,7 +51,7 @@
 
 use crate::cognitive_tick::{self, CognitiveDecision, CognitiveState, CognitiveTickInputs};
 use apollo_engine::engine::meta_cognition::SubsystemId;
-use apollo_engine::engine::neuromodulator::NeuroSignals;
+use apollo_engine::engine::neuromodulator::{pressure_fall_reward, NeuroSignals};
 use apollo_engine::engine::pipeline::learning_context::LearningContext;
 use apollo_engine::engine::signal_intelligence::SignalDigest;
 use apollo_engine::engine::stability_oracle::StabilityOracle;
@@ -79,6 +79,7 @@ pub fn apply_neuromodulator(
     cpu_temp_celsius: Option<f64>,
     ode_swap_urgency: f64,
     tau_divergence: f64,
+    host_held: bool,
 ) {
     // Graded thermal stress [0, 1]: 0 at ≤60°C, 0.5 at 80°C, 1.0 at ≥100°C.
     // Falls back to thermal phase estimate when SMC/IOKit temperature is unavailable.
@@ -93,12 +94,16 @@ pub fn apply_neuromodulator(
             0.0
         }
     };
-    // [Schultz 1997] DA RPE: ODE predicted high swap urgency but pressure fell → positive.
-    let ode_rss_surprise =
-        (ode_swap_urgency * (-signal_digest.pressure_velocity).max(0.0)).clamp(0.0, 1.0);
-    let overflow_occurred = lctx.overflow_guard.history.total_overflows > 0;
+    // A pressure fall rewards dopamine only when the host held since the last sample.
+    let (pressure_drop, ode_rss_surprise) = pressure_fall_reward(
+        host_held,
+        signal_digest.pressure_smooth,
+        signal_digest.pressure_velocity,
+        ode_swap_urgency,
+    );
+    let overflow_occurred = lctx.overflow_guard.overflow_this_cycle();
     let neuro_signals = NeuroSignals {
-        pressure_drop: -signal_digest.pressure_smooth * signal_digest.pressure_velocity,
+        pressure_drop,
         ode_rss_surprise,
         outcome_penalty: lctx.outcome_tracker.rl_penalty()
             - 0.5
@@ -115,11 +120,8 @@ pub fn apply_neuromodulator(
         regime_shift_down: signal_digest.regime_shift_down,
         process_count,
         entropy_anomaly: signal_digest.entropy_anomaly,
-        rl_exploring: lctx
-            .overflow_guard
-            .rl_agent
-            .as_ref()
-            .is_some_and(|rl| rl.total_ticks() < 200),
+        // Cold-start age is not evidence of an exploratory action.
+        rl_exploring: false,
         tau_divergence,
         contention_stall_fraction: {
             let ea = signal_digest.entropy_anomaly;

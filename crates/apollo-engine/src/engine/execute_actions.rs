@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 
 use crate::engine::active_coalition_envelope::CoalitionGuard;
-use crate::engine::activity_sensor::pids_with_assertions;
+use crate::engine::activity_sensor::PowerAssertionQuery;
 use crate::engine::amx_detector;
 use crate::engine::audit_types::{BlockReason, PolicyDecisionTrace};
 use crate::engine::decision_ledger::{
@@ -29,6 +29,56 @@ const BOOST_EFFECT_TTL: std::time::Duration = std::time::Duration::from_secs(12)
 const THREAD_QOS_NICE_FALLBACK: i32 = -2;
 const THREAD_QOS_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(12);
 
+/// Native MachTier/TaskQoS/IO writes still lack a per-flavor recoverable
+/// original XNU preimage and fsynced intent; NICE is the safe fallback lane.
+fn boost_mach_physical_write_authorized(can_taskpolicy: bool, manager: bool) -> bool {
+    const MACH_PREIMAGE_AND_FSYNCED_UNDO_READY: bool = false;
+    can_taskpolicy && manager && MACH_PREIMAGE_AND_FSYNCED_UNDO_READY
+}
+
+#[cfg(test)]
+mod pass21_boost_mach_undo_tests {
+    use super::boost_mach_physical_write_authorized;
+    #[test]
+    fn pass21_boost_mach_requires_durable_preimage_not_just_task_port_capability() {
+        assert!(
+            !boost_mach_physical_write_authorized(true, true),
+            "task port capability alone cannot authorize unjournaled XNU QoS mutation"
+        );
+        assert!(!boost_mach_physical_write_authorized(false, true));
+        assert!(!boost_mach_physical_write_authorized(true, false));
+    }
+}
+
+/// A successful PID-only write is a *possible* effect (and therefore an undo
+/// obligation), not independent physical confirmation of the requested state.
+/// Readback must also belong to the same kernel process incarnation.
+fn native_receipt_authorizes_credit(
+    write_accepted: bool,
+    native_same_birth_match: Option<bool>,
+) -> bool {
+    write_accepted && native_same_birth_match == Some(true)
+}
+
+/// Independent PID+birth-guarded getpriority read. This is an acknowledgement
+/// of the physical NICE value, not proof of speed/UX improvement, and unlike
+/// the original setpriority return it cannot claim an Unknown as Applied.
+/// Keep the write's separate EffectLedger undo when this returns None/false.
+fn native_nice_matches_for_birth(pid: u32, birth: (u64, u64), requested: i32) -> Option<bool> {
+    if birth.0 == 0
+        || birth.1 >= 1_000_000
+        || crate::engine::daemon_helpers::pid_start_time(pid) != birth
+    {
+        return None;
+    }
+    let observed = unsafe {
+        *libc::__error() = 0;
+        let value = libc::getpriority(libc::PRIO_PROCESS, pid);
+        (value != -1 || *libc::__error() == 0).then_some(value)
+    }?;
+    (crate::engine::daemon_helpers::pid_start_time(pid) == birth).then_some(observed == requested)
+}
+
 fn should_use_thread_qos_nice_fallback(
     tier: ThreadTier,
     outcome: &crate::engine::mach_qos::ThreadQoSOutcome,
@@ -40,12 +90,17 @@ fn should_use_thread_qos_nice_fallback(
             == crate::engine::mach_qos::MachQoSTerminal::TaskAccessFailed
 }
 
-fn record_boost_qos_effects(pid: u32, start_sec: u64, tier_applied: bool, task_qos_applied: bool) {
+fn record_boost_qos_effects(
+    pid: u32,
+    birth: (u64, u64),
+    tier_applied: bool,
+    task_qos_applied: bool,
+) {
     if tier_applied {
         crate::engine::effect_ledger::record_global(
             crate::engine::effect_ledger::AppliedEffect::MachTier { pid },
             BOOST_EFFECT_TTL,
-            start_sec,
+            birth,
             "boost: Foreground tier",
         );
     }
@@ -53,16 +108,93 @@ fn record_boost_qos_effects(pid: u32, start_sec: u64, tier_applied: bool, task_q
         crate::engine::effect_ledger::record_global(
             crate::engine::effect_ledger::AppliedEffect::TaskQoS { pid },
             BOOST_EFFECT_TTL,
-            start_sec,
+            birth,
             "boost: interactive task QoS",
         );
+    }
+}
+
+/// Never start a new Boost while a same-numeric-PID native undo of another
+/// process incarnation occupies ANY effect kind we are about to write. The
+/// existing slot is an obligation to the old owner, not authority for the
+/// recycled process. A same-birth refresh remains permitted.
+fn boost_reversible_slots_admit_birth<T>(
+    pid: u32,
+    birth: (u64, u64),
+    may_write_mach: bool,
+    admit: impl FnOnce(&[crate::engine::effect_ledger::AppliedEffect], (u64, u64)) -> T,
+) -> T {
+    use crate::engine::effect_ledger::AppliedEffect;
+    if may_write_mach {
+        admit(
+            &[
+                AppliedEffect::Nice { pid, prior: 0 },
+                AppliedEffect::MachTier { pid },
+                AppliedEffect::TaskQoS { pid },
+            ],
+            birth,
+        )
+    } else {
+        // Without an accessible task-policy manager the native Boost route
+        // can only call setpriority. An unrelated old Mach obligation must
+        // remain durable, but cannot veto this independent NICE write.
+        admit(&[AppliedEffect::Nice { pid, prior: 0 }], birth)
     }
 }
 
 /// Set the nice value for a process via `setpriority(2)`.
 /// Returns the prior nice value when the process priority actually changed.
 /// `Ok(None)` means the target value was already present.
-fn set_nice(pid: u32, nice: i32) -> anyhow::Result<Option<i32>> {
+fn native_write_after_prewrite<T>(
+    prewrite: impl FnOnce() -> anyhow::Result<()>,
+    mutate: impl FnOnce() -> T,
+) -> anyhow::Result<T> {
+    prewrite()?;
+    Ok(mutate())
+}
+
+#[cfg(test)]
+mod pass21_native_prewrite_contract_tests {
+    use super::*;
+
+    #[test]
+    fn pass21_failed_prewrite_fsync_must_not_reach_xnu_even_when_preimage_valid() {
+        let mut mutates = 0usize;
+        let failed = native_write_after_prewrite(
+            || anyhow::bail!("durable prewrite sync failed"),
+            || {
+                mutates += 1;
+                true
+            },
+        );
+        assert!(failed.is_err());
+        assert_eq!(mutates, 0, "failed WAL must veto the real native setter");
+        let ok = native_write_after_prewrite(
+            || Ok(()),
+            || {
+                mutates += 1;
+                true
+            },
+        );
+        assert!(ok.unwrap());
+        assert_eq!(mutates, 1, "durable positive path remains reachable");
+    }
+}
+
+#[cfg(test)]
+fn set_nice(pid: u32, nice: i32, birth: (u64, u64)) -> anyhow::Result<Option<i32>> {
+    set_nice_with_prewrite(pid, nice, birth, |_| Ok(()))
+}
+
+/// The physical preimage is captured with getpriority and durably journaled
+/// BEFORE the kernel writes a new value. Callback failure rejects the syscall
+/// and preserves any earlier WAL; a callback cannot manufacture native ACK.
+fn set_nice_with_prewrite(
+    pid: u32,
+    nice: i32,
+    birth: (u64, u64),
+    prewrite: impl FnOnce(i32) -> anyhow::Result<()>,
+) -> anyhow::Result<Option<i32>> {
     // A2 fix (round-3): skip zombies before setpriority. setpriority on a
     // zombie returns ESRCH which was previously silenced but still wasted a
     // syscall and polluted the error log path.
@@ -81,14 +213,27 @@ fn set_nice(pid: u32, nice: i32) -> anyhow::Result<Option<i32>> {
                 std::io::Error::last_os_error()
             );
         }
+        if birth.0 == 0 || crate::engine::daemon_helpers::pid_start_time(pid) != birth {
+            anyhow::bail!("process identity changed before setpriority for pid {pid}");
+        }
         if current == nice {
             return Ok(None);
         }
 
         // errno must be cleared before setpriority — a return of -1 is
         // ambiguous because -1 is a valid priority.
-        *libc::__error() = 0;
-        let rc = libc::setpriority(libc::PRIO_PROCESS, pid, nice);
+        let rc = native_write_after_prewrite(
+            || prewrite(current),
+            || {
+                if crate::engine::daemon_helpers::pid_start_time(pid) != birth {
+                    return Err(anyhow::anyhow!(
+                        "process identity changed after WAL sync before setpriority pid={pid}"
+                    ));
+                }
+                *libc::__error() = 0;
+                Ok(libc::setpriority(libc::PRIO_PROCESS, pid, nice))
+            },
+        )??;
         if rc == -1 && *libc::__error() != 0 {
             anyhow::bail!(
                 "setpriority({}, {}) failed: {}",
@@ -116,27 +261,6 @@ fn classify_boost_nice_result(
     })
 }
 
-/// Send a signal to all processes whose name matches `daemon` exactly.
-/// Equivalent to `/usr/bin/killall <signal> <daemon>` but without fork/exec.
-fn killall_by_name(daemon: &str, signal: i32) -> anyhow::Result<()> {
-    let pids = proc_taskinfo::list_all_pids();
-    let mut matched = 0u32;
-    for pid in pids {
-        if let Some(name) = process_identity::proc_name_for_pid(pid) {
-            if name == daemon {
-                let rc = unsafe { libc::kill(pid as i32, signal) };
-                if rc == 0 {
-                    matched += 1;
-                }
-            }
-        }
-    }
-    if matched == 0 {
-        anyhow::bail!("no process found matching '{daemon}'");
-    }
-    Ok(())
-}
-
 // Toggle Spotlight indexing via `mdutil -a -i on/off`.
 //
 // mdutil communicates with the Spotlight server via XPC (com.apple.spotlightserver).
@@ -158,47 +282,102 @@ fn killall_by_name(daemon: &str, signal: i32) -> anyhow::Result<()> {
 enum SysctlRequest {
     ReadNumeric {
         key: String,
+        deadline: SysctlRequestDeadline,
         reply: std::sync::mpsc::Sender<Option<sysctl_direct::NumericSysctlValue>>,
     },
     TransactNumeric {
         key: String,
+        deadline: SysctlRequestDeadline,
         before: sysctl_direct::NumericSysctlValue,
         requested: i64,
         reply: std::sync::mpsc::Sender<NumericSysctlTransaction>,
     },
-    #[allow(dead_code)]
-    WriteI32 {
-        key: String,
-        value: i32,
-        reply: std::sync::mpsc::Sender<bool>,
-    },
 }
 
-fn sysctl_request_tx() -> &'static std::sync::mpsc::Sender<SysctlRequest> {
+const SYSCTL_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+static SYSCTL_REQUEST_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Wake/pause invalidates queued authority, not mutations already in the kernel.
+pub fn invalidate_pending_sysctl_requests() {
+    SYSCTL_REQUEST_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+struct SysctlRequestDeadline {
+    expires_at: std::time::Instant,
+    wall_started: std::time::SystemTime,
+    generation: u64,
+}
+
+impl SysctlRequestDeadline {
+    fn new() -> Self {
+        Self {
+            expires_at: std::time::Instant::now() + SYSCTL_REQUEST_TIMEOUT,
+            wall_started: std::time::SystemTime::now(),
+            generation: SYSCTL_REQUEST_GENERATION.load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+    fn is_live(&self) -> bool {
+        self.generation == SYSCTL_REQUEST_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+            && std::time::Instant::now() < self.expires_at
+            // Instant can exclude sleep on some platforms. Forward/backward
+            // wall-clock jumps fail closed; neither can extend this request.
+            && self.wall_started.elapsed().is_ok_and(|elapsed| elapsed < SYSCTL_REQUEST_TIMEOUT)
+    }
+}
+
+fn sysctl_channel() -> (
+    std::sync::mpsc::SyncSender<SysctlRequest>,
+    std::sync::mpsc::Receiver<SysctlRequest>,
+) {
+    std::sync::mpsc::sync_channel(1)
+}
+
+fn sysctl_request_tx() -> &'static std::sync::mpsc::SyncSender<SysctlRequest> {
     use std::sync::OnceLock;
-    static TX: OnceLock<std::sync::mpsc::Sender<SysctlRequest>> = OnceLock::new();
+    static TX: OnceLock<std::sync::mpsc::SyncSender<SysctlRequest>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<SysctlRequest>();
+        let (tx, rx) = sysctl_channel();
         std::thread::Builder::new()
             .name("apollo-sysctl-worker".to_string())
             .spawn(move || {
                 // Dedicated serial worker. A stuck syscall only blocks this
-                // single thread — subsequent requests queue up but the main
-                // loop is never blocked because callers recv_timeout().
+                // single thread. At most one request waits, and enqueue never
+                // blocks. Expired work cannot later become a kernel mutation.
                 while let Ok(req) = rx.recv() {
                     match req {
-                        SysctlRequest::ReadNumeric { key, reply } => {
-                            let _ = reply.send(sysctl_direct::read_numeric(&key));
+                        SysctlRequest::ReadNumeric {
+                            key,
+                            deadline,
+                            reply,
+                        } => {
+                            let value = deadline
+                                .is_live()
+                                .then(|| sysctl_direct::read_numeric(&key))
+                                .flatten();
+                            let _ = reply.send(value);
                         }
                         SysctlRequest::TransactNumeric {
                             key,
+                            deadline,
                             before,
                             requested,
                             reply,
                         } => {
-                            let outcome = run_numeric_sysctl_transaction_with(
+                            let outcome = run_numeric_sysctl_transaction_while_live(
                                 before,
                                 requested,
+                                || deadline.is_live(),
+                                || sysctl_direct::read_numeric(&key),
+                                |value, width| {
+                                    sysctl_direct::write_numeric_result(&key, value, width)
+                                },
+                            );
+                            let outcome = reconcile_expired_numeric_outcome_with(
+                                outcome,
+                                before,
+                                deadline.is_live(),
                                 || sysctl_direct::read_numeric(&key),
                                 |value, width| sysctl_direct::write_numeric(&key, value, width),
                             );
@@ -209,9 +388,6 @@ fn sysctl_request_tx() -> &'static std::sync::mpsc::Sender<SysctlRequest> {
                                 || sysctl_direct::read_numeric(&key),
                                 |value, width| sysctl_direct::write_numeric(&key, value, width),
                             );
-                        }
-                        SysctlRequest::WriteI32 { key, value, reply } => {
-                            let _ = reply.send(sysctl_direct::write_i32(&key, value));
                         }
                     }
                 }
@@ -226,18 +402,16 @@ fn sysctl_request_tx() -> &'static std::sync::mpsc::Sender<SysctlRequest> {
 fn sysctl_read_numeric_with_timeout(key: &str) -> Option<sysctl_direct::NumericSysctlValue> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     if sysctl_request_tx()
-        .send(SysctlRequest::ReadNumeric {
+        .try_send(SysctlRequest::ReadNumeric {
             key: key.to_string(),
+            deadline: SysctlRequestDeadline::new(),
             reply: reply_tx,
         })
         .is_err()
     {
         return None;
     }
-    reply_rx
-        .recv_timeout(std::time::Duration::from_millis(500))
-        .ok()
-        .flatten()
+    reply_rx.recv_timeout(SYSCTL_REQUEST_TIMEOUT).ok().flatten()
 }
 
 fn sysctl_numeric_transaction_with_timeout(
@@ -247,8 +421,9 @@ fn sysctl_numeric_transaction_with_timeout(
 ) -> Option<NumericSysctlTransaction> {
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
     if sysctl_request_tx()
-        .send(SysctlRequest::TransactNumeric {
+        .try_send(SysctlRequest::TransactNumeric {
             key: key.to_string(),
+            deadline: SysctlRequestDeadline::new(),
             before,
             requested,
             reply: reply_tx,
@@ -257,29 +432,7 @@ fn sysctl_numeric_transaction_with_timeout(
     {
         return None;
     }
-    reply_rx
-        .recv_timeout(std::time::Duration::from_millis(500))
-        .ok()
-}
-
-/// Write an i32 sysctl with 500ms timeout.
-#[allow(dead_code)]
-fn sysctl_write_i32_with_timeout(key: &str, value: i32) -> bool {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    if sysctl_request_tx()
-        .send(SysctlRequest::WriteI32 {
-            key: key.to_string(),
-            value,
-            reply: reply_tx,
-        })
-        .is_err()
-    {
-        return false;
-    }
-    reply_rx
-        .recv_timeout(std::time::Duration::from_millis(500))
-        .ok()
-        .unwrap_or(false)
+    reply_rx.recv_timeout(SYSCTL_REQUEST_TIMEOUT).ok()
 }
 
 #[inline]
@@ -297,11 +450,15 @@ enum NumericSysctlTransaction {
     NoOp,
     ReadFailed,
     PreconditionChanged,
-    WriteFailed,
+    WriteFailed(i32),
     Uncertain(Option<sysctl_direct::NumericSysctlValue>),
 }
 
 #[inline]
+fn numeric_sysctl_transaction_confirmed(outcome: &NumericSysctlTransaction) -> bool {
+    matches!(outcome, NumericSysctlTransaction::Applied(_))
+}
+
 fn numeric_sysctl_matches(
     expected: sysctl_direct::NumericSysctlValue,
     observed: Option<sysctl_direct::NumericSysctlValue>,
@@ -327,6 +484,29 @@ where
     write(before.value, before.width) && numeric_sysctl_matches(before, read())
 }
 
+fn reconcile_expired_numeric_outcome_with<Read, Write>(
+    outcome: NumericSysctlTransaction,
+    before: sysctl_direct::NumericSysctlValue,
+    live: bool,
+    mut read: Read,
+    mut write: Write,
+) -> NumericSysctlTransaction
+where
+    Read: FnMut() -> Option<sysctl_direct::NumericSysctlValue>,
+    Write: FnMut(i64, sysctl_direct::NumericSysctlWidth) -> bool,
+{
+    if !live {
+        if let NumericSysctlTransaction::Applied(owned) = outcome {
+            if restore_numeric_sysctl_if_owned_with(before, owned, &mut read, &mut write) {
+                return NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT);
+            }
+            crate::engine::lse_counters::LSE_COUNTERS.inc_mediator_postcondition_violation();
+            return NumericSysctlTransaction::Uncertain(read());
+        }
+    }
+    outcome
+}
+
 fn deliver_numeric_sysctl_transaction_with<Read, Write>(
     reply: std::sync::mpsc::Sender<NumericSysctlTransaction>,
     outcome: NumericSysctlTransaction,
@@ -350,6 +530,30 @@ fn deliver_numeric_sysctl_transaction_with<Read, Write>(
 /// Execute a numeric sysctl as one compare/write/verify transaction. The
 /// dedicated worker owns compensation, so timeout cannot leave a late write
 /// silently applied after the caller has abandoned its receipt.
+fn run_numeric_sysctl_transaction_while_live<Live, Read, Write>(
+    before: sysctl_direct::NumericSysctlValue,
+    requested: i64,
+    mut is_live: Live,
+    read: Read,
+    mut write: Write,
+) -> NumericSysctlTransaction
+where
+    Live: FnMut() -> bool,
+    Read: FnMut() -> Option<sysctl_direct::NumericSysctlValue>,
+    Write: FnMut(i64, sysctl_direct::NumericSysctlWidth) -> Result<(), i32>,
+{
+    if !is_live() {
+        return NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT);
+    }
+    run_numeric_sysctl_transaction_with(before, requested, read, |value, width| {
+        if is_live() {
+            write(value, width)
+        } else {
+            Err(libc::ETIMEDOUT)
+        }
+    })
+}
+
 fn run_numeric_sysctl_transaction_with<Read, Write>(
     before: sysctl_direct::NumericSysctlValue,
     requested: i64,
@@ -358,7 +562,7 @@ fn run_numeric_sysctl_transaction_with<Read, Write>(
 ) -> NumericSysctlTransaction
 where
     Read: FnMut() -> Option<sysctl_direct::NumericSysctlValue>,
-    Write: FnMut(i64, sysctl_direct::NumericSysctlWidth) -> bool,
+    Write: FnMut(i64, sysctl_direct::NumericSysctlWidth) -> Result<(), i32>,
 {
     let Some(live_before) = read() else {
         return NumericSysctlTransaction::ReadFailed;
@@ -369,8 +573,8 @@ where
     if requested == before.value {
         return NumericSysctlTransaction::NoOp;
     }
-    if !write(requested, before.width) {
-        return NumericSysctlTransaction::WriteFailed;
+    if let Err(errno) = write(requested, before.width) {
+        return NumericSysctlTransaction::WriteFailed(errno);
     }
 
     let observed = read();
@@ -418,9 +622,8 @@ pub struct ExecuteOutcomes {
     pub newly_unfrozen_pids: Vec<u32>,
     /// A3 + A5/D1 fix (round-3): per-PID identity snapshot captured at the
     /// moment of SIGSTOP.  Parallel to `newly_frozen_pids`.
-    /// `(start_sec, original_jetsam_priority)` — either may be 0/None if
-    /// the lookup failed.
-    pub newly_frozen_identity: Vec<(u32, u64, Option<i32>)>,
+    /// (PID, birth seconds, birth microseconds, original jetsam priority).
+    pub newly_frozen_identity: Vec<(u32, u64, u64, Option<i32>)>,
     /// Per-action skip reason channel — set by `push_skip`, drained by the
     /// outer journal-write code so the journal entry records `success=false`
     /// with the actual skip reason instead of falsely claiming success.
@@ -497,12 +700,51 @@ fn root_action_outcome(
     ActuatorDecisionOutcome::NoOp
 }
 
+fn unfreeze_warmup_note(
+    reason: &str,
+    disposition: crate::engine::mach_qos::QoSAuditDisposition,
+    error: Option<&str>,
+) -> Option<String> {
+    use crate::engine::mach_qos::QoSAuditDisposition;
+    match disposition {
+        QoSAuditDisposition::Failed => Some(format!(
+            "{reason}; Mach warmup failed: {}",
+            error.unwrap_or("Mach tier apply failed")
+        )),
+        QoSAuditDisposition::Blocked => {
+            Some(format!("{reason}; Mach warmup blocked: protected process"))
+        }
+        QoSAuditDisposition::Applied | QoSAuditDisposition::NoOp => None,
+    }
+}
+
 pub fn decision_event_for_root_action(
     action: &RootAction,
     outcome: ActuatorDecisionOutcome,
     detail: String,
 ) -> ActuatorDecisionEvent {
     decision_event_for_root_action_from(action, outcome, "actuation-broker", detail)
+}
+
+/// A queued process action whose pid/start no longer matches the live
+/// process. Always a Blocked receipt. The candidate id stays on the event
+/// when the queue still held a cognitive context; without one, the typed
+/// intent is still reconstructed from the RootAction so the drop is not
+/// anonymous.
+pub fn identity_lost_before_dispatch_event(
+    action: &RootAction,
+    context: Option<crate::engine::cognitive_contract::CognitiveDecisionContext>,
+) -> ActuatorDecisionEvent {
+    let event = decision_event_for_root_action_from(
+        action,
+        ActuatorDecisionOutcome::Blocked,
+        "pre-dispatch-safety",
+        crate::engine::cognitive_model::IDENTITY_LOST_BEFORE_DISPATCH.to_string(),
+    );
+    match context {
+        Some(context) => event.with_cognitive_context(context),
+        None => event,
+    }
 }
 
 pub fn decision_event_for_root_action_from(
@@ -534,6 +776,16 @@ enum FastUnfreezeResult {
     Applied,
     Stale(BlockReason),
     Failed(crate::engine::mediator::BlockReason),
+}
+
+fn unresolved_thaw(pid: u32, sec: u64, usec: u64) -> FastUnfreezeResult {
+    if crate::engine::daemon_helpers::frozen_birth_definitively_stale(pid, sec, Some(usec)) {
+        FastUnfreezeResult::Stale(BlockReason::PidRecycled)
+    } else {
+        FastUnfreezeResult::Failed(crate::engine::mediator::BlockReason::PreconditionViolated {
+            which: "thaw identity unconfirmed; ownership retained".into(),
+        })
+    }
 }
 
 /// Coordinate the two mandatory ordering points of a freeze without heap
@@ -570,12 +822,17 @@ where
     )
 }
 
+/// A missing or invalid signal cannot justify bypassing a power assertion.
+fn measured_freeze_crisis(pressure: f64, thrashing: f64) -> bool {
+    (0.70..=1.0).contains(&pressure) || (thrashing.is_finite() && thrashing >= 10_000.0)
+}
+
 /// Execute a list of actions. Returns an [ExecuteOutcomes] accumulator that
 /// the caller can merge into RuntimeMetrics **after** releasing any locks,
 /// eliminating the need to hold locks across blocking I/O.
 ///
 /// `memory_pressure` is the current kernel/compressor pressure in [0.0, 1.0]; at
-/// or above 0.75 the per-PID power-assertion gate is bypassed so OOM-pressure
+/// or above 0.70 the per-PID power-assertion gate is bypassed so OOM-pressure
 /// freezes can land even when a background app holds `PreventUserIdleSleep`.
 #[allow(clippy::too_many_arguments)]
 pub fn execute_actions(
@@ -611,8 +868,6 @@ pub fn execute_actions(
     let my_pid = std::process::id();
     // ML/AMX workloads: final safety net — never throttle or freeze inference processes.
     let ml_pids = amx_detector::ml_protected_pids();
-    // Lazy: computed only if we actually have a FreezeProcess action.
-    let mut assertion_pids: Option<std::collections::HashSet<u32>> = None;
 
     // Unified policy list for classify_protection(): learned_protected + learned_interactive.
     //
@@ -677,16 +932,21 @@ pub fn execute_actions(
 
             let result = if proc_taskinfo::is_zombie_pid(*pid) {
                 FastUnfreezeResult::Stale(BlockReason::Zombie)
-            } else if !ProcessIdentity::verify(*pid, Some(name), *start_sec, *start_usec) {
+            } else if *start_sec == 0
+                || !ProcessIdentity::from_pid(*pid).is_some_and(|identity| {
+                    identity.start_usec == *start_usec
+                        && identity.matches_exact(Some(name), *start_sec, *start_usec)
+                })
+            {
                 crate::engine::lse_counters::LSE_COUNTERS.inc_pid_recycle_block();
-                FastUnfreezeResult::Stale(BlockReason::PidRecycled)
+                unresolved_thaw(*pid, *start_sec, *start_usec)
             } else {
                 let effect = crate::engine::mediator::Effect::SigCont {
                     pid: *pid,
                     start_sec: *start_sec,
                 };
                 let precondition = crate::engine::mediator::PreCondition {
-                    pid_identity: Some((*pid, *start_sec)),
+                    pid_identity: Some((*pid, *start_sec, *start_usec)),
                     ..Default::default()
                 };
                 match crate::engine::mediator::mediate(
@@ -695,9 +955,9 @@ pub fn execute_actions(
                     &crate::engine::mediator::SignalEffector,
                 ) {
                     Ok(receipt) if receipt.applied_count > 0 => FastUnfreezeResult::Applied,
-                    Ok(_) => FastUnfreezeResult::Stale(BlockReason::PidRecycled),
+                    Ok(_) => unresolved_thaw(*pid, *start_sec, *start_usec),
                     Err(crate::engine::mediator::BlockReason::IdentityMismatch { .. }) => {
-                        FastUnfreezeResult::Stale(BlockReason::PidRecycled)
+                        unresolved_thaw(*pid, *start_sec, *start_usec)
                     }
                     Err(crate::engine::mediator::BlockReason::OsError { errno, .. })
                         if errno == libc::ESRCH =>
@@ -710,6 +970,20 @@ pub fn execute_actions(
             fast_unfreezes.insert(*pid, result);
         }
     }
+
+    // Start only after the fast restore pass, and never for a vetoed live
+    // batch. The probe is scoped to this dispatch; no cross-cycle PID cache.
+    let measured_crisis = measured_freeze_crisis(memory_pressure, thrashing_score);
+    let mut assertion_query = if (dry_run || crate::engine::mediator::NEW_FREEZE_BLOCKER.is_none())
+        && !measured_crisis
+        && actions
+            .iter()
+            .any(|a| matches!(a, RootAction::FreezeProcess { .. }))
+    {
+        PowerAssertionQuery::start()
+    } else {
+        None
+    };
 
     for action in actions {
         // Drain any leftover skip reason from prior iteration before running.
@@ -797,11 +1071,36 @@ pub fn execute_actions(
                     // perma-zero across 59 675 cycles). Producers populate
                     // start_sec at all Boost emit sites — see
                     // decide_actions.rs / local_policy_learning.rs sweep.
+                    let mut boost_tier_disposition = None;
+                    let mut boost_qos_failure: Option<String> = None;
+                    let mut boost_qos_blocked = false;
+                    let mut accepted_any_native_write = false;
                     if !ProcessIdentity::verify(*pid, Some(name), *start_sec, *start_usec) {
                         crate::engine::lse_counters::LSE_COUNTERS.inc_pid_recycle_block();
                         block_reason = Some(BlockReason::PidRecycled);
                         return Ok(());
                     }
+                    let Some(_boost_native_slot_guard) = boost_reversible_slots_admit_birth(
+                        *pid,
+                        (*start_sec, *start_usec),
+                        boost_mach_physical_write_authorized(
+                            caps.can_taskpolicy,
+                            qos_mgr.is_some(),
+                        ),
+                        crate::engine::effect_ledger::try_begin_global_actuator_slots,
+                    ) else {
+                        // The native PID may already have been recycled while
+                        // an A-born undo is still pending. A B-born syscall
+                        // would overwrite the old `(pid,kind)` rollback slot
+                        // when recorded. Block before NICE/Mach/Task writes.
+                        out.push_skip(format!("boost-undo-slot-unavailable:{name}:pid={pid}"));
+                        if !dry_run {
+                            crate::engine::lse_counters::LSE_COUNTERS
+                                .inc_effect_decay_phantom_enroll_skipped();
+                        }
+                        block_reason = Some(BlockReason::EpistemicHigh);
+                        return Ok(());
+                    };
                     // FIX-4-v2 (2026-06-07): track whether the Mach
                     // `set_tier` syscall actually mutated state. The Round-2
                     // unconditional `record_global` call enrolled a
@@ -818,23 +1117,65 @@ pub fn execute_actions(
                     let mut io_syscall_ok = false;
                     let mut nice_error = None;
                     if !dry_run {
-                        if caps.can_taskpolicy {
+                        if boost_mach_physical_write_authorized(
+                            caps.can_taskpolicy,
+                            qos_mgr.is_some(),
+                        ) {
                             // Phase 2: direct Mach syscalls (~50µs vs ~5ms fork/exec).
                             // S4 cutover: short-guard Mutex lock per CLAUDE.md doctrine.
                             if let Some(arc) = qos_mgr.as_ref() {
                                 let mut mgr = arc.lock().unwrap_or_else(|e| e.into_inner());
-                                let outcome = mgr.set_tier(
+                                let (outcome, disposition) = mgr.set_tier_audited_if(
                                     *pid,
                                     crate::engine::mach_qos::SchedulingTier::Foreground,
+                                    || ProcessIdentity::verify(*pid, None, *start_sec, *start_usec),
                                 );
-                                let latency_outcome = mgr.set_latency_and_throughput(
+                                boost_tier_disposition = Some(disposition);
+                                if disposition
+                                    == crate::engine::mach_qos::QoSAuditDisposition::Failed
+                                {
+                                    boost_qos_failure =
+                                        Some(outcome.error.clone().unwrap_or_else(|| {
+                                            "Mach tier apply failed".to_string()
+                                        }));
+                                } else if disposition
+                                    == crate::engine::mach_qos::QoSAuditDisposition::Blocked
+                                {
+                                    boost_qos_blocked = true;
+                                }
+                                let latency_outcome = mgr.set_latency_and_throughput_for_birth(
                                     *pid,
                                     LatencyTier::Interactive,
                                     ThroughputTier::High,
+                                    (*start_sec, *start_usec),
                                 );
-                                io_syscall_ok = mgr.set_io_tier(
-                                    *pid,
-                                    crate::engine::io_tiering::IOTier::Interactive as i32,
+                                if !latency_outcome.mutated {
+                                    if latency_outcome
+                                        .error
+                                        .as_deref()
+                                        .is_some_and(|error| error.contains("protected"))
+                                    {
+                                        boost_qos_blocked = true;
+                                    } else if !latency_outcome.success
+                                        && boost_qos_failure.is_none()
+                                    {
+                                        boost_qos_failure =
+                                            Some(latency_outcome.error.clone().unwrap_or_else(
+                                                || "task QoS apply failed".to_string(),
+                                            ));
+                                    }
+                                }
+                                let io_requested =
+                                    crate::engine::io_tiering::IOTier::Interactive as i32;
+                                let io_before = mgr.cached_io_tier(*pid);
+                                io_syscall_ok = crate::engine::mach_qos::io_tier_counts_as_mutation(
+                                    io_before,
+                                    io_requested,
+                                    mgr.set_io_tier_for_birth(
+                                        *pid,
+                                        io_requested,
+                                        (*start_sec, *start_usec),
+                                    ),
                                 );
                                 latency_syscall_ok = latency_outcome.mutated;
                                 drop(mgr);
@@ -852,43 +1193,103 @@ pub fn execute_actions(
                         }
                         let mut nice_prior = None;
                         let mut nice_already_satisfied = false;
-                        match classify_boost_nice_result(set_nice(*pid, -10)) {
+                        match classify_boost_nice_result(set_nice_with_prewrite(
+                            *pid,
+                            -10,
+                            (*start_sec, *start_usec),
+                            |prior| {
+                                crate::engine::effect_ledger::arm_native_undo_prewrite_global(
+                                    crate::engine::effect_ledger::AppliedEffect::Nice {
+                                        pid: *pid,
+                                        prior,
+                                    },
+                                    (*start_sec, *start_usec),
+                                    "boost: renice -10",
+                                )
+                                .map_err(anyhow::Error::from)
+                            },
+                        )) {
                             Ok(BoostNiceMutation::Applied { prior }) => nice_prior = Some(prior),
                             Ok(BoostNiceMutation::AlreadySatisfied) => {
                                 nice_already_satisfied = true;
                                 crate::engine::effect_ledger::refresh_nice_global(
                                     *pid,
                                     BOOST_EFFECT_TTL,
+                                    (*start_sec, *start_usec),
                                 );
                             }
                             Err(error) => nice_error = Some(error),
                         }
-                        let nice_applied = nice_prior.is_some();
-                        action_applied |=
-                            tier_syscall_ok || latency_syscall_ok || io_syscall_ok || nice_applied;
+                        accepted_any_native_write = tier_syscall_ok
+                            || latency_syscall_ok
+                            || io_syscall_ok
+                            || nice_prior.is_some();
+                        let native_tier_ack = (tier_syscall_ok || io_syscall_ok)
+                            .then(|| {
+                                crate::engine::mach_qos::MachQoSManager::native_tier_matches_for_birth(
+                                    *pid,
+                                    (*start_sec, *start_usec),
+                                    crate::engine::mach_qos::SchedulingTier::Foreground,
+                                )
+                            })
+                            .flatten();
+                        let native_nice_ack = nice_prior.and_then(|_| {
+                            native_nice_matches_for_birth(*pid, (*start_sec, *start_usec), -10)
+                        });
+                        let nice_confirmed_and_owned =
+                            crate::engine::effect_ledger::commit_verified_native_effect(
+                                nice_prior.is_some(),
+                                native_nice_ack,
+                                || {
+                                    let Some(prior) = nice_prior else {
+                                        return false;
+                                    };
+                                    let effect =
+                                        crate::engine::effect_ledger::AppliedEffect::Nice {
+                                            pid: *pid,
+                                            prior,
+                                        };
+                                    crate::engine::effect_ledger::record_global(
+                                        effect,
+                                        BOOST_EFFECT_TTL,
+                                        (*start_sec, *start_usec),
+                                        "boost: renice -10",
+                                    );
+                                    crate::engine::effect_ledger::is_global_owner_for_birth(
+                                        &effect,
+                                        "boost: renice -10",
+                                        (*start_sec, *start_usec),
+                                    )
+                                },
+                            );
+                        // Three QoS setters can return KERN_SUCCESS without
+                        // an independently read effective policy. Only exact
+                        // native NICE/category readback grants Applied; unknown
+                        // latency/IO hints remain non-authoritative. The raw
+                        // mutation flags still enroll durable rollback below.
+                        action_applied |= native_receipt_authorizes_credit(
+                            tier_syscall_ok || io_syscall_ok,
+                            native_tier_ack,
+                        ) || nice_confirmed_and_owned;
                         // Evolve iter-4 (2026-06-10): unified EffectLedger
                         // replaces the ad-hoc boost_ledger. Both side-effects
                         // of a boost (nice -10 + Foreground tier) are now
                         // recorded with their undo; reconcile_global reverts
                         // them once the process stops qualifying.
-                        if let Some(prior) = nice_prior {
-                            crate::engine::effect_ledger::record_global(
-                                crate::engine::effect_ledger::AppliedEffect::Nice {
-                                    pid: *pid,
-                                    prior,
-                                },
-                                BOOST_EFFECT_TTL,
-                                *start_sec,
-                                "boost: renice -10",
-                            );
-                        }
+                        // NICE's fsynced provisional undo is already in
+                        // EffectLedger. Unknown native readback MUST NOT
+                        // refresh it into a new Applied parent or reset a
+                        // previously revoked DecisionId.
                         record_boost_qos_effects(
                             *pid,
-                            *start_sec,
-                            tier_syscall_ok,
+                            (*start_sec, *start_usec),
+                            // I/O tier writes TASK_CATEGORY_POLICY too, so its
+                            // mutation needs the same owned TTL undo.
+                            tier_syscall_ok || io_syscall_ok,
                             latency_syscall_ok,
                         );
-                        if !action_applied && nice_already_satisfied {
+                        if !action_applied && nice_already_satisfied && boost_qos_failure.is_none()
+                        {
                             out.push_skip(format!(
                                 "boost-already-satisfied:{name}:pid={pid}:nice=-10"
                             ));
@@ -896,15 +1297,35 @@ pub fn execute_actions(
                     }
                     out.boosts_applied += (action_applied || dry_run) as u64;
                     if !dry_run && !action_applied {
-                        if !out
+                        if let Some(error) = boost_qos_failure {
+                            anyhow::bail!(
+                                "boost task-policy execution failed for {name}:pid:{pid}: {error}"
+                            );
+                        } else if accepted_any_native_write {
+                            out.push_skip(format!(
+                                "boost-physical-readback-unverified:{name}:pid:{pid}"
+                            ));
+                            block_reason = Some(BlockReason::EpistemicHigh);
+                        } else if boost_qos_blocked
+                            || matches!(
+                                boost_tier_disposition,
+                                Some(crate::engine::mach_qos::QoSAuditDisposition::Blocked)
+                            )
+                        {
+                            out.push_skip(format!("protected process:{name}:pid={pid}"));
+                            block_reason = Some(BlockReason::ProtectedProcess);
+                        } else if !out
                             .last_skip
                             .as_deref()
                             .is_some_and(|skip| skip.starts_with("boost-already-satisfied:"))
                         {
                             out.push_skip(format!("boost-no-mutation:{name}:pid={pid}"));
+                            out.boosts_noop = out.boosts_noop.saturating_add(1);
+                            block_reason = Some(BlockReason::NoMutation);
+                        } else {
+                            out.boosts_noop = out.boosts_noop.saturating_add(1);
+                            block_reason = Some(BlockReason::NoMutation);
                         }
-                        out.boosts_noop = out.boosts_noop.saturating_add(1);
-                        block_reason = Some(BlockReason::NoMutation);
                     }
                     // FIX-4-v2 (2026-06-07): phantom-enrollment guard.
                     // Only enroll a PendingObservation for the Hellerstein
@@ -948,6 +1369,7 @@ pub fn execute_actions(
                             crate::engine::effect_decay::PendingObservation {
                                 effect_id: 0,
                                 pid: *pid,
+                                birth: Some((*start_sec, *start_usec)),
                                 kind: crate::engine::effect_decay::ObsKind::MachPolicy,
                                 key: None,
                                 // SchedulingTier::Foreground == 0 (first
@@ -1071,7 +1493,9 @@ pub fn execute_actions(
                             // 635 of them on one pid and 560 on another, and no
                             // way to tell a loop from a broken syscall.
                             let (tier_outcome, tier_disposition) =
-                                mgr.set_tier_audited(*pid, sched_tier);
+                                mgr.set_tier_audited_if(*pid, sched_tier, || {
+                                    ProcessIdentity::verify(*pid, None, *start_sec, *start_usec)
+                                });
                             throttle_disposition = Some(tier_disposition);
                             let lat = if aggressive {
                                 LatencyTier::Background
@@ -1083,8 +1507,23 @@ pub fn execute_actions(
                             } else {
                                 ThroughputTier::Default
                             };
-                            let latency_outcome = mgr.set_latency_and_throughput(*pid, lat, thr);
-                            let io_ok = mgr.set_io_tier(*pid, plan.io_tier as i32);
+                            let latency_outcome = mgr.set_latency_and_throughput_for_birth(
+                                *pid,
+                                lat,
+                                thr,
+                                (*start_sec, *start_usec),
+                            );
+                            let io_requested = plan.io_tier as i32;
+                            let io_before = mgr.cached_io_tier(*pid);
+                            let io_ok = crate::engine::mach_qos::io_tier_counts_as_mutation(
+                                io_before,
+                                io_requested,
+                                mgr.set_io_tier_for_birth(
+                                    *pid,
+                                    io_requested,
+                                    (*start_sec, *start_usec),
+                                ),
+                            );
                             action_applied |=
                                 tier_outcome.mutated || latency_outcome.mutated || io_ok;
                             drop(mgr);
@@ -1183,16 +1622,26 @@ pub fn execute_actions(
                         block_reason = Some(BlockReason::MlProtected);
                         return Ok(());
                     }
-                    // Validate PID identity with start-time (prevents A-B-A recycling).
-                    if !ProcessIdentity::verify(*pid, Some(name), *start_sec, *start_usec) {
+                    // Retain the actual birth before SIGSTOP, not a later PID lookup.
+                    let Some(identity) = ProcessIdentity::from_pid(*pid).filter(|identity| {
+                        identity.start_sec > 0
+                            && identity.matches_exact(Some(name), *start_sec, *start_usec)
+                    }) else {
                         block_reason = Some(BlockReason::PidRecycled);
                         return Ok(());
-                    }
+                    };
                     // PID-level Apple platform check: csops CS_PLATFORM_BINARY + path prefix.
                     if process_identity::is_apple_platform_process(*pid) {
                         out.push_skip(format!("apple-platform:{name}"));
                         block_reason = Some(BlockReason::ApplePlatform);
                         return Ok(());
+                    }
+                    if !dry_run {
+                        if let Some(reason) = crate::engine::mediator::NEW_FREEZE_BLOCKER {
+                            out.push_skip(reason.to_string());
+                            block_reason = Some(BlockReason::CapabilityUnavailable);
+                            return Ok(());
+                        }
                     }
                     // Never freeze processes with active power assertions
                     // (audio playback, active downloads, background tasks).
@@ -1209,9 +1658,17 @@ pub fn execute_actions(
                     // Mirror of UserContext::freeze_protected bypass conditions.
                     // [Nygard 2018] load shedding overrides politeness under overload;
                     // [Camacho 2007] predictive bypass catches crises before thrashing.
-                    let p_oom_30s = crate::engine::shadow_signals::get_p_oom_30s().unwrap_or(0.0);
-                    if memory_pressure < 0.70 && thrashing_score < 10_000.0 && p_oom_30s < 0.40 {
-                        let busy = assertion_pids.get_or_insert_with(pids_with_assertions);
+                    let p_oom_30s = crate::engine::shadow_signals::get_p_oom_30s();
+                    let oom_bypass = p_oom_30s.is_some_and(|risk| (0.40..=1.0).contains(&risk));
+                    if !measured_crisis && !oom_bypass {
+                        let Some(busy) = assertion_query
+                            .as_mut()
+                            .and_then(PowerAssertionQuery::try_snapshot)
+                        else {
+                            out.push_skip(format!("assertion-unavailable:{name}"));
+                            block_reason = Some(BlockReason::CapabilityUnavailable);
+                            return Ok(());
+                        };
                         if busy.contains(pid) {
                             out.push_skip(format!("assertion-active:{name}"));
                             block_reason = Some(BlockReason::AssertionActive);
@@ -1223,7 +1680,12 @@ pub fn execute_actions(
                         frozen.insert(*pid);
                         out.freezes_applied += 1;
                         out.newly_frozen_pids.push(*pid);
-                        out.newly_frozen_identity.push((*pid, *start_sec, None));
+                        out.newly_frozen_identity.push((
+                            *pid,
+                            identity.start_sec,
+                            identity.start_usec,
+                            None,
+                        ));
                     } else {
                         // A2/A4 fix (round-3): skip zombies before SIGSTOP. SIGSTOP on
                         // a zombie is a kernel no-op that still burns a syscall.
@@ -1248,6 +1710,7 @@ pub fn execute_actions(
                         // a failed SIGSTOP restores the exact prior jetsam value.
                         // Advisory I/O demotion happens only after commit and
                         // therefore cannot leave a partial action behind.
+                        let start_sec = &identity.start_sec;
                         let freeze_saga = run_freeze_saga(
                             || -> Result<bool, String> {
                                 // Without an exact prior value there is no safe
@@ -1261,7 +1724,7 @@ pub fn execute_actions(
                                     tier: crate::engine::mediator::JetsamTierKind::Background,
                                 };
                                 let precondition = crate::engine::mediator::PreCondition {
-                                    pid_identity: Some((*pid, *start_sec)),
+                                    pid_identity: Some((*pid, *start_sec, *start_usec)),
                                     ..Default::default()
                                 };
                                 match crate::engine::mediator::mediate(
@@ -1277,12 +1740,17 @@ pub fn execute_actions(
                                 }
                             },
                             || -> Result<(), String> {
+                                if !identity.is_still_valid() {
+                                    return Err(format!(
+                                        "process identity changed before SIGSTOP for pid {pid}"
+                                    ));
+                                }
                                 let effect = crate::engine::mediator::Effect::SigStop {
                                     pid: *pid,
                                     start_sec: *start_sec,
                                 };
                                 let precondition = crate::engine::mediator::PreCondition {
-                                    pid_identity: Some((*pid, *start_sec)),
+                                    pid_identity: Some((*pid, *start_sec, *start_usec)),
                                     ..Default::default()
                                 };
                                 match crate::engine::mediator::mediate(
@@ -1309,7 +1777,7 @@ pub fn execute_actions(
                                         ),
                                     };
                                     let precondition = crate::engine::mediator::PreCondition {
-                                        pid_identity: Some((*pid, *start_sec)),
+                                        pid_identity: Some((*pid, *start_sec, *start_usec)),
                                         ..Default::default()
                                     };
                                     crate::engine::mediator::mediate(
@@ -1344,7 +1812,7 @@ pub fn execute_actions(
                                             prior,
                                         },
                                         std::time::Duration::ZERO,
-                                        *start_sec,
+                                        (*start_sec, *start_usec),
                                         "freeze-saga: retry jetsam compensation",
                                     );
                                 }
@@ -1378,6 +1846,7 @@ pub fn execute_actions(
                                     crate::engine::effect_decay::PendingObservation {
                                         effect_id: 0,
                                         pid: *pid,
+                birth: Some((*start_sec, *start_usec)),
                                         kind: crate::engine::effect_decay::ObsKind::JetsamTier,
                                         key: None,
                                         value_post: crate::engine::jetsam_control::priority::BACKGROUND as i64,
@@ -1390,12 +1859,21 @@ pub fn execute_actions(
                             frozen.insert(*pid);
                             out.freezes_applied += 1;
                             out.newly_frozen_pids.push(*pid);
-                            out.newly_frozen_identity
-                                .push((*pid, *start_sec, captured_priority));
+                            out.newly_frozen_identity.push((
+                                *pid,
+                                *start_sec,
+                                identity.start_usec,
+                                captured_priority,
+                            ));
                         }
                     }
                 }
-                RootAction::UnfreezeProcess { pid, .. } => {
+                RootAction::UnfreezeProcess {
+                    pid,
+                    start_sec,
+                    start_usec,
+                    ..
+                } => {
                     if dry_run {
                         // Simulate success without touching the process.
                         frozen.remove(pid);
@@ -1423,7 +1901,9 @@ pub fn execute_actions(
 
                         action_applied = true;
                         // Restore I/O tier to Standard on unfreeze.
-                        if caps.can_taskpolicy {
+                        let still_current =
+                            || ProcessIdentity::verify(*pid, None, *start_sec, *start_usec);
+                        if caps.can_taskpolicy && still_current() {
                             apply_io_tier(*pid, crate::engine::io_tiering::IOTier::Standard);
                             // Warmup boost: temporary Foreground QoS burst accelerates
                             // working-set reload from the compressor on resume.
@@ -1433,11 +1913,17 @@ pub fn execute_actions(
                             // S4 cutover: short-guard Mutex lock.
                             if let Some(arc) = qos_mgr.as_ref() {
                                 let mut mgr = arc.lock().unwrap_or_else(|e| e.into_inner());
-                                mgr.set_tier(
+                                let (outcome, disposition) = mgr.set_tier_audited_if(
                                     *pid,
                                     crate::engine::mach_qos::SchedulingTier::Foreground,
+                                    still_current,
                                 );
                                 drop(mgr);
+                                receipt_detail = unfreeze_warmup_note(
+                                    &reason,
+                                    disposition,
+                                    outcome.error.as_deref(),
+                                );
                             }
                         }
                         // A5/D1 fix (round-3): previously we blanket-set
@@ -1550,16 +2036,22 @@ pub fn execute_actions(
                                 block_reason = Some(BlockReason::SysctlFailed);
                                 return Ok(());
                             }
-                            Some(NumericSysctlTransaction::WriteFailed) => {
-                                anyhow::bail!("sysctl write failed: {key}={value}");
+                            Some(NumericSysctlTransaction::WriteFailed(errno)) => {
+                                anyhow::bail!("sysctl write failed: {key}={value}: errno={errno}");
                             }
                             Some(NumericSysctlTransaction::Uncertain(observed)) => {
                                 crate::engine::lse_counters::LSE_COUNTERS
                                     .inc_mediator_postcondition_violation();
-                                after = observed.map(|value| value.value.to_string());
-                                action_applied = true;
+                                let outcome = NumericSysctlTransaction::Uncertain(observed);
+                                // Lost confirmation is not a mutation. The
+                                // receipt stays Failed so learning cannot
+                                // treat the uncertain value as applied.
+                                action_applied = numeric_sysctl_transaction_confirmed(&outcome);
+                                if let NumericSysctlTransaction::Uncertain(observed) = outcome {
+                                    after = observed.map(|value| value.value.to_string());
+                                }
                                 anyhow::bail!(
-                                    "sysctl state uncertain after failed compensation: {}={} observed={}",
+                                    "sysctl reconciliation: state uncertain after failed compensation: {}={} observed={}",
                                     key,
                                     requested,
                                     after.as_deref().unwrap_or("unreadable")
@@ -1585,6 +2077,7 @@ pub fn execute_actions(
                                     crate::engine::effect_decay::PendingObservation {
                                         effect_id: 0,
                                         pid: 0,
+                birth: None,
                                         kind:
                                             crate::engine::effect_decay::ObsKind::Sysctl,
                                         key: Some(key.to_string()),
@@ -1720,9 +2213,6 @@ pub fn execute_actions(
                     }
                 }
                 RootAction::QuarantineDaemon { daemon, active, .. } => {
-                    // SIGSTOP must pass the same freeze chokepoint as FreezeProcess.
-                    // SIGCONT (release) is restorative and stays ungated so a
-                    // previous mis-quarantine can be undone.
                     if *active
                         && crate::engine::safety::freeze_is_permitted(
                             daemon,
@@ -1735,26 +2225,15 @@ pub fn execute_actions(
                         block_reason = Some(BlockReason::ProtectedProcess);
                         return Ok(());
                     }
-                    // Validate daemon name: only alphanumeric, dots, hyphens, underscores.
-                    let name_valid = !daemon.is_empty()
-                        && daemon.len() <= 128
-                        && daemon
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || c == '.' || c == '-' || c == '_');
-                    if !dry_run && name_valid {
-                        let signal = if *active {
-                            libc::SIGSTOP
-                        } else {
-                            libc::SIGCONT
-                        };
-                        killall_by_name(daemon, signal)?;
-                        action_applied = true;
-                    }
+                    // Keep reading the legacy action, but never signal by name.
+                    // Use the identity-bound FreezeProcess/UnfreezeProcess instead.
+                    out.push_skip("quarantine requires a process birth stamp".to_string());
+                    block_reason = Some(BlockReason::PidRecycled);
                 }
                 RootAction::SetThreadQoS {
                     pid,
                     name,
-                    thread_index,
+                    thread_id,
                     tier,
                     affinity_tag,
                     start_sec,
@@ -1783,6 +2262,10 @@ pub fn execute_actions(
                     if !ProcessIdentity::verify(*pid, Some(name), *start_sec, *start_usec) {
                         crate::engine::lse_counters::LSE_COUNTERS.inc_pid_recycle_block();
                         block_reason = Some(BlockReason::PidRecycled);
+                        return Ok(());
+                    }
+                    if *thread_id == 0 {
+                        out.push_skip("thread-identity-unavailable".into());
                         return Ok(());
                     }
                     let thread_tier = match tier.as_str() {
@@ -1823,22 +2306,50 @@ pub fn execute_actions(
                                     .thread_qos_generation()
                                     .wrapping_add(1);
                                 let (_legacy_ok, _syscall_us, _legacy_applied) = effector
-                                    .apply_raw(*pid, *thread_index, thread_tier, *affinity_tag);
+                                    .apply_raw(
+                                        *pid,
+                                        *thread_id,
+                                        thread_tier,
+                                        *affinity_tag,
+                                        (*start_sec, *start_usec),
+                                    );
                                 let qos_outcome = arc
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                                     .thread_qos_outcome_for(
                                         expected_generation,
                                         *pid,
-                                        *thread_index,
+                                        *thread_id,
                                         thread_tier,
                                     );
                                 let qos_diagnostic = qos_outcome
                                     .as_ref()
                                     .map(|outcome| outcome.diagnostics.compact())
                                     .unwrap_or_else(|| "diagnostic=unavailable".to_string());
-                                let qos_mutated =
-                                    qos_outcome.as_ref().is_some_and(|outcome| outcome.mutated);
+                                if qos_outcome.as_ref().is_some_and(|outcome| {
+                                    outcome.diagnostics.terminal
+                                        == crate::engine::mach_qos::MachQoSTerminal::UndoNotDurable
+                                }) {
+                                    // A real, verified thread was selected,
+                                    // but there is no per-thread durable
+                                    // rollback contract in EffectLedger.
+                                    // No Mach policy write occurred; do not
+                                    // invent Applied or use the NICE fallback
+                                    // reserved for task-port denials.
+                                    out.push_skip(format!(
+                                        "thread-qos-direct-undo-unavailable:{qos_diagnostic}"
+                                    ));
+                                    block_reason = Some(BlockReason::EpistemicHigh);
+                                    return Ok(());
+                                }
+                                if qos_outcome.as_ref().is_some_and(|o| matches!(o.diagnostics.terminal,
+                                    crate::engine::mach_qos::MachQoSTerminal::ThreadIndexOutOfRange | crate::engine::mach_qos::MachQoSTerminal::ThreadListEmpty)) {
+                                    out.push_skip("observed-thread-gone".into());
+                                    return Ok(());
+                                }
+                                let qos_mutated = qos_outcome
+                                    .as_ref()
+                                    .is_some_and(|outcome| outcome.applied_credit_authorized());
                                 if qos_mutated {
                                     action_applied = true;
                                     out.thread_qos_applied += 1;
@@ -1879,6 +2390,7 @@ pub fn execute_actions(
                                         crate::engine::effect_decay::PendingObservation {
                                             effect_id: 0,
                                             pid: *pid,
+                                            birth: Some((*start_sec, *start_usec)),
                                             kind:
                                                 crate::engine::effect_decay::ObsKind::MachPolicy,
                                             key: None,
@@ -1891,27 +2403,86 @@ pub fn execute_actions(
                                 } else if qos_outcome.as_ref().is_some_and(|outcome| {
                                     should_use_thread_qos_nice_fallback(thread_tier, outcome)
                                 }) {
-                                    match set_nice(*pid, THREAD_QOS_NICE_FALLBACK) {
-                                        Ok(Some(prior)) => {
-                                            crate::engine::effect_ledger::record_global(
+                                    let Some(_fallback_nice_slot_guard) = crate::engine::effect_ledger::try_begin_global_actuator_slots(
+                                        &[crate::engine::effect_ledger::AppliedEffect::Nice {
+                                            pid: *pid,
+                                            prior: 0,
+                                        }],
+                                        (*start_sec, *start_usec),
+                                    ) else {
+                                        // The r17 NICE fallback must not
+                                        // clobber a cold-replayed older PID's
+                                        // rollback slot. No `setpriority` ran.
+                                        out.push_skip(format!(
+                                            "thread-qos-fallback-undo-slot-other-birth:pid={pid}"
+                                        ));
+                                        block_reason = Some(BlockReason::EpistemicHigh);
+                                        return Ok(());
+                                    };
+                                    match set_nice_with_prewrite(
+                                        *pid,
+                                        THREAD_QOS_NICE_FALLBACK,
+                                        (*start_sec, *start_usec),
+                                        |prior| {
+                                            crate::engine::effect_ledger::arm_native_undo_prewrite_global(
                                                 crate::engine::effect_ledger::AppliedEffect::Nice {
                                                     pid: *pid,
                                                     prior,
                                                 },
-                                                THREAD_QOS_FALLBACK_TTL,
-                                                *start_sec,
+                                                (*start_sec, *start_usec),
                                                 "thread-qos fallback: nice -2",
+                                            )
+                                            .map_err(anyhow::Error::from)
+                                        },
+                                    ) {
+                                        Ok(Some(prior)) => {
+                                            let readback = native_nice_matches_for_birth(
+                                                *pid,
+                                                (*start_sec, *start_usec),
+                                                THREAD_QOS_NICE_FALLBACK,
                                             );
-                                            action_applied = true;
-                                            receipt_detail = Some(format!(
-                                                "thread-qos:{qos_diagnostic},fallback=nice--2"
-                                            ));
+                                            let credit = crate::engine::effect_ledger::commit_verified_native_effect(
+                                                true,
+                                                readback,
+                                                || {
+                                                    let effect = crate::engine::effect_ledger::AppliedEffect::Nice {
+                                                        pid: *pid,
+                                                        prior,
+                                                    };
+                                                    crate::engine::effect_ledger::record_global(
+                                                        effect,
+                                                        THREAD_QOS_FALLBACK_TTL,
+                                                        (*start_sec, *start_usec),
+                                                        "thread-qos fallback: nice -2",
+                                                    );
+                                                    crate::engine::effect_ledger::is_global_owner_for_birth(
+                                                        &effect,
+                                                        "thread-qos fallback: nice -2",
+                                                        (*start_sec, *start_usec),
+                                                    )
+                                                },
+                                            );
+                                            if credit {
+                                                action_applied = true;
+                                                receipt_detail = Some(format!(
+                                                    "thread-qos:{qos_diagnostic},fallback=nice--2,native-ack"
+                                                ));
+                                            } else {
+                                                // A possible native mutation
+                                                // stays in EffectLedger even
+                                                // though attribution is vetoed.
+                                                out.push_skip(format!(
+                                                    "thread-qos-fallback-readback-unverified:pid={pid}"
+                                                ));
+                                                block_reason = Some(BlockReason::EpistemicHigh);
+                                            }
                                         }
                                         Ok(None) => {
                                             let refreshed =
                                                 crate::engine::effect_ledger::refresh_nice_global(
                                                     *pid,
                                                     THREAD_QOS_FALLBACK_TTL,
+                                                    (*start_sec, *start_usec),
                                                 );
                                             receipt_detail = Some(format!(
                                                 "thread-qos:{qos_diagnostic},fallback=nice--2,no-op,owned={refreshed}"
@@ -1933,7 +2504,7 @@ pub fn execute_actions(
                                     crate::engine::lse_counters::LSE_COUNTERS
                                         .inc_effect_decay_phantom_enroll_skipped();
                                     anyhow::bail!(
-                                        "thread QoS failed for pid={pid},thread={thread_index}: {qos_diagnostic}"
+                                        "thread QoS failed for pid={pid},thread={thread_id}: {qos_diagnostic}"
                                     );
                                 }
                                 // affinity_tag fallback handled inside
@@ -2100,10 +2671,451 @@ pub fn execute_actions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_samples_do_not_bypass_assertion_protection() {
+        use super::measured_freeze_crisis;
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(!measured_freeze_crisis(value, 0.0));
+            assert!(!measured_freeze_crisis(0.2, value));
+        }
+        assert!(!measured_freeze_crisis(1.1, 0.0));
+        assert!(!measured_freeze_crisis(0.69, 9_999.0));
+        assert!(measured_freeze_crisis(0.70, 0.0));
+        assert!(measured_freeze_crisis(0.2, 10_000.0));
+    }
+
+    #[test]
+    fn pass21_boost_caller_prewrite_vetoes_recycled_birth_without_erasing_undo() {
+        use super::boost_reversible_slots_admit_birth;
+        use crate::engine::effect_ledger::{AppliedEffect, EffectLedger};
+        use std::time::Duration;
+
+        let pid = 8_091_921;
+        let old_birth = (42_000, 91);
+        let new_birth = (42_001, 91);
+        for effect in [
+            AppliedEffect::Nice { pid, prior: 11 },
+            AppliedEffect::MachTier { pid },
+            AppliedEffect::TaskQoS { pid },
+        ] {
+            let mut ledger = EffectLedger::new();
+            ledger.record(
+                effect,
+                Duration::from_secs(40),
+                old_birth,
+                "boost: Foreground tier",
+            );
+            let (recovered, stats) = EffectLedger::restore(ledger.persisted());
+            assert_eq!(stats.restored, 1);
+            assert!(
+                !boost_reversible_slots_admit_birth(pid, new_birth, true, |slots, birth| {
+                    recovered.actuator_slots_admit_birth(slots, birth)
+                }),
+                "any individual old undo slot must veto all three Boost native writes"
+            );
+            assert!(
+                boost_reversible_slots_admit_birth(pid, old_birth, true, |slots, birth| {
+                    recovered.actuator_slots_admit_birth(slots, birth)
+                }),
+                "original PID+nacimiento must preserve normal legitimate renewal"
+            );
+            assert!(
+                recovered.has_recorded_effect_slot(&effect),
+                "prewrite abstention never deletes a physical undo"
+            );
+            assert_eq!(
+                recovered.len(),
+                1,
+                "cold replay still retains exactly one physical owner"
+            );
+        }
+    }
+
+    #[test]
+    fn pass21_boost_nice_only_does_not_block_on_unwritable_mach_kind() {
+        use super::boost_reversible_slots_admit_birth;
+        use crate::engine::effect_ledger::{AppliedEffect, EffectLedger};
+        use std::time::Duration;
+        let pid = 8_091_922;
+        let prior_birth = (41_001, 8);
+        let new_birth = (41_002, 8);
+        let mut ledger = EffectLedger::new();
+        ledger.record(
+            AppliedEffect::MachTier { pid },
+            Duration::from_secs(30),
+            prior_birth,
+            "boost: Foreground tier",
+        );
+        let (recovered, stats) = EffectLedger::restore(ledger.persisted());
+        assert_eq!(stats.restored, 1);
+        assert!(
+            boost_reversible_slots_admit_birth(pid, new_birth, false, |slots, birth| {
+                recovered.actuator_slots_admit_birth(slots, birth)
+            }),
+            "without taskpolicy/manager only NICE can be mutated; an old Mach slot is unrelated"
+        );
+        assert!(
+            !boost_reversible_slots_admit_birth(pid, new_birth, true, |slots, birth| {
+                recovered.actuator_slots_admit_birth(slots, birth)
+            }),
+            "with Mach capability, old Mach undo vetoes all Boost writes"
+        );
+        assert!(recovered.has_recorded_effect_slot(&AppliedEffect::MachTier { pid }));
+    }
+
+    #[test]
+    fn r18_direct_thread_qos_syscall_receipt_without_native_ack_and_undo_cannot_get_applied_credit()
+    {
+        use crate::engine::mach_qos::{MachQoSDiagnostics, MachQoSTerminal, ThreadQoSOutcome};
+        let mut receipt = ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+            task_for_pid: Some(0),
+            thread_enumeration: Some(0),
+            thread_latency_policy_set: Some(0),
+            thread_throughput_policy_set: Some(0),
+            terminal: MachQoSTerminal::PolicySetCompleted,
+        });
+        assert!(
+            receipt.mutated,
+            "two accepted syscalls remain real mutations"
+        );
+        assert!(
+            !receipt.applied_credit_authorized(),
+            "accepted syscalls alone are not physical ACK/undo"
+        );
+        receipt.native_readback_verified = true;
+        assert!(
+            !receipt.applied_credit_authorized(),
+            "ACK without durable undo cannot earn credit"
+        );
+        receipt.durable_undo_present = true;
+        assert!(
+            receipt.applied_credit_authorized(),
+            "exact physical ACK and durable per-thread undo preserve a legitimate future case"
+        );
+        receipt.native_readback_verified = false;
+        assert!(
+            !receipt.applied_credit_authorized(),
+            "durable undo alone is not independent XNU acknowledgement"
+        );
+    }
+
+    #[test]
+    fn r18_one_of_two_thread_policies_is_not_a_fully_acknowledged_treatment() {
+        use crate::engine::mach_qos::{MachQoSDiagnostics, MachQoSTerminal, ThreadQoSOutcome};
+        let mut receipt = ThreadQoSOutcome::from_diagnostics(MachQoSDiagnostics {
+            task_for_pid: Some(0),
+            thread_enumeration: Some(0),
+            thread_latency_policy_set: Some(0),
+            thread_throughput_policy_set: Some(5),
+            terminal: MachQoSTerminal::PolicySetCompleted,
+        });
+        assert!(receipt.mutated && receipt.partial);
+        receipt.native_readback_verified = true;
+        receipt.durable_undo_present = true;
+        assert!(
+            !receipt.applied_credit_authorized(),
+            "partial 1/2 success is not complete treatment even if a cached overall ACK is present"
+        );
+    }
+    #[test]
+    fn accepted_native_policy_write_without_exact_readback_cannot_earn_applied_credit() {
+        use super::native_receipt_authorizes_credit;
+        assert!(
+            !native_receipt_authorizes_credit(true, None),
+            "unknown physical readback cannot become Applied"
+        );
+        assert!(
+            !native_receipt_authorizes_credit(true, Some(false)),
+            "independent XNU disagreement cannot become Applied"
+        );
+        assert!(
+            native_receipt_authorizes_credit(true, Some(true)),
+            "same-birth native acknowledgement preserves legitimate credit"
+        );
+        assert!(
+            !native_receipt_authorizes_credit(false, Some(true)),
+            "readback without our syscall cannot create an applied action"
+        );
+    }
+
+    #[test]
+    fn physical_nice_readback_requires_original_birth_and_actual_kernel_value() {
+        use super::native_nice_matches_for_birth;
+        let pid = std::process::id();
+        let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+        assert!(birth.0 > 0, "actual local process has a verifiable birth");
+        let actual = unsafe {
+            *libc::__error() = 0;
+            let value = libc::getpriority(libc::PRIO_PROCESS, pid);
+            assert!(value != -1 || *libc::__error() == 0);
+            value
+        };
+        assert_eq!(
+            native_nice_matches_for_birth(pid, birth, actual),
+            Some(true)
+        );
+        assert_eq!(
+            native_nice_matches_for_birth(pid, birth, actual + 1),
+            Some(false)
+        );
+        assert_eq!(
+            native_nice_matches_for_birth(pid, (birth.0.saturating_add(1), birth.1), actual),
+            None,
+            "recycled PID must never inherit a prior incarnation's physical acknowledgement"
+        );
+    }
+
+    #[test]
+    fn unknown_native_ack_does_not_remove_durable_nice_undo_across_checkpoint() {
+        use super::native_receipt_authorizes_credit;
+        use crate::engine::effect_ledger::{AppliedEffect, EffectLedger};
+        let effect = AppliedEffect::Nice {
+            pid: 9_999_999,
+            prior: 0,
+        };
+        let mut ledger = EffectLedger::new();
+        ledger.record(
+            effect,
+            std::time::Duration::from_secs(12),
+            (12_345, 17),
+            "boost: renice -10",
+        );
+        assert!(!native_receipt_authorizes_credit(true, None));
+        assert!(ledger.has_recorded_effect_slot(&effect));
+        let checkpoint = ledger.persisted();
+        let (restored, stats) = EffectLedger::restore(checkpoint);
+        assert_eq!(stats.restored, 1);
+        assert!(
+            restored.has_recorded_effect_slot(&effect),
+            "credit abstention must not erase same-boot physical undo after cold replay"
+        );
+    }
+    #[test]
+    fn kernel_worker_clock_jumps_and_old_generations_fail_closed() {
+        let mut deadline = super::SysctlRequestDeadline::new();
+        deadline.wall_started = std::time::SystemTime::now() - std::time::Duration::from_secs(2);
+        assert!(!deadline.is_live());
+        deadline.wall_started = std::time::SystemTime::now() + std::time::Duration::from_secs(2);
+        assert!(!deadline.is_live());
+        deadline.wall_started = std::time::SystemTime::now();
+        deadline.generation = deadline.generation.wrapping_add(1);
+        assert!(!deadline.is_live());
+    }
+
+    #[test]
+    fn kernel_worker_expiry_after_write_compensates_before_reporting() {
+        use std::cell::Cell;
+        let width = super::sysctl_direct::NumericSysctlWidth::I32;
+        let before = super::sysctl_direct::NumericSysctlValue { value: 100, width };
+        let owned = super::sysctl_direct::NumericSysctlValue { value: 200, width };
+        let live = Cell::new(200);
+        let outcome = super::reconcile_expired_numeric_outcome_with(
+            super::NumericSysctlTransaction::Applied(owned),
+            before,
+            false,
+            || {
+                Some(super::sysctl_direct::NumericSysctlValue {
+                    value: live.get(),
+                    width,
+                })
+            },
+            |value, _| {
+                live.set(value);
+                true
+            },
+        );
+        assert_eq!(live.get(), 100);
+        assert_eq!(
+            outcome,
+            super::NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT)
+        );
+    }
+    #[test]
+    fn kernel_worker_queue_is_bounded_and_admission_never_waits() {
+        let (tx, rx) = super::sysctl_channel();
+        let request = || {
+            let (reply, _) = std::sync::mpsc::channel();
+            super::SysctlRequest::ReadNumeric {
+                key: "kern.maxvnodes".into(),
+                deadline: super::SysctlRequestDeadline::new(),
+                reply,
+            }
+        };
+        assert!(tx.try_send(request()).is_ok());
+        assert!(matches!(
+            tx.try_send(request()),
+            Err(std::sync::mpsc::TrySendError::Full(_))
+        ));
+        let _ = rx.try_recv().unwrap();
+        assert!(tx.try_send(request()).is_ok());
+    }
+
+    #[test]
+    fn kernel_worker_expired_request_performs_no_read_or_write() {
+        let before = super::sysctl_direct::NumericSysctlValue {
+            value: 100,
+            width: super::sysctl_direct::NumericSysctlWidth::I32,
+        };
+        assert_eq!(
+            super::run_numeric_sysctl_transaction_while_live(
+                before,
+                200,
+                || false,
+                || panic!("expired request must not poll the kernel"),
+                |_, _| panic!("expired request must not mutate the kernel")
+            ),
+            super::NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT)
+        );
+    }
+
+    #[test]
+    fn kernel_worker_rejects_expired_writes_even_after_a_valid_precondition_read() {
+        use std::cell::Cell;
+        let before = super::sysctl_direct::NumericSysctlValue {
+            value: 100,
+            width: super::sysctl_direct::NumericSysctlWidth::I32,
+        };
+        let live = Cell::new(true);
+        let writes = Cell::new(0);
+        let result = super::run_numeric_sysctl_transaction_while_live(
+            before,
+            200,
+            || live.get(),
+            || {
+                live.set(false);
+                Some(before)
+            },
+            |_, _| {
+                writes.set(writes.get() + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(
+            result,
+            super::NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT)
+        );
+        assert_eq!(writes.get(), 0);
+    }
     use super::*;
     use crate::engine::audit_types::DecisionReason;
     use std::cell::Cell;
     use std::collections::HashSet;
+
+    #[test]
+    fn unfreeze_warmup_failure_stays_on_the_applied_receipt() {
+        use crate::engine::mach_qos::QoSAuditDisposition;
+        assert_eq!(
+            unfreeze_warmup_note("resume", QoSAuditDisposition::Applied, None),
+            None
+        );
+        assert_eq!(
+            unfreeze_warmup_note("resume", QoSAuditDisposition::NoOp, None),
+            None
+        );
+        let failed = unfreeze_warmup_note(
+            "resume",
+            QoSAuditDisposition::Failed,
+            Some("task_for_pid failed: kern_return=5"),
+        )
+        .expect("a failed warmup names the syscall");
+        assert!(failed.contains("resume"));
+        assert!(failed.contains("failed"));
+        assert!(failed.contains("kern_return=5"));
+        let blocked = unfreeze_warmup_note("resume", QoSAuditDisposition::Blocked, None)
+            .expect("a blocked warmup names the protection");
+        assert!(blocked.contains("protected process"));
+    }
+
+    #[test]
+    fn identity_lost_before_dispatch_keeps_the_candidate() {
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity,
+            CognitiveProcessTarget, ExpectedOutcome, IntentRationale, OutcomeDirection,
+            ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::cognitive_model::{
+            classify_post_admission_stop, PostAdmissionStop, IDENTITY_LOST_BEFORE_DISPATCH,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::world_state::WorldIdentity;
+
+        let boost = RootAction::BoostProcess {
+            pid: 42,
+            name: "Editor".to_string(),
+            reason: "interactive".to_string(),
+            decision_reason: DecisionReason::InteractiveFocus,
+            start_sec: 8,
+            start_usec: 1,
+        };
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(42, "Editor".into(), 8, 1).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let mut context = CognitiveDecisionContext::try_new(
+            identity,
+            intent,
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: crate::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+        )
+        .unwrap();
+        context.stamp_materialization(91, "materialized");
+        let materialization_id = context.materialization_id().unwrap();
+        context.stamp_admission(admission_id_for(materialization_id, "admitted"), "admitted");
+
+        let named = identity_lost_before_dispatch_event(&boost, Some(context.clone()));
+        assert_eq!(named.outcome, ActuatorDecisionOutcome::Blocked);
+        assert_eq!(named.detail, IDENTITY_LOST_BEFORE_DISPATCH);
+        assert_eq!(
+            named.attribution,
+            crate::engine::decision_ledger::ReceiptAttribution::local("pre-dispatch-safety")
+        );
+        assert_eq!(
+            classify_post_admission_stop(&named.detail),
+            Some(PostAdmissionStop::IdentityLost)
+        );
+        let attached = named.proposal.cognitive_context.as_ref().expect("context");
+        assert_eq!(attached.materialization_id(), Some(materialization_id));
+        assert_eq!(attached.admission_id(), context.admission_id());
+        assert_eq!(attached.execution_id(), None);
+
+        let mut events = CycleDecisionEvents::default();
+        events.push(named);
+        events.stamp_execution_lineage();
+        assert_eq!(
+            events.as_slice()[0]
+                .proposal
+                .cognitive_context
+                .as_ref()
+                .and_then(|ctx| ctx.execution_id()),
+            None
+        );
+
+        let anonymous = identity_lost_before_dispatch_event(&boost, None);
+        assert_eq!(anonymous.outcome, ActuatorDecisionOutcome::Blocked);
+        assert_eq!(anonymous.detail, IDENTITY_LOST_BEFORE_DISPATCH);
+        assert!(anonymous.proposal.cognitive_context.is_none());
+        assert_eq!(
+            anonymous.proposal.unified_intent.as_ref(),
+            Some(&UnifiedIntent::from_root_action(&boost).unwrap())
+        );
+    }
 
     #[test]
     fn freeze_saga_restores_preparation_when_stop_fails() {
@@ -2229,7 +3241,12 @@ mod tests {
             libc::getpriority(libc::PRIO_PROCESS, pid)
         };
         assert_eq!(
-            set_nice(pid, current).expect("same-priority set must be readable"),
+            set_nice(
+                pid,
+                current,
+                crate::engine::daemon_helpers::pid_start_time(pid)
+            )
+            .expect("same-priority set must be readable"),
             None
         );
     }
@@ -2256,11 +3273,11 @@ mod tests {
 
     #[test]
     fn boost_records_explicit_task_qos_for_ttl_rollback() {
-        const PID: u32 = 8_901_113;
-        const START_SEC: u64 = 123;
-        let effect = crate::engine::effect_ledger::AppliedEffect::TaskQoS { pid: PID };
+        let pid = std::process::id();
+        let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+        let effect = crate::engine::effect_ledger::AppliedEffect::TaskQoS { pid };
 
-        record_boost_qos_effects(PID, START_SEC, false, true);
+        record_boost_qos_effects(pid, birth, false, true);
 
         assert!(crate::engine::effect_ledger::is_global_owner(
             &effect,
@@ -2379,7 +3396,7 @@ mod tests {
             },
             |value, _| {
                 live.set(if value == 200 { 201 } else { value });
-                true
+                Ok(())
             },
         );
 
@@ -2394,6 +3411,28 @@ mod tests {
     }
 
     #[test]
+    fn uncertain_sysctl_compensation_is_not_a_confirmed_apply() {
+        let uncertain =
+            NumericSysctlTransaction::Uncertain(Some(sysctl_direct::NumericSysctlValue {
+                value: 201,
+                width: sysctl_direct::NumericSysctlWidth::I64,
+            }));
+        assert!(!numeric_sysctl_transaction_confirmed(&uncertain));
+        let error = anyhow::anyhow!(
+            "sysctl reconciliation: state uncertain after failed compensation: vm.compressor_eval_period_in_msecs=500 observed=201"
+        );
+        assert_eq!(
+            root_action_outcome(
+                numeric_sysctl_transaction_confirmed(&uncertain),
+                &Err(error),
+                None,
+                None,
+            ),
+            crate::engine::decision_ledger::ActuatorDecisionOutcome::Failed
+        );
+    }
+
+    #[test]
     fn numeric_sysctl_transaction_rejects_a_changed_precondition() {
         let width = sysctl_direct::NumericSysctlWidth::I32;
         let before = sysctl_direct::NumericSysctlValue { value: 100, width };
@@ -2404,12 +3443,26 @@ mod tests {
             || Some(sysctl_direct::NumericSysctlValue { value: 101, width }),
             |_, _| {
                 writes.set(writes.get() + 1);
-                true
+                Ok(())
             },
         );
 
         assert_eq!(outcome, NumericSysctlTransaction::PreconditionChanged);
         assert_eq!(writes.get(), 0);
+    }
+
+    #[test]
+    fn a_refused_sysctl_write_keeps_the_errno() {
+        let width = sysctl_direct::NumericSysctlWidth::I32;
+        let before = sysctl_direct::NumericSysctlValue { value: 100, width };
+        let outcome = run_numeric_sysctl_transaction_with(
+            before,
+            200,
+            || Some(before),
+            |_, _| Err(libc::EPERM),
+        );
+
+        assert_eq!(outcome, NumericSysctlTransaction::WriteFailed(libc::EPERM));
     }
 
     #[test]
@@ -2522,27 +3575,37 @@ mod tests {
     }
 
     #[test]
-    fn quarantine_effector_failure_is_an_exact_failed_receipt() {
+    fn name_only_quarantine_apply_and_release_are_blocked() {
         let outcomes = run(
-            vec![RootAction::QuarantineDaemon {
-                daemon: "apollo-daemon-that-does-not-exist".to_string(),
-                active: true,
-                reason: "force missing daemon".to_string(),
-                decision_reason: DecisionReason::PressureContext,
-            }],
+            vec![
+                RootAction::QuarantineDaemon {
+                    daemon: "apollo-daemon-that-does-not-exist".to_string(),
+                    active: true,
+                    reason: "name only".to_string(),
+                    decision_reason: DecisionReason::PressureContext,
+                },
+                RootAction::QuarantineDaemon {
+                    daemon: "apollo-daemon-that-does-not-exist".to_string(),
+                    active: false,
+                    reason: "name only".to_string(),
+                    decision_reason: DecisionReason::PressureContext,
+                },
+            ],
             &[],
             &[],
         );
 
-        assert_eq!(outcomes.failures, 1);
-        assert_eq!(
-            outcomes.decision_events.as_slice()[0].outcome,
-            ActuatorDecisionOutcome::Failed
-        );
+        assert_eq!(outcomes.failures, 0);
+        assert_eq!(outcomes.decision_events.as_slice().len(), 2);
+        assert!(outcomes
+            .decision_events
+            .as_slice()
+            .iter()
+            .all(|event| { event.outcome == ActuatorDecisionOutcome::Blocked }));
     }
 
     #[test]
-    fn thread_qos_syscall_failure_is_an_exact_failed_receipt() {
+    fn departed_thread_is_blocked_without_failed_receipt() {
         let pid = std::process::id();
         let identity = ProcessIdentity::from_pid(pid).expect("current process identity");
         let name = process_identity::proc_name_for_pid(pid).expect("current process name");
@@ -2556,7 +3619,7 @@ mod tests {
             vec![RootAction::SetThreadQoS {
                 pid,
                 name,
-                thread_index: u32::MAX,
+                thread_id: u64::MAX,
                 tier: "utility".to_string(),
                 affinity_tag: None,
                 reason: "force invalid thread index".to_string(),
@@ -2578,20 +3641,10 @@ mod tests {
             0.0,
         );
 
-        assert_eq!(outcomes.failures, 1);
+        assert_eq!(outcomes.failures, 0);
         assert_eq!(
             outcomes.decision_events.as_slice()[0].outcome,
-            ActuatorDecisionOutcome::Failed
-        );
-        assert!(
-            outcomes
-                .last_error
-                .as_deref()
-                .is_some_and(|error| error.contains("task_for_pid=")
-                    && error.contains("task_threads=")
-                    && error.contains("thread_policy_set")),
-            "thread QoS failure must retain stage diagnostics: {:?}",
-            outcomes.last_error
+            ActuatorDecisionOutcome::Blocked
         );
     }
 

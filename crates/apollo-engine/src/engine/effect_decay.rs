@@ -102,6 +102,7 @@ pub const ALL_OBS_KINDS: [ObsKind; N_OBS_KINDS] =
 pub struct PendingObservation {
     pub effect_id: u64,
     pub pid: u32,
+    pub birth: Option<(u64, u64)>,
     pub kind: ObsKind,
     /// Sysctl key, populated only when `kind == ObsKind::Sysctl`. Required
     /// for the consumer's width-aware `sysctl_direct::read_numeric(key)` re-read.
@@ -126,6 +127,13 @@ pub struct PendingObservation {
     /// (intentional — forces explicit producer audit).
     #[doc(alias = "hp")]
     pub hard_protected: bool,
+}
+
+impl PendingObservation {
+    pub fn can_read_process(&self, live_birth: Option<(u64, u64)>) -> bool {
+        self.birth
+            .is_some_and(|birth| birth.0 != 0 && live_birth == Some(birth))
+    }
 }
 
 const RING_CAP: usize = 64;
@@ -370,6 +378,7 @@ mod tests {
         PendingObservation {
             effect_id: 1,
             pid: std::process::id(),
+            birth: None,
             kind: ObsKind::JetsamTier,
             key: None,
             value_post: 9,
@@ -382,12 +391,24 @@ mod tests {
         PendingObservation {
             effect_id: 1,
             pid,
+            birth: None,
             kind: ObsKind::JetsamTier,
             key: None,
             value_post: 2,
             deadline: Instant::now(),
             hard_protected: true,
         }
+    }
+
+    #[test]
+    fn settle_time_probe_cannot_measure_a_reused_pid() {
+        let observation = PendingObservation {
+            birth: Some((10, 0)),
+            ..obs(Instant::now())
+        };
+        assert!(observation.can_read_process(Some((10, 0))));
+        assert!(!observation.can_read_process(Some((10, 1))));
+        assert!(!observation.can_read_process(None));
     }
 
     #[test]
@@ -476,6 +497,7 @@ mod tests {
         w.record(PendingObservation {
             effect_id: 100,
             pid: 1,
+            birth: None,
             kind: ObsKind::JetsamTier,
             key: None,
             value_post: 9,
@@ -485,6 +507,7 @@ mod tests {
         w.record(PendingObservation {
             effect_id: 200,
             pid: 2,
+            birth: None,
             kind: ObsKind::Sysctl,
             key: Some("vm.compressor_mode".to_string()),
             value_post: 4,
@@ -498,6 +521,7 @@ mod tests {
             w.record(PendingObservation {
                 effect_id: 1000 + i,
                 pid: 100 + i as u32,
+                birth: None,
                 kind: ObsKind::MachPolicy,
                 key: None,
                 value_post: 1,
@@ -530,6 +554,7 @@ mod tests {
             w.record(PendingObservation {
                 effect_id: 1,
                 pid: 1,
+                birth: None,
                 kind,
                 key: None,
                 value_post: 0,
@@ -540,6 +565,7 @@ mod tests {
             w.record(PendingObservation {
                 effect_id: 2,
                 pid: 2,
+                birth: None,
                 kind,
                 key: None,
                 value_post: 0,

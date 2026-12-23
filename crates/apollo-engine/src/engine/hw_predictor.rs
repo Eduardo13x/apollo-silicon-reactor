@@ -1,24 +1,14 @@
-//! Hardware-level predictive signals — ARM64 assembly + XNU commpage.
-//!
-//! Capas de profundidad (de más superficial a más profundo):
-//!
-//!   Nivel 5 — libc / sysinfo          (lo que usa todo el mundo)
-//!   Nivel 4 — syscalls                (memorystatus_control, sysctl)
-//!   Nivel 3 — registros EL0           (cntvct_el0, ctr_el0, tpidr_el0)  ← antes
-//!   Nivel 2 — XNU commpage            (memoria del kernel mapeada en userspace) ← ahora
-//!   Nivel 1 — PMU hardware            (bloqueado por Apple sin entitlement)
-//!   Nivel 0 — silicio físico          (imposible desde software)
-//!
-//! Todo en este módulo funciona sin entitlements ni root.
-
+//! Hardware probes: query the host ABI, then time bounded work on a worker.
+//! These are local performance proxies, not counters of total bus utilization.
+use super::sysctl_direct::read_u64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // Buffer estático compartido — allocated once, no presión de heap por ciclo.
-// 32 MB excede el L2 del M1 (12 MB) para forzar accesos a DRAM real.
-// Usado por NEON bandwidth y como referencia de latencia LLC.
+// Fixed working set for the streaming read probe, not a guarantee of DRAM residency.
 // ═══════════════════════════════════════════════════════════════════════════════
 const PROBE_BUF_BYTES: usize = 32 * 1024 * 1024;
 static PROBE_BUF: OnceLock<Vec<u8>> = OnceLock::new();
@@ -31,35 +21,13 @@ fn probe_buf() -> &'static [u8] {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
-// NIVEL 2 — XNU Commpage
-// Apple mapea datos del kernel en cada proceso a una dirección fija.
-// Lectura directa sin syscall, ~0.3 ns por acceso.
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/// Dirección base del commpage en macOS ARM64.
-/// Definida en xnu/osfmk/arm/cpu_capabilities.h
-const COMM_PAGE_BASE: usize = 0x0000_000F_FFFF_C000;
-
-// Offsets desde COMM_PAGE_BASE (xnu/osfmk/i386/cpu_capabilities.h)
-const OFF_SIGNATURE: usize = 0x000; // [u8; 16]  "commpage 64-bit\0"
-const OFF_VERSION: usize = 0x00e; // u16       debe ser >= 1
-const OFF_CPU_CAPS64: usize = 0x010; // u64       feature flags
-#[allow(dead_code)]
-const OFF_NCPUS: usize = 0x022; // u8        CPUs totales configurados
-const OFF_ACTIVE_CPUS: usize = 0x023; // u8        CPUs activos AHORA ← cae con thermal
-const OFF_PHYSICAL_CPUS: usize = 0x024; // u8        cores físicos
-const OFF_LOGICAL_CPUS: usize = 0x025; // u8        threads lógicos
-const OFF_MEMORY_SIZE: usize = 0x034; // u64       RAM total en bytes
-#[allow(dead_code)]
-const OFF_TIMEBASE_OFFSET: usize = 0x038; // i64       offset entre mach_time y wall time
-
-/// CPU capability flags (OFF_CPU_CAPS64 bitmask).
+// Legacy capability bits exposed by this module, not raw commpage offsets.
 #[allow(dead_code)]
 pub mod cpu_caps {
     pub const FP: u64 = 1 << 0; // Floating point
     pub const VMX: u64 = 1 << 1; // VMX / AltiVec (x86, no aplica en ARM)
     pub const CACHE32: u64 = 1 << 2; // cache line 32 bytes
-    pub const CACHE64: u64 = 1 << 3; // cache line 64 bytes ← Apple Silicon
+    pub const CACHE64: u64 = 1 << 3;
     pub const CACHE128: u64 = 1 << 4; // cache line 128 bytes
     pub const NEON: u64 = 1 << 12; // NEON/AdvSIMD
     pub const SHA2: u64 = 1 << 17; // SHA-2 hardware
@@ -67,89 +35,56 @@ pub mod cpu_caps {
     pub const CRC32: u64 = 1 << 19; // CRC32 hardware
 }
 
-/// Snapshot de datos leídos directamente del kernel via commpage.
-#[derive(Debug, Clone)]
+/// Compatibility name. The public sysctls have stable types across XNU layouts.
+#[derive(Debug, Clone, Default)]
 pub struct CommPageSnapshot {
-    /// CPUs activos en este momento. Baja si el kernel apaga cores por thermal.
     pub active_cpus: u8,
-    /// CPUs físicos totales del SoC.
     pub physical_cpus: u8,
-    /// CPUs lógicos totales (hyperthreading, si aplica).
     pub logical_cpus: u8,
-    /// RAM total en bytes (leída del kernel, sin syscall).
     pub memory_bytes: u64,
-    /// Feature flags del CPU (bitmask de cpu_caps::*).
     pub cpu_caps: u64,
-    /// true si la firma del commpage es válida.
     pub valid: bool,
 }
 
-/// Lee datos directamente de la memoria del kernel mapeada en nuestro proceso.
-/// Costo: ~3 ns. No requiere syscall, entitlement ni root.
-pub fn read_commpage() -> CommPageSnapshot {
-    // Verificar que el commpage está mapeado y la firma es válida
-    // antes de leer cualquier campo.
-    let valid = unsafe { verify_commpage_signature() };
-
-    if !valid {
-        return CommPageSnapshot {
-            active_cpus: 0,
-            physical_cpus: 0,
-            logical_cpus: 0,
-            memory_bytes: 0,
-            cpu_caps: 0,
-            valid: false,
-        };
+fn topology(active: u64, physical: u64, logical: u64, memory: u64) -> Option<CommPageSnapshot> {
+    if active == 0 || physical == 0 || active > logical || physical > logical || memory == 0 {
+        return None;
     }
+    Some(CommPageSnapshot {
+        active_cpus: active.try_into().ok()?,
+        physical_cpus: physical.try_into().ok()?,
+        logical_cpus: logical.try_into().ok()?,
+        memory_bytes: memory,
+        cpu_caps: 0,
+        valid: true,
+    })
+}
 
-    unsafe {
-        CommPageSnapshot {
-            active_cpus: read_commpage_u8(OFF_ACTIVE_CPUS),
-            physical_cpus: read_commpage_u8(OFF_PHYSICAL_CPUS),
-            logical_cpus: read_commpage_u8(OFF_LOGICAL_CPUS),
-            memory_bytes: read_commpage_u64(OFF_MEMORY_SIZE),
-            cpu_caps: read_commpage_u64(OFF_CPU_CAPS64),
-            valid: true,
+pub fn read_commpage() -> CommPageSnapshot {
+    let mut host = topology(
+        read_u64("hw.activecpu").unwrap_or_default(),
+        read_u64("hw.physicalcpu_max")
+            .or_else(|| read_u64("hw.physicalcpu"))
+            .unwrap_or_default(),
+        read_u64("hw.logicalcpu_max")
+            .or_else(|| read_u64("hw.logicalcpu"))
+            .unwrap_or_default(),
+        read_u64("hw.memsize").unwrap_or_default(),
+    )
+    .unwrap_or_default();
+    if host.valid {
+        host.cpu_caps = match dcache_line_bytes() {
+            32 => cpu_caps::CACHE32,
+            64 => cpu_caps::CACHE64,
+            128 => cpu_caps::CACHE128,
+            _ => 0,
+        };
+        if read_u64("hw.optional.neon") == Some(1) {
+            host.cpu_caps |= cpu_caps::NEON;
         }
     }
+    host
 }
-
-unsafe fn verify_commpage_signature() -> bool {
-    // "commpage 64-bit" = [0x63,0x6f,0x6d,0x6d,0x70,0x61,0x67,0x65,0x20,0x36,0x34,0x2d,0x62,0x69,0x74]
-    let ptr = (COMM_PAGE_BASE + OFF_SIGNATURE) as *const u8;
-    let version_ptr = (COMM_PAGE_BASE + OFF_VERSION) as *const u16;
-    // La firma empieza con 'c','o','m','m'
-    *ptr == b'c'
-        && *ptr.add(1) == b'o'
-        && *ptr.add(2) == b'm'
-        && *ptr.add(3) == b'm'
-        && *version_ptr >= 1
-}
-
-#[inline(always)]
-unsafe fn read_commpage_u8(offset: usize) -> u8 {
-    let ptr = (COMM_PAGE_BASE + offset) as *const u8;
-    // ISB garantiza que esta lectura no es reordenada especulativamente
-    let val: u8;
-    std::arch::asm!(
-        "isb",
-        "ldrb {val:w}, [{ptr}]",
-        ptr = in(reg) ptr,
-        val = out(reg) val,
-        options(nostack, preserves_flags)
-    );
-    val
-}
-
-#[inline(always)]
-unsafe fn read_commpage_u64(offset: usize) -> u64 {
-    // read_unaligned: el commpage tiene campos u64 en offsets no alineados a 8 bytes
-    // (ej: OFF_MEMORY_SIZE = 0x034). El hardware ARM64 soporta accesos no alineados
-    // pero Rust requiere declararlo explícitamente para evitar UB.
-    let ptr = (COMM_PAGE_BASE + offset) as *const u64;
-    ptr.read_unaligned()
-}
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // NIVEL 3 — Registros EL0 (ampliados)
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -184,21 +119,23 @@ pub fn timer_freq() -> u64 {
     f
 }
 
-/// Tamaño de línea de cache D en bytes.
-///
-/// `CTR_EL0` y `DCZID_EL0` están bloqueados en macOS Apple Silicon
-/// (`SCTLR_EL1.UCT=0`) como mitigación contra ataques de timing tipo Spectre.
-/// Accederlos genera SIGILL. En su lugar usamos el valor conocido y verificado
-/// para todos los chips M-series: 64 bytes por línea de cache.
-///
-/// Este es el **límite real** de EL0 en macOS — más abajo solo hay EL1 (kernel).
-pub fn dcache_line_bytes() -> usize {
-    64 // Confirmado: M1, M2, M3, M4 — todos usan 64B cache line
+fn cache_stride(bytes: u64) -> Option<usize> {
+    (bytes.is_power_of_two() && (16..=512).contains(&bytes)).then_some(bytes as usize)
 }
 
-/// Thread pointer — opaco en macOS (apunta al TLS block), pero útil para
-/// detectar migración de core: si cambia entre dos muestras consecutivas,
-/// el kernel nos movió a otro core.
+/// A missing geometry must not permanently poison the shared chase buffer.
+pub fn dcache_line_bytes() -> usize {
+    static LINE: OnceLock<usize> = OnceLock::new();
+    if let Some(line) = LINE.get() {
+        return *line;
+    }
+    let Some(line) = read_u64("hw.cachelinesize").and_then(cache_stride) else {
+        return 0;
+    };
+    *LINE.get_or_init(|| line)
+}
+
+/// Opaque TLS pointer. It does not identify the executing core.
 #[inline(always)]
 pub fn read_thread_ptr() -> u64 {
     let v: u64;
@@ -214,41 +151,23 @@ pub fn read_thread_ptr() -> u64 {
 
 #[inline(always)]
 pub fn ticks_to_us(ticks: u64, freq: u64) -> u64 {
-    ticks * 1_000_000 / freq.max(1)
+    (u128::from(ticks) * 1_000_000 / u128::from(freq.max(1))).min(u128::from(u64::MAX)) as u64
 }
 
-// ═══════════════════════════════════════════════════════════════════════════════
-// Señales predictivas
-// ═══════════════════════════════════════════════════════════════════════════════
-
-/// Scheduling jitter — señal más temprana de thermal throttling.
-/// Detectable 2-5 s antes de que powermetrics lo reporte.
+/// Elapsed p95 of a cooperative OS yield, not a hardware hint or a thermal sensor.
 pub fn measure_schedule_jitter(samples: u32) -> u64 {
-    // Usamos `yield` en vez de sleep(1ms).
-    // sleep(1ms) en macOS tarda ~4-5ms (granularidad del scheduler) → falso CRITICAL.
-    // yield mide cuánto tardó el scheduler en devolverte el hilo:
-    //   sin preemption:   ~0-10µs (nominal)
-    //   preemption leve:  ~100-2000µs (carga normal)
-    //   throttling real:  >5000µs (thermal o CPU saturado)
-    let freq = timer_freq();
-    let mut deltas = Vec::with_capacity(samples as usize);
-
-    for _ in 0..samples {
-        let t0 = read_vct();
-        unsafe {
-            std::arch::asm!("yield", options(nostack, nomem, preserves_flags));
-        }
-        let t1 = read_vct();
-        deltas.push(ticks_to_us(t1.saturating_sub(t0), freq));
+    let mut deltas = [0u64; 64];
+    let n = (samples as usize).clamp(1, deltas.len());
+    for delta in &mut deltas[..n] {
+        let start = Instant::now();
+        std::thread::yield_now();
+        *delta = start.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     }
-
-    deltas.sort_unstable();
-    let p95 = (samples as usize * 95 / 100).min(deltas.len().saturating_sub(1));
-    deltas[p95]
+    deltas[..n].sort_unstable();
+    deltas[(95 * n).div_ceil(100) - 1]
 }
 
-/// Instruction throughput — detecta migración P-core → E-core.
-/// P-cores: ~800-1200 MIPS. E-cores: ~200-400 MIPS.
+/// Local arithmetic throughput, independent of core type.
 pub fn measure_core_throughput() -> u64 {
     const ITERATIONS: u64 = 1_000_000;
     let freq = timer_freq();
@@ -273,23 +192,16 @@ pub fn measure_core_throughput() -> u64 {
     ITERATIONS * 1_000_000 / elapsed_us / 1_000_000
 }
 
-/// Cache miss latency — precede al swap activity y jetsam kills.
-///
-/// Usa CTR_EL0 para calibrar el buffer al tamaño real del LLC,
-/// en lugar de un valor hardcoded. Más preciso en cualquier chip M-series.
-/// 16 MB pointer-chase buffer for [`measure_cache_latency`]. Allocated once
-/// per daemon lifetime so the cache-latency probe doesn't churn ~16 MB on
-/// every call. Stride at construction time is `dcache_line_bytes()` (64 B on
-/// every Apple Silicon part), which is also stable for the daemon lifetime.
+/// Reuse the linked working set; measure a fixed number of dependent loads.
 pub(crate) static CHASE_BUF: OnceLock<Box<[u32]>> = OnceLock::new();
 
 const CACHE_LATENCY_BUF_SIZE: usize = 16 * 1024 * 1024;
 
 pub fn measure_cache_latency() -> u64 {
-    let stride = dcache_line_bytes(); // 64B en todo Apple Silicon
-
-    // Buffer debe exceder el L2 unificado para forzar accesos al LLC/RAM.
-    // Apple Silicon M1: L2=12MB (P-cluster), usamos 16 MB para garantizar misses.
+    let stride = dcache_line_bytes();
+    if stride == 0 {
+        return 0;
+    }
     const BUF_SIZE: usize = CACHE_LATENCY_BUF_SIZE;
     let steps = BUF_SIZE / stride;
 
@@ -310,7 +222,7 @@ pub fn measure_cache_latency() -> u64 {
     let t0 = read_vct();
 
     let mut idx: usize = 0;
-    for _ in 0..steps {
+    for _ in 0..262_144 {
         idx = buf[idx] as usize;
         std::hint::black_box(idx);
     }
@@ -322,30 +234,12 @@ pub fn measure_cache_latency() -> u64 {
     ticks_to_us(t1.saturating_sub(t0), freq)
 }
 
-/// Detecta si fuimos migrados de core entre dos muestras.
-/// Útil para saber si el scheduler nos está moviendo activamente.
+/// No verified migration source. Never infer physical residency from TLS.
 pub fn detect_core_migration() -> bool {
-    let tp0 = read_thread_ptr();
-    // Yield da oportunidad al scheduler de mover el thread
-    unsafe {
-        std::arch::asm!("yield", options(nostack, nomem, preserves_flags));
-    }
-    let tp1 = read_thread_ptr();
-    // Si el TLS pointer cambió, fuimos migrados a otro core
-    tp0 != tp1
+    false
 }
 
-/// Ancho de banda de memoria — detecta saturación del bus antes que vm_stat.
-///
-/// NEON ld1 128-bit × 4 = 64 bytes/iteración. El prefetcher HW ayuda aquí
-/// (queremos saturar el bus, no medir latencia), así que acceso secuencial
-/// es lo correcto. El buffer de 32 MB excede L2 → accesos van a DRAM real.
-///
-/// M-series medido: idle ~8 GB/s, carga media ~25 GB/s, saturación >42 GB/s.
-/// Thresholds conservadores (margen para variación entre chips):
-///   <22 GB/s  → Nominal
-///   22-38 GB/s → Warning
-///   >38 GB/s  → Critical
+/// Effective bandwidth of this worker's streaming read, not host bus demand.
 pub fn measure_memory_bandwidth_gbs() -> f64 {
     let buf = probe_buf();
     let p = buf.as_ptr();
@@ -375,23 +269,15 @@ pub fn measure_memory_bandwidth_gbs() -> f64 {
     }
 }
 
-/// Latencia del L1 D-cache — buffer 128 KB (< L1D del M1 P-core = 192 KB).
-///
-/// Usa stride coprime con el número de pasos para defetar el hardware prefetcher:
-///   stride = 127 × 64B = 8128 B de salto — más que cualquier ventana de prefetch.
-///   gcd(127, 2048) = 1 → el ciclo visita todos los 2048 elementos exactamente una vez.
-///
-/// Si L1 latency sube, otro proceso está evictando nuestras líneas de caché.
-/// Thresholds:
-///   <8 µs  → Nominal (~4 ns/acceso, L1 hit limpio)
-///   8-25µs → Warning  (eviction parcial, spill a L2)
-///   >25µs  → Critical (L1 muy evictado)
+/// Small working set; no assumption that all of it fits in L1 on every core.
 pub fn measure_l1_latency_us() -> u64 {
     const L1_BUF: usize = 128 * 1024;
-    let stride = dcache_line_bytes(); // 64 B
-    let steps = L1_BUF / stride; // 2048 pasos
-    const COPRIME: usize = 127; // gcd(127, 2048) = 1 → ciclo completo
-
+    let stride = dcache_line_bytes();
+    if stride == 0 {
+        return 0;
+    }
+    let steps = L1_BUF / stride;
+    const COPRIME: usize = 127;
     let mut buf = vec![0u32; L1_BUF / 4];
     let mut idx = 0usize;
     for _ in 0..steps {
@@ -416,7 +302,7 @@ pub fn measure_l1_latency_us() -> u64 {
     let freq = timer_freq();
     let t0 = read_vct();
     let mut cur = 0usize;
-    for _ in 0..steps {
+    for _ in 0..2048 {
         cur = buf[cur] as usize;
         std::hint::black_box(cur);
     }
@@ -474,8 +360,93 @@ pub enum HwPressure {
     Critical,
 }
 
+// All four coordinates are oriented so that larger means faster. Compare with
+// prior samples only. An adverse window may raise pressure, not redefine normal.
+#[derive(Default)]
+struct ProbeCalibration {
+    scope: Option<(u64, u8)>,
+    samples: [[f64; 4]; 32],
+    len: usize,
+    next: usize,
+}
+
+impl ProbeCalibration {
+    fn observe(&mut self, epoch: u64, snap: &mut HwPressureSnapshot) {
+        if !snap.valid_for_learning() {
+            return;
+        }
+        let scope = Some((epoch, snap.physical_cpus));
+        if self.scope != scope {
+            *self = Self {
+                scope,
+                ..Self::default()
+            };
+        }
+        let speeds = [
+            snap.throughput_mips as f64,
+            snap.bandwidth_gbs,
+            1.0 / snap.cache_latency_us as f64,
+            1.0 / snap.l1_latency_us as f64,
+        ];
+        let mut votes = [HwPressure::Nominal; 4];
+        if self.len >= 8 {
+            for (i, vote) in votes.iter_mut().enumerate() {
+                let mut column = self.samples.map(|row| row[i]);
+                let (_, reference, _) = column[..self.len]
+                    .select_nth_unstable_by((self.len - 1) * 3 / 4, f64::total_cmp);
+                let relative = speeds[i] / *reference;
+                *vote = if relative < 0.45 {
+                    HwPressure::Critical
+                } else if relative < 0.7 {
+                    HwPressure::Warning
+                } else {
+                    HwPressure::Nominal
+                };
+            }
+        }
+        snap.core_migration = votes[0];
+        snap.bandwidth = votes[1];
+        snap.memory = snap.memory.max(votes[2]);
+        snap.l1_pressure = snap.l1_pressure.max(votes[3]);
+        snap.overall = snap.overall.max(combine_pressure(&[
+            snap.thermal,
+            snap.core_migration,
+            snap.memory,
+            snap.cpu_drop,
+            snap.scheduler,
+            snap.bandwidth,
+            snap.l1_pressure,
+            snap.contention,
+        ]));
+        if snap.overall == HwPressure::Nominal
+            && snap.cpu_drop == HwPressure::Nominal
+            && snap.thermal == HwPressure::Nominal
+            && snap.contention == HwPressure::Nominal
+            && votes.iter().all(|&v| v == HwPressure::Nominal)
+        {
+            self.samples[self.next] = speeds;
+            self.next = (self.next + 1) % self.samples.len();
+            self.len = (self.len + 1).min(self.samples.len());
+        }
+    }
+}
+
+fn combine_pressure(signals: &[HwPressure]) -> HwPressure {
+    match signals
+        .iter()
+        .filter(|&&v| v >= HwPressure::Warning)
+        .count()
+    {
+        0 | 1 => HwPressure::Nominal,
+        2 => HwPressure::Warning,
+        _ => signals.iter().copied().max().unwrap_or(HwPressure::Nominal),
+    }
+}
+
+/// Collect raw probes and absolute safety signals. The receiving worker
+/// calibrates conditional signals only after checking cancellation and age.
 pub fn sample_hw_pressure() -> HwPressureSnapshot {
-    // Commpage: ~3 ns, datos del kernel sin syscall
+    let sampled_at = Instant::now();
     let commpage = read_commpage();
 
     let jitter_us = measure_schedule_jitter(8);
@@ -491,9 +462,9 @@ pub fn sample_hw_pressure() -> HwPressureSnapshot {
     // sample_hw_pressure cost (samply 2026-06-03 post-bundle).
     let contention_rate = measure_cache_contention_rate(500);
 
-    // CPUs activos desde el kernel: si cayeron, el sistema está apagando cores
-    let cpu_drop_pressure = if commpage.valid && commpage.physical_cpus > 0 {
-        let ratio = commpage.active_cpus as f64 / commpage.physical_cpus as f64;
+    // Active and configured counts must both use logical CPU units.
+    let cpu_drop_pressure = if commpage.valid {
+        let ratio = commpage.active_cpus as f64 / commpage.logical_cpus as f64;
         if ratio < 0.5 {
             HwPressure::Critical
         } else if ratio < 0.75 {
@@ -505,48 +476,24 @@ pub fn sample_hw_pressure() -> HwPressureSnapshot {
         HwPressure::Nominal
     };
 
-    // Thresholds calibrados para medición con yield (no sleep):
-    //   <50µs   → nominal (sin preemption)
-    //   50-2000 → warning (algo de carga / migración)
-    //   >2000   → critical (throttling real o CPU saturado)
+    // Keep the existing scheduling-delay guard; this isn't a temperature reading.
     let thermal = match jitter_us {
         0..=50 => HwPressure::Nominal,
         51..=2_000 => HwPressure::Warning,
         _ => HwPressure::Critical,
     };
 
-    // M1 baseline: ~200-800 Mips under normal load (compiling, browsing).
-    // Original thresholds (500/250) triggered constant WARNING under normal use.
-    // Recalibrated: only flag when throughput drops significantly below typical.
-    let core_migration_pressure = match throughput_mips {
-        200.. => HwPressure::Nominal,
-        100..=199 => HwPressure::Warning,
-        _ => HwPressure::Critical,
-    };
-
-    // Thresholds en µs totales (262144 accesos × latencia_real)
-    // Nominal ≈ <7ms, Warning ≈ 7–24ms, Critical ≈ >24ms
+    // Local throughput and bandwidth require a history. Keep the latency
+    // ceilings for the same number of dependent accesses during warmup.
+    let core_migration_pressure = HwPressure::Nominal;
     let memory = match cache_latency_us {
         0..=7_000 => HwPressure::Nominal,
         7_001..=24_000 => HwPressure::Warning,
         _ => HwPressure::Critical,
     };
 
-    // Migración de core activa = el scheduler está bajo presión
-    let scheduler = if core_migrated {
-        HwPressure::Warning
-    } else {
-        HwPressure::Nominal
-    };
-
-    // Señal de bandwidth: saturación del bus de memoria
-    let bandwidth = match bandwidth_gbs as u64 {
-        0..=21 => HwPressure::Nominal,
-        22..=37 => HwPressure::Warning,
-        _ => HwPressure::Critical,
-    };
-
-    // L1 cache eviction: otro proceso compite por cache
+    let scheduler = HwPressure::Nominal;
+    let bandwidth = HwPressure::Nominal;
     let l1_pressure = match l1_latency_us {
         0..=7 => HwPressure::Nominal,
         8..=25 => HwPressure::Warning,
@@ -562,33 +509,7 @@ pub fn sample_hw_pressure() -> HwPressureSnapshot {
         HwPressure::Nominal
     };
 
-    // overall: requiere al menos 2 señales en Warning+ para evitar falsos positivos.
-    // Las 8 señales cubren diferentes dimensiones ortogonales del sistema.
-    let signals = [
-        thermal,
-        core_migration_pressure,
-        memory,
-        cpu_drop_pressure,
-        scheduler,
-        bandwidth,
-        l1_pressure,
-        contention,
-    ];
-    let warning_count = signals
-        .iter()
-        .filter(|&&s| s >= HwPressure::Warning)
-        .count();
-    let max_signal = signals.iter().copied().max().unwrap_or(HwPressure::Nominal);
-    // Require 2+ warning signals to avoid false positives from a single noisy probe.
-    // A single warning signal is not enough — could be transient noise.
-    let overall = if warning_count >= 3 {
-        max_signal
-    } else if warning_count == 2 {
-        HwPressure::Warning
-    } else {
-        HwPressure::Nominal
-    };
-
+    let overall = combine_pressure(&[thermal, memory, cpu_drop_pressure, l1_pressure, contention]);
     HwPressureSnapshot {
         overall,
         thermal,
@@ -609,37 +530,49 @@ pub fn sample_hw_pressure() -> HwPressureSnapshot {
         physical_cpus: commpage.physical_cpus,
         core_migrated,
         commpage_valid: commpage.valid,
-        sampled_at: Instant::now(),
+        sampled_at,
     }
 }
-
 /// Runs the destructive cache/bandwidth probes away from the daemon control
 /// loop. A capacity-one request channel provides backpressure: if a probe ever
 /// takes longer than its cadence, Apollo skips duplicate work instead of
 /// building a queue of stale hardware samples.
 pub struct HwPredictorWorker {
-    request_tx: SyncSender<()>,
+    calibration: ProbeCalibration,
+    request_tx: SyncSender<u64>,
     result_rx: Receiver<Option<HwPressureSnapshot>>,
-    request_in_flight: bool,
+    request_epoch: Option<u64>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl HwPredictorWorker {
     pub fn spawn() -> Self {
-        Self::spawn_with(sample_hw_pressure)
+        Self::spawn_with(|_| Some(sample_hw_pressure()))
+    }
+
+    pub fn spawn_for_power(sleep: super::sleep_notifier::SleepNotifier) -> Self {
+        Self::spawn_with(move |epoch| sleep.is_awake_epoch(epoch).then(sample_hw_pressure))
     }
 
     fn spawn_with<F>(sample: F) -> Self
     where
-        F: Fn() -> HwPressureSnapshot + Send + 'static,
+        F: Fn(u64) -> Option<HwPressureSnapshot> + Send + 'static,
     {
-        let (request_tx, request_rx) = mpsc::sync_channel::<()>(1);
+        let (request_tx, request_rx) = mpsc::sync_channel::<u64>(1);
         let (result_tx, result_rx) = mpsc::channel::<Option<HwPressureSnapshot>>();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
         std::thread::Builder::new()
             .name("apollo-hw-probe".to_string())
             .spawn(move || {
-                while request_rx.recv().is_ok() {
-                    let result =
-                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(&sample)).ok();
+                while let Ok(epoch) = request_rx.recv() {
+                    let result = if worker_cancelled.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sample(epoch)))
+                            .ok()
+                            .flatten()
+                    };
                     if result_tx.send(result).is_err() {
                         break;
                     }
@@ -648,36 +581,59 @@ impl HwPredictorWorker {
             .expect("spawn hardware predictor worker");
 
         Self {
+            calibration: ProbeCalibration::default(),
             request_tx,
             result_rx,
-            request_in_flight: false,
+            request_epoch: None,
+            cancelled,
         }
     }
 
     /// Poll a completed sample without blocking and request a new probe on the
     /// established ten-cycle cadence.
     pub fn poll_and_schedule(&mut self, cycle_count: u64) -> Option<HwPressureSnapshot> {
+        self.poll_when(cycle_count, Some(0))
+    }
+
+    /// Only one request can be outstanding. Keep cancellation latched until
+    /// its receipt is drained, even if the machine has since resumed.
+    pub fn poll_when(
+        &mut self,
+        cycle_count: u64,
+        awake_epoch: Option<u64>,
+    ) -> Option<HwPressureSnapshot> {
+        if self.request_epoch.is_some() && self.request_epoch != awake_epoch {
+            self.cancelled.store(true, Ordering::Release);
+        }
         let mut latest = None;
         loop {
             match self.result_rx.try_recv() {
                 Ok(result) => {
-                    self.request_in_flight = false;
-                    if result.is_some() {
-                        latest = result;
+                    let request = self.request_epoch.take();
+                    if !self.cancelled.load(Ordering::Acquire) && request == awake_epoch {
+                        if let (Some(epoch), Some(mut sample)) = (request, result) {
+                            if sample.is_fresh_at(Instant::now()) {
+                                self.calibration.observe(epoch, &mut sample);
+                                latest = Some(sample);
+                            }
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
-                    self.request_in_flight = false;
+                    self.request_epoch = None;
                     break;
                 }
             }
         }
 
-        if cycle_count.is_multiple_of(10) && !self.request_in_flight {
-            match self.request_tx.try_send(()) {
-                Ok(()) | Err(TrySendError::Full(())) => self.request_in_flight = true,
-                Err(TrySendError::Disconnected(())) => self.request_in_flight = false,
+        if let Some(epoch) =
+            awake_epoch.filter(|_| cycle_count.is_multiple_of(10) && self.request_epoch.is_none())
+        {
+            self.cancelled.store(false, Ordering::Release);
+            match self.request_tx.try_send(epoch) {
+                Ok(()) | Err(TrySendError::Full(_)) => self.request_epoch = Some(epoch),
+                Err(TrySendError::Disconnected(_)) => self.request_epoch = None,
             }
         }
         latest
@@ -688,11 +644,11 @@ impl HwPredictorWorker {
 pub struct HwPressureSnapshot {
     pub overall: HwPressure,
     pub thermal: HwPressure,        // jitter de scheduling
-    pub core_migration: HwPressure, // throughput drop P→E
+    pub core_migration: HwPressure, // legacy name: observed throughput drop
     pub memory: HwPressure,         // cache miss latency
-    pub cpu_drop: HwPressure,       // ACTIVE_CPUS cayó (commpage)
-    pub scheduler: HwPressure,      // migración de core detectada
-    pub bandwidth: HwPressure,      // NEON bus bandwidth saturation
+    pub cpu_drop: HwPressure,       // active logical CPUs vs configured
+    pub scheduler: HwPressure,      // reserved; TLS is not a CPU id
+    pub bandwidth: HwPressure,      // local read speed relative to this host
     pub l1_pressure: HwPressure,    // L1 cache eviction (pointer chase)
     pub contention: HwPressure,     // ldaxr/stlxr failure rate
     pub jitter_us: u64,
@@ -701,7 +657,7 @@ pub struct HwPressureSnapshot {
     pub bandwidth_gbs: f64,   // GB/s measured via NEON reads
     pub l1_latency_us: u64,   // µs for 128KB pointer chase
     pub contention_rate: f64, // ldaxr/stlxr failure fraction
-    pub active_cpus: u8,      // leído del kernel sin syscall
+    pub active_cpus: u8,
     pub physical_cpus: u8,
     pub core_migrated: bool,
     pub commpage_valid: bool,
@@ -709,6 +665,23 @@ pub struct HwPressureSnapshot {
 }
 
 impl HwPressureSnapshot {
+    pub fn is_fresh_at(&self, now: Instant) -> bool {
+        now.checked_duration_since(self.sampled_at)
+            .is_some_and(|age| age <= super::latency_monitor::LATENCY_MAX_SAMPLE_AGE)
+    }
+
+    pub fn valid_for_learning(&self) -> bool {
+        self.commpage_valid
+            && self.physical_cpus > 0
+            && self.active_cpus > 0
+            && self.throughput_mips > 0
+            && self.cache_latency_us > 0
+            && self.bandwidth_gbs.is_finite()
+            && self.bandwidth_gbs > 0.0
+            && self.l1_latency_us > 0
+            && (0.0..=1.0).contains(&self.contention_rate)
+    }
+
     pub fn needs_attention(&self) -> bool {
         self.overall >= HwPressure::Warning
     }
@@ -777,10 +750,48 @@ mod tests {
     }
 
     #[test]
+    fn hardware_worker_discards_a_pre_sleep_sample_even_if_it_finishes_after_wake() {
+        let (request_tx, requests) = mpsc::sync_channel(1);
+        let (results, result_rx) = mpsc::channel();
+        let mut worker = HwPredictorWorker {
+            calibration: ProbeCalibration::default(),
+            request_tx,
+            result_rx,
+            request_epoch: None,
+            cancelled: Arc::default(),
+        };
+        assert!(worker.poll_when(10, None).is_none());
+        assert!(requests.try_recv().is_err());
+        assert!(worker.poll_when(20, Some(2)).is_none());
+        assert_eq!(requests.try_recv().unwrap(), 2);
+        assert!(worker.poll_when(30, None).is_none());
+        assert!(worker.poll_when(40, Some(4)).is_none());
+        assert!(requests.try_recv().is_err());
+        results
+            .send(Some(make_snapshot(HwPressure::Critical)))
+            .unwrap();
+        assert!(worker.poll_when(50, Some(4)).is_none());
+        assert_eq!(requests.try_recv().unwrap(), 4);
+        results
+            .send(Some(make_snapshot(HwPressure::Warning)))
+            .unwrap();
+        assert_eq!(
+            worker.poll_when(51, Some(4)).unwrap().overall,
+            HwPressure::Warning
+        );
+        assert!(worker.poll_when(60, Some(4)).is_none());
+        assert_eq!(requests.try_recv().unwrap(), 4);
+        results
+            .send(Some(make_snapshot(HwPressure::Critical)))
+            .unwrap();
+        assert!(worker.poll_when(61, Some(6)).is_none());
+    }
+
+    #[test]
     fn hardware_worker_keeps_probes_off_the_control_loop() {
-        let mut worker = HwPredictorWorker::spawn_with(|| {
+        let mut worker = HwPredictorWorker::spawn_with(|_| {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            make_snapshot(HwPressure::Warning)
+            Some(make_snapshot(HwPressure::Warning))
         });
 
         let started = Instant::now();
@@ -827,22 +838,10 @@ mod tests {
     #[test]
     fn sample_hw_pressure_returns_valid_snapshot() {
         let snap = sample_hw_pressure();
-        // active_cpus should be between 1 and physical_cpus (or both 0 if commpage invalid).
         if snap.commpage_valid {
-            // physical_cpus and active_cpus are read from commpage at fixed offsets.
-            // On Darwin 25, active_cpus offset may differ; just check both are non-zero.
-            assert!(
-                snap.physical_cpus >= 1,
-                "physical_cpus={}",
-                snap.physical_cpus
-            );
+            assert!(snap.active_cpus > 0 && snap.physical_cpus > 0);
         }
-        // bandwidth_gbs should be non-negative and plausible (< 1000 GB/s).
-        assert!(
-            snap.bandwidth_gbs >= 0.0 && snap.bandwidth_gbs < 1000.0,
-            "bandwidth_gbs={}",
-            snap.bandwidth_gbs
-        );
+        assert!(snap.bandwidth_gbs.is_finite() && snap.bandwidth_gbs > 0.0);
         // contention_rate in [0, 1].
         assert!(
             (0.0..=1.0).contains(&snap.contention_rate),
@@ -852,43 +851,80 @@ mod tests {
     }
 
     #[test]
-    fn probe_hardware_registers() {
-        // Commpage — lectura directa de memoria del kernel sin syscall
-        let cp = read_commpage();
-        println!("commpage valid={}", cp.valid);
-        println!(
-            "  active_cpus={} physical={} logical={}",
-            cp.active_cpus, cp.physical_cpus, cp.logical_cpus
-        );
-        println!(
-            "  memory={}GB  caps={:#x}",
-            cp.memory_bytes / 1024 / 1024 / 1024,
-            cp.cpu_caps
-        );
-        println!("  NEON={}", cp.cpu_caps & cpu_caps::NEON != 0);
-        // La firma y los CPUs físicos/lógicos son estables entre versiones de Darwin.
-        // active_cpus y memory_bytes tienen offsets que variaron en Darwin 25.
-        assert!(cp.valid, "commpage debe ser accesible en macOS ARM64");
-        assert!(cp.physical_cpus >= 8, "Apple Silicon tiene >= 8 cores");
-
-        // CTR_EL0 / DCZID_EL0 — BLOQUEADOS por Apple (SCTLR_EL1.UCT=0, mitigación Spectre)
-        // Generan SIGILL en userspace. Este es el límite real de EL0 en macOS.
-        // Usamos el valor conocido para todos los M-series.
-        println!(
-            "dcache_line={}B (hardcoded, ctr_el0 bloqueado por Apple)",
-            dcache_line_bytes()
-        );
-
-        // TPIDR_EL0 — thread pointer
-        // Note: may read 0 on test-harness worker threads under concurrent
-        // execution (cargo test runs tests in parallel on a thread pool).
-        // The register is always valid when called from a real pthread.
-        let tp = read_thread_ptr();
-        println!("tpidr_el0={tp:#x}");
-        if tp == 0 {
-            println!("WARN: tpidr_el0=0 (expected under concurrent test execution)");
+    fn topology_and_cache_geometry_do_not_assume_a_chip() {
+        for cores in [2, 8, 10, 24, 64] {
+            assert!(topology(cores, cores, cores, 16 << 30).unwrap().valid);
         }
+        assert!(topology(12, 8, 16, 32 << 30).is_some());
+        assert!(topology(175, 14, 14, 235538954).is_none());
+        assert!(topology(1, 1, 256, 16 << 30).is_none());
+        assert!(topology(0, 8, 8, 16 << 30).is_none());
+        assert!(topology(1, 8, 8, 0).is_none());
+        for line in [32, 64, 128, 256] {
+            assert_eq!(cache_stride(line), Some(line as usize));
+        }
+        for line in [0, 1, 96, u64::MAX] {
+            assert_eq!(cache_stride(line), None);
+        }
+        assert_eq!(ticks_to_us(u64::MAX, 1_000_000), u64::MAX);
+    }
 
+    #[test]
+    fn calibration_uses_prior_samples_not_absolute_bandwidth_or_another_epoch() {
+        for baseline in [8.0, 80.0, 160.0] {
+            let mut cal = ProbeCalibration::default();
+            let mut normal = make_snapshot(HwPressure::Nominal);
+            normal.bandwidth_gbs = baseline;
+            for _ in 0..8 {
+                cal.observe(4, &mut normal.clone());
+            }
+            let mut slow = normal.clone();
+            slow.bandwidth_gbs *= 0.3;
+            slow.throughput_mips /= 3;
+            cal.observe(4, &mut slow);
+            assert_eq!(slow.bandwidth, HwPressure::Critical);
+            assert_eq!(slow.overall, HwPressure::Warning);
+            assert_eq!(cal.len, 8);
+            let mut fast = normal.clone();
+            fast.bandwidth_gbs *= 1.5;
+            cal.observe(4, &mut fast);
+            assert_eq!(fast.bandwidth, HwPressure::Nominal);
+            let mut invalid = normal.clone();
+            invalid.bandwidth_gbs = f64::NAN;
+            cal.observe(4, &mut invalid);
+            assert_eq!(cal.len, 9);
+            normal.bandwidth_gbs *= 0.3;
+            cal.observe(6, &mut normal);
+            assert_eq!(normal.bandwidth, HwPressure::Nominal);
+            assert_eq!(cal.len, 1);
+        }
+    }
+
+    #[test]
+    fn hardware_freshness_is_measured_from_acquisition() {
+        let snap = make_snapshot(HwPressure::Nominal);
+        let at = snap.sampled_at;
+        assert!(snap.is_fresh_at(at));
+        assert!(!snap.is_fresh_at(at + std::time::Duration::from_secs(16)));
+        let mut future = snap.clone();
+        future.sampled_at = at + std::time::Duration::from_secs(1);
+        assert!(!future.is_fresh_at(at));
+    }
+
+    #[test]
+    fn probe_hardware_registers() {
+        let cp = read_commpage();
+        assert!(cp.valid);
+        assert_eq!(Some(cp.memory_bytes), read_u64("hw.memsize"));
+        assert_eq!(
+            Some(cp.physical_cpus as u64),
+            read_u64("hw.physicalcpu_max").or_else(|| read_u64("hw.physicalcpu"))
+        );
+        assert_eq!(
+            Some(dcache_line_bytes() as u64),
+            read_u64("hw.cachelinesize")
+        );
+        assert!(!detect_core_migration());
         // Timer
         let freq = timer_freq();
         let t0 = read_vct();

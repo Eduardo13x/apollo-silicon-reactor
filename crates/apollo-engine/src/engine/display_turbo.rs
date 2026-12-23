@@ -41,6 +41,7 @@
 //! The 5-second dwell timer prevents false activations from brief brightness
 //! dips (e.g., auto-brightness adjustments, notification peek).
 
+use super::sleep_notifier::{PowerSampler, SleepNotifier};
 use std::collections::HashSet;
 
 use std::time::{Duration, Instant};
@@ -55,6 +56,39 @@ const DWELL_BEFORE_TURBO_SECS: u64 = 5;
 /// Maximum number of PIDs to freeze in turbo mode.
 /// Safety cap to avoid accidentally freezing hundreds of processes.
 const MAX_TURBO_FREEZE: usize = 60;
+const DISPLAY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct DisplayReader {
+    service: Option<u32>,
+    off_since: Option<Instant>,
+    last: Option<(u64, u64, Instant)>,
+}
+
+impl DisplayReader {
+    fn sample(&mut self, epoch: u64, generation: u64, now: Instant) -> Option<Instant> {
+        if !self.last.is_some_and(|(e, g, at)| {
+            (e, g) == (epoch, generation) && now.duration_since(at) < DISPLAY_INTERVAL * 2
+        }) {
+            self.off_since = None;
+            self.release();
+        }
+        self.last = Some((epoch, generation, now));
+        if is_display_on(&mut self.service) || now.elapsed() >= DISPLAY_INTERVAL {
+            self.off_since = None;
+        } else {
+            self.off_since.get_or_insert(now);
+        }
+        self.off_since
+    }
+
+    fn release(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(service) = self.service.take() {
+            release_display_service(service);
+        }
+    }
+}
 
 // ── Display State Detection ──────────────────────────────────────────────────
 
@@ -203,8 +237,8 @@ pub struct DisplayTurbo {
     activation_count: u64,
     /// Last time we polled display state (rate-limit ioreg calls).
     last_poll: Option<Instant>,
-    /// Cached IODisplayWrangler registry handle. Reopened after invalidation.
-    display_service: Option<u32>,
+    reader: DisplayReader,
+    sampler: Option<PowerSampler<Option<Instant>>>,
     /// Dwell time before activating turbo.  Shorter on battery.
     dwell_secs: u64,
 }
@@ -223,7 +257,8 @@ impl DisplayTurbo {
             turbo_frozen_pids: HashSet::new(),
             activation_count: 0,
             last_poll: None,
-            display_service: None,
+            reader: DisplayReader::default(),
+            sampler: None,
             dwell_secs: DWELL_BEFORE_TURBO_SECS,
         }
     }
@@ -234,27 +269,60 @@ impl DisplayTurbo {
         self.dwell_secs = secs.max(1);
     }
 
-    /// Poll display state and return what action the daemon should take.
-    ///
-    /// Rate-limited to at most once per second (ioreg is ~5ms but still
-    /// not free on the hot path).
+    pub fn start_background(&mut self, power: SleepNotifier) {
+        let mut reader = std::mem::take(&mut self.reader);
+        self.sampler = Some(PowerSampler::start(
+            "apollo-display",
+            power,
+            DISPLAY_INTERVAL,
+            move |epoch, generation, at| reader.sample(epoch, generation, at),
+        ));
+    }
+
+    pub fn invalidate_display(&mut self) {
+        if let Some(sampler) = &self.sampler {
+            sampler.invalidate();
+        }
+        self.last_poll = None;
+        self.reader.last = None;
+        self.display_off_since = None;
+    }
+
     pub fn tick(&mut self) -> TurboAction {
-        // Rate-limit display polling to every 2 seconds.
-        let now = Instant::now();
-        if let Some(last) = self.last_poll {
-            if now.duration_since(last) < Duration::from_secs(2) {
+        let (now, off_since) = if let Some(sampler) = &self.sampler {
+            match sampler.latest(DISPLAY_INTERVAL) {
+                Some((at, _)) if self.last_poll == Some(at) => return TurboAction::None,
+                Some(sample) => {
+                    self.last_poll = Some(sample.0);
+                    sample
+                }
+                None => (Instant::now(), None),
+            }
+        } else {
+            let now = Instant::now();
+            if self
+                .last_poll
+                .is_some_and(|last| now.duration_since(last) < DISPLAY_INTERVAL)
+            {
                 return TurboAction::None;
             }
-        }
-        self.last_poll = Some(now);
+            self.last_poll = Some(now);
+            (now, self.reader.sample(0, 0, now))
+        };
+        self.observe_display(now, off_since)
+    }
 
-        let display_on = is_display_on(&mut self.display_service);
+    fn observe_display(&mut self, now: Instant, off_since: Option<Instant>) -> TurboAction {
+        // Dwell advances on distinct acquisitions, never on cache reads.
+        // A missed display-on transition must also end the old turbo session.
+        let display_on = off_since.is_none()
+            || (self.state != TurboState::DisplayOn && self.display_off_since != off_since);
 
         match self.state {
             TurboState::DisplayOn => {
                 if !display_on {
                     self.state = TurboState::DisplayOff;
-                    self.display_off_since = Some(now);
+                    self.display_off_since = off_since;
                 }
                 TurboAction::None
             }
@@ -347,12 +415,9 @@ impl DisplayTurbo {
     }
 }
 
-impl Drop for DisplayTurbo {
+impl Drop for DisplayReader {
     fn drop(&mut self) {
-        #[cfg(target_os = "macos")]
-        if let Some(service) = self.display_service.take() {
-            release_display_service(service);
-        }
+        self.release();
     }
 }
 
@@ -372,6 +437,44 @@ pub enum TurboAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_sample_cannot_advance_dwell_and_unknown_restores() {
+        let mut dt = DisplayTurbo::new();
+        let start = Instant::now();
+        dt.set_dwell_secs(2);
+        for _ in 0..10 {
+            assert!(matches!(
+                dt.observe_display(start, Some(start)),
+                TurboAction::None
+            ));
+        }
+        let later = start + Duration::from_secs(2);
+        assert!(matches!(
+            dt.observe_display(later, Some(start)),
+            TurboAction::ActivateTurbo
+        ));
+        dt.record_turbo_freeze(42);
+        dt.invalidate_display();
+        let TurboAction::DeactivateTurbo { unfreeze_pids } = dt.observe_display(later, None) else {
+            panic!("missing display state must request recovery");
+        };
+        assert!(unfreeze_pids.contains(&42));
+        assert!(matches!(dt.observe_display(later, None), TurboAction::None));
+    }
+
+    #[test]
+    fn a_new_off_interval_cannot_inherit_the_previous_dwell() {
+        let mut dt = DisplayTurbo::new();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(20);
+        dt.observe_display(start, Some(start));
+        assert!(matches!(
+            dt.observe_display(later, Some(later)),
+            TurboAction::None
+        ));
+        assert!(!dt.is_turbo_active());
+    }
 
     #[test]
     fn initial_state() {

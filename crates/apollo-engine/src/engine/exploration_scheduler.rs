@@ -1059,7 +1059,9 @@ fn selection_key(key: &ExplorationKey) -> (u8, u8, ActionClass, ExplorationConte
     )
 }
 
-fn first_safety_gate_blocker(gates: &ExplorationGates) -> Result<(), ExplorationGateBlocker> {
+pub(crate) fn first_safety_gate_blocker(
+    gates: &ExplorationGates,
+) -> Result<(), ExplorationGateBlocker> {
     if gates.daemon_shutdown || gates.kill_switch || gates.cognitive_paused {
         return Err(ExplorationGateBlocker::Lifecycle);
     }

@@ -221,6 +221,13 @@ pub struct IoPromotionOutcome {
 struct TierAssignment {
     tier: IOTier,
     applied_at: Instant,
+    birth: (u64, u64),
+}
+
+impl TierAssignment {
+    fn owns_demotion(&self, live: (u64, u64)) -> bool {
+        live.0 != 0 && live == self.birth && self.tier != IOTier::Interactive
+    }
 }
 
 impl Default for IoShaper {
@@ -258,6 +265,10 @@ impl IoShaper {
         let fg_set: std::collections::HashSet<u32> = foreground_pids.iter().copied().collect();
 
         for &(pid, tier) in process_tiers {
+            let birth = crate::engine::daemon_helpers::pid_start_time(pid);
+            if birth.0 == 0 {
+                continue;
+            }
             let mut io_tier = if fg_set.contains(&pid) {
                 IOTier::Interactive
             } else {
@@ -273,6 +284,7 @@ impl IoShaper {
             // Check if we need to apply (skip if same tier + recently applied).
             if let Some(existing) = self.assignments.get(&pid) {
                 if existing.tier == io_tier
+                    && existing.birth == birth
                     && now.duration_since(existing.applied_at).as_secs() < MIN_REAPPLY_SECS
                 {
                     continue; // No change needed.
@@ -283,7 +295,7 @@ impl IoShaper {
             // We split the borrow here to avoid borrowing self mutably twice.
             let success = if let Some(ref mut mgr) = { qos_mgr.as_deref_mut() } {
                 let io_val = io_tier as i32;
-                if mgr.set_io_tier(pid, io_val) {
+                if mgr.set_io_tier_for_birth(pid, io_val, birth) {
                     true
                 } else {
                     apply_io_tier(pid, io_tier)
@@ -312,6 +324,7 @@ impl IoShaper {
                     TierAssignment {
                         tier: io_tier,
                         applied_at: now,
+                        birth,
                     },
                 );
                 self.total_changes += 1;
@@ -345,13 +358,14 @@ impl IoShaper {
         let now = Instant::now();
         let mut outcomes = Vec::with_capacity(pids.len());
         for &pid in pids {
+            let birth = crate::engine::daemon_helpers::pid_start_time(pid);
             // Only undo a demotion this shaper can prove it owns. Unknown
             // processes are already under macOS/RunningBoard control, so a
             // blind clear would be an unmeasurable no-op reported as success.
             if !self
                 .assignments
                 .get(&pid)
-                .is_some_and(|existing| existing.tier != IOTier::Interactive)
+                .is_some_and(|existing| existing.owns_demotion(birth))
             {
                 outcomes.push(IoPromotionOutcome {
                     pid,
@@ -361,7 +375,7 @@ impl IoShaper {
             }
 
             let success = if let Some(ref mut manager) = { qos_mgr.as_deref_mut() } {
-                manager.set_io_tier(pid, IOTier::Interactive as i32)
+                manager.set_io_tier_for_birth(pid, IOTier::Interactive as i32, birth)
                     || apply_io_tier(pid, IOTier::Interactive)
             } else {
                 apply_io_tier(pid, IOTier::Interactive)
@@ -389,6 +403,7 @@ impl IoShaper {
                 TierAssignment {
                     tier: IOTier::Interactive,
                     applied_at: now,
+                    birth,
                 },
             );
             self.total_changes = self.total_changes.saturating_add(1);
@@ -453,6 +468,7 @@ mod tests {
             TierAssignment {
                 tier: IOTier::Interactive,
                 applied_at: Instant::now(),
+                birth: (9, 0),
             },
         );
 
@@ -486,11 +502,24 @@ mod tests {
             TierAssignment {
                 tier: IOTier::Standard,
                 applied_at: Instant::now(),
+                birth: (9, 0),
             },
         );
         shaper.gc();
         // Recent entry should survive GC.
         assert_eq!(shaper.tracked_pids(), 1);
+    }
+
+    #[test]
+    fn io_cannot_restore_a_previous_occupant_demotion() {
+        let assignment = TierAssignment {
+            tier: IOTier::Throttle,
+            applied_at: Instant::now(),
+            birth: (9, 0),
+        };
+        assert!(!assignment.owns_demotion((9, 1)));
+        assert!(!assignment.owns_demotion((0, 0)));
+        assert!(assignment.owns_demotion((9, 0)));
     }
 }
 

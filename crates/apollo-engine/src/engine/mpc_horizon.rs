@@ -200,11 +200,33 @@ impl MpcController {
         // efecto observado = cambio real - cambio por tendencia
         let expected_change = velocity * self.dt_per_step;
         let actual_change = pressure_after - pressure_before;
-        let observed_effect = actual_change - expected_change;
+        self.store_effect(action, actual_change - expected_change);
+    }
 
-        // EWMA update (α = 0.1)
+    /// Same pressure update, except a beneficial effect is withheld when the
+    /// host regressed. A pressure rise is still stored.
+    pub fn update_effect_with_host(
+        &mut self,
+        action: usize,
+        pressure_before: f64,
+        pressure_after: f64,
+        velocity: f64,
+        host_held: bool,
+    ) {
+        if action >= N_ACTIONS {
+            return;
+        }
+        let expected_change = velocity * self.dt_per_step;
+        let actual_change = pressure_after - pressure_before;
+        let mut observed_effect = actual_change - expected_change;
+        if !host_held && observed_effect < 0.0 {
+            observed_effect = 0.0;
+        }
+        self.store_effect(action, observed_effect);
+    }
+
+    fn store_effect(&mut self, action: usize, observed_effect: f64) {
         self.effects[action] = 0.9 * self.effects[action] + 0.1 * observed_effect;
-        // Clamp effects to reasonable range.
         self.effects[action] = self.effects[action].clamp(-0.10, 0.02);
     }
 
@@ -324,6 +346,21 @@ mod tests {
             mpc.effects[1] < before,
             "effect should decrease (become more negative)"
         );
+    }
+
+    #[test]
+    fn a_pressure_drop_that_regresses_the_host_is_not_a_useful_mpc_effect() {
+        let mut held = MpcController::new(3, 0.5);
+        let mut harmed = MpcController::new(3, 0.5);
+        let before = held.effects[1];
+        held.update_effect_with_host(1, 0.80, 0.70, 0.0, true);
+        harmed.update_effect_with_host(1, 0.80, 0.70, 0.0, false);
+        assert!(held.effects[1] < before);
+        assert!(harmed.effects[1] > before);
+        let mut rose = MpcController::new(3, 0.5);
+        let before_rise = rose.effects[1];
+        rose.update_effect_with_host(1, 0.70, 0.80, 0.0, false);
+        assert!(rose.effects[1] > before_rise);
     }
 
     #[test]

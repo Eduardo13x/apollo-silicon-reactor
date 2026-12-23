@@ -73,7 +73,7 @@ pub enum Effect {
     SetThreadPolicy {
         pid: u32,
         start_sec: u64,
-        thread_index: u32,
+        thread_id: u64,
         tier: crate::engine::mach_qos::ThreadTier,
         affinity_tag: Option<u32>,
     },
@@ -141,12 +141,11 @@ pub enum MachPolicyKind {
 /// What the caller expected to be true at apply time. Read by the mediator
 /// *before* invoking the [`Effector`]; mismatch → `BlockReason::PreconditionViolated`.
 ///
-/// Empty pre-conditions are legal for effects whose correctness does not
-/// depend on observable state (e.g. SIGCONT is idempotent).
+/// Process-targeted effects always require a birth stamp.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PreCondition {
-    /// Identity guard — PID must exist and `start_sec` must match.
-    pub pid_identity: Option<(u32, u64)>,
+    /// Identity guard: PID, birth seconds, and birth microseconds.
+    pub pid_identity: Option<(u32, u64, u64)>,
     /// Pressure must be at or above this band for the effect to be valid.
     pub min_memory_pressure: Option<f64>,
     /// Process must NOT be on the never-freeze list (kernel_task, launchd,
@@ -257,10 +256,19 @@ pub trait Effector: Send + Sync {
 /// future Phase B+ upgrade can detect this via `proc_taskinfo::is_stopped_pid`.
 pub struct SignalEffector;
 
+/// POSIX job-control stops have no owner-scoped release on daemon death.
+/// Not configurable: only a validated crash-owned backend can lift this gate.
+pub const NEW_FREEZE_BLOCKER: Option<&str> = Some("freeze-crash-ownership-unavailable");
+
 impl Effector for SignalEffector {
     fn apply(&self, eff: &Effect) -> Result<Receipt, BlockReason> {
         let (pid, sig) = match eff {
-            Effect::SigStop { pid, .. } => (*pid, libc::SIGSTOP),
+            Effect::SigStop { pid, .. } => {
+                if let Some(gate) = NEW_FREEZE_BLOCKER {
+                    return Err(BlockReason::GateRejected { gate: gate.into() });
+                }
+                (*pid, libc::SIGSTOP)
+            }
             Effect::SigCont { pid, .. } => (*pid, libc::SIGCONT),
             _ => {
                 return Err(BlockReason::PreconditionViolated {
@@ -367,18 +375,16 @@ impl Effector for SysctlEffector {
             ..ReceiptSnapshot::default()
         };
         let t0 = std::time::Instant::now();
-        let ok = match value {
-            SysctlValue::I32(v) => crate::engine::sysctl_direct::write_i32(key, *v),
-            SysctlValue::I64(v) => {
-                crate::engine::sysctl_direct::write_str_value(key, &v.to_string())
-            }
-            SysctlValue::Str(s) => crate::engine::sysctl_direct::write_str_value(key, s),
+        let write_result = match value {
+            SysctlValue::I32(v) => crate::engine::sysctl_direct::write_i32_result(key, *v),
+            SysctlValue::I64(v) => crate::engine::sysctl_direct::write_i64_result(key, *v),
+            SysctlValue::Str(s) => crate::engine::sysctl_direct::write_str_result(key, s),
         };
         let syscall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
-        if !ok {
+        if let Err(errno) = write_result {
             return Err(BlockReason::OsError {
-                errno: 0,
-                context: format!("sysctl write {key} failed"),
+                errno,
+                context: format!("sysctl write {key} failed: errno={errno}"),
             });
         }
         let live_after = Self::read(key, value);
@@ -451,7 +457,7 @@ impl Effector for JetsamEffector {
         let syscall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if let Err(msg) = result {
             return Err(BlockReason::OsError {
-                errno: 0,
+                errno: crate::engine::effect_ledger::memorystatus_errno(&msg).unwrap_or(0),
                 context: format!("jetsam priority {pid} -> {priority}: {msg}"),
             });
         }
@@ -577,6 +583,12 @@ impl Effector for MachPolicyEffector {
         let t0 = std::time::Instant::now();
         let mut mgr = self.qos.lock().unwrap_or_else(|e| e.into_inner());
 
+        if mgr.task_access_restricted(pid) {
+            return Err(BlockReason::GateRejected {
+                gate: "unsupported-actuator:mach-task-access".to_string(),
+            });
+        }
+
         // ── Group C Invariant #13: port-hub protection (complete mediation). ──
         //
         // Probe Mach port-right count BEFORE the tier mutation. Three
@@ -626,10 +638,28 @@ impl Effector for MachPolicyEffector {
         }
 
         let before_policy = mgr.current_tier(pid).map(Self::from_sched_tier);
-        let outcome = mgr.set_tier(pid, sched_tier);
+        let (outcome, disposition) = mgr.set_tier_audited(pid, sched_tier);
         let after_policy = mgr.current_tier(pid).map(Self::from_sched_tier);
         let syscall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
         drop(mgr);
+        match disposition {
+            crate::engine::mach_qos::QoSAuditDisposition::Failed => {
+                let context = outcome
+                    .error
+                    .unwrap_or_else(|| "Mach tier apply failed".to_string());
+                return Err(BlockReason::OsError {
+                    errno: crate::engine::mach_qos::mach_error_errno(&context),
+                    context,
+                });
+            }
+            crate::engine::mach_qos::QoSAuditDisposition::Blocked => {
+                return Err(BlockReason::ProcessProtected {
+                    name: format!("pid:{pid}"),
+                });
+            }
+            crate::engine::mach_qos::QoSAuditDisposition::Applied
+            | crate::engine::mach_qos::QoSAuditDisposition::NoOp => {}
+        }
         let before = ReceiptSnapshot {
             mach_policy: before_policy,
             ..ReceiptSnapshot::default()
@@ -655,7 +685,7 @@ impl Effector for MachPolicyEffector {
 /// Sprint patch (2026-06-05) — S3 (SHRUNK).
 ///
 /// Per-thread Mach QoS effector. The full design called for a new `Effect`
-/// variant (`SetThreadPolicy { pid, start_sec, thread_index, tier,
+/// variant (`SetThreadPolicy { pid, start_sec, thread_id, tier,
 /// affinity_tag }`) plus rewiring the `RootAction::SetThreadQoS` handler in
 /// `execute_actions.rs:947` to flow through this effector. To keep the
 /// patch additive (no enum variant churn, no producer rewrites this
@@ -678,6 +708,21 @@ pub struct ThreadPolicyEffector {
     qos: std::sync::Arc<std::sync::Mutex<crate::engine::mach_qos::MachQoSManager>>,
 }
 
+fn thread_affinity_dispatch_authorized(
+    qos_receipt: &crate::engine::mach_qos::ThreadQoSOutcome,
+    affinity_undo_durable: bool,
+) -> bool {
+    qos_receipt.applied_credit_authorized() && affinity_undo_durable
+}
+
+/// The mediator must not count legacy silent-policy skips or successful Mach
+/// setters without exact acknowledgement as its own physical mutations.
+fn thread_policy_mediator_applied_receipt(
+    qos_receipt: &crate::engine::mach_qos::ThreadQoSOutcome,
+) -> bool {
+    qos_receipt.applied_credit_authorized()
+}
+
 impl ThreadPolicyEffector {
     pub(crate) fn new(
         qos: std::sync::Arc<std::sync::Mutex<crate::engine::mach_qos::MachQoSManager>>,
@@ -695,16 +740,18 @@ impl ThreadPolicyEffector {
     pub fn apply_raw(
         &self,
         pid: u32,
-        thread_index: u32,
+        thread_id: u64,
         tier: crate::engine::mach_qos::ThreadTier,
         affinity_tag: Option<u32>,
+        birth: (u64, u64),
     ) -> (bool, u64, u32) {
         let t0 = std::time::Instant::now();
         let mgr = self.qos.lock().unwrap_or_else(|e| e.into_inner());
-        let ok = mgr.set_thread_qos(pid, thread_index, tier);
+        let qos_receipt = mgr.set_thread_qos_for_birth(pid, thread_id, tier, birth);
+        let ok = thread_policy_mediator_applied_receipt(&qos_receipt);
         if let Some(tag) = affinity_tag {
-            if tag != 0 {
-                let _ = mgr.set_thread_affinity_tag(pid, thread_index, tag);
+            if tag != 0 && thread_affinity_dispatch_authorized(&qos_receipt, false) {
+                let _ = mgr.set_thread_affinity_for_birth(pid, thread_id, tag, birth);
             }
         }
         let syscall_us = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
@@ -716,23 +763,98 @@ impl ThreadPolicyEffector {
     }
 }
 
+#[cfg(test)]
+mod pass21_thread_affinity_regressions {
+    use super::*;
+
+    #[test]
+    fn r18_thread_affinity_must_not_write_after_unacknowledged_or_unbacked_qos() {
+        let blocked = crate::engine::mach_qos::ThreadQoSOutcome::from_diagnostics(
+            crate::engine::mach_qos::MachQoSDiagnostics {
+                terminal: crate::engine::mach_qos::MachQoSTerminal::UndoNotDurable,
+                ..Default::default()
+            },
+        );
+        assert!(!thread_affinity_dispatch_authorized(&blocked, false));
+        let mut accepted = crate::engine::mach_qos::ThreadQoSOutcome::from_diagnostics(
+            crate::engine::mach_qos::MachQoSDiagnostics {
+                task_for_pid: Some(0),
+                thread_enumeration: Some(0),
+                thread_latency_policy_set: Some(0),
+                thread_throughput_policy_set: Some(0),
+                terminal: crate::engine::mach_qos::MachQoSTerminal::PolicySetCompleted,
+            },
+        );
+        accepted.native_readback_verified = true;
+        accepted.durable_undo_present = true;
+        assert!(
+            !thread_affinity_dispatch_authorized(&accepted, false),
+            "QoS undo cannot substitute an independent affinity undo"
+        );
+        assert!(
+            thread_affinity_dispatch_authorized(&accepted, true),
+            "hypothetical exact fully-backed affinity retains legitimate positive contract"
+        );
+    }
+
+    #[test]
+    fn r18_legacy_permanently_blocked_thread_policy_is_not_physical_applied_receipt() {
+        let blocked = crate::engine::mach_qos::ThreadQoSOutcome::from_diagnostics(
+            crate::engine::mach_qos::MachQoSDiagnostics {
+                terminal: crate::engine::mach_qos::MachQoSTerminal::PermanentlyBlocked,
+                ..Default::default()
+            },
+        );
+        assert!(
+            blocked.legacy_success(),
+            "preserve historical skipped result for old callers"
+        );
+        assert!(
+            !thread_policy_mediator_applied_receipt(&blocked),
+            "a legacy skip does not run a kernel policy syscall"
+        );
+
+        let mut verified = crate::engine::mach_qos::ThreadQoSOutcome::from_diagnostics(
+            crate::engine::mach_qos::MachQoSDiagnostics {
+                task_for_pid: Some(0),
+                thread_enumeration: Some(0),
+                thread_latency_policy_set: Some(0),
+                thread_throughput_policy_set: Some(0),
+                terminal: crate::engine::mach_qos::MachQoSTerminal::PolicySetCompleted,
+            },
+        );
+        verified.native_readback_verified = true;
+        verified.durable_undo_present = true;
+        assert!(
+            thread_policy_mediator_applied_receipt(&verified),
+            "full future ACK + undo must still be representable"
+        );
+    }
+}
+
 impl Effector for ThreadPolicyEffector {
     fn apply(&self, eff: &Effect) -> Result<Receipt, BlockReason> {
-        let (pid, thread_index, tier, affinity_tag) = match eff {
+        let (pid, thread_id, tier, affinity_tag) = match eff {
             Effect::SetThreadPolicy {
                 pid,
-                thread_index,
+                thread_id,
                 tier,
                 affinity_tag,
                 ..
-            } => (*pid, *thread_index, *tier, *affinity_tag),
+            } => (*pid, *thread_id, *tier, *affinity_tag),
             _ => {
                 return Err(BlockReason::PreconditionViolated {
                     which: "ThreadPolicyEffector: unsupported Effect variant".to_string(),
                 });
             }
         };
-        let (ok, syscall_us, applied_count) = self.apply_raw(pid, thread_index, tier, affinity_tag);
+        let (ok, syscall_us, applied_count) = self.apply_raw(
+            pid,
+            thread_id,
+            tier,
+            affinity_tag,
+            crate::engine::daemon_helpers::pid_start_time(pid),
+        );
         if !ok {
             return Err(BlockReason::PreconditionViolated {
                 which: "ThreadPolicyEffector: set_thread_qos returned false (pid invalid or task_for_pid failed)".to_string(),
@@ -1108,36 +1230,6 @@ pub fn mediate(
 ) -> Result<Receipt, BlockReason> {
     let lse = &crate::engine::lse_counters::LSE_COUNTERS;
     // Step 1: identity guard (Invariant #11 — PID recycling).
-    if let Some((expected_pid, expected_start_sec)) = precondition.pid_identity {
-        // Effects that don't carry pid identity (FileWrite, SetSysctl) ignore
-        // this branch by not setting pid_identity in their PreCondition.
-        let effect_pid = match effect {
-            Effect::SigStop { pid, .. }
-            | Effect::SigCont { pid, .. }
-            | Effect::SetJetsamTier { pid, .. }
-            | Effect::SetMachPolicy { pid, .. }
-            | Effect::SetThreadPolicy { pid, .. }
-            | Effect::PurgeHint { pid, .. } => Some(*pid),
-            _ => None,
-        };
-        if let Some(actual_pid) = effect_pid {
-            let live_identity_matches = actual_pid == expected_pid
-                && crate::engine::process_identity::ProcessIdentity::verify(
-                    actual_pid,
-                    None,
-                    expected_start_sec,
-                    0,
-                );
-            if !live_identity_matches {
-                lse.inc_mediator_block();
-                lse.inc_pid_recycle_block();
-                return Err(BlockReason::IdentityMismatch {
-                    pid: actual_pid,
-                    expected_start_sec,
-                });
-            }
-        }
-    }
     // Step 1b: protection veto. Callers set `require_not_protected` intending
     // one; mediate() used to discard the field entirely, and then read it only
     // for SigStop — which no production call site pairs it with. See
@@ -1146,6 +1238,34 @@ pub fn mediate(
         if let Some(blocked) = damaging_effect_veto(effect) {
             lse.inc_mediator_block();
             return Err(blocked);
+        }
+    }
+    let target = match effect {
+        Effect::SigStop { pid, start_sec }
+        | Effect::SigCont { pid, start_sec }
+        | Effect::SetJetsamTier { pid, start_sec, .. }
+        | Effect::SetMachPolicy { pid, start_sec, .. }
+        | Effect::SetThreadPolicy { pid, start_sec, .. }
+        | Effect::PurgeHint { pid, start_sec, .. } => Some((*pid, *start_sec)),
+        _ => None,
+    };
+    if let Some((pid, start_sec)) = target {
+        let matches = precondition
+            .pid_identity
+            .is_some_and(|(expected_pid, sec, usec)| {
+                expected_pid == pid
+                    && sec == start_sec
+                    && crate::engine::process_identity::ProcessIdentity::verify(
+                        pid, None, sec, usec,
+                    )
+            });
+        if !matches {
+            lse.inc_mediator_block();
+            lse.inc_pid_recycle_block();
+            return Err(BlockReason::IdentityMismatch {
+                pid,
+                expected_start_sec: start_sec,
+            });
         }
     }
     // Step 2: WAL — record intent BEFORE syscall (Gray & Reuter §11).
@@ -1402,7 +1522,7 @@ mod tests {
     }
 
     #[test]
-    fn mediate_passes_through_when_no_precondition() {
+    fn mediate_rejects_process_mutation_without_birth() {
         let eff = MockEffector {
             no_op: false,
             return_err: None,
@@ -1412,9 +1532,10 @@ mod tests {
             start_sec: 0,
         };
         let pre = PreCondition::default();
-        let res = mediate(&e, &pre, &eff);
-        assert!(res.is_ok());
-        assert!(!res.unwrap().no_op);
+        assert!(matches!(
+            mediate(&e, &pre, &eff),
+            Err(BlockReason::IdentityMismatch { pid: 1234, .. })
+        ));
     }
 
     #[test]
@@ -1429,7 +1550,7 @@ mod tests {
             start_sec: 0,
         };
         let pre = PreCondition {
-            pid_identity: Some((9999, 0)),
+            pid_identity: Some((9999, 0, 0)),
             ..PreCondition::default()
         };
         let res = mediate(&e, &pre, &eff);
@@ -1451,7 +1572,7 @@ mod tests {
             start_sec: 123,
         };
         let pre = PreCondition {
-            pid_identity: Some((ghost_pid, 123)),
+            pid_identity: Some((ghost_pid, 123, 0)),
             ..PreCondition::default()
         };
 
@@ -1507,9 +1628,10 @@ mod tests {
             no_op: false,
             return_err: None,
         };
-        let e = Effect::SigCont {
-            pid: 1,
-            start_sec: 0,
+        let e = Effect::SetSysctl {
+            key: "vm.compressor_mode".to_string(),
+            value: SysctlValue::I32(4),
+            expected_before: SysctlValue::I32(4),
         };
         let pre = PreCondition {
             require_not_protected: true,
@@ -1519,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn mediate_sigstop_without_flag_does_not_add_protection_veto() {
+    fn mediate_sigstop_without_flag_still_requires_exact_identity() {
         let eff = MockEffector {
             no_op: false,
             return_err: None,
@@ -1532,7 +1654,10 @@ mod tests {
             require_not_protected: false,
             ..PreCondition::default()
         };
-        assert!(mediate(&e, &pre, &eff).is_ok());
+        assert!(matches!(
+            mediate(&e, &pre, &eff),
+            Err(BlockReason::IdentityMismatch { .. })
+        ));
     }
 
     #[test]
@@ -1544,9 +1669,10 @@ mod tests {
                 context: "EPERM".to_string(),
             }),
         };
-        let e = Effect::SigCont {
-            pid: 1,
-            start_sec: 0,
+        let e = Effect::SetSysctl {
+            key: "vm.compressor_mode".to_string(),
+            value: SysctlValue::I32(4),
+            expected_before: SysctlValue::I32(4),
         };
         let pre = PreCondition::default();
         match mediate(&e, &pre, &eff) {
@@ -1565,20 +1691,22 @@ mod tests {
     }
 
     #[test]
-    fn mach_policy_effector_reports_unwritable_pid_as_noop() {
+    fn mach_policy_effector_reports_unreadable_pid_as_protected() {
         let eff = make_mach_effector_for_test();
         let e = Effect::SetMachPolicy {
             pid: 1234,
             start_sec: 0,
             policy: MachPolicyKind::Background,
         };
-        // A dead/unwritable PID is a deliberate silent skip in MachQoSManager.
-        // The mediator must not turn that skip into a claimed mutation.
-        let r = eff.apply(&e).expect("Switch-4 dispatch returns Ok");
-        assert_eq!(r.before.mach_policy, None);
-        assert_eq!(r.after.mach_policy, None);
-        assert!(r.no_op);
-        assert_eq!(r.applied_count, 0);
+        // proc_pidpath cannot name a dead pid, so the manager refuses it as
+        // protected before task_for_pid. That refusal must stay a block, not
+        // a successful skip and not a claimed mutation.
+        match eff.apply(&e) {
+            Err(BlockReason::ProcessProtected { name }) => {
+                assert_eq!(name, "pid:1234");
+            }
+            other => panic!("unreadable pid must be protected, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1621,11 +1749,15 @@ mod tests {
             start_sec: 0,
             policy: MachPolicyKind::Background,
         };
-        // Must NOT return PreconditionViolated for "probe unavailable" —
-        // honest deferral falls through to the underlying set_tier.
-        let r = eff.apply(&e).expect("probe-unavailable must fall through");
-        assert!(r.no_op);
-        assert_eq!(r.applied_count, 0);
+        // Must NOT return PreconditionViolated for "probe unavailable".
+        // The probe falls through. PID 0 has no readable path, so the manager
+        // then refuses it as protected instead of claiming a no-op write.
+        match eff.apply(&e) {
+            Err(BlockReason::ProcessProtected { name }) => {
+                assert_eq!(name, "pid:0");
+            }
+            other => panic!("probe-unavailable must not become a port-hub block, got {other:?}"),
+        }
         let post = LSE_COUNTERS
             .mediator_port_hub_probe_unavailable_total
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -1636,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn invariant_13_promotion_request_returns_ok_without_gate_consultation() {
+    fn invariant_13_promotion_bypasses_port_hub_but_keeps_process_protection() {
         // Promotions (target Foreground / Normal) must not engage the
         // port-hub gate. We verify the structural contract: target tier
         // is NOT in the demote set, so the gate code path is statically
@@ -1660,9 +1792,12 @@ mod tests {
             start_sec: 0,
             policy: MachPolicyKind::UserInteractive,
         };
-        let r = eff.apply(&e).expect("promotion path stays Ok");
-        assert!(r.no_op);
-        assert_eq!(r.applied_count, 0);
+        // Bypassing the demotion-only port-hub gate does not make PID 0
+        // writable. The audited manager must preserve its protection block.
+        match eff.apply(&e) {
+            Err(BlockReason::ProcessProtected { name }) => assert_eq!(name, "pid:0"),
+            other => panic!("promotion must retain process protection, got {other:?}"),
+        }
     }
 
     #[test]

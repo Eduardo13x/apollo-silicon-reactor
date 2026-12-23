@@ -425,6 +425,34 @@ fn purge_authority_is_serialized_with_every_global_disruption() {
 }
 
 #[test]
+fn default_output_overrun_adds_protection_without_certifying_underrun_health() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    let overload = ContinuityInput {
+        audio_output_overload: true,
+        media_underruns_fresh: false,
+        ..healthy(1, 30_000)
+    };
+    let budget = guardian.observe_preflight(&graph, overload);
+    assert_eq!(budget.state, ContinuityState::Protected);
+    assert_eq!(budget.reason, "audio-output-overload");
+    assert!(!budget.speculation_allowed);
+    assert!(guardian
+        .manual_purge_authority(identity(1, 30_000))
+        .is_none());
+    let media = ContinuityInput {
+        media_active: true,
+        media_underruns_fresh: false,
+        ..healthy(2, 32_000)
+    };
+    assert_eq!(
+        guardian.observe_preflight(&graph, media).reason,
+        "media-active"
+    );
+    assert_eq!(guardian.rollout_blocker(), "audio-health-unavailable");
+}
+
+#[test]
 fn manual_purge_cannot_bypass_a_protected_workload() {
     let graph = graph(16, 4, 11);
     let mut guardian = ContinuityGuardian::new(identity(0, 0));
@@ -672,6 +700,164 @@ fn shadow_health_window_restarts_after_stutter() {
     assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
 }
 
+#[test]
+fn duplicate_preflight_does_not_shorten_shadow_cycle_requirement() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=300 {
+        let input = healthy(cycle, cycle * 4_000);
+        guardian.observe_preflight(&graph, input);
+        guardian.observe_preflight(&graph, input);
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+}
+
+#[test]
+fn older_preflight_cannot_make_the_current_cycle_count_again() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=300 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 4_000));
+        guardian.observe_preflight(&graph, healthy(cycle - 1, cycle * 4_000));
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 4_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+}
+
+#[test]
+fn duplicate_preflight_does_not_shorten_canary_case_requirement() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+    for cycle in 521..=770 {
+        let input = healthy(cycle, cycle * 2_000);
+        guardian.observe_preflight(&graph, input);
+        guardian.observe_preflight(&graph, input);
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+}
+
+#[test]
+fn active_media_without_underrun_measurements_cannot_validate_rollout() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        let mut input = healthy(cycle, cycle * 2_000);
+        input.media_active = true;
+        guardian.observe_preflight(&graph, input);
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    assert_eq!(guardian.rollout_blocker(), "audio-health-unavailable");
+}
+
+#[test]
+fn late_bad_preflight_still_cancels_rollout_and_good_repeat_cannot_repair_it() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    let input = healthy(521, 1_042_000);
+    guardian.observe_preflight(&graph, input);
+    guardian.observe_preflight(
+        &graph,
+        ContinuityInput {
+            stutter_risk: true,
+            ..input
+        },
+    );
+    guardian.observe_preflight(&graph, input);
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    assert_eq!(guardian.rollout_blocker(), "health-regression");
+    for cycle in 522..=1_020 {
+        guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    guardian.observe_preflight(&graph, healthy(1_021, 2_042_000));
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+}
+
+#[test]
+fn fresh_audio_counter_detects_increments_and_resets_but_not_missing_placeholder_zero() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        let input = ContinuityInput {
+            media_underruns_fresh: true,
+            media_underruns_total: 5,
+            ..healthy(cycle, cycle * 2_000)
+        };
+        guardian.observe_preflight(&graph, input);
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+    let mut input = healthy(521, 1_042_000);
+    input.media_active = true;
+    input.media_underruns_fresh = true;
+    input.media_underruns_total = 5;
+    guardian.observe_preflight(&graph, input);
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+    input.identity = identity(522, 1_044_000);
+    input.media_underruns_total = 6;
+    guardian.observe_preflight(&graph, input);
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    assert_eq!(guardian.rollout_blocker(), "health-regression");
+    // Silence without a measurement must not overwrite the observed counter.
+    guardian.observe_preflight(&graph, healthy(523, 1_046_000));
+    input.identity = identity(524, 1_048_000);
+    guardian.observe_preflight(&graph, input);
+    assert_ne!(guardian.rollout_blocker(), "health-regression");
+    input.identity = identity(525, 1_050_000);
+    input.media_underruns_total = 0;
+    guardian.observe_preflight(&graph, input);
+    assert_eq!(guardian.rollout_blocker(), "health-regression");
+}
+
+#[test]
+fn measured_audio_without_a_nominal_baseline_cannot_promote_the_budget() {
+    let graph = graph(16, 4, 11);
+    let mut guardian = ContinuityGuardian::new(identity(0, 0));
+    for cycle in 1..=520 {
+        let input = ContinuityInput {
+            media_active: true,
+            media_underruns_fresh: true,
+            ..healthy(cycle, cycle * 2_000)
+        };
+        guardian.observe_preflight(&graph, input);
+    }
+    assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    assert_eq!(guardian.rollout_blocker(), "baseline-pending");
+}
+
+#[test]
+fn authority_boundary_changes_and_wake_reset_rollout_evidence() {
+    for boundary in 0..3 {
+        let graph = graph(16, 4, 11);
+        let mut guardian = ContinuityGuardian::new(identity(0, 0));
+        for cycle in 1..=520 {
+            guardian.observe_preflight(&graph, healthy(cycle, cycle * 2_000));
+        }
+        assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Canary);
+        let mut input = healthy(520, 1_040_001);
+        match boundary {
+            0 => input.identity.daemon_epoch += 1,
+            1 => input.identity.capability_revision += 1,
+            _ => input.system_wake = true,
+        }
+        guardian.observe_preflight(&graph, input);
+        assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+        input.system_wake = false;
+        for cycle in 521..=540 {
+            input.identity.cycle = cycle;
+            input.identity.monotonic_ms = cycle * 2_000;
+            guardian.observe_preflight(&graph, input);
+        }
+        assert_eq!(guardian.rollout_phase(), ContinuityRolloutPhase::Shadow);
+    }
+}
+
 /// `continuity_purges_blocked_total` reads as "purges Apollo wanted and was
 /// refused". Measured on the live daemon 2026-09-05, it is the cycle counter
 /// wearing another name:
@@ -715,4 +901,16 @@ fn no_emergency_is_not_a_blocked_purge() {
         0,
         "50 healthy cycles are 50 non-events, not 50 blocked purges"
     );
+}
+#[test]
+fn gpu_game_protection_uses_fraction_and_requires_interaction_without_media() {
+    use apollo_engine::engine::continuity::interactive_gpu_workload;
+
+    assert!(!interactive_gpu_workload(0.349, 0.10, false));
+    assert!(interactive_gpu_workload(0.35, 0.10, false));
+    assert!(interactive_gpu_workload(1.0, 1.0, false));
+    assert!(!interactive_gpu_workload(35.0, 1.0, false));
+    assert!(!interactive_gpu_workload(f64::NAN, 1.0, false));
+    assert!(!interactive_gpu_workload(0.8, 0.09, false));
+    assert!(!interactive_gpu_workload(0.8, 1.0, true));
 }

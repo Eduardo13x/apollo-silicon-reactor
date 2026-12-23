@@ -72,13 +72,16 @@ pub struct SysctlGovernorInput<'a> {
 pub struct SysctlGovernorStatus {
     /// Whether the governor is active (only true when running as root).
     pub active: bool,
-    /// Current tuned values for each managed sysctl key.
+    /// Freshly sampled resource settings. Missing means unobserved, not zero.
     pub current_values: HashMap<String, String>,
+    /// Last requested value, not an executor receipt or proof of benefit.
+    #[serde(default)]
+    pub last_proposed_values: HashMap<String, String>,
     /// Captured defaults (values read at init).
     pub defaults: HashMap<String, String>,
-    /// Total number of sysctl writes emitted since creation.
+    /// Legacy name: number of proposals emitted, not successful writes.
     pub total_writes: u64,
-    /// Number of sysctls currently changed from their defaults.
+    /// Observed values differing from captured defaults; not attribution.
     pub active_tunings: usize,
     /// EMA retransmission rate from the network monitor (per 1000 segments).
     pub retransmission_rate: f64,
@@ -245,6 +248,9 @@ pub struct SysctlGovernor {
     defaults: HashMap<String, String>,
     /// Current tuned values for observability.
     current_values: HashMap<String, String>,
+    last_proposed_values: HashMap<String, String>,
+    vm_probe: Option<KernelProbe>,
+    fs_probe: Option<KernelProbe>,
     /// Whether the governor is active (requires root).
     active: bool,
     /// Whether the daemon is running as root (determines persistence path).
@@ -319,31 +325,7 @@ impl SysctlGovernor {
             .and_then(|v| v.parse().ok())
             .unwrap_or(200_000);
 
-        let mut current_values = HashMap::new();
-        current_values.insert("net.inet.tcp.sendspace".into(), sendspace.to_string());
-        current_values.insert("net.inet.tcp.recvspace".into(), recvspace.to_string());
-        current_values.insert("net.inet.tcp.delayed_ack".into(), delayed_ack.to_string());
-        current_values.insert("kern.ipc.somaxconn".into(), somaxconn.to_string());
-        #[cfg(target_os = "macos")]
-        {
-            current_values.insert(
-                "vm.compressor_eval_period_in_msecs".into(),
-                poll_interval.to_string(),
-            );
-            current_values.insert(
-                "vm.compressor_sample_min_in_msecs".into(),
-                sample_min.to_string(),
-            );
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            current_values.insert(
-                "vm.compressor_poll_interval".into(),
-                poll_interval.to_string(),
-            );
-            current_values.insert("vm.compressor_sample_min".into(), sample_min.to_string());
-        }
-        current_values.insert("kern.maxvnodes".into(), maxvnodes.to_string());
+        let current_values = HashMap::new();
 
         Self {
             tcp: TcpTuningState {
@@ -374,6 +356,9 @@ impl SysctlGovernor {
             last_tuning: HashMap::new(),
             defaults,
             current_values,
+            last_proposed_values: HashMap::new(),
+            vm_probe: None,
+            fs_probe: None,
             active: is_root,
             is_root,
             total_writes: 0,
@@ -403,8 +388,33 @@ impl SysctlGovernor {
 
         self.tick_tcp(inputs, &mut actions, now);
         self.tick_ipc(inputs, &mut actions, now);
-        self.tick_vm(inputs, &mut actions, now);
-        self.tick_fs(&mut actions, now);
+        if self.fs_probe.is_none() {
+            self.fs_probe = KernelProbe::start(KernelSample::fs);
+        }
+        if self.vm_probe.is_none() {
+            self.vm_probe = KernelProbe::start(KernelSample::vm);
+        }
+        let wall = SystemTime::now();
+        let fs = self
+            .fs_probe
+            .as_mut()
+            .and_then(|p| p.poll(wall))
+            .unwrap_or_default();
+        let vm = self
+            .vm_probe
+            .as_mut()
+            .and_then(|p| p.poll(wall))
+            .unwrap_or_default();
+        self.tick_resources(
+            inputs,
+            KernelSample {
+                limit: fs.limit,
+                vnodes: fs.vnodes,
+                ..vm
+            },
+            &mut actions,
+            now,
+        );
 
         actions
     }
@@ -422,6 +432,7 @@ impl SysctlGovernor {
         let mut actions: Vec<RootAction> = self
             .defaults
             .iter()
+            .filter(|(key, _)| !call_sensitive_sysctl(key))
             .map(|(key, value)| {
                 // Clamping is applied automatically by `RootAction::set_sysctl`
                 // (Sprint 4 Phase 4 seal). Local pre-clamp removed.
@@ -437,6 +448,9 @@ impl SysctlGovernor {
         // For keys that were unavailable at init, try reading the current value
         // as a fallback so we at least attempt a revert.
         for key in &self.unavailable_keys {
+            if call_sensitive_sysctl(key) {
+                continue;
+            }
             if let Some(current) = read_sysctl(key) {
                 eprintln!(
                     "sysctl-governor: key '{key}' had no captured default; \
@@ -562,6 +576,7 @@ impl SysctlGovernor {
 
         tunings
             .iter()
+            .filter(|(key, _, _)| !call_sensitive_sysctl(key))
             .filter(|(key, _, _)| !self.unavailable_keys.contains(&key.to_string()))
             .map(|(key, value, reason)| {
                 RootAction::set_sysctl(
@@ -647,6 +662,7 @@ impl SysctlGovernor {
         SysctlGovernorStatus {
             active: self.active,
             current_values: self.current_values.clone(),
+            last_proposed_values: self.last_proposed_values.clone(),
             defaults: self.defaults.clone(),
             total_writes: self.total_writes,
             active_tunings,
@@ -1099,10 +1115,72 @@ impl SysctlGovernor {
 
     // ── FS domain ────────────────────────────────────────────────────────────
 
-    fn tick_fs(&mut self, actions: &mut Vec<RootAction>, now: Instant) {
-        let vnode_usage = estimate_vnode_usage(self.fs.maxvnodes);
+    pub fn invalidate_after_wake(&mut self) {
+        for p in [&mut self.vm_probe, &mut self.fs_probe]
+            .into_iter()
+            .flatten()
+        {
+            p.discard_pending = p.busy;
+        }
+        self.vm.consecutive_high = 0;
+        self.vm.consecutive_low = 0;
+        self.fs.consecutive_high = 0;
+        self.fs.consecutive_low = 0;
+        self.current_values.clear();
+    }
 
-        if vnode_usage > 0.80 {
+    fn tick_resources(
+        &mut self,
+        inputs: &SysctlGovernorInput,
+        sample: KernelSample,
+        actions: &mut Vec<RootAction>,
+        now: Instant,
+    ) {
+        for (key, value) in [
+            (VM_KEYS[0], sample.poll),
+            (VM_KEYS[1], sample.min),
+            ("kern.maxvnodes", sample.limit),
+        ] {
+            if let Some(value) = value {
+                self.current_values
+                    .insert(key.to_owned(), value.to_string());
+            } else {
+                self.current_values.remove(key);
+            }
+        }
+        if let (Some(poll), Some(min)) = (sample.poll, sample.min) {
+            self.vm.poll_interval = poll;
+            self.vm.sample_min = min;
+            self.tick_vm(inputs, actions, now);
+        } else {
+            self.vm.consecutive_high = 0;
+            self.vm.consecutive_low = 0;
+        }
+        let pressure = inputs.memory_pressure;
+        if let (Some(used), Some(limit)) = (sample.vnodes, sample.limit) {
+            if limit > 0 && (0.0..=1.0).contains(&pressure) {
+                self.fs.maxvnodes = limit;
+                let allow_growth = pressure < self.vm_profile.high_pressure
+                    && !matches!(
+                        inputs.swap_trend,
+                        SwapTrend::Increasing | SwapTrend::Critical
+                    );
+                self.tick_fs(used as f64 / limit as f64, allow_growth, actions, now);
+                return;
+            }
+        }
+        self.fs.consecutive_high = 0;
+        self.fs.consecutive_low = 0;
+    }
+
+    fn tick_fs(
+        &mut self,
+        vnode_usage: f64,
+        allow_growth: bool,
+        actions: &mut Vec<RootAction>,
+        now: Instant,
+    ) {
+        if vnode_usage > 0.80 && allow_growth {
             self.fs.consecutive_high += 1;
             self.fs.consecutive_low = 0;
         } else if vnode_usage < 0.30 {
@@ -1116,7 +1194,7 @@ impl SysctlGovernor {
         // Scale UP: vnode_usage > 80% for 3 cycles.
         if self.fs.consecutive_high >= 3 {
             let new_val = ((self.fs.maxvnodes as f64 * 1.25) as u64).min(MAXVNODES_MAX);
-            if new_val != self.fs.maxvnodes && self.cooldown_ok("kern.maxvnodes") {
+            if new_val > self.fs.maxvnodes && self.cooldown_ok("kern.maxvnodes") {
                 self.emit_sysctl(
                     "kern.maxvnodes",
                     &new_val.to_string(),
@@ -1124,7 +1202,6 @@ impl SysctlGovernor {
                     actions,
                     now,
                 );
-                self.fs.maxvnodes = new_val;
             }
             self.fs.consecutive_high = 0;
         }
@@ -1132,7 +1209,7 @@ impl SysctlGovernor {
         // Scale DOWN: vnode_usage < 30% for 30 cycles.
         if self.fs.consecutive_low >= 30 {
             let new_val = ((self.fs.maxvnodes as f64 * 0.85) as u64).max(MAXVNODES_MIN);
-            if new_val != self.fs.maxvnodes && self.cooldown_ok("kern.maxvnodes") {
+            if new_val < self.fs.maxvnodes && self.cooldown_ok("kern.maxvnodes") {
                 self.emit_sysctl(
                     "kern.maxvnodes",
                     &new_val.to_string(),
@@ -1140,7 +1217,6 @@ impl SysctlGovernor {
                     actions,
                     now,
                 );
-                self.fs.maxvnodes = new_val;
             }
             self.fs.consecutive_low = 0;
         }
@@ -1203,19 +1279,12 @@ impl SysctlGovernor {
         // personal laptop) is marginal; stock macOS networking carries Meet
         // fine. Complete mediation at the single emit chokepoint — no code path
         // can write these. Memory/VM sysctls (maxvnodes, etc.) are unaffected.
-        const CALL_AFFECTING_SYSCTLS: [&str; 4] = [
-            "net.inet.tcp.sendspace",
-            "net.inet.tcp.recvspace",
-            "net.inet.tcp.delayed_ack",
-            "kern.ipc.somaxconn",
-        ];
-        if CALL_AFFECTING_SYSCTLS.contains(&key) {
+        if call_sensitive_sysctl(key) {
             return;
         }
         // Sprint 4 Phase 4 seal: the factory clamps the value internally
         // (single source of truth in `sysctl_limits::clamp_to_allowed_range`).
-        // We re-read the post-clamp value via the accessor to keep
-        // `current_values` in sync with what the kernel will actually receive.
+        // Record only the proposal here: arbitration and the kernel can still reject it.
         let action = RootAction::set_sysctl(
             key.to_string(),
             value.to_string(),
@@ -1230,7 +1299,8 @@ impl SysctlGovernor {
         };
         actions.push(action);
         self.last_tuning.insert(key.to_string(), SystemTime::now());
-        self.current_values.insert(key.to_string(), clamped_value);
+        self.last_proposed_values
+            .insert(key.to_string(), clamped_value);
         self.total_writes += 1;
     }
 }
@@ -1246,6 +1316,17 @@ impl Default for SysctlGovernor {
 /// Read a sysctl value via the direct API.  Returns `None` on failure.
 fn read_sysctl(key: &str) -> Option<String> {
     sysctl_direct::read_str(key)
+}
+
+/// Also applies outside the normal tick (one-shot initialization and legacy restore).
+fn call_sensitive_sysctl(key: &str) -> bool {
+    matches!(
+        key,
+        "net.inet.tcp.sendspace"
+            | "net.inet.tcp.recvspace"
+            | "net.inet.tcp.delayed_ack"
+            | "kern.ipc.somaxconn"
+    )
 }
 
 /// Managed sysctl keys.
@@ -1387,57 +1468,96 @@ fn capture_defaults(is_root: bool) -> (HashMap<String, String>, Vec<String>) {
     (defaults, unavailable)
 }
 
-/// Estimate vnode usage as a fraction of `maxvnodes`.
-///
-/// macOS does not expose a direct "current vnodes" counter via sysctl.
-/// We approximate by reading `kern.num_vnodes` (available on macOS 12+)
-/// and falling back to `kern.openfiles` as a rough proxy.
-///
-/// **Limitation:** `kern.openfiles` counts open file descriptors, which is
-/// a subset of active vnodes.  A 1.5x multiplier is applied as a heuristic
-/// but the true vnode count may differ significantly.
-///
-/// If both sysctls fail, returns a conservative estimate of 0.5 (50%)
-/// rather than 0.0 which would never trigger the scale-up logic.
-fn estimate_vnode_usage(maxvnodes: u64) -> f64 {
-    if maxvnodes == 0 {
-        return 0.5; // Conservative: assume moderate usage when max is unknown.
-    }
+#[cfg(target_os = "macos")]
+const VM_KEYS: [&str; 2] = [
+    "vm.compressor_eval_period_in_msecs",
+    "vm.compressor_sample_min_in_msecs",
+];
+#[cfg(not(target_os = "macos"))]
+const VM_KEYS: [&str; 2] = ["vm.compressor_poll_interval", "vm.compressor_sample_min"];
 
-    // kern.num_vnodes and kern.openfiles can block indefinitely as root
-    // under kernel lock contention on macOS.  Use a timeout thread to
-    // avoid hanging the daemon's main loop.
-    fn read_sysctl_with_timeout(key: &str) -> Option<String> {
-        let key = key.to_string();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(sysctl_direct::read_str(&key));
-        });
-        rx.recv_timeout(std::time::Duration::from_millis(500))
-            .ok()
-            .flatten()
-    }
+#[derive(Clone, Copy, Default)]
+struct KernelSample {
+    poll: Option<u64>,
+    min: Option<u64>,
+    vnodes: Option<u64>,
+    limit: Option<u64>,
+}
 
-    // Try kern.num_vnodes first (available on macOS 12+).
-    if let Some(val) = read_sysctl_with_timeout("kern.num_vnodes") {
-        if let Ok(current) = val.parse::<u64>() {
-            return (current as f64 / maxvnodes as f64).clamp(0.0, 1.0);
+fn positive_numeric(key: &str) -> Option<u64> {
+    u64::try_from(sysctl_direct::read_numeric(key)?.value)
+        .ok()
+        .filter(|n| *n > 0)
+}
+
+impl KernelSample {
+    fn vm() -> Self {
+        Self {
+            poll: positive_numeric(VM_KEYS[0]),
+            min: positive_numeric(VM_KEYS[1]),
+            ..Self::default()
         }
     }
 
-    // Fallback: use kern.openfiles as a rough proxy (vnodes >= open files).
-    // NOTE: This undercounts real vnode usage; see doc comment above.
-    if let Some(val) = read_sysctl_with_timeout("kern.openfiles") {
-        if let Ok(open_files) = val.parse::<u64>() {
-            // Open files undercount vnodes; apply a 1.5x multiplier heuristic.
-            let estimated = (open_files as f64 * 1.5) as u64;
-            return (estimated as f64 / maxvnodes as f64).clamp(0.0, 1.0);
+    fn fs() -> Self {
+        Self {
+            vnodes: sysctl_direct::read_numeric("kern.num_vnodes")
+                .and_then(|n| n.value.try_into().ok()),
+            limit: positive_numeric("kern.maxvnodes"),
+            ..Self::default()
         }
     }
+}
 
-    // Both sysctls failed or timed out — return a conservative 50% estimate
-    // so the governor does not assume zero usage and skip scaling entirely.
-    0.5
+// Separate lanes: a stuck vnode read must not stall memory policy. No pending
+// backlog, no join on shutdown, and a sample is consumed at most once.
+struct KernelProbe {
+    request: std::sync::mpsc::SyncSender<SystemTime>,
+    result: std::sync::mpsc::Receiver<(SystemTime, KernelSample)>,
+    busy: bool,
+    discard_pending: bool,
+}
+
+impl KernelProbe {
+    fn start(read: impl Fn() -> KernelSample + Send + 'static) -> Option<Self> {
+        let (request, requests) = std::sync::mpsc::sync_channel(1);
+        let (results, result) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("apollo-kernel-read".into())
+            .spawn(move || {
+                while let Ok(start) = requests.recv() {
+                    if results.send((start, read())).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            request,
+            result,
+            busy: false,
+            discard_pending: false,
+        })
+    }
+
+    fn poll(&mut self, now: SystemTime) -> Option<KernelSample> {
+        let mut sample = None;
+        if let Ok((requested, value)) = self.result.try_recv() {
+            self.busy = false;
+            if !self.discard_pending
+                && now
+                    .duration_since(requested)
+                    .is_ok_and(|age| age <= Duration::from_secs(6))
+            {
+                sample = Some(value);
+            }
+            self.discard_pending = false;
+        }
+        if !self.busy {
+            self.busy = self.request.try_send(now).is_ok();
+        }
+        sample
+    }
 }
 
 #[cfg(test)]
@@ -1626,7 +1746,16 @@ mod tests {
         // test to the machine running it.
         let mut actions = Vec::new();
         for _ in 0..3 {
-            actions.extend(tick_ok(&mut gov, &inputs));
+            gov.tick_resources(
+                &inputs,
+                KernelSample {
+                    poll: Some(250),
+                    min: Some(500),
+                    ..Default::default()
+                },
+                &mut actions,
+                Instant::now(),
+            );
         }
 
         // On macOS the governor uses the _in_msecs variants; on other platforms the legacy names.
@@ -1696,6 +1825,36 @@ mod tests {
     }
 
     #[test]
+    fn system_fluidity_network_guard_covers_initial_and_restore_paths() {
+        let mut gov = SysctlGovernor::new(false);
+        gov.active = true;
+        gov.unavailable_keys.clear();
+        let sensitive = [
+            "net.inet.tcp.sendspace",
+            "net.inet.tcp.recvspace",
+            "net.inet.tcp.delayed_ack",
+            "kern.ipc.somaxconn",
+        ];
+        gov.defaults = sensitive
+            .iter()
+            .map(|k| (k.to_string(), "1".to_owned()))
+            .collect();
+        gov.defaults
+            .insert("kern.maxvnodes".into(), "500000".into());
+        for actions in [gov.apply_initial_tuning(), gov.revert_to_defaults()] {
+            assert!(actions
+                .iter()
+                .any(|a| matches!(a, RootAction::SetSysctl(s) if s.key() == "kern.maxvnodes")));
+            assert!(!actions
+                .iter()
+                .any(|a| matches!(a, RootAction::SetSysctl(s) if sensitive.contains(&s.key()))));
+        }
+        gov.defaults.clear();
+        gov.unavailable_keys = sensitive.iter().map(|s| s.to_string()).collect();
+        assert!(gov.revert_to_defaults().is_empty());
+    }
+
+    #[test]
     fn revert_to_defaults_emits_actions() {
         let gov = SysctlGovernor::new(true);
         let reverts = gov.revert_to_defaults();
@@ -1715,12 +1874,83 @@ mod tests {
     }
 
     #[test]
+    fn kernel_feedback_probe_never_queues_behind_a_blocked_read() {
+        let (request, worker) = std::sync::mpsc::sync_channel(1);
+        let (reply, result) = std::sync::mpsc::sync_channel(1);
+        let mut p = KernelProbe {
+            request,
+            result,
+            busy: false,
+            discard_pending: false,
+        };
+        let t = SystemTime::now();
+        assert!(p.poll(t).is_none());
+        assert_eq!(worker.try_recv().unwrap(), t);
+        for _ in 0..100 {
+            assert!(p.poll(t).is_none());
+            assert!(worker.try_recv().is_err());
+        }
+        reply.send((t, KernelSample::default())).unwrap();
+        let late = t + Duration::from_secs(7);
+        assert!(p.poll(late).is_none());
+        assert_eq!(worker.try_recv().unwrap(), late);
+        p.discard_pending = true;
+        reply.send((late, KernelSample::default())).unwrap();
+        assert!(p.poll(late).is_none());
+        assert_eq!(worker.try_recv().unwrap(), late);
+        reply.send((late, KernelSample::default())).unwrap();
+        assert!(p.poll(late).is_some());
+        assert!(p.poll(late).is_none());
+    }
+
+    #[test]
+    fn kernel_feedback_uses_observed_limit_not_previous_request() {
+        let mut gov = SysctlGovernor::new(false);
+        gov.active = true;
+        let net = test_monitor(0.0, 0.0, 0);
+        let mut inputs = default_inputs(&net);
+        inputs.memory_pressure = 0.2;
+        let sample = KernelSample {
+            vnodes: Some(190_000),
+            limit: Some(200_000),
+            ..Default::default()
+        };
+        for _ in 0..3 {
+            gov.tick_resources(&inputs, sample, &mut vec![], Instant::now());
+        }
+        let status = gov.status(&net);
+        assert_eq!(status.current_values["kern.maxvnodes"], "200000");
+        assert_eq!(status.last_proposed_values["kern.maxvnodes"], "250000");
+        gov.last_tuning.clear();
+        inputs.swap_trend = SwapTrend::Increasing;
+        for _ in 0..3 {
+            let mut actions = vec![];
+            gov.tick_resources(&inputs, sample, &mut actions, Instant::now());
+            assert!(actions.is_empty());
+        }
+        gov.tick_resources(
+            &inputs,
+            KernelSample::default(),
+            &mut vec![],
+            Instant::now(),
+        );
+        assert!(!gov
+            .status(&net)
+            .current_values
+            .contains_key("kern.maxvnodes"));
+        assert_eq!(gov.fs.consecutive_high, 0);
+    }
+
+    #[test]
     fn status_snapshot() {
         let gov = SysctlGovernor::new(true);
         let monitor = NetworkMonitor::new();
         let status = gov.status(&monitor);
         assert!(status.active);
-        assert!(!status.current_values.is_empty());
+        assert!(
+            status.current_values.is_empty(),
+            "no readback before first sample"
+        );
     }
 
     #[test]

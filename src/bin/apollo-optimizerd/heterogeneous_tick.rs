@@ -34,6 +34,8 @@ const BASELINE_WINDOW_SAMPLES: usize = 120;
 const BASELINE_MIN_SAMPLES: usize = 60;
 /// Consecutive idle cycles required before the baseline may track upward, so
 /// work draining from an earlier cycle cannot inflate the control measurement.
+use apollo_engine::engine::optional_admission::LaneDecision;
+
 const BASELINE_IDLE_CYCLES: u32 = 5;
 
 #[derive(Debug, Clone)]
@@ -49,9 +51,8 @@ pub struct HeterogeneousTickInput {
     /// hardcoded 0.0 until the network observation was routed here.
     pub io_pressure: f64,
     pub optional_allowed: bool,
-    /// Hard ContinuityGuardian veto. Unlike an ordinary scheduler miss, this
-    /// cannot be reopened by the fabric's healthy-lane recovery heuristic.
-    pub continuity_blocked: bool,
+    /// Core pre-admission cannot be reopened by the healthy-lane heuristic.
+    pub admission: LaneDecision,
     /// True when the adaptive overhead governor itself permits speculation.
     /// Distinguishes "the budget said no" from "this job was not due this
     /// cycle", which `optional_allowed` alone conflates.
@@ -156,6 +157,15 @@ impl HeterogeneousRuntime {
         }
     }
 
+    pub fn invalidate_for_wake(&mut self) {
+        let cancelled = self.fabric.cancel_outstanding();
+        self.account_completions(&cancelled, monotonic_us());
+        self.pairs.clear();
+        self.previous_observation = None;
+        self.last_accelerator_prediction = None;
+        self.optional_recovery_streak = 0;
+    }
+
     pub fn submitted_total(&self) -> u64 {
         self.metrics.submitted_total
     }
@@ -235,10 +245,11 @@ impl HeterogeneousRuntime {
         let rss_healthy = self.metrics.rss_delta_bytes <= self.rss_budget_bytes;
         let idle_cpu_healthy = self.metrics.fabric_cpu_percent <= MAX_IDLE_CPU_PERCENT;
         let promotion_healthy = p95_healthy && rss_healthy && idle_cpu_healthy;
-        if input.optional_allowed {
+        if !input.admission.eligible() {
+            self.optional_recovery_streak = 0;
+        } else if input.optional_allowed {
             self.optional_recovery_streak = OPTIONAL_RECOVERY_CYCLES;
-        } else if !input.continuity_blocked
-            && input.optional_recovery_healthy
+        } else if input.optional_recovery_healthy
             && promotion_healthy
             && input.thermal_nominal
             && !input.world.identity.kill_switch
@@ -281,15 +292,15 @@ impl HeterogeneousRuntime {
         );
         self.metrics.ane_observation = executor_status.coreml.ane_observation.as_str().to_string();
 
-        let blocked = input.continuity_blocked
+        let blocked = !input.admission.eligible()
             || !optional_allowed
             || !input.thermal_nominal
             || input.world.identity.kill_switch
             || input.world.identity.sleeping
             || input.pressure >= 0.55
             || !promotion_healthy;
-        self.metrics.blocker = if input.continuity_blocked {
-            "continuity-protected"
+        self.metrics.blocker = if !input.admission.eligible() {
+            input.admission.code()
         } else if !optional_allowed {
             // Steady state on a healthy host is "this job was not due this
             // cycle", not a budget denial. Reporting both as overhead-budget
@@ -359,6 +370,18 @@ impl HeterogeneousRuntime {
             );
         }
 
+        if blocked {
+            // Never dispatch old queued work on a new admission. A job
+            // already running retains its real completion, not a synthetic failure.
+            let cancelled = self.fabric.cancel_pending();
+            self.account_completions(&cancelled, now_us);
+            if !matches!(
+                input.admission,
+                LaneDecision::Eligible | LaneDecision::WaitPermit
+            ) {
+                self.previous_observation = None;
+            }
+        }
         let (completions, ready) = self.fabric.take_ready(now_us);
         self.account_completions(&completions, now_us);
         for job in ready {
@@ -694,6 +717,25 @@ mod tests {
     }
 
     #[test]
+    fn wake_cancels_submissions_and_pre_sleep_advice_before_polling_workers() {
+        let w = world(2);
+        let mut runtime = HeterogeneousRuntime::new(&w);
+        warm_baseline(&mut runtime, 35.0);
+        let m = runtime.tick(tick_input(0.2, true, true));
+        assert!(m.submitted_total > 0);
+        runtime.pairs.entry(2).or_default();
+        runtime.last_accelerator_prediction = Some((w.identity, [0.5; 4]));
+        runtime.invalidate_for_wake();
+        assert!(runtime.metrics.cancelled_total > 0);
+        assert!(runtime.pairs.is_empty() && runtime.last_accelerator_prediction.is_none());
+        assert!(runtime.previous_observation.is_none());
+        assert_eq!(runtime.optional_recovery_streak, 0);
+        runtime.invalidate_for_wake();
+        runtime.consume_results(monotonic_us(), false);
+        assert!(runtime.pairs.is_empty() && runtime.last_accelerator_prediction.is_none());
+    }
+
+    #[test]
     fn optional_compute_remains_shadow_and_nonblocking_without_a_model() {
         let initial = world(1);
         let mut runtime = HeterogeneousRuntime::new(&initial);
@@ -707,7 +749,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
-            continuity_blocked: false,
+            admission: LaneDecision::Eligible,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -735,7 +777,7 @@ mod tests {
             interaction: 0.5,
             io_pressure,
             optional_allowed,
-            continuity_blocked: false,
+            admission: LaneDecision::Eligible,
             budget_allows_speculation: budget,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -980,7 +1022,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
-            continuity_blocked: false,
+            admission: LaneDecision::Eligible,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -1002,7 +1044,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: true,
-            continuity_blocked: false,
+            admission: LaneDecision::Eligible,
             budget_allows_speculation: true,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -1070,7 +1112,7 @@ mod tests {
                 interaction: 0.5,
                 io_pressure: 0.0,
                 optional_allowed: false,
-                continuity_blocked: false,
+                admission: LaneDecision::Eligible,
                 budget_allows_speculation: false,
                 optional_recovery_healthy: true,
                 thermal_nominal: true,
@@ -1087,7 +1129,7 @@ mod tests {
             interaction: 0.5,
             io_pressure: 0.0,
             optional_allowed: false,
-            continuity_blocked: false,
+            admission: LaneDecision::Eligible,
             budget_allows_speculation: false,
             optional_recovery_healthy: true,
             thermal_nominal: true,
@@ -1105,11 +1147,11 @@ mod tests {
         for revision in 2..=100 {
             let mut input = tick_input(0.0, false, false);
             input.world = world(revision);
-            input.continuity_blocked = true;
+            input.admission = LaneDecision::Media;
             input.optional_recovery_healthy = true;
             last = runtime.tick(input);
         }
-        assert_eq!(last.blocker, "continuity-protected");
+        assert_eq!(last.blocker, "media-active");
         assert_eq!(last.submitted_total, 0);
     }
 }

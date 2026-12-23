@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -123,17 +124,62 @@ pub fn write_json_critical(path: &Path, value: &impl Serialize, mode: Option<u32
 }
 
 /// Strict transactional checkpoint for irreplaceable learned state.
+static CHECKPOINT_LOCK: Mutex<()> = Mutex::new(());
+
+/// A single ordered transaction covers checkpoint generation inspection and
+/// rotation. Native WAL compaction acquires its WAL mutex BEFORE this lock,
+/// so no reverse lock acquisition is permitted in this closure.
+pub(crate) struct TransactionalCheckpointGuard<'a> {
+    _held: MutexGuard<'a, ()>,
+}
+
+pub(crate) fn with_transactional_checkpoint_lock<T>(
+    op: impl FnOnce(&TransactionalCheckpointGuard<'_>) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let guard = TransactionalCheckpointGuard {
+        _held: CHECKPOINT_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    };
+    op(&guard)
+}
+
+impl TransactionalCheckpointGuard<'_> {
+    /// Caller already owns the only transactional checkpoint lock. Calling
+    /// the public writer here would recurse into a non-reentrant mutex.
+    pub(crate) fn write_json_transactional(
+        &self,
+        path: &Path,
+        value: &impl Serialize,
+        mode: Option<u32>,
+    ) -> std::io::Result<()> {
+        write_json_transactional_locked(path, value, mode)
+    }
+}
+
 pub fn write_json_transactional(
     path: &Path,
     value: &impl Serialize,
     mode: Option<u32>,
 ) -> std::io::Result<()> {
-    static CHECKPOINT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    let _checkpoint_guard = CHECKPOINT_LOCK
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    with_transactional_checkpoint_lock(|guard| guard.write_json_transactional(path, value, mode))
+}
 
+fn write_json_transactional_locked(
+    path: &Path,
+    value: &impl Serialize,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    write_checkpoint_bytes_locked(path, mode, || {
+        serde_json::to_vec_pretty(value).map_err(std::io::Error::other)
+    })
+}
+
+fn write_checkpoint_bytes_locked(
+    path: &Path,
+    mode: Option<u32>,
+    encode: impl FnOnce() -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<()> {
     fn io_other(error: impl std::fmt::Display) -> std::io::Error {
         std::io::Error::other(error.to_string())
     }
@@ -143,7 +189,7 @@ pub fn write_json_transactional(
         .parent()
         .ok_or_else(|| std::io::Error::other("checkpoint path has no parent"))?;
     HardPath::secure_create_dir_all(parent).map_err(io_other)?;
-    let json = serde_json::to_vec_pretty(value).map_err(io_other)?;
+    let json = encode()?;
     let file_name = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -192,6 +238,216 @@ pub fn write_json_transactional(
         return Err(error);
     }
     Ok(())
+}
+
+/// LearnedState has physical undo receipts whose capture order matters across
+/// post-retirement WAL garbage collection. Keep a distinct entrypoint from
+/// generic transactional JSON (which is also used for native prewrite WAL).
+#[derive(Deserialize)]
+struct LearnedUndoClockProbe {
+    #[serde(default)]
+    effect_ledger: Option<LearnedUndoClock>,
+}
+
+#[derive(Deserialize)]
+struct LearnedUndoClock {
+    boot_id: Option<u64>,
+    captured_monotonic_ns: Option<u64>,
+}
+
+/// A stale writer can capture an undo BEFORE the syscall finishes and resume
+/// AFTER both checkpoint generations and the WAL tombstone have been pruned.
+/// Never rotate that earlier capture back onto disk. Check BOTH recoverable
+/// generations under the same transactional lock as the eventual rename.
+fn verify_learned_undo_capture_does_not_regress(
+    path: &Path,
+    incoming: &LearnedUndoClockProbe,
+) -> std::io::Result<()> {
+    fn io_other(error: impl std::fmt::Display) -> std::io::Error {
+        std::io::Error::other(error.to_string())
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io_other("missing learned checkpoint filename"))?;
+    let backup = path.with_file_name(format!("{name}.previous"));
+    let mut primary_proves_recovery = false;
+    for generation in [path, backup.as_path()] {
+        HardPath::verify_no_symlink(generation).map_err(io_other)?;
+        let metadata = match fs::symlink_metadata(generation) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+            return Err(io_other(
+                "unbounded or non-regular learned checkpoint generation",
+            ));
+        }
+        let old_bytes = fs::read(generation)?;
+        let old: LearnedUndoClockProbe = match serde_json::from_slice(&old_bytes) {
+            Ok(value) => value,
+            Err(_) if generation == backup.as_path() && primary_proves_recovery => {
+                // The transactional writer replaces `.previous` with the
+                // ALREADY-validated primary before committing the new state.
+                // A corrupt backup is therefore safely healable, but only if
+                // the primary itself independently proves physical ordering.
+                continue;
+            }
+            Err(error) => return Err(io_other(error)),
+        };
+        let Some(previous) = old.effect_ledger else {
+            continue;
+        };
+        let Some(proposed) = incoming.effect_ledger.as_ref() else {
+            return Err(io_other(
+                "learned checkpoint would drop persisted native undo provenance",
+            ));
+        };
+        if let Some(previous_boot) = previous.boot_id {
+            let proposed_boot = proposed.boot_id.ok_or_else(|| {
+                io_other("learned checkpoint cannot drop recorded physical OS boot provenance")
+            })?;
+            if previous_boot == proposed_boot {
+                if let Some(prior_ns) = previous.captured_monotonic_ns {
+                    if proposed
+                        .captured_monotonic_ns
+                        .is_none_or(|next_ns| next_ns < prior_ns)
+                    {
+                        return Err(io_other("stale learned-state physical undo capture cannot overwrite committed checkpoint"));
+                    }
+                }
+            }
+        }
+        if generation == path
+            && previous.boot_id.is_some()
+            && previous.captured_monotonic_ns.is_some()
+            && proposed.boot_id == previous.boot_id
+        {
+            primary_proves_recovery = true;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn write_learned_state_transactional(
+    path: &Path,
+    value: &impl Serialize,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    with_transactional_checkpoint_lock(|guard| {
+        let bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+        let new: LearnedUndoClockProbe =
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        verify_learned_undo_capture_does_not_regress(path, &new)?;
+        guard.write_json_transactional(path, value, mode)
+    })
+}
+
+pub(crate) fn write_learned_state_single_encoding(
+    path: &Path,
+    value: &impl Serialize,
+    mode: Option<u32>,
+) -> std::io::Result<()> {
+    with_transactional_checkpoint_lock(|_guard| {
+        // Check the undo provenance of the exact bytes being committed.
+        let bytes = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+        let new: LearnedUndoClockProbe =
+            serde_json::from_slice(&bytes).map_err(std::io::Error::other)?;
+        verify_learned_undo_capture_does_not_regress(path, &new)?;
+        write_checkpoint_bytes_locked(path, mode, || Ok(bytes))
+    })
+}
+
+#[cfg(test)]
+mod wake_checkpoint_encoding_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    struct Counted<'a>(&'a Cell<u32>, serde_json::Value);
+
+    impl Serialize for Counted<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            self.0.set(self.0.get() + 1);
+            self.1.serialize(serializer)
+        }
+    }
+
+    fn state(clock: u64, payload: &str) -> serde_json::Value {
+        serde_json::json!({
+            "version": 1, "payload": payload,
+            "effect_ledger": {"boot_id": 3, "captured_monotonic_ns": clock}
+        })
+    }
+
+    #[test]
+    fn candidate_encodes_once_and_commits_identical_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("control.json");
+        let b = dir.path().join("trial.json");
+        let counter = Cell::new(0);
+        for clock in [17, 18] {
+            let value = Counted(&counter, state(clock, "one state"));
+            write_learned_state_transactional(&a, &value, Some(0o600)).unwrap();
+            assert_eq!(counter.replace(0), 2);
+            write_learned_state_single_encoding(&b, &value, Some(0o600)).unwrap();
+            assert_eq!(counter.replace(0), 1);
+        }
+        for suffix in ["json", "json.previous"] {
+            assert_eq!(
+                fs::read(a.with_extension(suffix)).unwrap(),
+                fs::read(b.with_extension(suffix)).unwrap()
+            );
+        }
+        let before = fs::read(&b).unwrap();
+        assert!(write_learned_state_single_encoding(&b, &state(16, "stale"), None).is_err());
+        assert_eq!(fs::read(&b).unwrap(), before);
+    }
+
+    #[test]
+    #[ignore = "manual on-host filesystem crossover, not a physical wake"]
+    fn benchmark_current_and_candidate_checkpoint_on_host() {
+        use std::time::Instant;
+
+        let folder = tempfile::tempdir().unwrap();
+        let paths = [
+            folder.path().join("baseline.json"),
+            folder.path().join("candidate.json"),
+        ];
+        type StateWriter = fn(&Path, &serde_json::Value, Option<u32>) -> std::io::Result<()>;
+        let writers: [StateWriter; 2] = [
+            write_learned_state_transactional,
+            write_learned_state_single_encoding,
+        ];
+        for count in [8_192, 65_536] {
+            let mut fixture = state(77, "");
+            fixture["examples"] = (0..count)
+                .map(|i| serde_json::json!({"row": i, "sample": [2, 1, i % 137], "valid": i % 2 == 0}))
+                .collect::<Vec<_>>()
+                .into();
+            for (writer, path) in writers.into_iter().zip(&paths) {
+                writer(path, &fixture, None).unwrap();
+            }
+            let mut times = [Vec::new(), Vec::new()];
+            for pair in 0..12 {
+                for arm in [pair % 2, 1 - pair % 2] {
+                    let start = Instant::now();
+                    writers[arm](&paths[arm], &fixture, None).unwrap();
+                    times[arm].push(start.elapsed().as_secs_f64() * 1000.0);
+                }
+            }
+            let mut difference: Vec<_> =
+                times[0].iter().zip(&times[1]).map(|(a, b)| a - b).collect();
+            let median = |samples: &mut [f64]| {
+                samples.sort_by(f64::total_cmp);
+                (samples[5] + samples[6]) / 2.0
+            };
+            println!("checkpoint_fs bytes={} pairs=12 baseline_ms={:.3} candidate_ms={:.3} paired_gain_ms={:.3}",
+                fs::metadata(&paths[0]).unwrap().len(), median(&mut times[0]), median(&mut times[1]),
+                median(&mut difference));
+            assert_eq!(fs::read(&paths[0]).unwrap(), fs::read(&paths[1]).unwrap());
+        }
+    }
 }
 
 pub fn delete_file_best_effort(path: &Path) {

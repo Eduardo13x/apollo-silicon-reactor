@@ -154,6 +154,7 @@ pub struct RusageInfo {
     pub instructions: u64,
     pub cycles: u64,
     pub billed_energy: u64,
+    /// Accumulated runnable time, including scheduled execution.
     pub runnable_time_ns: u64,
     /// Absolute time (mach_absolute_time units) when the process started.
     /// Used for PID-recycling detection: if this changes, the PID was reused.
@@ -180,99 +181,91 @@ impl RusageInfo {
     }
 }
 
-/// Per-process CPU contention ratio between two successive `RusageInfo`
-/// samples of the same pid.
+/// Estimate the off-CPU share of a task's recorded runnable time.
 ///
-/// Definition:
-/// ```text
-/// runnable_delta = curr.runnable_time_ns - prev.runnable_time_ns
-/// on_cpu_delta   = curr.on_cpu_ns()      - prev.on_cpu_ns()
-/// contention     = runnable_delta / (runnable_delta + on_cpu_delta)
-/// ```
-///
-/// Semantics: on Darwin, `ri_runnable_time` counts time the process was
-/// `TH_RUN` and ready but NOT actually running on a core. On-CPU time is
-/// the actual execution. So contention ∈ [0, 1] is the fraction of the
-/// process's "wanted CPU" that it did not get:
-///
-/// - `0.0` → process got every nanosecond of CPU it asked for.
-/// - `1.0` → process was starved for the entire interval (wanted CPU
-///   the whole time but the scheduler couldn't place it).
-/// - Somewhere between → system is contended and this pid is paying
-///   some of the cost.
-///
-/// This is the macOS equivalent of Linux PSI's per-task `some` stall
-/// accounting — the single most important signal for deciding whether
-/// a process is being starved by its neighbours.
-///
-/// Returns `None` when the process did not want any CPU in the window
-/// (runnable_delta + on_cpu_delta == 0) — there is no contention
-/// signal to report in that case.
-///
-/// References:
-/// ## Idle-process noise floor
-///
-/// Mostly-idle processes routinely accumulate sub-microsecond blips of
-/// `runnable_time_ns` during wake transitions or scheduler accounting with
-/// effectively zero on-cpu time. Naively computing `runnable / (runnable +
-/// on_cpu)` on those samples returns ≈1.0 — a fully-starved verdict — even
-/// though the process was only "trying to run" for a few nanoseconds before
-/// going back to sleep. Observed in production: `stall_fraction` saturated
-/// to 0.996 while `cpu_mean_busy` was 0.146, which is physically impossible
-/// and broke the stall-fraction feeds into StabilityOracle + RuntimeMetrics.
-///
-/// Fix: require at least 1 ms (1_000_000 ns) of combined runnable + on-cpu
-/// time in the window before reporting a ratio. Below the floor the process
-/// was effectively idle — return None so the tracker doesn't pollute its
-/// aggregates with noise samples. 1 ms is ~0.05% of a 2-s daemon cycle,
-/// which is well above the scheduler-accounting quantum but well below any
-/// workload that would legitimately generate contention pressure.
-///
-/// ## References
-///
-/// - [Brown 2019] "Pressure Stall Information" Linux kernel docs —
-///   PSI defines "some" tasks are stalled as the ratio of
-///   runnable-but-not-running time to total runnable time.
-/// - [Apple XNU `osfmk/kern/thread.h`] — `ri_runnable_time` is the
-///   accumulator for TH_RUN time excluding actual on-CPU execution.
-/// - [Jain 1991] "The Art of Computer Systems Performance Analysis" §12
-///   — noise-floor filtering is mandatory when measuring rare events in
-///   a continuously-sampled counter to avoid false positives at the quantum.
+/// XNU's runnable timer covers both ready-to-run and executing states.
+/// Its updates can lag the on-CPU counters across sample boundaries, so an
+/// interval with less recorded runnable time than execution is unavailable,
+/// not a zero or a scheduling failure. This is not a direct latency sample.
 pub fn cpu_contention_ratio(prev: &RusageInfo, curr: &RusageInfo) -> Option<f64> {
-    /// Minimum combined runnable + on-cpu delta required before we trust
-    /// the ratio. Below this floor the process is effectively idle or was
-    /// just handling a short event-loop wakeup.
-    ///
-    /// 1 ms was too low in practice — production daemons running 2-second
-    /// cycles naturally accumulate 1–5 ms of runnable blips from polling
-    /// threads with ~zero actual on-cpu time, which the ratio reports as
-    /// ≈1.0 and then pollutes stall_fraction. 10 ms is still only 0.5 % of
-    /// a 2-s cycle so any workload actually under contention burns
-    /// substantially more than this floor.
-    const IDLE_NOISE_FLOOR_NS: u64 = 10_000_000; // 10 ms
+    const MIN_RUNNABLE_NS: u64 = 10_000_000;
+    const MIN_EXECUTION_NS: u64 = 100_000;
 
-    /// Separate minimum on-cpu delta: a process with non-zero runnable
-    /// but effectively zero on-cpu is usually a quantization artifact
-    /// (the rusage on-cpu accumulator has coarser resolution than
-    /// runnable on Darwin). Require at least 100 μs of real execution
-    /// before trusting the ratio — a truly starved process would still
-    /// have accumulated this much over any meaningful observation window
-    /// because the scheduler does give it SOME time eventually.
-    const MIN_ON_CPU_NS: u64 = 100_000; // 100 μs
-
-    let runnable_delta = curr.runnable_time_ns.saturating_sub(prev.runnable_time_ns);
-    let on_cpu_delta = curr.on_cpu_ns().saturating_sub(prev.on_cpu_ns());
-    let total = runnable_delta.saturating_add(on_cpu_delta);
-    if total < IDLE_NOISE_FLOOR_NS {
+    if prev.pid != curr.pid
+        || prev.proc_start_abstime == 0
+        || prev.proc_start_abstime != curr.proc_start_abstime
+    {
         return None;
     }
-    if on_cpu_delta < MIN_ON_CPU_NS {
+    let runnable = curr.runnable_time_ns.checked_sub(prev.runnable_time_ns)?;
+    let execution = curr
+        .user_time_ns
+        .checked_sub(prev.user_time_ns)?
+        .checked_add(curr.system_time_ns.checked_sub(prev.system_time_ns)?)?;
+    if runnable < MIN_RUNNABLE_NS || execution < MIN_EXECUTION_NS {
         return None;
     }
-    Some(runnable_delta as f64 / total as f64)
+    let waited = runnable.checked_sub(execution)?;
+    Some(waited as f64 / runnable as f64)
 }
 
 // ── Core functions ───────────────────────────────────────────────────────────
+
+/// A separate PID lookup for the birth could race exit and PID reuse.
+#[cfg(target_os = "macos")]
+fn task_all_info(pid: u32) -> Option<libc::proc_taskallinfo> {
+    if pid == 0 {
+        return None;
+    }
+    let mut raw: libc::proc_taskallinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&raw) as i32;
+    let rc = unsafe {
+        proc_pidinfo(
+            i32::try_from(pid).ok()?,
+            libc::PROC_PIDTASKALLINFO,
+            0,
+            (&mut raw as *mut libc::proc_taskallinfo).cast(),
+            size,
+        )
+    };
+    (rc == size
+        && raw.pbsd.pbi_pid == pid
+        && raw.pbsd.pbi_start_tvsec != 0
+        && raw.pbsd.pbi_start_tvusec < 1_000_000)
+        .then_some(raw)
+}
+
+/// Read RSS and precise birth from one kernel process reference.
+#[cfg(target_os = "macos")]
+pub fn resident_memory_with_birth(pid: u32) -> Option<(u64, u64, u64)> {
+    let raw = task_all_info(pid)?;
+    Some((
+        raw.pbsd.pbi_start_tvsec,
+        raw.pbsd.pbi_start_tvusec,
+        raw.ptinfo.pti_resident_size,
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn resident_memory_with_birth(_pid: u32) -> Option<(u64, u64, u64)> {
+    None
+}
+
+/// (birth seconds, birth microseconds, cumulative context switches).
+#[cfg(target_os = "macos")]
+pub fn switches_with_birth(pid: u32) -> Option<(u64, u64, u64)> {
+    let raw = task_all_info(pid)?;
+    Some((
+        raw.pbsd.pbi_start_tvsec,
+        raw.pbsd.pbi_start_tvusec,
+        u64::from(raw.ptinfo.pti_csw as u32),
+    ))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn switches_with_birth(_pid: u32) -> Option<(u64, u64, u64)> {
+    None
+}
 
 /// Read Mach task info for a process. ~2µs per call.
 pub fn get_task_info(pid: u32) -> Option<TaskInfo> {
@@ -287,7 +280,9 @@ pub fn get_task_info(pid: u32) -> Option<TaskInfo> {
             size,
         )
     };
-    if rc <= 0 {
+    // A short successful native result leaves a zero-initialized tail and
+    // would manufacture idle CPU or RSS. Require a complete taskinfo record.
+    if rc != size {
         return None;
     }
 
@@ -311,6 +306,29 @@ pub fn get_task_info(pid: u32) -> Option<TaskInfo> {
     })
 }
 
+#[derive(Clone, Copy)]
+struct TickScale(u32, u32);
+
+impl TickScale {
+    fn ns(self, ticks: u64) -> u64 {
+        ((u128::from(ticks) * u128::from(self.0)) / u128::from(self.1)).min(u128::from(u64::MAX))
+            as u64
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn rusage_timebase() -> Option<TickScale> {
+    static SCALE: std::sync::OnceLock<Option<TickScale>> = std::sync::OnceLock::new();
+    *SCALE.get_or_init(|| {
+        super::daemon_helpers::mach_timebase_ratio().map(|(numer, denom)| TickScale(numer, denom))
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn rusage_timebase() -> Option<TickScale> {
+    None
+}
+
 /// Read detailed resource usage for a process. ~3µs per call.
 /// Includes idle wakeups, instructions, cycles, energy, disk I/O.
 pub fn get_rusage_info(pid: u32) -> Option<RusageInfo> {
@@ -326,10 +344,11 @@ pub fn get_rusage_info(pid: u32) -> Option<RusageInfo> {
         return None;
     }
 
+    let scale = rusage_timebase()?;
     Some(RusageInfo {
         pid,
-        user_time_ns: raw.ri_user_time,
-        system_time_ns: raw.ri_system_time,
+        user_time_ns: scale.ns(raw.ri_user_time),
+        system_time_ns: scale.ns(raw.ri_system_time),
         idle_wakeups: raw.ri_pkg_idle_wkups,
         interrupt_wakeups: raw.ri_interrupt_wkups,
         pageins: raw.ri_pageins,
@@ -342,15 +361,15 @@ pub fn get_rusage_info(pid: u32) -> Option<RusageInfo> {
         instructions: raw.ri_instructions,
         cycles: raw.ri_cycles,
         billed_energy: raw.ri_billed_energy,
-        runnable_time_ns: raw.ri_runnable_time,
+        runnable_time_ns: scale.ns(raw.ri_runnable_time),
         proc_start_abstime: raw.ri_proc_start_abstime,
         qos_time: QoSBreakdown {
-            default_ns: raw.ri_cpu_time_qos_default,
-            maintenance_ns: raw.ri_cpu_time_qos_maintenance,
-            background_ns: raw.ri_cpu_time_qos_background,
-            utility_ns: raw.ri_cpu_time_qos_utility,
-            user_initiated_ns: raw.ri_cpu_time_qos_user_initiated,
-            user_interactive_ns: raw.ri_cpu_time_qos_user_interactive,
+            default_ns: scale.ns(raw.ri_cpu_time_qos_default),
+            maintenance_ns: scale.ns(raw.ri_cpu_time_qos_maintenance),
+            background_ns: scale.ns(raw.ri_cpu_time_qos_background),
+            utility_ns: scale.ns(raw.ri_cpu_time_qos_utility),
+            user_initiated_ns: scale.ns(raw.ri_cpu_time_qos_user_initiated),
+            user_interactive_ns: scale.ns(raw.ri_cpu_time_qos_user_interactive),
         },
     })
 }
@@ -508,6 +527,47 @@ pub fn bulk_process_scan() -> Vec<(TaskInfo, Option<RusageInfo>)> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn self_rusage_duration_agrees_with_process_cpu_clock() {
+        fn clock() -> u64 {
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            assert_eq!(
+                unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
+                0
+            );
+            ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+        }
+        let before = clock();
+        let first = get_rusage_info(std::process::id()).unwrap();
+        let start = clock();
+        while clock() - start < 10_000_000 {
+            std::hint::spin_loop();
+        }
+        let finish = clock();
+        let last = get_rusage_info(std::process::id()).unwrap();
+        let after = clock();
+        let measured = last.on_cpu_ns() - first.on_cpu_ns();
+        assert!(
+            (finish - start).saturating_sub(2_000_000) <= measured
+                && measured <= after - before + 2_000_000,
+            "rusage={measured}ns, independent clock={}..{}ns",
+            finish - start,
+            after - before
+        );
+        assert_eq!(first.proc_start_abstime, last.proc_start_abstime);
+    }
+
+    #[test]
+    fn cpu_ticks_use_the_timebase_without_overflow() {
+        assert_eq!(TickScale(125, 3).ns(3_600_000), 150_000_000);
+        assert_eq!(TickScale(1, 1).ns(3_600_000), 3_600_000);
+        assert_eq!(TickScale(125, 3).ns(u64::MAX), u64::MAX);
+    }
+
     fn mk_rusage(user: u64, system: u64, runnable: u64) -> RusageInfo {
         RusageInfo {
             pid: 1,
@@ -526,24 +586,38 @@ mod tests {
             cycles: 0,
             billed_energy: 0,
             runnable_time_ns: runnable,
-            proc_start_abstime: 0,
+            proc_start_abstime: 1,
             qos_time: QoSBreakdown::default(),
         }
+    }
+
+    #[test]
+    fn pass21_runnable_includes_execution_and_rejects_incoherent_deltas() {
+        let prev = mk_rusage(1_000_000, 1_000_000, 4_000_000);
+        let busy_no_wait = mk_rusage(13_000_000, 9_000_000, 24_000_000);
+        assert_eq!(cpu_contention_ratio(&prev, &busy_no_wait), Some(0.0));
+
+        let busy_some_wait = mk_rusage(13_000_000, 9_000_000, 29_000_000);
+        assert_eq!(cpu_contention_ratio(&prev, &busy_some_wait), Some(0.2));
+
+        let under_accounted = mk_rusage(13_000_000, 9_000_000, 14_000_000);
+        assert_eq!(cpu_contention_ratio(&prev, &under_accounted), None);
+
+        let reset_user = mk_rusage(0, 25_000_000, 28_000_000);
+        assert_eq!(cpu_contention_ratio(&prev, &reset_user), None);
     }
 
     #[test]
     fn contention_ratio_zero_when_no_wait() {
         // Process ran 20 ms on-CPU, never waited. Above both floors.
         let prev = mk_rusage(0, 0, 0);
-        let curr = mk_rusage(10_000_000, 10_000_000, 0); // 20 ms on-CPU
+        let curr = mk_rusage(10_000_000, 10_000_000, 20_000_000);
         assert_eq!(cpu_contention_ratio(&prev, &curr), Some(0.0));
     }
 
     #[test]
     fn contention_ratio_high_when_heavily_starved() {
-        // Process got 200 μs on-cpu and 50 ms runnable → ratio ≈ 0.996.
-        // Passes both IDLE_NOISE_FLOOR (50.2 ms > 10 ms) AND
-        // MIN_ON_CPU (200 μs > 100 μs).
+        // 200 us executing out of 50 ms runnable leaves ~99.6% waiting.
         let prev = mk_rusage(0, 0, 0);
         let curr = mk_rusage(100_000, 100_000, 50_000_000);
         let c = cpu_contention_ratio(&prev, &curr).unwrap();
@@ -554,7 +628,7 @@ mod tests {
     fn contention_ratio_half_when_balanced() {
         // Process ran 20 ms on-CPU, waited 20 ms runnable.
         let prev = mk_rusage(0, 0, 0);
-        let curr = mk_rusage(10_000_000, 10_000_000, 20_000_000);
+        let curr = mk_rusage(10_000_000, 10_000_000, 40_000_000);
         let c = cpu_contention_ratio(&prev, &curr).unwrap();
         assert!((c - 0.5).abs() < 1e-9);
     }
@@ -576,9 +650,8 @@ mod tests {
         // ratio on those samples returns ≈1.0 — "fully starved" — but the
         // process wasn't doing real work. Two floors catch this:
         //
-        //   - IDLE_NOISE_FLOOR (10 ms combined) rejects short event loops.
-        //   - MIN_ON_CPU (100 μs) rejects quantization artifacts where
-        //     runnable is non-zero but on-cpu rounds to zero.
+        // A 10 ms runnable window and 100 us of execution are the minimum
+        // support for publishing the estimate.
 
         // 500 ns runnable blip on idle process → below IDLE_NOISE_FLOOR.
         let prev = mk_rusage(1000, 1000, 1000);
@@ -591,15 +664,14 @@ mod tests {
 
         // 2 ms total activity → still below IDLE_NOISE_FLOOR (10 ms).
         let prev = mk_rusage(0, 0, 0);
-        let curr = mk_rusage(500_000, 500_000, 1_000_000);
+        let curr = mk_rusage(500_000, 500_000, 2_000_000);
         assert_eq!(
             cpu_contention_ratio(&prev, &curr),
             None,
             "sub-10-ms total activity must not emit a ratio"
         );
 
-        // 15 ms runnable + 0 on-cpu → passes IDLE_NOISE_FLOOR but FAILS
-        // MIN_ON_CPU (quantization artifact on Darwin rusage accounting).
+        // 15 ms runnable with no observed execution is not sufficient.
         let prev = mk_rusage(0, 0, 0);
         let curr = mk_rusage(0, 0, 15_000_000);
         assert_eq!(
@@ -610,20 +682,19 @@ mod tests {
 
         // 50 ms total with 25 ms on-cpu → ABOVE both floors → real signal.
         let prev = mk_rusage(0, 0, 0);
-        let curr = mk_rusage(12_500_000, 12_500_000, 25_000_000);
+        let curr = mk_rusage(12_500_000, 12_500_000, 50_000_000);
         let c = cpu_contention_ratio(&prev, &curr).unwrap();
         assert!(
             (c - 0.5).abs() < 1e-9,
-            "50ms total with 25ms runnable must report ratio 0.5, got {c}"
+            "50ms runnable with 25ms executing must report ratio 0.5, got {c}"
         );
     }
 
     #[test]
-    fn contention_ratio_clamps_backwards_samples() {
+    fn contention_ratio_rejects_backwards_samples() {
         // Non-monotonic samples (should never happen from kernel, but guard).
         let prev = mk_rusage(1000, 1000, 1000);
         let curr = mk_rusage(500, 500, 500);
-        // All saturating_sub → 0, total → 0, returns None.
         assert_eq!(cpu_contention_ratio(&prev, &curr), None);
     }
 
