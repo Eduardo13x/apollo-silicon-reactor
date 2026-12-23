@@ -1956,6 +1956,10 @@ mod tests {
             producer_confidence: probability,
             uncertainty: crate::engine::cognitive_contract::BoundedProbability::try_new(0.05)
                 .unwrap(),
+            conservative_utility_lcb: 0.72,
+            prudence_kappa: 1.0,
+            expected_cost: 0.02,
+            expected_risk: 0.02,
             route: crate::engine::unified_cognitive_heads::DecisionRoute::Apply,
             withhold: None,
             floor_binding: None,

@@ -10407,10 +10407,36 @@ fn main() -> anyhow::Result<()> {
                         .and_then(|pending| pending.teacher_intent(cycle_count))
                         .into_iter()
                         .collect();
+                    let memory_veto = if survival_output.real_overflow {
+                        1.0_f32
+                    } else if survival_output.active && survival_output.severity >= 0.80 {
+                        survival_output.severity as f32
+                    } else {
+                        0.0_f32
+                    };
+                    let thermal_veto = if thermal_predicted_throttle > 0 && gpu_thermal_throttled {
+                        0.85_f32
+                    } else {
+                        0.0_f32
+                    };
+                    let stutter_veto = if adaptive_stutter_decision.host_risk
+                        != adaptive_stutter::EnvelopeRisk::Nominal
+                        && adaptive_stutter_decision.host_score >= 0.85
+                    {
+                        adaptive_stutter_decision.host_score as f32
+                    } else {
+                        0.0_f32
+                    };
+                    let factors = apollo_engine::engine::unified_cognitive_heads::HeadFactors::from_host_risks(
+                        cycle_count,
+                        memory_veto,
+                        thermal_veto,
+                        stutter_veto,
+                    );
                     let output = cognitive_runtime.decide(
                         apollo_engine::engine::cognitive_runtime::CognitiveRequest {
                             state: Some(planner_state),
-                            factors: apollo_engine::engine::unified_cognitive_heads::HeadFactors::empty(),
+                            factors,
                             nominations: planning.nominations,
                             teacher_intents,
                             unavailable_sources: Vec::new(),

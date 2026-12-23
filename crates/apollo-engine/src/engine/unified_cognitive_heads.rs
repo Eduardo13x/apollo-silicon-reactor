@@ -166,6 +166,56 @@ impl HeadFactors {
         Self::default()
     }
 
+    /// Build correlated-group-safe host risk factors from live survival,
+    /// thermal, and stutter detectors. Non-finite or non-positive strengths are
+    /// ignored so missing/corrupt sensors cannot manufacture a veto.
+    pub fn from_host_risks(
+        episode: u64,
+        memory_veto: f32,
+        thermal_veto: f32,
+        stutter_veto: f32,
+    ) -> Self {
+        let mut signals = Vec::with_capacity(3);
+        let candidates = [
+            (
+                1_u64,
+                ExpertId::Survival,
+                SignalFamily::Survival,
+                memory_veto,
+            ),
+            (
+                2_u64,
+                ExpertId::Survival,
+                SignalFamily::Energy,
+                thermal_veto,
+            ),
+            (
+                3_u64,
+                ExpertId::Native,
+                SignalFamily::Interaction,
+                stutter_veto,
+            ),
+        ];
+        for (correlation_group, producer, signal_family, raw_strength) in candidates {
+            if !raw_strength.is_finite() || raw_strength <= 0.0 {
+                continue;
+            }
+            if let Ok(signal) = TeacherSignal::new(
+                EvidenceOrigin {
+                    episode,
+                    signal_family,
+                    producer,
+                    correlation_group,
+                },
+                raw_strength.clamp(0.0, 1.0),
+                FactorPolarity::Veto,
+            ) {
+                signals.push(signal);
+            }
+        }
+        Self { signals }
+    }
+
     pub fn try_new(signals: Vec<TeacherSignal>) -> Result<Self, &'static str> {
         if signals.len() > MAX_TEACHER_SIGNALS {
             return Err("teacher signal capacity exceeded");
@@ -719,6 +769,16 @@ impl UnifiedHeads {
                 .max(relevant_uncertainty(&nomination.intent, state));
             let (mut probability, confidence) =
                 estimate_decision(&nomination, uncertainty, action_authority);
+            let (expected_cost, expected_risk) = action_cost_and_risk(&nomination.intent);
+            let prudence_kappa = 1.5 - action_authority.get();
+            let conservative_lcb = conservative_utility_lcb(
+                probability,
+                confidence,
+                uncertainty,
+                prudence_kappa,
+                expected_cost,
+                expected_risk,
+            );
             let systemic_capped = if matches!(
                 route_decision(&nomination.intent, probability, confidence),
                 Some(DecisionRoute::Apply)
@@ -785,7 +845,16 @@ impl UnifiedHeads {
             //
             // Withhold authority conservatively: unsupported intents remain
             // recommendations/observations, never Applied and never rewarded.
+            let mut lcb_capped = false;
             let withhold = if route == DecisionRoute::Apply
+                && !matches!(nomination.intent, UnifiedIntent::ProcessUnfreeze(_))
+                && (!conservative_lcb.is_finite() || conservative_lcb <= 0.0)
+            {
+                route = DecisionRoute::Recommend;
+                lcb_capped = true;
+                push_rejection(&mut rejections, PlanRejection::UncertainContext);
+                Some(WithholdReason::BelowApplyFloor)
+            } else if route == DecisionRoute::Apply
                 && !intent_has_live_actuator_bridge(nomination.source, &nomination.intent)
             {
                 route = DecisionRoute::Recommend;
@@ -797,14 +866,18 @@ impl UnifiedHeads {
                 None
             };
             let floor_binding = (withhold == Some(WithholdReason::BelowApplyFloor)).then(|| {
-                floor_binding(
-                    &nomination,
-                    probability,
-                    confidence,
-                    uncertainty,
-                    action_authority.get(),
-                    systemic_capped,
-                )
+                if lcb_capped {
+                    FloorBinding::UncertaintyCap
+                } else {
+                    floor_binding(
+                        &nomination,
+                        probability,
+                        confidence,
+                        uncertainty,
+                        action_authority.get(),
+                        systemic_capped,
+                    )
+                }
             });
 
             let dropped = insert_ranked_candidate(
@@ -815,6 +888,10 @@ impl UnifiedHeads {
                     probability,
                     confidence,
                     uncertainty,
+                    conservative_utility_lcb: conservative_lcb,
+                    prudence_kappa,
+                    expected_cost,
+                    expected_risk,
                     route,
                     withhold,
                     floor_binding,
@@ -1012,6 +1089,10 @@ struct PlannedCandidate {
     probability: f32,
     confidence: f32,
     uncertainty: f32,
+    conservative_utility_lcb: f32,
+    prudence_kappa: f32,
+    expected_cost: f32,
+    expected_risk: f32,
     route: DecisionRoute,
     withhold: Option<WithholdReason>,
     floor_binding: Option<FloorBinding>,
@@ -1036,6 +1117,10 @@ impl PlannedCandidate {
             confidence: bounded_probability(self.confidence),
             producer_confidence: self.nomination.producer_confidence,
             uncertainty: bounded_probability(self.uncertainty),
+            conservative_utility_lcb: self.conservative_utility_lcb,
+            prudence_kappa: self.prudence_kappa,
+            expected_cost: self.expected_cost,
+            expected_risk: self.expected_risk,
             route: self.route,
             withhold: self.withhold,
             floor_binding: self.floor_binding,
@@ -1117,6 +1202,21 @@ pub enum PlanRejection {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct DecisionCertificate {
+    pub proposal_id: ProposalId,
+    pub source: crate::engine::cognitive_contract::NominationSource,
+    pub expected_benefit: f32,
+    pub expected_cost: f32,
+    pub expected_risk: f32,
+    pub uncertainty: f32,
+    pub prudence_kappa: f32,
+    pub conservative_utility_lcb: f32,
+    pub route: DecisionRoute,
+    pub withhold: Option<WithholdReason>,
+    pub support: BoundedSupportSet,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedDecision {
     pub proposal_id: ProposalId,
     pub intent: UnifiedIntent,
@@ -1128,6 +1228,10 @@ pub struct UnifiedDecision {
     pub confidence: BoundedProbability,
     pub producer_confidence: BoundedProbability,
     pub uncertainty: BoundedProbability,
+    pub conservative_utility_lcb: f32,
+    pub prudence_kappa: f32,
+    pub expected_cost: f32,
+    pub expected_risk: f32,
     pub route: DecisionRoute,
     /// Why this decision stopped before materialization. Apply decisions have
     /// none: they still have to cross rollout, materialization, and execution.
@@ -1135,6 +1239,26 @@ pub struct UnifiedDecision {
     /// Which score component kept a below-floor recommendation from Apply.
     /// Absent unless `withhold` is `BelowApplyFloor`.
     pub floor_binding: Option<FloorBinding>,
+}
+
+impl UnifiedDecision {
+    /// Compact mathematical certificate for audit, causal attribution, and
+    /// downstream verification (`U_c = B - C - R - kappa * sigma`).
+    pub fn certificate(&self) -> DecisionCertificate {
+        DecisionCertificate {
+            proposal_id: self.proposal_id,
+            source: self.source,
+            expected_benefit: self.probability.get() * self.confidence.get(),
+            expected_cost: self.expected_cost,
+            expected_risk: self.expected_risk,
+            uncertainty: self.uncertainty.get(),
+            prudence_kappa: self.prudence_kappa,
+            conservative_utility_lcb: self.conservative_utility_lcb,
+            route: self.route,
+            withhold: self.withhold,
+            support: self.support.clone(),
+        }
+    }
 }
 
 /// The component that left a bridged nomination under the apply floor.
@@ -1531,6 +1655,43 @@ fn estimate_decision(
 
 fn decision_quality(probability: f32, confidence: f32, uncertainty: f32) -> f32 {
     probability * confidence * (1.0 - uncertainty).clamp(0.0, 1.0)
+}
+
+fn action_cost_and_risk(intent: &UnifiedIntent) -> (f32, f32) {
+    if matches!(intent, UnifiedIntent::ProcessUnfreeze(_)) {
+        (0.0, 0.0)
+    } else if is_disruptive(intent) {
+        (0.10, 0.10)
+    } else {
+        (0.02, 0.02)
+    }
+}
+
+/// Conservative lower confidence bound on net utility:
+/// `U_c = B - C - R - kappa * sigma`, where `B = probability * confidence`.
+pub(crate) fn conservative_utility_lcb(
+    probability: f32,
+    confidence: f32,
+    uncertainty: f32,
+    prudence_kappa: f32,
+    expected_cost: f32,
+    expected_risk: f32,
+) -> f32 {
+    if ![
+        probability,
+        confidence,
+        uncertainty,
+        prudence_kappa,
+        expected_cost,
+        expected_risk,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+    {
+        return f32::NEG_INFINITY;
+    }
+    let benefit = probability * confidence;
+    benefit - expected_cost - expected_risk - prudence_kappa * uncertainty
 }
 
 pub(crate) fn apply_floor_probability(intent: &UnifiedIntent) -> f32 {
@@ -2089,5 +2250,125 @@ mod ux_expansion_tests {
         runtime.record_host_ux(true);
         assert!(!runtime.ux_expansion_ready());
         assert_eq!(LATENCY_MIN_SAMPLES, 3);
+    }
+
+    #[test]
+    fn host_risk_factors_trigger_decisive_veto_only_above_threshold_and_ignore_nan() {
+        let benign = HeadFactors::from_host_risks(10, f32::NAN, 0.0, 0.79);
+        assert_eq!(benign.effective_signals().len(), 1);
+        assert!(!benign.has_decisive_veto());
+
+        let crisis = HeadFactors::from_host_risks(11, 1.0, 0.85, 0.85);
+        assert_eq!(crisis.effective_signals().len(), 3);
+        assert!(crisis.has_decisive_veto());
+        assert_eq!(crisis.support().origins().len(), 3);
+    }
+
+    #[test]
+    fn conservative_lcb_demotes_high_uncertainty_apply_and_emits_certificate() {
+        use crate::engine::capability_graph::CapabilityGraph;
+        use crate::engine::cognitive_contract::{
+            ActionNomination, BoundedProbability, EvidenceOrigin, ExpectedOutcome, ExpertId,
+            NominationSource, OutcomeDirection, PrewarmIntent, SignalFamily, UnifiedIntent,
+        };
+        use crate::engine::telemetry_medallion::ActuatorObjective;
+        use crate::engine::unified_cognitive_state::{
+            RegionInput, UnifiedState, UnifiedStateInputs,
+        };
+        use crate::engine::world_state::{FeatureStore, WorldIdentity, WorldStateSnapshot};
+
+        let world = WorldIdentity {
+            daemon_epoch: 1,
+            revision: 1,
+            capability_revision: 1,
+            thermal_revision: 1,
+            process_revision: 1,
+            session_revision: 1,
+            workload_id: 1,
+            kill_switch: false,
+            sleeping: false,
+        };
+        let identity =
+            CognitiveIdentity::try_new(world, crate::engine::rsi::GenerationId(0)).unwrap();
+        let snapshot =
+            WorldStateSnapshot::new(world, 1, FeatureStore::try_new(1, vec![0.5]).unwrap())
+                .unwrap();
+        let capabilities = CapabilityGraph::try_new(1, "test", vec![]).unwrap();
+        let state = UnifiedState::encode(
+            &snapshot,
+            &capabilities,
+            UnifiedStateInputs {
+                generation: crate::engine::rsi::GenerationId(0),
+                temporal_causal: RegionInput::fresh(vec![0.8]),
+                ..UnifiedStateInputs::default()
+            },
+        )
+        .unwrap();
+        let origin = EvidenceOrigin {
+            episode: 1,
+            signal_family: SignalFamily::Temporal,
+            producer: ExpertId::Markov,
+            correlation_group: 7,
+        };
+        let intent = UnifiedIntent::Prewarm(PrewarmIntent {
+            application_class: "Safari".to_owned(),
+            target: None,
+            ttl_cycles: 3,
+        });
+        let expected = ExpectedOutcome {
+            objective: ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 3,
+        };
+
+        let make_nomination = |unc: f32| {
+            ActionNomination::try_new_scored(
+                identity,
+                NominationSource::Markov,
+                origin,
+                intent.clone(),
+                expected.clone(),
+                BoundedProbability::try_new(0.62).unwrap(),
+                BoundedProbability::try_new(0.62).unwrap(),
+                BoundedProbability::try_new(unc).unwrap(),
+                EvidenceTier::Bronze,
+            )
+            .unwrap()
+        };
+
+        let heads = UnifiedHeads::new();
+        let authority = BoundedProbability::try_new(0.5).unwrap();
+
+        // Low uncertainty -> LCB = 0.62*0.62 - 0.04 - 1.0*0.10 = +0.2444 > 0 -> Apply.
+        let low_plan = heads.plan_with_nomination_authorities(
+            &state,
+            HeadFactors::empty(),
+            vec![make_nomination(0.10)],
+            &[authority],
+        );
+        assert_eq!(low_plan.decisions.len(), 1);
+        let cert = low_plan.decisions[0].certificate();
+        assert_eq!(cert.route, DecisionRoute::Apply);
+        assert!(cert.conservative_utility_lcb > 0.0);
+
+        // High uncertainty (0.38) -> probability/confidence still >= 0.60, but
+        // LCB = 0.62*0.62 - 0.04 - 1.0*0.38 = -0.0356 <= 0 -> demoted to Recommend.
+        let high_plan = heads.plan_with_nomination_authorities(
+            &state,
+            HeadFactors::empty(),
+            vec![make_nomination(0.38)],
+            &[authority],
+        );
+        assert!(high_plan.decisions.is_empty());
+        assert_eq!(high_plan.recommendations.len(), 1);
+        let rec = &high_plan.recommendations[0];
+        assert_eq!(rec.floor_binding, Some(FloorBinding::UncertaintyCap));
+        assert!(rec.certificate().conservative_utility_lcb <= 0.0);
+
+        // Non-finite LCB is safely rejected.
+        assert_eq!(
+            conservative_utility_lcb(f32::NAN, 0.8, 0.1, 1.0, 0.02, 0.02),
+            f32::NEG_INFINITY
+        );
     }
 }
