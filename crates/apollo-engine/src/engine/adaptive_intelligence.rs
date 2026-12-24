@@ -524,16 +524,23 @@ impl AdaptiveIntelligence {
                 let recommended = self.recommended_specialist_weights();
                 if recommended != self.specialist_weights {
                     if meta.subsystem_actual(subsystem).is_some() {
-                        let Some(previous_quality) = self.previous_quality else {
+                        if self.previous_quality.is_none() {
+                            return;
+                        }
+                        let Some(incumbent) =
+                            shadow_specialist_quality(meta, self.specialist_weights)
+                        else {
                             return;
                         };
-                        let quality = (1.0 - self.prediction_error_ema).clamp(0.0, 1.0);
+                        let Some(candidate) = shadow_specialist_quality(meta, recommended) else {
+                            return;
+                        };
                         let proposal_id = 1_000_000_000u64.saturating_add(cycle);
                         let verdict = self.accept_improvement(SelfImprovementProposal {
                             id: proposal_id,
                             self_score: f64::from(self.diagnosis.gap),
-                            exogenous_incumbent: f64::from(previous_quality),
-                            exogenous_candidate: f64::from(quality),
+                            exogenous_incumbent: incumbent,
+                            exogenous_candidate: candidate,
                             exogenous_samples: meta.subsystem_observations(subsystem),
                         });
                         if matches!(verdict, AcceptanceVerdict::Accept)
@@ -552,17 +559,22 @@ impl AdaptiveIntelligence {
                 .find(|regime| Some(regime.regime) == self.current_regime)
                 .map(|regime| regime.evidence)
                 .unwrap_or(0);
-            let Some(previous_quality) = self.previous_quality else {
+            if self.previous_quality.is_none() {
+                return;
+            }
+            let Some(incumbent) = self.shadow_layout_quality(self.layout) else {
                 return;
             };
-            let quality = f64::from((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
-            let proposal_id = 2_000_000_000u64.saturating_add(cycle);
             let layout = self.recommended_layout;
+            let Some(candidate) = self.shadow_layout_quality(layout) else {
+                return;
+            };
+            let proposal_id = 2_000_000_000u64.saturating_add(cycle);
             let verdict = self.accept_improvement(SelfImprovementProposal {
                 id: proposal_id,
-                self_score: quality,
-                exogenous_incumbent: f64::from(previous_quality),
-                exogenous_candidate: quality,
+                self_score: candidate,
+                exogenous_incumbent: incumbent,
+                exogenous_candidate: candidate,
                 exogenous_samples: samples,
             });
             if matches!(verdict, AcceptanceVerdict::Accept)
@@ -571,6 +583,48 @@ impl AdaptiveIntelligence {
                 self.error_at_reorganization = Some(self.prediction_error_ema);
             }
         }
+    }
+
+    /// Counterfactual layout score. Ranks the same knowledge units the way
+    /// `CognitiveMemory::recall` would, without applying the layout.
+    fn shadow_layout_quality(&self, layout: MemoryLayout) -> Option<f64> {
+        let mut units: Vec<&KnowledgeUnit> =
+            self.units.iter().filter(|unit| !unit.revoked).collect();
+        if units.is_empty() {
+            return None;
+        }
+        match layout {
+            MemoryLayout::Recency => {
+                units.sort_by(|a, b| b.last_cycle.cmp(&a.last_cycle).then(b.id.cmp(&a.id)));
+            }
+            MemoryLayout::RegimePartitioned => {
+                units.sort_by(|a, b| {
+                    a.regime
+                        .cmp(&b.regime)
+                        .then(b.last_cycle.cmp(&a.last_cycle))
+                        .then(b.id.cmp(&a.id))
+                });
+            }
+            MemoryLayout::ContradictionAware => {
+                units.sort_by(|a, b| {
+                    let a_flagged = a.contradictions > 0 || a.quarantined;
+                    let b_flagged = b.contradictions > 0 || b.quarantined;
+                    b_flagged
+                        .cmp(&a_flagged)
+                        .then(b.last_cycle.cmp(&a.last_cycle))
+                        .then(b.id.cmp(&a.id))
+                });
+            }
+        }
+        let top = units[0];
+        let mut quality = f64::from(top.confidence.clamp(0.0, 1.0));
+        if top.contradictions > 0 || top.quarantined {
+            quality *= 0.5;
+        }
+        if Some(top.regime) != self.current_regime {
+            quality *= 0.5;
+        }
+        Some(quality)
     }
 
     pub fn recommended_layout(&self) -> MemoryLayout {
@@ -831,6 +885,42 @@ fn bound_claim(claim: &str) -> String {
         trimmed.to_string()
     } else {
         trimmed.chars().take(MAX_CLAIM_BYTES).collect()
+    }
+}
+
+/// Participation-weighted calibration quality of a specialist mix.
+/// Uses measured MetaCognition gaps. It does not apply the weights.
+fn shadow_specialist_quality(meta: &MetaCognition, weights: [f32; 6]) -> Option<f64> {
+    let subsystems = [
+        SubsystemId::RlAgent,
+        SubsystemId::LinUcb,
+        SubsystemId::NarsBelief,
+        SubsystemId::CausalGraph,
+        SubsystemId::SignalKalman,
+        SubsystemId::FreezeIntelligence,
+    ];
+    let mut weighted_gap = 0.0;
+    let mut weight_sum = 0.0;
+    let mut observed = 0_u32;
+    for subsystem in subsystems {
+        let Some(gap) = meta.subsystem_gap(subsystem) else {
+            continue;
+        };
+        if meta.subsystem_observations(subsystem) == 0 || !gap.is_finite() {
+            continue;
+        }
+        let weight = f64::from(weights[subsystem_index(subsystem)]);
+        if !weight.is_finite() || weight <= 0.0 {
+            return None;
+        }
+        weighted_gap += weight * f64::from(gap);
+        weight_sum += weight;
+        observed = observed.saturating_add(1);
+    }
+    if observed == 0 || weight_sum <= 0.0 {
+        None
+    } else {
+        Some((1.0 - weighted_gap / weight_sum).clamp(0.0, 1.0))
     }
 }
 
@@ -1230,5 +1320,73 @@ mod tests {
         );
         assert!(ai.transfer_confidence(1, 2, 0.0).is_some());
         assert!(ai.transfer_confidence(1, 2, 0.9).is_none());
+    }
+
+    #[test]
+    fn specialist_shadow_improves_when_the_worse_engine_is_downweighted() {
+        let mut meta = MetaCognition::new();
+        for _ in 0..20 {
+            meta.observe(SubsystemId::LinUcb, 0.50, 0.50);
+            meta.observe(SubsystemId::CausalGraph, 0.95, 0.40);
+        }
+        meta.tick();
+        let incumbent = shadow_specialist_quality(&meta, [1.0; 6]).expect("incumbent shadow");
+        let mut candidate_weights = [1.0; 6];
+        candidate_weights[subsystem_index(SubsystemId::CausalGraph)] = 0.85;
+        let candidate =
+            shadow_specialist_quality(&meta, candidate_weights).expect("candidate shadow");
+        assert!(candidate > incumbent);
+    }
+
+    #[test]
+    fn layout_shadow_rejects_a_recall_order_that_surfaces_a_contradiction() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=4 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.2,
+                    uncertainty: 0.2,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: cycle,
+                    claim: format!("miss-{cycle}"),
+                },
+                &meta,
+            );
+        }
+        for cycle in 5..=9 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.2,
+                    uncertainty: 0.2,
+                    predicted: 0.8,
+                    actual: 0.8,
+                    lineage: cycle,
+                    claim: "clean".into(),
+                },
+                &meta,
+            );
+        }
+        assert_eq!(ai.recommended_layout(), MemoryLayout::ContradictionAware);
+        let incumbent = ai
+            .shadow_layout_quality(MemoryLayout::Recency)
+            .expect("recency shadow");
+        let candidate = ai
+            .shadow_layout_quality(MemoryLayout::ContradictionAware)
+            .expect("contradiction shadow");
+        assert!(candidate + f64::EPSILON < incumbent);
+        assert_eq!(ai.layout(), MemoryLayout::Recency);
+        assert!(matches!(
+            ai.last_verdict(),
+            Some(AcceptanceVerdict::RejectRegression)
+                | Some(AcceptanceVerdict::RejectSelfAuthoredOnly)
+        ));
     }
 }

@@ -65,15 +65,18 @@ the criteria that certify its own evolution.
     the same workload fingerprint the adaptive layer uses as its regime,
     after that cycle's mode is classified. Assistant-only ticks without that
     stamp keep the observational JEPA regime bits.
-17. A reorganization candidate is not scored with the same realized accuracy
-    on both sides of the audit. Incumbent quality is the previous cycle;
-    candidate quality is the current cycle. Self-score remains ignored.
+17. A reorganization candidate is shadow-scored against the incumbent on the
+    same exogenous measurements before it can be accepted. Specialist weights
+    use the participation-weighted MetaCognition calibration gap. Memory
+    layout uses the confidence of the knowledge unit that layout would recall
+    first. Live prediction error is the restore baseline, not the candidate
+    score. The first cycle still cannot reorganize. Self-score remains ignored.
 
 ## Remaining gaps
 
 | Gap | Why it stays open |
 | --- | --- |
-| Shadow score of candidate weights or layout | Current quality is the live policy, not a counterfactual of the candidate. A rise in later prediction error still restores the previous weights and layout |
+| Later live restore after a shadow accept | A shadow accept can still be undone when later prediction error rises past the reorganization baseline |
 | RL, causal-graph, and freeze-intelligence weights | Those subsystems are already debiased or safety-gated; scaling them here would duplicate MetaCognition or touch freeze authority |
 | `increase-exploration` as an actuator | Opening an exploration arm would loosen an existing gate |
 | Production observation of this layer | No deploy in this campaign; live daemon evidence is still required |
