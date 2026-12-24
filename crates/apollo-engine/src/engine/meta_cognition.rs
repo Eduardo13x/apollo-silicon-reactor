@@ -254,6 +254,14 @@ impl MetaCognition {
             .map(|(_, tracker)| tracker.calibration_gap)
     }
 
+    /// Exogenous realized accuracy for a subsystem, if it has been observed.
+    pub fn subsystem_actual(&self, subsystem: SubsystemId) -> Option<f32> {
+        self.subsystems
+            .iter()
+            .find(|(id, _)| *id == subsystem)
+            .map(|(_, tracker)| tracker.actual_ema)
+    }
+
     /// Query observation count for a specific subsystem.
     pub fn subsystem_observations(&self, subsystem: SubsystemId) -> u32 {
         self.subsystems

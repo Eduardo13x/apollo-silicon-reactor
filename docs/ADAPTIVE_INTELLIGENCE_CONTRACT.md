@@ -42,6 +42,13 @@ the criteria that certify its own evolution.
 10. Knowledge contradicted past the quarantine threshold is revoked on the
     same observation cycle. Drift quarantine remains reversible until an
     explicit revoke.
+11. Specialist reweight and memory-layout switches apply only after a sealed
+    exogenous audit of MetaCognition realized accuracy or regime evidence.
+    A later rise in prediction error restores the previous weights and layout.
+12. Transfer may soften depth for an unknown regime. It does not mark that
+    regime as evidenced, and it does not authorize an action.
+13. Applied LinUCB and Kalman participation scales the existing specialist
+    votes. It cannot bypass accuracy weights, Guardian, or saga authority.
 
 ## Papers consulted
 

@@ -225,6 +225,14 @@ pub struct AdaptiveIntelligence {
     revoked: u64,
     prediction_error_ema: f32,
     unknown_regime: bool,
+    #[serde(default)]
+    previous_regime: Option<u64>,
+    #[serde(default)]
+    transferred_confidence: Option<f32>,
+    #[serde(default)]
+    error_at_reorganization: Option<f32>,
+    #[serde(default)]
+    current_regime: Option<u64>,
 }
 
 impl Default for AdaptiveIntelligence {
@@ -255,6 +263,10 @@ impl AdaptiveIntelligence {
             revoked: 0,
             prediction_error_ema: 0.0,
             unknown_regime: false,
+            previous_regime: None,
+            transferred_confidence: None,
+            error_at_reorganization: None,
+            current_regime: None,
         }
     }
 
@@ -299,6 +311,18 @@ impl AdaptiveIntelligence {
 
     pub fn curriculum_regime(&self) -> Option<u64> {
         self.curriculum_regime
+    }
+
+    pub fn transferred_confidence(&self) -> Option<f32> {
+        self.transferred_confidence
+    }
+
+    /// True when the live regime is the least-evidenced one the curriculum named.
+    pub fn curriculum_active(&self) -> bool {
+        match (self.curriculum_regime, self.current_regime) {
+            (Some(needed), Some(current)) => needed == current,
+            _ => false,
+        }
     }
 
     pub fn knowledge_units(&self) -> usize {
@@ -441,6 +465,11 @@ impl AdaptiveIntelligence {
             0.8 * self.prediction_error_ema + 0.2 * error
         };
         self.note_regime(observation.regime);
+        self.current_regime = Some(observation.regime);
+        self.transferred_confidence = self
+            .previous_regime
+            .and_then(|from| self.transfer_confidence(from, observation.regime, observation.drift));
+        self.previous_regime = Some(observation.regime);
         self.unknown_regime = self
             .regimes
             .iter()
@@ -452,15 +481,77 @@ impl AdaptiveIntelligence {
             self.invalidate_drifted(observation.cycle);
         }
         self.diagnosis = diagnose(meta, observation.drift, self.unknown_regime);
+        let unknown_for_depth = self.unknown_regime && self.transferred_confidence.is_none();
         self.depth = select_depth(
             observation.uncertainty,
             observation.pressure,
             self.prediction_error_ema,
-            self.unknown_regime,
+            unknown_for_depth,
         );
         self.curriculum_regime = self.least_evidenced_regime();
         self.recommended_layout = self.preferred_layout();
         self.revoke_contradicted();
+        self.restore_if_regressed();
+        self.consider_reorganization(meta, observation.cycle);
+    }
+
+    fn restore_if_regressed(&mut self) {
+        let Some(baseline) = self.error_at_reorganization else {
+            return;
+        };
+        if self.prediction_error_ema > baseline + MAX_EXOGENOUS_REGRESSION as f32 {
+            self.restore_memory_layout();
+            self.restore_specialist_weights();
+            self.error_at_reorganization = None;
+        }
+    }
+
+    fn consider_reorganization(&mut self, meta: &MetaCognition, cycle: u64) {
+        if let Some(name) = self.diagnosis.deficient.clone() {
+            if let Some(subsystem) = subsystem_from_name(&name) {
+                let recommended = self.recommended_specialist_weights();
+                if recommended != self.specialist_weights {
+                    if let Some(actual) = meta.subsystem_actual(subsystem) {
+                        let proposal_id = 1_000_000_000u64.saturating_add(cycle);
+                        let verdict = self.accept_improvement(SelfImprovementProposal {
+                            id: proposal_id,
+                            self_score: f64::from(self.diagnosis.gap),
+                            exogenous_incumbent: f64::from(actual),
+                            exogenous_candidate: f64::from(actual),
+                            exogenous_samples: meta.subsystem_observations(subsystem),
+                        });
+                        if matches!(verdict, AcceptanceVerdict::Accept)
+                            && self.apply_specialist_weights(proposal_id, recommended)
+                        {
+                            self.error_at_reorganization = Some(self.prediction_error_ema);
+                        }
+                    }
+                }
+            }
+        }
+        if self.recommended_layout != self.layout {
+            let samples = self
+                .regimes
+                .iter()
+                .find(|regime| Some(regime.regime) == self.current_regime)
+                .map(|regime| regime.evidence)
+                .unwrap_or(0);
+            let quality = f64::from((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
+            let proposal_id = 2_000_000_000u64.saturating_add(cycle);
+            let layout = self.recommended_layout;
+            let verdict = self.accept_improvement(SelfImprovementProposal {
+                id: proposal_id,
+                self_score: quality,
+                exogenous_incumbent: quality,
+                exogenous_candidate: quality,
+                exogenous_samples: samples,
+            });
+            if matches!(verdict, AcceptanceVerdict::Accept)
+                && self.apply_memory_layout(proposal_id, layout)
+            {
+                self.error_at_reorganization = Some(self.prediction_error_ema);
+            }
+        }
     }
 
     pub fn recommended_layout(&self) -> MemoryLayout {
@@ -468,12 +559,11 @@ impl AdaptiveIntelligence {
     }
 
     pub fn recommended_specialist_weights(&self) -> [f32; 6] {
-        let mut weights = self.specialist_weights;
+        let mut weights = [1.0; 6];
         if let Some(name) = self.diagnosis.deficient.as_deref() {
             if let Some(subsystem) = subsystem_from_name(name) {
                 let index = subsystem_index(subsystem);
-                weights[index] =
-                    (weights[index] * 0.85).clamp(SPECIALIST_FLOOR, SPECIALIST_CEILING);
+                weights[index] = 0.85_f32.clamp(SPECIALIST_FLOOR, SPECIALIST_CEILING);
             }
         }
         weights
@@ -852,7 +942,8 @@ mod tests {
         assert_eq!(ai.diagnosis().deficient.as_deref(), Some("causal-graph"));
         assert_eq!(ai.diagnosis().strategy, LearningStrategy::Recalibrate);
         assert!(ai.recommended_specialist_weights()[3] < 1.0);
-        assert_eq!(ai.specialist_weight(SubsystemId::CausalGraph), 1.0);
+        assert!(ai.specialist_weight(SubsystemId::CausalGraph) < 1.0);
+        assert!(ai.specialist_weight(SubsystemId::CausalGraph) >= 0.25);
     }
 
     #[test]

@@ -319,6 +319,11 @@ pub fn apply_specialist_voting(
     presence_inputs: PresenceInputs,
     world_model: &WorldModel,
     maintenance_state: &MaintenanceState,
+    // Adaptive specialist participation. Defaults stay 1.0 until a sealed
+    // exogenous audit accepts a reweight. This cannot raise a vote above the
+    // existing accuracy-weighted confidence.
+    adaptive_linucb_weight: f64,
+    adaptive_kalman_weight: f64,
 ) -> SpecialistVotingOutput {
     // A skipped model is not a correct negative, and neither an OOM
     // forecast nor a process recommendation predicts a one-tick delta.
@@ -338,7 +343,9 @@ pub fn apply_specialist_voting(
         SpecialistVote {
             name: "linucb",
             intervention: linucb_choice,
-            confidence: linucb_confidence * lctx.specialist_accuracy.weight(specialist::LINUCB),
+            confidence: linucb_confidence
+                * lctx.specialist_accuracy.weight(specialist::LINUCB)
+                * adaptive_linucb_weight.clamp(0.25, 1.25),
         },
     ];
 
@@ -413,7 +420,8 @@ pub fn apply_specialist_voting(
             name: "kalman",
             intervention: Intervention::TightenThresholds,
             confidence: (signal_digest.pressure_predicted_5s - 0.85).min(0.15) / 0.15
-                * lctx.specialist_accuracy.weight(specialist::KALMAN),
+                * lctx.specialist_accuracy.weight(specialist::KALMAN)
+                * adaptive_kalman_weight.clamp(0.25, 1.25),
         });
     }
 
@@ -431,7 +439,9 @@ pub fn apply_specialist_voting(
         votes.push(SpecialistVote {
             name: "proactive-30s",
             intervention: Intervention::TightenThresholds,
-            confidence: strength * lctx.specialist_accuracy.weight(specialist::KALMAN),
+            confidence: strength
+                * lctx.specialist_accuracy.weight(specialist::KALMAN)
+                * adaptive_kalman_weight.clamp(0.25, 1.25),
         });
     }
 

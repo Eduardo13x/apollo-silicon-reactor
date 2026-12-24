@@ -8382,6 +8382,12 @@ fn main() -> anyhow::Result<()> {
                         presence_inputs,
                         &world_model,
                         &maintenance_state,
+                        f64::from(cognitive_state.adaptive.specialist_weight(
+                            apollo_engine::engine::meta_cognition::SubsystemId::LinUcb,
+                        )),
+                        f64::from(cognitive_state.adaptive.specialist_weight(
+                            apollo_engine::engine::meta_cognition::SubsystemId::SignalKalman,
+                        )),
                     );
                     (voting_out.intervention, voting_out.applied_intervention)
                 };
