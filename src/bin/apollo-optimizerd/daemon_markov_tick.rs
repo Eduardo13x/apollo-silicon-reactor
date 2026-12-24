@@ -3030,25 +3030,42 @@ pub fn release_markov_prewarm(
             ) {
                 match prewarm_jetsam_restore(member.prior_jetsam) {
                     Some(restore) => {
-                        let disposition = apollo_engine::engine::effect_ledger::verified_pid_only_restore_with_readback(
-                            (member.start_sec, member.start_usec),
-                            || {
-                                let birth =
-                                    apollo_engine::engine::daemon_helpers::pid_start_time(member.pid);
-                                (birth.0 > 0).then_some(birth)
-                            },
-                            || {
-                                let result = jetsam_control::set_priority(member.pid, restore);
-                                let errno = result
+                        use apollo_engine::engine::effect_ledger::{
+                            is_global_owner_for_birth, restore_pid_only_if_needed,
+                            try_begin_global_actuator_slots, ReconcileDisposition,
+                        };
+                        let birth = (member.start_sec, member.start_usec);
+                        let slot = try_begin_global_actuator_slots(&[effect], birth);
+                        let disposition = match slot {
+                            Some(_held) if is_global_owner_for_birth(&effect, OWNER, birth) => {
+                                restore_pid_only_if_needed(
+                                    (member.start_sec, member.start_usec),
+                                    || {
+                                        let birth =
+                                            apollo_engine::engine::daemon_helpers::pid_start_time(
+                                                member.pid,
+                                            );
+                                        (birth.0 > 0).then_some(birth)
+                                    },
+                                    || {
+                                        let result =
+                                            jetsam_control::set_priority(member.pid, restore);
+                                        let errno = result
                                     .as_ref()
                                     .err()
                                     .and_then(|error| {
                                         apollo_engine::engine::effect_ledger::memorystatus_errno(error)
                                     });
-                                (result.is_ok(), errno)
-                            },
-                            || jetsam_control::get_priority(member.pid).map(|value| value == restore),
-                        );
+                                        (result.is_ok(), errno)
+                                    },
+                                    || {
+                                        jetsam_control::get_priority(member.pid)
+                                            .map(|value| value == restore)
+                                    },
+                                )
+                            }
+                            _ => ReconcileDisposition::Blocked,
+                        };
                         let (outcome, detail) = match disposition {
                             apollo_engine::engine::effect_ledger::ReconcileDisposition::Reverted => {
                                 // PID+birth+native readback are corroborated,
@@ -3067,7 +3084,7 @@ pub fn release_markov_prewarm(
                                 deferred_effects += 1;
                                 (
                                     ActuatorDecisionOutcome::Blocked,
-                                    "jetsam restore identity, permission or readback unavailable".to_string(),
+                                    "jetsam restore slot, identity, permission or readback unavailable".to_string(),
                                 )
                             }
                             apollo_engine::engine::effect_ledger::ReconcileDisposition::Failed => {
@@ -3078,10 +3095,11 @@ pub fn release_markov_prewarm(
                                 )
                             }
                             apollo_engine::engine::effect_ledger::ReconcileDisposition::NoOp => {
+                                // No new physical undo receipt for the arm.
                                 deferred_effects += 1;
                                 (
                                     ActuatorDecisionOutcome::NoOp,
-                                    "jetsam restore performed no verified mutation".to_string(),
+                                    "jetsam already at verified preimage; no physical mutation".to_string(),
                                 )
                             }
                         };

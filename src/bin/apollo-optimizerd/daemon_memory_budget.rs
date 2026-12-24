@@ -183,12 +183,7 @@ fn native_memlimit_matches_for_birth(
         return None;
     }
     let actual = jetsam_control::get_memlimit(pid).ok()?;
-    (pid_start_time(pid) == birth).then_some(
-        actual.memlimit_active == 0
-            && actual.memlimit_inactive == inactive_mb
-            && actual.memlimit_active_attr == 0
-            && actual.memlimit_inactive_attr == 0,
-    )
+    (pid_start_time(pid) == birth).then_some(actual.matches_nonfatal_inactive_limit(inactive_mb))
 }
 
 fn memory_budget_event(
@@ -216,51 +211,51 @@ fn verified_recovered_memlimit_clear(
     expected_birth: (u64, u64),
     mut probe_birth: impl FnMut() -> (u64, u64),
     clear: impl FnOnce() -> Result<(), String>,
-    readback: impl FnOnce() -> Result<bool, String>,
+    mut readback: impl FnMut() -> Result<bool, String>,
 ) -> (ActuatorDecisionOutcome, String) {
-    if expected_birth.0 == 0 || probe_birth() != expected_birth {
-        return (
-            ActuatorDecisionOutcome::Blocked,
-            "missing or changed PID birth before recovery".into(),
-        );
-    }
-    let write = clear();
-    if probe_birth() != expected_birth {
-        return (
-            ActuatorDecisionOutcome::Blocked,
-            "PID birth changed around recovery syscall".into(),
-        );
-    }
-    if let Err(error) = write {
-        let refused = apollo_engine::engine::effect_ledger::memorystatus_permission_refusal(&error);
-        return (
-            if refused {
-                ActuatorDecisionOutcome::Blocked
-            } else {
-                ActuatorDecisionOutcome::Failed
-            },
-            format!("inactive limit clear failed: {error}"),
-        );
-    }
-    let observed = readback();
-    if probe_birth() != expected_birth {
-        return (
-            ActuatorDecisionOutcome::Blocked,
-            "PID birth changed before kernel readback ACK".into(),
-        );
-    }
-    match observed {
-        Ok(true) => (
+    use apollo_engine::engine::effect_ledger::{
+        memorystatus_errno, restore_pid_only_if_needed, ReconcileDisposition,
+    };
+    let mut clear_error = None;
+    let mut read_error = None;
+    let disposition = restore_pid_only_if_needed(
+        expected_birth,
+        || Some(probe_birth()),
+        || match clear() {
+            Ok(()) => (true, None),
+            Err(error) => {
+                let errno = memorystatus_errno(&error);
+                clear_error = Some(error);
+                (false, errno)
+            }
+        },
+        || match readback() {
+            Ok(matches) => Some(matches),
+            Err(error) => {
+                read_error = Some(error);
+                None
+            }
+        },
+    );
+    match disposition {
+        ReconcileDisposition::Reverted => (
             ActuatorDecisionOutcome::Reverted,
             "inactive limit cleared and independently read back as 0/0".into(),
         ),
-        Ok(false) => (
-            ActuatorDecisionOutcome::Failed,
-            "kernel readback still reports a nonzero memlimit".into(),
+        ReconcileDisposition::NoOp => (
+            ActuatorDecisionOutcome::NoOp,
+            "memlimit already at verified default; no physical mutation".into(),
         ),
-        Err(error) => (
+        ReconcileDisposition::Failed => (
+            ActuatorDecisionOutcome::Failed,
+            clear_error
+                .unwrap_or_else(|| "kernel readback disagrees with the default memlimit".into()),
+        ),
+        ReconcileDisposition::Blocked => (
             ActuatorDecisionOutcome::Blocked,
-            format!("kernel memlimit readback unavailable: {error}"),
+            read_error
+                .or(clear_error)
+                .unwrap_or_else(|| "memlimit restore identity or readback unavailable".into()),
         ),
     }
 }
@@ -654,49 +649,43 @@ pub fn run_memory_budget_with_decisions(
         // Never clear a different producer's active limit, even if its PID
         // and family match our stale local history. Keep our local record
         // until verified or explicitly invalidated by changed birth above.
-        let (disposition, detail) =
-            if !apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
-                &effect,
-                "memory-budget: jetsam inactive limit",
+        let (disposition, detail) = with_exclusive_memlimit_restoration(
+            memory_budget_memlimit_slot_admits_birth(
+                pid,
                 expected,
-            ) {
-                (
-                    ActuatorDecisionOutcome::Blocked,
-                    "physical memlimit recovery has no exact active ledger owner".into(),
-                )
-            } else {
-                with_exclusive_memlimit_restoration(
-                    memory_budget_memlimit_slot_admits_birth(
-                        pid,
-                        expected,
-                        apollo_engine::engine::effect_ledger::try_begin_global_actuator_slots,
-                    ),
+                apollo_engine::engine::effect_ledger::try_begin_global_actuator_slots,
+            ),
+            || {
+                if !apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
+                    &effect,
+                    "memory-budget: jetsam inactive limit",
+                    expected,
+                ) {
+                    return (
+                        ActuatorDecisionOutcome::Blocked,
+                        "physical memlimit recovery has no exact active ledger owner".into(),
+                    );
+                }
+                verified_recovered_memlimit_clear(
+                    expected,
+                    || apollo_engine::engine::daemon_helpers::pid_start_time(pid),
+                    || jetsam_control::set_memlimit(pid, 0, 0),
                     || {
-                        verified_recovered_memlimit_clear(
-                            expected,
-                            || apollo_engine::engine::daemon_helpers::pid_start_time(pid),
-                            || jetsam_control::set_memlimit(pid, 0, 0),
-                            || {
-                                jetsam_control::get_memlimit(pid).map(|actual| {
-                                    actual.memlimit_active == 0 && actual.memlimit_inactive == 0
-                                })
-                            },
-                        )
+                        jetsam_control::get_memlimit(pid)
+                            .map(|actual| actual.matches_nonfatal_inactive_limit(0))
                     },
                 )
-                .unwrap_or((
-                    ActuatorDecisionOutcome::Blocked,
-                    "memlimit restoration deferred: physical slot reserved by another writer"
-                        .into(),
-                ))
-            };
+            },
+        )
+        .unwrap_or((
+            ActuatorDecisionOutcome::Blocked,
+            "memlimit restoration deferred: physical slot reserved by another writer".into(),
+        ));
         match disposition {
             ActuatorDecisionOutcome::Reverted => {
                 budget_state.last_applied_limits.remove(&pid);
-                // Preserve the EffectLedger's pending physical backstop. It
-                // may later perform a redundant identity-guarded 0/0 readback
-                // instead of deleting an undischarged newer application or
-                // treating this root event as an exact causal child receipt.
+                // The periodic reconciler owns durable retirement. Do not
+                // treat this root event as an exact causal child receipt.
                 tracing::info!(
                     target: "apollo.memory_budget",
                     pid,
@@ -712,6 +701,16 @@ pub fn run_memory_budget_with_decisions(
                     ),
                 );
                 output.decision_events.push(event);
+            }
+            ActuatorDecisionOutcome::NoOp => {
+                budget_state.last_applied_limits.remove(&pid);
+                output.decision_events.push(memory_budget_event(
+                    pid,
+                    name,
+                    cycle,
+                    disposition,
+                    detail,
+                ));
             }
             other => {
                 output
@@ -1182,8 +1181,9 @@ mod tests {
     #[test]
     fn recovered_memlimit_must_have_independent_kernel_readback_and_stable_birth() {
         let birth = (100, 42);
+        // Already at verified default: NoOp with zero compensating writes.
         let mut writes = 0;
-        let result = verified_recovered_memlimit_clear(
+        let noop = verified_recovered_memlimit_clear(
             birth,
             || birth,
             || {
@@ -1191,6 +1191,24 @@ mod tests {
                 Ok(())
             },
             || Ok(true),
+        );
+        assert_eq!(noop.0, ActuatorDecisionOutcome::NoOp);
+        assert_eq!(writes, 0);
+
+        // Non-default limit observed first, then cleared and independently read back.
+        let mut writes = 0;
+        let mut reads = 0;
+        let result = verified_recovered_memlimit_clear(
+            birth,
+            || birth,
+            || {
+                writes += 1;
+                Ok(())
+            },
+            || {
+                reads += 1;
+                Ok(reads >= 2)
+            },
         );
         assert_eq!(result.0, ActuatorDecisionOutcome::Reverted);
         assert_eq!(writes, 1);
@@ -1231,17 +1249,22 @@ mod tests {
             (Err("unavailable".into()), ActuatorDecisionOutcome::Blocked),
         ] {
             let (actual, _) =
-                verified_recovered_memlimit_clear(birth, || birth, || Ok(()), || read);
+                verified_recovered_memlimit_clear(birth, || birth, || Ok(()), || read.clone());
             assert_eq!(actual, expected);
         }
+        let mut reads = 0;
         let (failed, _) = verified_recovered_memlimit_clear(
             birth,
             || birth,
             || Err("kernel refused".into()),
-            || Ok(true),
+            || {
+                reads += 1;
+                Ok(reads >= 2)
+            },
         );
         assert_eq!(failed, ActuatorDecisionOutcome::Failed);
         let mut probes = 0;
+        let mut reads = 0;
         let (blocked, _) = verified_recovered_memlimit_clear(
             birth,
             || {
@@ -1253,7 +1276,10 @@ mod tests {
                 }
             },
             || Ok(()),
-            || Ok(true),
+            || {
+                reads += 1;
+                Ok(reads >= 2)
+            },
         );
         assert_eq!(blocked, ActuatorDecisionOutcome::Blocked);
     }

@@ -3084,13 +3084,6 @@ pub fn release_acceleration_lease(
                 TASK_QOS_OWNER,
                 expected_birth,
             );
-        let owns_nice = nice_effect.as_ref().is_some_and(|effect| {
-            apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
-                effect,
-                NICE_OWNER,
-                expected_birth,
-            )
-        });
         let mut qos = state.mach_qos.lock_recover();
         let task_qos_outcome = if owns_task_qos {
             member.policy_lease.as_ref().map(|policy_lease| {
@@ -3117,9 +3110,21 @@ pub fn release_acceleration_lease(
             None
         };
         drop(qos);
-        let nice_outcome = if owns_nice {
-            member.prior_nice.map(|prior| {
-                apollo_engine::engine::effect_ledger::verified_pid_only_restore_with_readback(
+        let nice_outcome = nice_effect.and_then(|effect| {
+            use apollo_engine::engine::effect_ledger::{
+                is_global_owner_for_birth, restore_pid_only_if_needed,
+                try_begin_global_actuator_slots, ReconcileDisposition,
+            };
+            let _slot = match try_begin_global_actuator_slots(&[effect], expected_birth) {
+                Some(slot) => slot,
+                None => return Some(ReconcileDisposition::Blocked),
+            };
+            if !is_global_owner_for_birth(&effect, NICE_OWNER, expected_birth) {
+                return None;
+            }
+            if let apollo_engine::engine::effect_ledger::AppliedEffect::Nice { prior, .. } = effect
+            {
+                Some(restore_pid_only_if_needed(
                     expected_birth,
                     || {
                         let birth =
@@ -3135,11 +3140,11 @@ pub fn release_acceleration_lease(
                         (restored.is_ok(), errno)
                     },
                     || read_nice(member.pid).ok().map(|value| value == prior),
-                )
-            })
-        } else {
-            None
-        };
+                ))
+            } else {
+                None
+            }
+        });
 
         let task_qos_restored = task_qos_outcome
             .as_ref()
@@ -3218,11 +3223,11 @@ pub fn release_acceleration_lease(
                 ),
                 Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::Blocked) => (
                     ActuatorDecisionOutcome::Blocked,
-                    "nice rollback identity, permission or readback unavailable".to_string(),
+                    "nice rollback slot, identity, permission or readback unavailable".to_string(),
                 ),
                 Some(apollo_engine::engine::effect_ledger::ReconcileDisposition::NoOp) => (
                     ActuatorDecisionOutcome::NoOp,
-                    "nice rollback performed no physical mutation".to_string(),
+                    "nice already at verified preimage; no physical mutation".to_string(),
                 ),
                 None => (
                     ActuatorDecisionOutcome::NoOp,

@@ -164,3 +164,42 @@ La lane completa, el formato de los archivos Rust tocados y
 `git diff --check` terminaron exit 0. No se hizo una prueba fisica de
 perdida de energia, una validacion reservada ni un despliegue. Sysctl
 numerico queda verificado en este alcance, no toda la cobertura C0.
+
+## C0.4: restauracion idempotente de PID (Nice, Jetsam, Memlimit)
+
+Sobre la baseline `b7bcba9`. Sin sudo, servicio, despliegue ni escrituras
+reales sobre procesos o sysctls.
+
+- `effect_ledger::restore_pid_only_if_needed` consulta la preimagen en el
+  nacimiento exacto del PID antes de escribir: si ya coincide y el nacimiento
+  no cambio, devuelve `ReconcileDisposition::NoOp` sin invocar `mutate`; si
+  difiere, delega a `verified_pid_only_restore_with_readback`; si el nacimiento
+  o el readback no estan disponibles, devuelve `Blocked`.
+- `effect_ledger::publish_settled_undo` retira el WAL durable de `Nice` y
+  `Memlimit` tanto en `Reverted` como en `NoOp` verificado (conservando la
+  obligacion si falla el retiro), pero solo incrementa `outcome.reverted` y el
+  contador LSE cuando ocurrio una reversion fisica (`Reverted`).
+- `MemorystatusMemlimitProperties::matches_nonfatal_inactive_limit` exige
+  `active == 0`, `inactive == inactive_mb` y ambos atributos en `0`.
+- Conectado en `reconcile_global`, `daemon_cycle_tail::release_acceleration_lease`
+  (slot exclusivo previo a verificar propiedad), `daemon_markov_tick::release_markov_prewarm`
+  (slot exclusivo y re-verificacion de propiedad) y
+  `daemon_memory_budget::verified_recovered_memlimit_clear` /
+  `run_memory_budget_with_decisions` (manejo explicito de `NoOp` sin doble
+  escritura ni credito `Reverted`).
+
+```bash
+source scripts/hardware-build-profile.sh
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="/bin/bash $APOLLO_SOURCE_ROOT/scripts/run-test-executable.sh"
+cargo test --offline --locked -j 2 -p apollo-engine --lib -- effect_ledger::tests:: jetsam_control::tests:: --test-threads=1
+cargo test --offline --locked -j 2 "${APOLLO_CARGO_FEATURE_ARGS[@]}" --bin apollo-optimizerd -- daemon_memory_budget::tests:: markov_member_rollback_requires_the_original_process_identity release_acceleration_lease --test-threads=1
+```
+
+```text
+test result: ok. 71 passed; 0 failed; 0 ignored; 0 measured; 4033 filtered out; finished in 0.55s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 712 filtered out; finished in 0.03s
+```
+
+`rustfmt --edition 2021 --check` y `git diff --check` terminaron exit 0
+(`FMT_DIFF_OK`). No se ejecuto la validacion fisica ni el gate C0 completo;
+C0 sigue abierto hasta completar la auditoria de las familias restantes.

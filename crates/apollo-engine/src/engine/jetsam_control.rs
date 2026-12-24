@@ -53,6 +53,15 @@ pub struct MemorystatusMemlimitProperties {
     pub memlimit_inactive_attr: u32,
 }
 
+impl MemorystatusMemlimitProperties {
+    pub fn matches_nonfatal_inactive_limit(&self, inactive_mb: i32) -> bool {
+        self.memlimit_active == 0
+            && self.memlimit_inactive == inactive_mb
+            && self.memlimit_active_attr == 0
+            && self.memlimit_inactive_attr == 0
+    }
+}
+
 // ─── FFI ──────────────────────────────────────────────────────────────────────
 extern "C" {
     fn memorystatus_control(

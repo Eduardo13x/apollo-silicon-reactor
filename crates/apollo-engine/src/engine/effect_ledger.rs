@@ -2025,6 +2025,27 @@ pub fn verified_pid_only_restore_with_readback(
     }
 }
 
+/// A verified preimage on the original PID birth needs no compensating
+/// write. Missing readback is not proof that the target still owns the
+/// effect, and a recycled PID is never a successful no-op.
+pub fn restore_pid_only_if_needed(
+    expected_birth: (u64, u64),
+    mut probe: impl FnMut() -> Option<(u64, u64)>,
+    mutate: impl FnOnce() -> (bool, Option<i32>),
+    mut readback: impl FnMut() -> Option<bool>,
+) -> ReconcileDisposition {
+    if expected_birth.0 == 0 || expected_birth.1 >= 1_000_000 || probe() != Some(expected_birth) {
+        return ReconcileDisposition::Blocked;
+    }
+    match readback() {
+        Some(true) if probe() == Some(expected_birth) => ReconcileDisposition::NoOp,
+        Some(false) => {
+            verified_pid_only_restore_with_readback(expected_birth, probe, mutate, readback)
+        }
+        _ => ReconcileDisposition::Blocked,
+    }
+}
+
 /// Reconcile a Mach policy write/no-op against an INDEPENDENT kernel read.
 /// A userspace QoS cache or a successful policy syscall is insufficient to
 /// remove an outstanding physical undo. This is intentionally pure so tests
@@ -2043,6 +2064,7 @@ fn verified_mach_restore_disposition(
     }
 }
 
+#[cfg(test)]
 fn guarded_pid_only_undo_with_readback(
     entry: &LedgerEntry,
     mut probe: impl FnMut() -> Result<(u64, u64), BirthReadError>,
@@ -2055,6 +2077,32 @@ fn guarded_pid_only_undo_with_readback(
         mutate,
         readback,
     )
+}
+
+fn publish_settled_undo(
+    outcome: &mut ReconcileOutcome,
+    entry: &LedgerEntry,
+    disposition: ReconcileDisposition,
+    retire: impl FnOnce(AppliedEffect, (u64, u64)) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    debug_assert!(matches!(
+        disposition,
+        ReconcileDisposition::Reverted | ReconcileDisposition::NoOp
+    ));
+    if matches!(
+        entry.effect,
+        AppliedEffect::Nice { .. } | AppliedEffect::Memlimit { .. }
+    ) {
+        retire(entry.effect, (entry.start_sec, entry.start_usec))?;
+    }
+    outcome.push_receipt(ReconcileReceipt {
+        effect: entry.effect,
+        disposition,
+        parent_decision_id: entry.decision_id,
+        reason: entry.reversion_reason,
+    });
+    outcome.reverted += u64::from(disposition == ReconcileDisposition::Reverted);
+    Ok(())
 }
 
 /// getpriority legitimately returns -1 for some valid nice values;
@@ -2127,31 +2175,16 @@ pub fn reconcile_global(
             continue;
         };
         let birth = (entry.start_sec, entry.start_usec);
-        let reverted = match entry.effect {
-            AppliedEffect::Nice { pid, prior } => {
-                let disposition = guarded_pid_only_undo_with_readback(
-                    &entry,
-                    || ProcessIdentity::probe_birth(pid),
-                    || {
-                        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, prior) };
-                        (rc == 0, (rc != 0).then(|| unsafe { *libc::__error() }))
-                    },
-                    || native_read_nice(pid).map(|actual| actual == prior),
-                );
-                match disposition {
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Failed | ReconcileDisposition::NoOp => false,
-                }
-            }
+        let disposition = match entry.effect {
+            AppliedEffect::Nice { pid, prior } => restore_pid_only_if_needed(
+                birth,
+                || ProcessIdentity::probe_birth(pid).ok(),
+                || {
+                    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid, prior) };
+                    (rc == 0, (rc != 0).then(|| unsafe { *libc::__error() }))
+                },
+                || native_read_nice(pid).map(|actual| actual == prior),
+            ),
             AppliedEffect::MachTier { pid } => {
                 let mut qos = qos_mgr.lock_recover();
                 let (result, disposition) =
@@ -2169,28 +2202,7 @@ pub fn reconcile_global(
                 )
                 .then(|| MachQoSManager::native_tier_is_normal_for_birth(pid, birth))
                 .flatten();
-                match verified_mach_restore_disposition(tentative, native) {
-                    ReconcileDisposition::NoOp => {
-                        outcome.push_receipt(ReconcileReceipt {
-                            effect: entry.effect,
-                            disposition: ReconcileDisposition::NoOp,
-                            parent_decision_id: entry.decision_id,
-                            reason: entry.reversion_reason,
-                        });
-                        continue;
-                    }
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Failed => false,
-                }
+                verified_mach_restore_disposition(tentative, native)
             }
             AppliedEffect::TaskQoS { pid } => {
                 let mut qos = qos_mgr.lock_recover();
@@ -2212,69 +2224,24 @@ pub fn reconcile_global(
                 )
                 .then(|| MachQoSManager::native_task_qos_is_default_for_birth(pid, birth))
                 .flatten();
-                match verified_mach_restore_disposition(tentative, native) {
-                    ReconcileDisposition::NoOp => {
-                        outcome.push_receipt(ReconcileReceipt {
-                            effect: entry.effect,
-                            disposition: ReconcileDisposition::NoOp,
-                            parent_decision_id: entry.decision_id,
-                            reason: entry.reversion_reason,
-                        });
-                        continue;
-                    }
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Failed => false,
-                }
+                verified_mach_restore_disposition(tentative, native)
             }
             AppliedEffect::JetsamPriority { prior, .. } if !jetsam_prior_can_be_restored(prior) => {
-                outcome.push_receipt(ReconcileReceipt {
-                    effect: entry.effect,
-                    disposition: ReconcileDisposition::NoOp,
-                    parent_decision_id: entry.decision_id,
-                    reason: entry.reversion_reason,
-                });
-                continue;
+                ReconcileDisposition::Blocked
             }
-            AppliedEffect::JetsamPriority { pid, prior } => {
-                let disposition = guarded_pid_only_undo_with_readback(
-                    &entry,
-                    || ProcessIdentity::probe_birth(pid),
-                    || {
-                        let result = crate::engine::jetsam_control::set_priority(pid, prior);
-                        let errno = result
-                            .as_ref()
-                            .err()
-                            .and_then(|error| errno_from_memorystatus(error));
-                        (result.is_ok(), errno)
-                    },
-                    || {
-                        crate::engine::jetsam_control::get_priority(pid)
-                            .map(|actual| actual == prior)
-                    },
-                );
-                match disposition {
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Failed | ReconcileDisposition::NoOp => false,
-                }
-            }
+            AppliedEffect::JetsamPriority { pid, prior } => restore_pid_only_if_needed(
+                birth,
+                || ProcessIdentity::probe_birth(pid).ok(),
+                || {
+                    let result = crate::engine::jetsam_control::set_priority(pid, prior);
+                    let errno = result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| errno_from_memorystatus(error));
+                    (result.is_ok(), errno)
+                },
+                || crate::engine::jetsam_control::get_priority(pid).map(|actual| actual == prior),
+            ),
             AppliedEffect::AppNap { pid } => {
                 let mut qos = qos_mgr.lock_recover();
                 let protected = qos.app_nap_release_is_protected(pid);
@@ -2290,79 +2257,39 @@ pub fn reconcile_global(
                 let native = released
                     .then(|| MachQoSManager::native_app_nap_matches_for_birth(pid, birth, false))
                     .flatten();
-                match app_nap_verified_undo_disposition(protected, released, native) {
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Failed | ReconcileDisposition::NoOp => false,
-                }
+                app_nap_verified_undo_disposition(protected, released, native)
             }
-            AppliedEffect::Memlimit { pid } => {
-                let disposition = guarded_pid_only_undo_with_readback(
-                    &entry,
-                    || ProcessIdentity::probe_birth(pid),
-                    || {
-                        let result = crate::engine::jetsam_control::set_memlimit(pid, 0, 0);
-                        let errno = result
-                            .as_ref()
-                            .err()
-                            .and_then(|error| errno_from_memorystatus(error));
-                        (result.is_ok(), errno)
-                    },
-                    || {
-                        crate::engine::jetsam_control::get_memlimit(pid)
-                            .ok()
-                            .map(|actual| {
-                                actual.memlimit_active == 0 && actual.memlimit_inactive == 0
-                            })
-                    },
-                );
-                match disposition {
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Failed | ReconcileDisposition::NoOp => false,
-                }
-            }
-            AppliedEffect::DarwinBg { pid } => {
-                let disposition = guarded_pid_only_undo(
-                    &entry,
-                    || ProcessIdentity::probe_birth(pid),
-                    || {
-                        let rc = unsafe { libc::setpriority(PRIO_DARWIN_BG, pid, 0) };
-                        (rc == 0, (rc != 0).then(|| unsafe { *libc::__error() }))
-                    },
-                );
-                match disposition {
-                    ReconcileDisposition::Reverted => true,
-                    ReconcileDisposition::Blocked => {
-                        retain_unresolved_undo(
-                            &mut outcome,
-                            entry,
-                            &mut retry,
-                            ReconcileDisposition::Blocked,
-                        );
-                        continue;
-                    }
-                    ReconcileDisposition::Failed | ReconcileDisposition::NoOp => false,
-                }
-            }
+            AppliedEffect::Memlimit { pid } => restore_pid_only_if_needed(
+                birth,
+                || ProcessIdentity::probe_birth(pid).ok(),
+                || {
+                    let result = crate::engine::jetsam_control::set_memlimit(pid, 0, 0);
+                    let errno = result
+                        .as_ref()
+                        .err()
+                        .and_then(|error| errno_from_memorystatus(error));
+                    (result.is_ok(), errno)
+                },
+                || {
+                    crate::engine::jetsam_control::get_memlimit(pid)
+                        .ok()
+                        .map(|actual| actual.matches_nonfatal_inactive_limit(0))
+                },
+            ),
+            AppliedEffect::DarwinBg { pid } => guarded_pid_only_undo(
+                &entry,
+                || ProcessIdentity::probe_birth(pid),
+                || {
+                    let rc = unsafe { libc::setpriority(PRIO_DARWIN_BG, pid, 0) };
+                    (rc == 0, (rc != 0).then(|| unsafe { *libc::__error() }))
+                },
+            ),
         };
-        if !reverted {
+        if disposition == ReconcileDisposition::Blocked {
+            retain_unresolved_undo(&mut outcome, entry, &mut retry, disposition);
+            continue;
+        }
+        if disposition == ReconcileDisposition::Failed {
             outcome.push_receipt(ReconcileReceipt {
                 effect: entry.effect,
                 disposition: ReconcileDisposition::Failed,
@@ -2382,41 +2309,36 @@ pub fn reconcile_global(
             retry.push(entry);
             continue;
         }
-        if matches!(
-            entry.effect,
-            AppliedEffect::Nice { .. } | AppliedEffect::Memlimit { .. }
+        if let Err(error) = publish_settled_undo(
+            &mut outcome,
+            &entry,
+            disposition,
+            retire_native_undo_after_confirmed_restore,
         ) {
-            if let Err(error) = retire_native_undo_after_confirmed_restore(entry.effect, birth) {
-                // Physical readback succeeded but the fsynced prewrite intent
-                // could not be retired. Keep the rollback duty for replay/retry.
-                tracing::warn!(
-                    pid,
-                    ?error,
-                    "native undo WAL retirement failed: keeping obligation"
-                );
-                retain_unresolved_undo(
-                    &mut outcome,
-                    entry,
-                    &mut retry,
-                    ReconcileDisposition::Blocked,
-                );
-                continue;
-            }
+            // A verified value is not durable retirement. Keep the replay
+            // obligation, even when this attempt did not need to write.
+            tracing::warn!(
+                pid,
+                ?error,
+                "native undo WAL retirement failed: keeping obligation"
+            );
+            retain_unresolved_undo(
+                &mut outcome,
+                entry,
+                &mut retry,
+                ReconcileDisposition::Blocked,
+            );
+            continue;
         }
-        crate::engine::lse_counters::LSE_COUNTERS.inc_effect_ledger_revert();
-        outcome.push_receipt(ReconcileReceipt {
-            effect: entry.effect,
-            disposition: ReconcileDisposition::Reverted,
-            parent_decision_id: entry.decision_id,
-            reason: entry.reversion_reason,
-        });
-        tracing::debug!(
-            pid,
-            effect = ?entry.effect,
-            justification = entry.justification,
-            "effect-ledger: reverted expired effect"
-        );
-        outcome.reverted += 1;
+        if disposition == ReconcileDisposition::Reverted {
+            crate::engine::lse_counters::LSE_COUNTERS.inc_effect_ledger_revert();
+            tracing::debug!(
+                pid,
+                effect = ?entry.effect,
+                justification = entry.justification,
+                "effect-ledger: reverted expired effect"
+            );
+        }
     }
     if !retry.is_empty() {
         with_global(|ledger| {
@@ -5216,5 +5138,151 @@ mod tests {
             verified_mach_restore_disposition(ReconcileDisposition::Blocked, Some(true)),
             ReconcileDisposition::Blocked
         );
+    }
+
+    #[test]
+    fn restore_pid_only_if_needed_skips_write_when_preimage_matches_and_fails_closed() {
+        let birth = (100, 42);
+        // Already at preimage: zero writes, verified NoOp.
+        let mut writes = 0;
+        let disposition = restore_pid_only_if_needed(
+            birth,
+            || Some(birth),
+            || {
+                writes += 1;
+                (true, None)
+            },
+            || Some(true),
+        );
+        assert_eq!(disposition, ReconcileDisposition::NoOp);
+        assert_eq!(writes, 0);
+
+        // Drift detected, write succeeds, independent readback confirms restore.
+        let mut writes = 0;
+        let mut reads = 0;
+        let disposition = restore_pid_only_if_needed(
+            birth,
+            || Some(birth),
+            || {
+                writes += 1;
+                (true, None)
+            },
+            || {
+                reads += 1;
+                Some(reads >= 2)
+            },
+        );
+        assert_eq!(disposition, ReconcileDisposition::Reverted);
+        assert_eq!(writes, 1);
+        assert_eq!(reads, 2);
+
+        // Unknown readback before write: Blocked, zero writes.
+        let mut writes = 0;
+        let disposition = restore_pid_only_if_needed(
+            birth,
+            || Some(birth),
+            || {
+                writes += 1;
+                (true, None)
+            },
+            || None,
+        );
+        assert_eq!(disposition, ReconcileDisposition::Blocked);
+        assert_eq!(writes, 0);
+
+        // Recycled/changed PID birth right after preimage readback: Blocked, zero writes.
+        let mut probes = 0;
+        let mut writes = 0;
+        let disposition = restore_pid_only_if_needed(
+            birth,
+            || {
+                probes += 1;
+                if probes == 1 {
+                    Some(birth)
+                } else {
+                    Some((101, 42))
+                }
+            },
+            || {
+                writes += 1;
+                (true, None)
+            },
+            || Some(true),
+        );
+        assert_eq!(disposition, ReconcileDisposition::Blocked);
+        assert_eq!(writes, 0);
+
+        // Invalid birth (zero sec or microsecond overflow): Blocked, zero writes.
+        for bad_birth in [(0, 42), (100, 1_000_000)] {
+            let mut writes = 0;
+            assert_eq!(
+                restore_pid_only_if_needed(
+                    bad_birth,
+                    || Some(bad_birth),
+                    || {
+                        writes += 1;
+                        (true, None)
+                    },
+                    || Some(true),
+                ),
+                ReconcileDisposition::Blocked
+            );
+            assert_eq!(writes, 0);
+        }
+    }
+
+    #[test]
+    fn publish_settled_undo_retires_wal_on_noop_without_counting_revert() {
+        let entry = LedgerEntry {
+            effect: AppliedEffect::Nice { pid: 77, prior: 0 },
+            applied_at: Instant::now(),
+            ttl: DEFAULT_TTL,
+            start_sec: 100,
+            start_usec: 42,
+            justification: "test".to_string(),
+            revert_failures: 0,
+            decision_id: None,
+            previous_owner_high_water: None,
+            lineage_conflicted: false,
+            reversion_reason: ReversionReason::TtlExpired,
+        };
+
+        // NoOp still retires WAL, emits receipt, and leaves outcome.reverted at 0.
+        let mut outcome = ReconcileOutcome::default();
+        let mut retired = 0;
+        publish_settled_undo(&mut outcome, &entry, ReconcileDisposition::NoOp, |_, _| {
+            retired += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(retired, 1);
+        assert_eq!(outcome.reverted, 0);
+        assert_eq!(outcome.receipts.len(), 1);
+        assert_eq!(outcome.receipts[0].disposition, ReconcileDisposition::NoOp);
+
+        // Reverted retires WAL and increments outcome.reverted by 1.
+        let mut retired = 0;
+        publish_settled_undo(
+            &mut outcome,
+            &entry,
+            ReconcileDisposition::Reverted,
+            |_, _| {
+                retired += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(retired, 1);
+        assert_eq!(outcome.reverted, 1);
+        assert_eq!(outcome.receipts.len(), 2);
+
+        // WAL retirement failure preserves obligation (no receipt, no revert count).
+        let mut outcome = ReconcileOutcome::default();
+        let err = publish_settled_undo(&mut outcome, &entry, ReconcileDisposition::NoOp, |_, _| {
+            Err(std::io::Error::other("disk full"))
+        });
+        assert!(err.is_err());
+        assert_eq!(outcome.reverted, 0);
+        assert!(outcome.receipts.is_empty());
     }
 }
