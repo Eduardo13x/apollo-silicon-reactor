@@ -13922,6 +13922,12 @@ fn main() -> anyhow::Result<()> {
                   // p95 spikes under stress.
                 daemon_wake_handler::mark(&mut wake_profile, "learn");
                 let _t_neuro_start = Instant::now();
+                let memory_snapshot = {
+                    let core = cognitive_core
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    core.memory.clone()
+                };
                 let cog_decision = daemon_neuro_tick::run_neurocognitive_tick(
                     &mut lctx,
                     &mut cognitive_state,
@@ -13930,6 +13936,7 @@ fn main() -> anyhow::Result<()> {
                     &action_names_for_outcome,
                     workload_mode.as_str(),
                     &world_model,
+                    Some(memory_snapshot),
                 );
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::ReasonNeuro,

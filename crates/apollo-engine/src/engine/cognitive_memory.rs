@@ -126,8 +126,13 @@ impl CognitiveMemory {
     /// Layout-ordered view. Storage order stays insertion order so existing
     /// callers that take the latest trace with `query().last()` keep working.
     pub fn recall(&self, kind: MemoryKind) -> Vec<MemoryTrace> {
+        self.recall_as(kind, self.layout)
+    }
+
+    /// Counterfactual recall. Does not change the applied layout or storage order.
+    pub fn recall_as(&self, kind: MemoryKind, layout: MemoryLayout) -> Vec<MemoryTrace> {
         let mut traces = self.ring(kind).to_vec();
-        match self.layout {
+        match layout {
             MemoryLayout::Recency => traces.sort_by(|a, b| b.cycle.cmp(&a.cycle)),
             MemoryLayout::RegimePartitioned => {
                 traces.sort_by(|a, b| a.regime.cmp(&b.regime).then(b.cycle.cmp(&a.cycle)));
@@ -237,6 +242,19 @@ mod tests {
             .map(|item| item.cycle)
             .collect();
         assert_eq!(contradicted, vec![2, 3, 1]);
+        assert_eq!(
+            memory.query(MemoryKind::Prediction).last().unwrap().cycle,
+            3
+        );
+
+        memory.set_layout(MemoryLayout::Recency);
+        let shadow: Vec<u64> = memory
+            .recall_as(MemoryKind::Prediction, MemoryLayout::ContradictionAware)
+            .iter()
+            .map(|item| item.cycle)
+            .collect();
+        assert_eq!(shadow, vec![2, 3, 1]);
+        assert_eq!(memory.layout(), MemoryLayout::Recency);
         assert_eq!(
             memory.query(MemoryKind::Prediction).last().unwrap().cycle,
             3

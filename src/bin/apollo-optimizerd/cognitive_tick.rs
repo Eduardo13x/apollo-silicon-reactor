@@ -107,6 +107,9 @@ pub struct CognitiveTickInputs {
     /// True only when the world model can imagine the latest action and a
     /// realized causal outcome exists on the same scale.
     pub world_observation_ready: bool,
+    /// Snapshot of cognitive memory used to shadow-score a layout candidate.
+    /// `None` keeps the knowledge-unit fallback.
+    pub memory: Option<apollo_engine::engine::cognitive_memory::CognitiveMemory>,
 }
 
 impl Default for CognitiveTickInputs {
@@ -134,6 +137,7 @@ impl Default for CognitiveTickInputs {
             causal_observation_ready: false,
             world_predicted_delta_norm: 0.0,
             world_observation_ready: false,
+            memory: None,
         }
     }
 }
@@ -403,7 +407,7 @@ pub fn run_cognitive_tick(
     } else {
         (inputs.predicted_score, inputs.outcome_effectiveness as f32)
     };
-    cog.adaptive.observe_cycle(
+    cog.adaptive.observe_cycle_with_memory(
         AdaptiveObservation {
             cycle,
             regime: inputs.workload_fingerprint,
@@ -416,6 +420,7 @@ pub fn run_cognitive_tick(
             claim,
         },
         &cog.meta_cognition,
+        inputs.memory.as_ref(),
     );
 
     CognitiveDecision {

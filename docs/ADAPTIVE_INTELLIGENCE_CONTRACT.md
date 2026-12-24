@@ -69,7 +69,8 @@ the criteria that certify its own evolution.
 17. A reorganization candidate is shadow-scored against the incumbent on the
     same exogenous measurements before it can be accepted. Specialist weights
     use the participation-weighted MetaCognition calibration gap. Memory
-    layout uses the confidence of the knowledge unit that layout would recall
+    layout uses the first memory trace that layout would recall, when memory
+    is present. Otherwise it uses the knowledge unit that layout would recall
     first. Live prediction error is the restore baseline, not the candidate
     score. The first cycle still cannot reorganize. Self-score remains ignored.
 

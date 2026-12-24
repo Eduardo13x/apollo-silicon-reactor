@@ -11,6 +11,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::cognitive_memory::{CognitiveMemory, MemoryKind};
 use crate::engine::meta_cognition::{MetaCognition, SubsystemId};
 
 pub const EXOGENOUS_CRITERIA_VERSION: u32 = 1;
@@ -474,6 +475,17 @@ impl AdaptiveIntelligence {
     }
 
     pub fn observe_cycle(&mut self, observation: AdaptiveObservation, meta: &MetaCognition) {
+        self.observe_cycle_with_memory(observation, meta, None);
+    }
+
+    /// Same observation path. When memory is present, layout candidates are
+    /// scored by the trace that layout would actually recall first.
+    pub fn observe_cycle_with_memory(
+        &mut self,
+        observation: AdaptiveObservation,
+        meta: &MetaCognition,
+        memory: Option<&CognitiveMemory>,
+    ) {
         let error = (observation.predicted - observation.actual).abs();
         self.prediction_error_ema = if self.prediction_error_ema == 0.0 {
             error
@@ -510,7 +522,7 @@ impl AdaptiveIntelligence {
         self.recommended_layout = self.preferred_layout();
         self.revoke_contradicted();
         self.restore_if_regressed();
-        self.consider_reorganization(meta, observation.cycle);
+        self.consider_reorganization(meta, observation.cycle, memory);
         self.previous_quality = Some((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
     }
 
@@ -525,7 +537,12 @@ impl AdaptiveIntelligence {
         }
     }
 
-    fn consider_reorganization(&mut self, meta: &MetaCognition, cycle: u64) {
+    fn consider_reorganization(
+        &mut self,
+        meta: &MetaCognition,
+        cycle: u64,
+        memory: Option<&CognitiveMemory>,
+    ) {
         if let Some(name) = self.diagnosis.deficient.clone() {
             if let Some(subsystem) = subsystem_from_name(&name) {
                 let recommended = self.recommended_specialist_weights();
@@ -569,11 +586,11 @@ impl AdaptiveIntelligence {
             if self.previous_quality.is_none() {
                 return;
             }
-            let Some(incumbent) = self.shadow_layout_quality(self.layout) else {
+            let Some(incumbent) = self.layout_candidate_quality(self.layout, memory) else {
                 return;
             };
             let layout = self.recommended_layout;
-            let Some(candidate) = self.shadow_layout_quality(layout) else {
+            let Some(candidate) = self.layout_candidate_quality(layout, memory) else {
                 return;
             };
             let proposal_id = 2_000_000_000u64.saturating_add(cycle);
@@ -590,6 +607,19 @@ impl AdaptiveIntelligence {
                 self.error_at_reorganization = Some(self.prediction_error_ema);
             }
         }
+    }
+
+    fn layout_candidate_quality(
+        &self,
+        layout: MemoryLayout,
+        memory: Option<&CognitiveMemory>,
+    ) -> Option<f64> {
+        if let Some(memory) = memory {
+            if let Some(score) = memory_layout_quality(memory, layout, self.current_regime) {
+                return Some(score);
+            }
+        }
+        self.shadow_layout_quality(layout)
     }
 
     /// Counterfactual layout score. Ranks the same knowledge units the way
@@ -914,6 +944,41 @@ fn bound_claim(claim: &str) -> String {
         trimmed.to_string()
     } else {
         trimmed.chars().take(MAX_CLAIM_BYTES).collect()
+    }
+}
+
+/// Score the first trace each prediction ring would recall under `layout`.
+/// Empty memory returns `None` so the caller can fall back to knowledge units.
+fn memory_layout_quality(
+    memory: &CognitiveMemory,
+    layout: MemoryLayout,
+    regime: Option<u64>,
+) -> Option<f64> {
+    let mut sum = 0.0;
+    let mut seen = 0_u32;
+    for kind in [
+        MemoryKind::Prediction,
+        MemoryKind::Causal,
+        MemoryKind::Episodic,
+    ] {
+        let recalled = memory.recall_as(kind, layout);
+        let Some(top) = recalled.first() else {
+            continue;
+        };
+        let mut quality = 1.0;
+        if top.contradicted {
+            quality *= 0.5;
+        }
+        if Some(top.regime) != regime {
+            quality *= 0.5;
+        }
+        sum += quality;
+        seen = seen.saturating_add(1);
+    }
+    if seen == 0 {
+        None
+    } else {
+        Some(sum / f64::from(seen))
     }
 }
 
@@ -1525,5 +1590,71 @@ mod tests {
             Some(AcceptanceVerdict::RejectRegression)
                 | Some(AcceptanceVerdict::RejectSelfAuthoredOnly)
         ));
+    }
+
+    #[test]
+    fn memory_recall_shadow_can_reject_a_layout_the_units_would_accept() {
+        let meta = MetaCognition::new();
+        let mut memory = CognitiveMemory::default();
+        memory.remember(crate::engine::cognitive_memory::MemoryTrace {
+            kind: MemoryKind::Prediction,
+            cycle: 1,
+            summary: "clean-old".into(),
+            hash: 1,
+            regime: 1,
+            contradicted: false,
+        });
+        memory.remember(crate::engine::cognitive_memory::MemoryTrace {
+            kind: MemoryKind::Prediction,
+            cycle: 2,
+            summary: "miss".into(),
+            hash: 2,
+            regime: 1,
+            contradicted: true,
+        });
+        memory.remember(crate::engine::cognitive_memory::MemoryTrace {
+            kind: MemoryKind::Prediction,
+            cycle: 3,
+            summary: "clean-new".into(),
+            hash: 3,
+            regime: 1,
+            contradicted: false,
+        });
+        let observe =
+            |ai: &mut AdaptiveIntelligence, cycle: u64, memory: Option<&CognitiveMemory>| {
+                let miss = cycle <= 8;
+                ai.observe_cycle_with_memory(
+                    AdaptiveObservation {
+                        cycle,
+                        regime: 1,
+                        drift: 0.0,
+                        pressure: 0.2,
+                        uncertainty: 0.2,
+                        predicted: if miss { 0.9 } else { 0.8 },
+                        actual: if miss { 0.1 } else { 0.8 },
+                        lineage: cycle,
+                        claim: if miss {
+                            format!("miss-{cycle}")
+                        } else {
+                            "miss-8".into()
+                        },
+                    },
+                    &meta,
+                    memory,
+                );
+            };
+        let mut without_memory = AdaptiveIntelligence::new();
+        let mut with_memory = AdaptiveIntelligence::new();
+        for cycle in 1..=9 {
+            observe(&mut without_memory, cycle, None);
+            observe(&mut with_memory, cycle, Some(&memory));
+        }
+        assert_eq!(
+            with_memory.recommended_layout(),
+            MemoryLayout::ContradictionAware
+        );
+        assert_eq!(without_memory.layout(), MemoryLayout::ContradictionAware);
+        assert_eq!(with_memory.layout(), MemoryLayout::Recency);
+        assert_eq!(memory.layout(), MemoryLayout::Recency);
     }
 }
