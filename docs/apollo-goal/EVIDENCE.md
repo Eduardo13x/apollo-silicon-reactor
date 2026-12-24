@@ -203,3 +203,38 @@ test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 712 filtered out; f
 `rustfmt --edition 2021 --check` y `git diff --check` terminaron exit 0
 (`FMT_DIFF_OK`). No se ejecuto la validacion fisica ni el gate C0 completo;
 C0 sigue abierto hasta completar la auditoria de las familias restantes.
+
+## C0: cierre de auditoria local y bateria consolidada
+
+Auditoria de las familias restantes del inventario C0 (sin sudo, despliegue ni
+escrituras reales sobre procesos o sysctls):
+
+| Familia | Ruta / mecanismo | Estado C0 local |
+| --- | --- | --- |
+| `Nice`, `Memlimit` | WAL prewrite fsync + `restore_pid_only_if_needed` + `publish_settled_undo` | Verificado localmente (retiro en `NoOp` sin reversión ficticia) |
+| `JetsamPriority` | `restore_pid_only_if_needed` + readback `jetsam_control::get_priority` | Verificado localmente (idempotente, birth-guarded) |
+| `sysctl` numérico | WAL v1 serial con lock exclusivo y preimagen sincronizada (`b7bcba9`) | Verificado localmente (sin escrituras reales) |
+| `MachTier`, `TaskQoS`, `AppNap` | Readback XNU independiente (`mach_qos::native_*_for_birth`) + `publish_settled_undo` | Verificado localmente |
+| `IoTier` | `io_tiering::apply_io_tier` devuelve `false` | Fail-closed (sin mutación de kernel posible sin task port) |
+| `DarwinBg` | Productor en `daemon_resource_interrupt_tick.rs:450` pasa por `apply_io_tier` | Fail-closed (productor bloqueado) |
+| `QuarantineDaemon` | `execute_actions.rs:2659` exige birth stamp | Fail-closed |
+| `Spotlight` | `commands.submit_spotlight` (deshabilitado en `daemon_feature_gates.rs:325`) | Ruta asíncrona controlada; deshabilitado por defecto |
+| Certificados y puente Markov | Revalidación de `DecisionCertificate` + proyección válida antes de prewarm (`37072fb`) | Verificado localmente |
+
+Batería local consolidada C0 (`--offline --locked -j 2 --test-threads=1`):
+
+```text
+apollo-engine (lib):                                 119 passed; 0 failed
+apollo-engine (actuation_funnel_terminals):           31 passed; 0 failed
+apollo-engine (cognitive_core_unique_producer):       18 passed; 0 failed
+apollo-engine (level3_mediator_disallowed_methods):    4 passed; 0 failed
+apollo-optimizerd (C0 daemon filters):                31 passed; 0 failed
+apollo-optimizerctl (evaluate::tests::):               5 passed; 0 failed
+Total:                                               208 passed; 0 failed
+```
+
+Limites explicitos:
+- Esta evidencia cierra la verificacion **local y simulada** de C0.1-C0.6.
+- No acredita garantia fisica sobre XNU (no se ejecuto `sudo`, deploy ni
+  pruebas de perdida de energia) ni los casos reservados del evaluador
+  independiente.
