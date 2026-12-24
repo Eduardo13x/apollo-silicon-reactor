@@ -183,7 +183,9 @@ pub fn initialize_global_learning<E>(
     key: &Digest,
 ) -> Result<(), PublicationError<E>> {
     let _lock = lock_model(directory)?;
-    if generation.0 == 0 || *key == [0; 32] || read_head::<E>(directory, key)?.is_some() {
+    // Generation 0 is the RSI baseline, not an unset identity. Rejecting it
+    // made authenticated recovery impossible on a host that has not promoted.
+    if *key == [0; 32] || read_head::<E>(directory, key)?.is_some() {
         return Err(PublicationError::Invalid(
             "global learning already initialized or invalid key",
         ));
@@ -619,6 +621,63 @@ mod tests {
             ))
         ));
     }
+    struct EmptyStore;
+    impl AnchorCas for EmptyStore {
+        type Error = ();
+        fn load(&self, _identity: &Digest) -> Result<Option<AuthenticatedAnchor>, ()> {
+            Ok(None)
+        }
+        fn compare_exchange(
+            &self,
+            _expected: &AuthenticatedAnchor,
+            _next: &AuthenticatedAnchor,
+        ) -> Result<bool, ()> {
+            Ok(false)
+        }
+    }
+
+    #[test]
+    fn baseline_generation_zero_can_be_initialized_and_recovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [8; 32];
+        let store = EmptyStore;
+        assert!(matches!(
+            recover_global_learning(dir.path(), &store, GenerationId(0), &key),
+            Err(PublicationError::Invalid("global learning head missing"))
+        ));
+        initialize_global_learning::<()>(
+            dir.path(),
+            &UnifiedLearningState::default(),
+            GenerationId(0),
+            &key,
+        )
+        .unwrap();
+        assert_eq!(
+            recover_global_learning(dir.path(), &store, GenerationId(0), &key).unwrap(),
+            UnifiedLearningState::default()
+        );
+        assert!(initialize_global_learning::<()>(
+            dir.path(),
+            &UnifiedLearningState::default(),
+            GenerationId(0),
+            &key
+        )
+        .is_err());
+        assert!(matches!(
+            recover_global_learning(dir.path(), &store, GenerationId(1), &key),
+            Err(PublicationError::Invalid(
+                "global learning generation mismatch"
+            ))
+        ));
+        assert!(initialize_global_learning::<()>(
+            dir.path(),
+            &UnifiedLearningState::default(),
+            GenerationId(0),
+            &[0; 32]
+        )
+        .is_err());
+    }
+
     #[test]
     fn candidate_roundtrip_and_tampering() {
         let dir = tempfile::tempdir().unwrap();
