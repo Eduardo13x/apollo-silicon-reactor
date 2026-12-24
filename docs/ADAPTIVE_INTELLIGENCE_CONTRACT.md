@@ -14,7 +14,7 @@ the criteria that certify its own evolution.
 | External verification (SEAL) | Saga, Guardian, `PolicyRollbackGuard`, foundry shadow-only | Self-authored scores cannot accept a candidate; sealed exogenous audit decides |
 | World model / counterfactuals | `world_model`, GPU imagination, prediction ledger, Rubin drift | Prefer the world-model imagined drop versus the realized causal outcome when both are ready |
 | Epistemic accounting | composite `EpistemicUncertainty` | Per-knowledge-unit belief, evidence, confidence, validity, contradictions, lineage |
-| Cognitive immune system | adversarial probe, evidence promotion, saga reject | Quarantine, revoke, and restore of knowledge units |
+| Cognitive immune system | adversarial probe, evidence promotion, saga reject | Quarantine and revoke contradicted units; restore drift quarantine after agreeing evidence |
 | Cognitive budget | value-scheduler optional-work tiers | Depth selection from expected utility, cost, and risk |
 | Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime and mark when the live workload is collecting |
 | Memory organization | typed `cognitive_memory` rings | Applied layout reorders `recall`; `query()` keeps insertion order |
@@ -44,10 +44,11 @@ the criteria that certify its own evolution.
    cannot open an arm those gates already closed. `recalibrate` continues to
    use the existing MetaCognition debias.
 10. Knowledge contradicted past the quarantine threshold is revoked on the
-    same observation cycle. Drift quarantine remains reversible until an
-    explicit revoke.
+    same observation cycle. Drift quarantine remains reversible: a later
+    agreeing observation, after drift has fallen, restores that unit.
+    Revoked units stay revoked.
 11. Specialist reweight and memory-layout switches apply only after a sealed
-    exogenous audit of prediction quality against the previous cycle. The
+    exogenous shadow audit of the candidate against the incumbent. The
     first cycle cannot reorganize. A later rise in prediction error restores
     the previous weights and layout.
 12. Transfer may soften depth for an unknown regime. It does not mark that

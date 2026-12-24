@@ -340,6 +340,11 @@ impl AdaptiveIntelligence {
         self.units.iter().filter(|unit| !unit.revoked).count()
     }
 
+    #[cfg(test)]
+    fn revoked_units(&self) -> usize {
+        self.units.iter().filter(|unit| unit.revoked).count()
+    }
+
     pub fn quarantined(&self) -> u64 {
         self.quarantined
     }
@@ -490,6 +495,8 @@ impl AdaptiveIntelligence {
         self.record_or_update_unit(&observation, error);
         if observation.drift >= DRIFT_INVALIDATE {
             self.invalidate_drifted(observation.cycle);
+        } else {
+            self.restore_revalidated_unit(&observation, error);
         }
         self.diagnosis = diagnose(meta, observation.drift, self.unknown_regime);
         let unknown_for_depth = self.unknown_regime && self.transferred_confidence.is_none();
@@ -713,6 +720,28 @@ impl AdaptiveIntelligence {
             quarantined: false,
             revoked: false,
         });
+    }
+
+    /// Drift quarantine is reversible. A later agreeing observation of the
+    /// same claim, after drift has fallen, restores the unit. Revoked or
+    /// still-contradicted units stay out.
+    fn restore_revalidated_unit(&mut self, observation: &AdaptiveObservation, error: f32) {
+        if error >= 0.25 {
+            return;
+        }
+        let claim = bound_claim(&observation.claim);
+        let Some(unit) = self.units.iter_mut().find(|unit| {
+            unit.regime == observation.regime
+                && unit.claim == claim
+                && unit.quarantined
+                && !unit.revoked
+                && unit.contradictions < QUARANTINE_CONTRADICTIONS
+                && unit.confidence >= 0.5
+        }) else {
+            return;
+        };
+        unit.quarantined = false;
+        self.recount_quarantine();
     }
 
     fn invalidate_drifted(&mut self, cycle: u64) {
@@ -1320,6 +1349,114 @@ mod tests {
         );
         assert!(ai.transfer_confidence(1, 2, 0.0).is_some());
         assert!(ai.transfer_confidence(1, 2, 0.9).is_none());
+    }
+
+    #[test]
+    fn drift_quarantine_restores_after_an_agreeing_observation() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 4,
+                drift: 0.0,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.7,
+                actual: 0.7,
+                lineage: 1,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 2,
+                regime: 4,
+                drift: 0.40,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.6,
+                actual: 0.6,
+                lineage: 2,
+                claim: "other".into(),
+            },
+            &meta,
+        );
+        assert!(ai.quarantined() >= 1);
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 3,
+                regime: 4,
+                drift: 0.40,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.7,
+                actual: 0.7,
+                lineage: 3,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert!(
+            ai.usable_confidence(4).is_none(),
+            "drift still active must keep revalidated knowledge quarantined"
+        );
+        let quarantined_during_drift = ai.quarantined();
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 4,
+                regime: 4,
+                drift: 0.0,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.7,
+                actual: 0.7,
+                lineage: 4,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.quarantined() + 1, quarantined_during_drift);
+        assert!(ai.usable_confidence(4).is_some());
+    }
+
+    #[test]
+    fn revoked_knowledge_is_not_restored_by_a_later_agreement() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=3 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 3,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.3,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: 4,
+                    claim: "pressure-falls".into(),
+                },
+                &meta,
+            );
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 4,
+                regime: 3,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 5,
+                claim: "pressure-falls".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.revoked_units(), 1);
+        assert!(ai.usable_confidence(3).is_some());
     }
 
     #[test]
