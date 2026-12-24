@@ -19,8 +19,8 @@ the criteria that certify its own evolution.
 | Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime and mark when the live workload is collecting |
 | Memory organization | typed `cognitive_memory` rings | Applied layout reorders `recall`; `query()` keeps insertion order |
 | Neuroplasticity | RSI/`evolvable` catalog, StableCore refused | Reweight LinUCB, Kalman, and NARS/monopoly participation inside floors/ceilings |
-| Drift / unknown situations | `DriftDetector`, cognitive router OOD abstention | Invalidate stale units; unknown regimes choose conservative or exploratory stance |
-| Transfer | `ReptileMeta` workload fingerprints | Transfer only when source and target regimes both have unquarantined evidence |
+| Drift / unknown situations | `DriftDetector`, cognitive router OOD abstention | Invalidate stale units; a regime is unknown when it lacks samples or usable knowledge |
+| Transfer | `ReptileMeta` workload fingerprints | Transfer only when the source has unquarantined evidence; a target that already has units must also have usable knowledge |
 
 ## Sealed rules
 
@@ -52,16 +52,19 @@ the criteria that certify its own evolution.
     first cycle cannot reorganize. A later rise in prediction error restores
     the previous weights and layout.
 12. Transfer may soften depth for an unknown regime. It does not mark that
-    regime as evidenced, and it does not authorize an action.
+    regime as evidenced, and it does not authorize an action. A target
+    regime that already holds knowledge units can receive transfer only
+    while at least one of those units remains unquarantined and unrevoked.
 13. Applied LinUCB, Kalman, and NARS/monopoly participation scales the
     existing specialist votes. It cannot bypass accuracy weights, Guardian,
     or saga authority.
 14. An applied memory layout reorders `CognitiveMemory::recall` and the
     assistant `MemoryQuery` reply. Insertion order and `query().last()`
     stay unchanged so explain still reports the newest trace.
-15. Curriculum names the least-evidenced workload fingerprint. It can mark
-    that the live workload is the one still collecting experience. It cannot
-    switch the user's workload or open an exploration arm.
+15. Curriculum names a workload fingerprint with no usable knowledge when
+    one exists; otherwise it names the least-evidenced fingerprint. It can
+    mark that the live workload is the one still collecting experience. It
+    cannot switch the user's workload or open an exploration arm.
 16. In the daemon, traces written during the current cycle are stamped with
     the same workload fingerprint the adaptive layer uses as its regime,
     after that cycle's mode is classified. Assistant-only ticks without that
@@ -73,6 +76,10 @@ the criteria that certify its own evolution.
     is present. Otherwise it uses the knowledge unit that layout would recall
     first. Live prediction error is the restore baseline, not the candidate
     score. The first cycle still cannot reorganize. Self-score remains ignored.
+18. After the current observation updates, quarantines, restores, or
+    revokes knowledge, a regime is unknown when its sample count is below
+    `MIN_EXOGENOUS_SAMPLES` or `usable_confidence` is absent. Observation
+    count alone does not keep a regime known.
 
 ## Remaining gaps
 

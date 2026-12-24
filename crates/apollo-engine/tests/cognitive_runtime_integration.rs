@@ -1686,6 +1686,41 @@ fn rlcd_scope_diagnostics_name_boundaries_and_fresh_learning_is_reusable() {
 }
 
 #[test]
+fn calibrated_history_is_consulted_after_restart_without_accepting_foreign_learning() {
+    use apollo_engine::engine::unified_cognitive_learning::{UnifiedLearner, UnifiedLearningState};
+    let mut learning = UnifiedLearningState::default();
+    for id in 1..=16 {
+        let mut episode = measured_boost_episode(id, 0.3);
+        episode.predicted_effectiveness = Some(0.85);
+        episode.rlcd_feedback.as_mut().unwrap().effective = true;
+        UnifiedLearner.apply(&mut learning, episode).unwrap();
+    }
+    let generation =
+        CognitiveGeneration::new(GenerationId(4), Some(GenerationId(0)), 1).with_learning(learning);
+    let mut runtime =
+        CognitiveRuntime::from_generation(CognitiveRollout::Active, generation).unwrap();
+    let mut state = state_for_pressure(GenerationId(4), 0.30);
+    state.identity.world.daemon_epoch += 1;
+    state.identity.world.process_revision += 1;
+    let mut candidate = boost_nomination();
+    candidate.identity = state.identity;
+    runtime.decide(CognitiveRequest {
+        state: Some(state.clone()),
+        nominations: vec![candidate],
+        ..CognitiveRequest::default()
+    });
+    assert_eq!(runtime.status().rlcd_records_matched, 1);
+    assert_eq!(runtime.status().rlcd_lookup.ready, 1);
+
+    let foreign = measured_boost_episode(200, 0.3);
+    assert_eq!(
+        runtime.observe(foreign),
+        Err("learning-world-authority-mismatch")
+    );
+    assert_eq!(runtime.learning().rlcd_summary().observations, 16);
+}
+
+#[test]
 fn rlcd_scope_diagnostics_rejected_handoffs_do_not_mutate_learning() {
     let generation = CognitiveGeneration::new(GenerationId(4), Some(GenerationId(0)), 1);
     let mut runtime =

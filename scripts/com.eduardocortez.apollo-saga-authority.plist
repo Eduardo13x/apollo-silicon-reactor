@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.eduardocortez.apollo-saga-authority</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/libexec/apollo-optimizerd</string>
+        <string>anchor-authority</string>
+        <string>--directory</string>
+        <string>/var/lib/apollo/saga-authority</string>
+        <string>--socket</string>
+        <string>/var/run/apollo-saga-authority.sock</string>
+        <string>--key-file</string>
+        <string>/var/lib/apollo/saga-authority.key</string>
+        <string>--client-uid</string>
+        <string>0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/apollo-saga-authority.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/apollo-saga-authority.err.log</string>
+</dict>
+</plist>

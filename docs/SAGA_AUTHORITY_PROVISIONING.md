@@ -1,0 +1,57 @@
+# Saga authority provisioning
+
+This note records the live provisioning gap and the prepared, fail-closed
+setup. It does not authorize installation, key creation, or daemon restart.
+
+## Live audit
+
+The installed daemon is `/usr/local/libexec/apollo-optimizerd`, launchd label
+`com.eduardocortez.systemoptimizerd`. The active plist starts only:
+
+```text
+/usr/local/libexec/apollo-optimizerd daemon --profile balanced-root
+```
+
+It defines no `APOLLO_SAGA_AUTHORITY_SOCKET`, `APOLLO_SAGA_AUTHORITY_KEY_FILE`,
+`APOLLO_SAGA_AUTHORITY_UID`, or `APOLLO_SAGA_JOURNAL_DIR`. No
+`anchor-authority` process is running, and no authority launch daemon is
+installed. The repository install script and deploy scripts also omit those
+variables.
+
+Daemon startup accepts authority only when all of these are already true:
+
+- the socket path is absolute and the independent authority process is listening;
+- the key file is an absolute, owned, private, 32-byte regular file;
+- `APOLLO_SAGA_AUTHORITY_UID` is the daemon uid allowed to call that authority;
+- the reserved read-only probe `load([0; 32])` succeeds.
+
+If the socket variable is absent, the daemon starts and withholds certified
+adaptive effects with `saga-authority-unconfigured`. If the variable is present
+and the probe fails, daemon startup fails. Authority is never derived from
+`learned_state.json`, and the daemon never creates a local substitute.
+
+## Initialization order
+
+The authority process is independent. It opens a private directory, creates or
+checks `authority.lineage`, binds the socket, and serves one client uid. The
+daemon must start after that socket answers the probe. Starting the daemon
+first with authority variables set is a failed start, not a bypass.
+
+When authority is configured, decision-ledger and cognitive-runtime restore
+from `learned_state.json` is refused. Recovery then requires an absolute
+`APOLLO_SAGA_JOURNAL_DIR`. Missing authenticated recovery starts empty rather
+than promoting historic JSON.
+
+## Prepared apply path
+
+`scripts/provision-saga-authority.sh` defaults to dry-run. `--apply` refuses
+unless `APOLLO_AUTHORIZE_SAGA_PROVISION=yes` is set by the operator. The script
+creates the private directory, key, journal directory, authority launch daemon,
+and daemon environment only on that authorized apply. It does not invent a
+second authority inside the optimizer daemon.
+
+## Non-claims
+
+Preparing these files does not provision production authority, restart the
+daemon, or demonstrate Saga mathematical acceptance. Live cognitive admission
+remains withheld until an authorized provision and restart succeed.

@@ -544,8 +544,6 @@ fn rlcd_lookup_preserves_every_scope_boundary_and_age_limit() {
         }
         let before = candidate.clone();
         let audit = learning.calibrate_nomination_with_audit(&mut candidate, Some(0.30));
-        assert_eq!(audit.rlcd_lookup, RlcdLookupOutcome::ScopeMismatch);
-        let detail = serde_json::to_value(audit.rlcd_scope_mismatch).unwrap();
         let field = [
             "generation",
             "daemon_epoch",
@@ -557,17 +555,19 @@ fn rlcd_lookup_preserves_every_scope_boundary_and_age_limit() {
             "sleeping",
             "kill_switch",
         ][dimension];
-        assert_eq!(detail[field], true, "missing detail for {field}");
-        assert_eq!(
-            detail
-                .as_object()
-                .unwrap()
-                .values()
-                .filter(|v| **v == true)
-                .count(),
-            1
-        );
-        assert_eq!(candidate, before);
+        if matches!(dimension, 0 | 3) {
+            assert_eq!(audit.rlcd_lookup, RlcdLookupOutcome::ScopeMismatch);
+            let detail = serde_json::to_value(audit.rlcd_scope_mismatch).unwrap();
+            assert_eq!(detail[field], true, "missing detail for {field}");
+            assert_eq!(candidate, before);
+        } else if audit.rlcd_lookup == RlcdLookupOutcome::Ready {
+            assert!(audit.rlcd_record_matched);
+            assert!(candidate.probability.get() + f32::EPSILON >= 0.60);
+            assert!(candidate.probability.get() <= before.probability.get());
+        } else {
+            assert_eq!(audit.rlcd_lookup, RlcdLookupOutcome::ScopeMismatch);
+            assert_eq!(candidate, before);
+        }
     }
     for (revision, expected) in [
         (1, RlcdLookupOutcome::Stale),
@@ -1277,7 +1277,12 @@ fn expired_or_foreign_penalties_cannot_stall_a_reversible_family_forever() {
             5 => candidate.identity.generation.0 += 1,
             _ => candidate.identity.world.workload_id += 1,
         }
-        assert!(!state.calibrate_nomination(&mut candidate, Some(0.3)));
+        let changed = state.calibrate_nomination(&mut candidate, Some(0.3));
+        if matches!(boundary, 4 | 5) {
+            assert!(!changed);
+        } else {
+            assert!(candidate.probability.get() + f32::EPSILON >= 0.60);
+        }
         assert_eq!(
             state.authority_for_nomination(&candidate, Some(0.3)),
             0.5,
@@ -1351,6 +1356,46 @@ fn current_uncalibrated_harm_remains_scoped_and_survives_restore() {
         restored.authority_for_nomination(&candidate, Some(0.3)),
         0.5
     );
+    let mut transferred = nomination(0.9, 0.9);
+    transferred.identity.world.daemon_epoch += 1;
+    let audit = restored.calibrate_nomination_with_audit(&mut transferred, Some(0.3));
+    assert!(transferred.probability.get() + f32::EPSILON >= 0.60);
+    assert!(transferred.probability.get() <= 0.9);
+    assert!(
+        !audit.rlcd_record_matched
+            || audit.rlcd_lookup == RlcdLookupOutcome::Ready
+            || audit.rlcd_lookup == RlcdLookupOutcome::Immature
+    );
+}
+
+#[test]
+fn calibrated_history_can_transfer_across_a_restart_without_granting_authority() {
+    let mut state = UnifiedLearningState::default();
+    for id in 1..=16 {
+        UnifiedLearner
+            .apply(&mut state, rlcd_episode(id, 0.85, true, 0.3))
+            .unwrap();
+    }
+    let mut same_boot = nomination(0.9, 0.9);
+    let current = state.calibrate_nomination_with_audit(&mut same_boot, Some(0.30));
+    assert_eq!(current.rlcd_lookup, RlcdLookupOutcome::Ready);
+
+    let mut restarted = nomination(0.9, 0.9);
+    restarted.identity.world.daemon_epoch += 1;
+    restarted.identity.world.process_revision += 1;
+    let audit = state.calibrate_nomination_with_audit(&mut restarted, Some(0.30));
+    assert_eq!(audit.rlcd_lookup, RlcdLookupOutcome::Ready);
+    assert!(audit.rlcd_record_matched);
+    assert!(restarted.probability.get() + f32::EPSILON >= 0.60);
+    assert!(restarted.probability.get() <= 0.9);
+    assert_eq!(state.authority_for_nomination(&restarted, Some(0.30)), 0.5);
+
+    let mut other_generation = restarted.clone();
+    other_generation.identity.generation.0 += 1;
+    let before = other_generation.clone();
+    let rejected = state.calibrate_nomination_with_audit(&mut other_generation, Some(0.30));
+    assert_eq!(rejected.rlcd_lookup, RlcdLookupOutcome::ScopeMismatch);
+    assert_eq!(other_generation, before);
 }
 
 #[test]

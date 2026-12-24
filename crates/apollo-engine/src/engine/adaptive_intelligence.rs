@@ -471,6 +471,10 @@ impl AdaptiveIntelligence {
         if source_evidence < MIN_EXOGENOUS_SAMPLES || target_evidence == 0 {
             return None;
         }
+        let target_has_units = self.units.iter().any(|unit| unit.regime == to);
+        if target_has_units && self.usable_confidence(to).is_none() {
+            return None;
+        }
         Some((source * 0.5).clamp(0.0, 1.0))
     }
 
@@ -498,18 +502,14 @@ impl AdaptiveIntelligence {
             .previous_regime
             .and_then(|from| self.transfer_confidence(from, observation.regime, observation.drift));
         self.previous_regime = Some(observation.regime);
-        self.unknown_regime = self
-            .regimes
-            .iter()
-            .find(|regime| regime.regime == observation.regime)
-            .map(|regime| regime.evidence < MIN_EXOGENOUS_SAMPLES)
-            .unwrap_or(true);
         self.record_or_update_unit(&observation, error);
         if observation.drift >= DRIFT_INVALIDATE {
             self.invalidate_drifted(observation.cycle);
         } else {
             self.restore_revalidated_unit(&observation, error);
         }
+        self.revoke_contradicted();
+        self.unknown_regime = self.regime_is_unknown(observation.regime);
         self.diagnosis = diagnose(meta, observation.drift, self.unknown_regime);
         let unknown_for_depth = self.unknown_regime && self.transferred_confidence.is_none();
         self.depth = select_depth(
@@ -520,7 +520,6 @@ impl AdaptiveIntelligence {
         );
         self.curriculum_regime = self.least_evidenced_regime();
         self.recommended_layout = self.preferred_layout();
-        self.revoke_contradicted();
         self.restore_if_regressed();
         self.consider_reorganization(meta, observation.cycle, memory);
         self.previous_quality = Some((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
@@ -819,11 +818,29 @@ impl AdaptiveIntelligence {
             .count() as u64;
     }
 
-    fn least_evidenced_regime(&self) -> Option<u64> {
-        self.regimes
+    fn regime_is_unknown(&self, regime: u64) -> bool {
+        let evidence = self
+            .regimes
             .iter()
+            .find(|item| item.regime == regime)
+            .map(|item| item.evidence)
+            .unwrap_or(0);
+        evidence < MIN_EXOGENOUS_SAMPLES || self.usable_confidence(regime).is_none()
+    }
+
+    fn least_evidenced_regime(&self) -> Option<u64> {
+        let unusable = self
+            .regimes
+            .iter()
+            .filter(|regime| self.usable_confidence(regime.regime).is_none())
             .min_by_key(|regime| regime.evidence)
-            .map(|regime| regime.regime)
+            .map(|regime| regime.regime);
+        unusable.or_else(|| {
+            self.regimes
+                .iter()
+                .min_by_key(|regime| regime.evidence)
+                .map(|regime| regime.regime)
+        })
     }
 
     fn preferred_layout(&self) -> MemoryLayout {
@@ -1376,6 +1393,105 @@ mod tests {
             &meta,
         );
         assert_eq!(ai.curriculum_regime(), Some(2));
+    }
+
+    #[test]
+    fn quarantined_knowledge_keeps_a_sampled_regime_unknown() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=8 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 5,
+                    drift: 0.0,
+                    pressure: 0.2,
+                    uncertainty: 0.2,
+                    predicted: 0.6,
+                    actual: 0.6,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        assert!(ai.usable_confidence(5).is_some());
+        assert_eq!(ai.diagnosis().strategy, LearningStrategy::Hold);
+        for cycle in 9..=11 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 5,
+                    drift: 0.0,
+                    pressure: 0.2,
+                    uncertainty: 0.2,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        assert!(ai.usable_confidence(5).is_none());
+        assert_eq!(ai.diagnosis().strategy, LearningStrategy::CollectCurriculum);
+        assert_eq!(ai.curriculum_regime(), Some(5));
+    }
+
+    #[test]
+    fn transfer_refuses_a_target_whose_knowledge_is_quarantined() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=8 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.1,
+                    predicted: 0.6,
+                    actual: 0.6,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 9,
+                regime: 2,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.1,
+                predicted: 0.6,
+                actual: 0.6,
+                lineage: 9,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert!(ai.transfer_confidence(1, 2, 0.0).is_some());
+        for cycle in 10..=12 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 2,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.1,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        assert!(ai.usable_confidence(2).is_none());
+        assert!(ai.transfer_confidence(1, 2, 0.0).is_none());
+        assert!(ai.usable_confidence(1).is_some());
     }
 
     #[test]

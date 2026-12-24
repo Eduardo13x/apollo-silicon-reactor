@@ -87,6 +87,40 @@ impl WorldIdentity {
         self.shares_authority_with(current)
             && current.revision.saturating_sub(self.revision) <= maximum_age
     }
+
+    /// Contextual similarity for consulting historical knowledge.
+    ///
+    /// This is not an execution permit. A restart changes `daemon_epoch`, so
+    /// that difference degrades similarity instead of forbidding consultation.
+    /// `revision` is omitted because it is not comparable across boots. A
+    /// capability change returns `0.0` because the machine contract itself
+    /// changed. Callers must still use [`shares_authority_with`] before
+    /// authorizing an effect.
+    pub fn knowledge_context_similarity(self, current: Self) -> f32 {
+        if self.capability_revision != current.capability_revision {
+            return 0.0;
+        }
+        let mut similarity = 1.0_f32;
+        if self.daemon_epoch != current.daemon_epoch {
+            similarity *= 0.90;
+        }
+        if self.process_revision != current.process_revision {
+            similarity *= 0.80;
+        }
+        if self.workload_id != current.workload_id {
+            similarity *= 0.70;
+        }
+        if self.session_revision != current.session_revision {
+            similarity *= 0.90;
+        }
+        if self.thermal_revision != current.thermal_revision {
+            similarity *= 0.90;
+        }
+        if self.kill_switch != current.kill_switch || self.sleeping != current.sleeping {
+            similarity *= 0.75;
+        }
+        similarity
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

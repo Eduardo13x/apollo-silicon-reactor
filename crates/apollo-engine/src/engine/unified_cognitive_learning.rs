@@ -29,6 +29,10 @@ const RLCD_ONE_SIDED_Z: f32 = 1.645;
 const MAX_GATE_MEMORY_RECORDS: usize = 64;
 const PREDICTABLE_BLOCK_STREAK: u16 = 3;
 const PREDICTABLE_BLOCK_MAX_REVISION_AGE: u64 = 64;
+/// Minimum transferability before historical RLCD knowledge may be consulted.
+/// Consultation can only cap a nomination, never raise it, and never below the
+/// unchanged apply floor.
+const KNOWLEDGE_TRANSFER_MIN: f32 = 0.30;
 const PREDICTABLE_BLOCK_PROBABILITY_CEILING: f32 = 0.50;
 const DEFAULT_ACTION_AUTHORITY: f32 = 0.5;
 
@@ -890,6 +894,14 @@ impl UnifiedLearningState {
         let Some(record) = current else {
             return unscoped_fallback;
         };
+        // Transferred knowledge may cap a nomination. It must not revive the
+        // global harm penalty, and it must not become execution authority.
+        if !matches!(
+            evidence_applicability(record, nomination, self.rlcd_sequence),
+            EvidenceApplicability::Current
+        ) {
+            return unscoped_fallback;
+        }
         let evidence_mass = record.effective_mass + record.ineffective_mass;
         if record.utility_ema < 0.0 {
             return global;
@@ -992,15 +1004,15 @@ impl UnifiedLearningState {
             pressure: RlcdPressureBand::from_fraction(pressure),
             horizon: RlcdHorizonBand::from_cycles(nomination.expected.horizon_cycles as u64),
         };
-        let record = match self.lookup_rlcd_record(key) {
+        let record = match self.lookup_rlcd_record(key, nomination) {
             Ok(record) => record,
             Err(outcome) => {
                 audit.rlcd_lookup = outcome;
                 return None;
             }
         };
-        match evidence_applicability(record, nomination) {
-            EvidenceApplicability::Current => {}
+        match evidence_applicability(record, nomination, self.rlcd_sequence) {
+            EvidenceApplicability::Current | EvidenceApplicability::Transferred(_) => {}
             EvidenceApplicability::Legacy => {
                 audit.rlcd_legacy_ignored = true;
                 audit.rlcd_lookup = RlcdLookupOutcome::Legacy;
@@ -1044,13 +1056,24 @@ impl UnifiedLearningState {
         // Beta(1,1) posterior with a one-sided 95% bound. We cap against the
         // upper credible effectiveness rate so sparse failures cannot make one
         // surprising episode permanently suppress an action.
-        let probability_ceiling = record.compiled.probability_ceiling;
+        let mut probability_ceiling = record.compiled.probability_ceiling;
+        let mut confidence_ceiling = record.compiled.confidence_ceiling;
+        if let EvidenceApplicability::Transferred(score) =
+            evidence_applicability(record, nomination, self.rlcd_sequence)
+        {
+            // Historical knowledge is advisory. Degrade the cap toward no-op
+            // and never let a transferred penalty push Apply below its floor.
+            probability_ceiling = 1.0 - score * (1.0 - probability_ceiling);
+            confidence_ceiling = 1.0 - score * (1.0 - confidence_ceiling);
+            let apply_floor = apply_floor_probability(&nomination.intent);
+            probability_ceiling = probability_ceiling.max(apply_floor);
+            confidence_ceiling = confidence_ceiling.max(apply_floor);
+        }
         audit.rlcd_compiled_bounds_used = true;
 
         let original_probability = nomination.probability.get();
         let original_confidence = nomination.confidence.get();
         let calibrated_probability = original_probability.min(probability_ceiling);
-        let mut confidence_ceiling = record.compiled.confidence_ceiling;
         // Brier is prediction error, not effectiveness. Its ceiling can sit
         // under the apply floor even when the measured effectiveness bound
         // has already cleared that same floor. Do not let that second scale
@@ -1077,8 +1100,12 @@ impl UnifiedLearningState {
     fn lookup_rlcd_record(
         &self,
         key: RlcdMemoryKey,
+        nomination: &ActionNomination,
     ) -> Result<&RlcdMemoryRecord, RlcdLookupOutcome> {
         let mut depth = 0;
+        let mut current = None;
+        let mut transferred: Option<(&RlcdMemoryRecord, f32)> = None;
+        let mut fallback = None;
         for record in &self.rlcd_memory {
             if record.key.family != key.family {
                 continue;
@@ -1092,9 +1119,31 @@ impl UnifiedLearningState {
                 continue;
             }
             depth = depth.max(3);
-            if record.key.horizon == key.horizon {
-                return Ok(record);
+            if record.key.horizon != key.horizon {
+                continue;
             }
+            match evidence_applicability(record, nomination, self.rlcd_sequence) {
+                EvidenceApplicability::Current => {
+                    current = Some(record);
+                    break;
+                }
+                EvidenceApplicability::Transferred(score)
+                    if transferred.is_none_or(|(_, best)| score > best) =>
+                {
+                    transferred = Some((record, score));
+                }
+                _ if fallback.is_none() => fallback = Some(record),
+                _ => {}
+            }
+        }
+        if let Some(record) = current {
+            return Ok(record);
+        }
+        if let Some((record, _)) = transferred {
+            return Ok(record);
+        }
+        if let Some(record) = fallback {
+            return Ok(record);
         }
         Err(match depth {
             0 if self.rlcd_memory.is_empty() => RlcdLookupOutcome::NoEvidence,
@@ -1465,7 +1514,7 @@ fn restore_gate_discriminants(key: &mut IntentSemanticKey) {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum EvidenceApplicability {
     /// Stamped evidence still describes this nomination's world.
     Current,
@@ -1476,20 +1525,22 @@ enum EvidenceApplicability {
     Foreign(LearningScopeMismatch),
     /// Same authority, but outside the existing revision-age window.
     Stale,
+    /// Historical knowledge compatible enough to consult. The score is
+    /// transferability, not an execution permit.
+    Transferred(f32),
 }
 
 fn evidence_applicability(
     record: &RlcdMemoryRecord,
     nomination: &ActionNomination,
+    current_sequence: u64,
 ) -> EvidenceApplicability {
     let Some(evidence) = record.evidence_identity else {
         return EvidenceApplicability::Legacy;
     };
     let mut same_revision = nomination.identity.world;
     same_revision.revision = evidence.world.revision;
-    if evidence.generation != nomination.identity.generation
-        || !evidence.world.shares_authority_with(same_revision)
-    {
+    if evidence.generation != nomination.identity.generation {
         return EvidenceApplicability::Foreign(LearningScopeMismatch::between(
             evidence,
             CognitiveIdentity {
@@ -1498,13 +1549,49 @@ fn evidence_applicability(
             },
         ));
     }
-    if !evidence.world.accepts_recent_result_for(
-        nomination.identity.world,
-        PREDICTABLE_BLOCK_MAX_REVISION_AGE,
-    ) {
-        return EvidenceApplicability::Stale;
+    if evidence.world.shares_authority_with(same_revision) {
+        if !evidence.world.accepts_recent_result_for(
+            nomination.identity.world,
+            PREDICTABLE_BLOCK_MAX_REVISION_AGE,
+        ) {
+            return EvidenceApplicability::Stale;
+        }
+        return EvidenceApplicability::Current;
     }
-    EvidenceApplicability::Current
+    let score = knowledge_transfer_score(record, evidence, nomination, current_sequence);
+    if score + f32::EPSILON >= KNOWLEDGE_TRANSFER_MIN {
+        EvidenceApplicability::Transferred(score)
+    } else {
+        EvidenceApplicability::Foreign(LearningScopeMismatch::between(
+            evidence,
+            CognitiveIdentity {
+                world: same_revision,
+                generation: nomination.identity.generation,
+            },
+        ))
+    }
+}
+
+fn knowledge_transfer_score(
+    record: &RlcdMemoryRecord,
+    evidence: CognitiveIdentity,
+    nomination: &ActionNomination,
+    current_sequence: u64,
+) -> f32 {
+    let validity = if record.brier_count > 0 {
+        (1.0 - record.brier_ema).clamp(0.0, 1.0)
+    } else {
+        record.quality_ema.clamp(0.0, 1.0)
+    };
+    let similarity = evidence
+        .world
+        .knowledge_context_similarity(nomination.identity.world);
+    let age = current_sequence.saturating_sub(record.last_sequence) as f32;
+    let freshness = (-age / 2048.0).exp();
+    // The record has no wall-clock stamp. Sequence age is the available
+    // antiquity signal, including across a restored checkpoint. Nomination
+    // lookup has no drift sample, so drift is not invented here.
+    (validity * similarity * freshness).clamp(0.0, 1.0)
 }
 
 fn effectiveness_ceiling(record: &RlcdMemoryRecord) -> f32 {
