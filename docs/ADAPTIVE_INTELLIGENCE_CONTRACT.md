@@ -12,7 +12,7 @@ the criteria that certify its own evolution.
 | --- | --- | --- |
 | Intrinsic metacognition | `MetaCognition` ECE, humble mode, per-subsystem debias | Diagnose the deficient engine and apply the sealed strategy to existing gates |
 | External verification (SEAL) | Saga, Guardian, `PolicyRollbackGuard`, foundry shadow-only | Self-authored scores cannot accept a candidate; sealed exogenous audit decides |
-| World model / counterfactuals | `world_model`, GPU imagination, prediction ledger, Rubin drift | Learn from prediction error of imagined vs observed outcomes |
+| World model / counterfactuals | `world_model`, GPU imagination, prediction ledger, Rubin drift | Prefer the world-model imagined drop versus the realized causal outcome when both are ready |
 | Epistemic accounting | composite `EpistemicUncertainty` | Per-knowledge-unit belief, evidence, confidence, validity, contradictions, lineage |
 | Cognitive immune system | adversarial probe, evidence promotion, saga reject | Quarantine, revoke, and restore of knowledge units |
 | Cognitive budget | value-scheduler optional-work tiers | Depth selection from expected utility, cost, and risk |
@@ -33,8 +33,9 @@ the criteria that certify its own evolution.
 5. Safety, Guardian, saga verifiers, and StableCore stay outside this layer.
 6. The layer advises and reorganizes cognitive participation. It does not
    emit `RootAction`s.
-7. Production observation uses the causal predicted/realized pair when that
-   pair is ready; otherwise it keeps the RL score versus realized effectiveness.
+7. Production observation prefers the world-model imagined drop versus the
+   realized causal outcome when both are ready. Otherwise it uses the causal
+   predicted/realized pair, then the RL score versus realized effectiveness.
 8. RSI promotion consults the sealed exogenous audit on the canary
    treatment/control pair. A self-score cannot promote a regressing candidate.
 9. Reflex depth, `conservative-observe`, and `recheck-knowledge` may only
@@ -46,8 +47,9 @@ the criteria that certify its own evolution.
     same observation cycle. Drift quarantine remains reversible until an
     explicit revoke.
 11. Specialist reweight and memory-layout switches apply only after a sealed
-    exogenous audit of MetaCognition realized accuracy or regime evidence.
-    A later rise in prediction error restores the previous weights and layout.
+    exogenous audit of prediction quality against the previous cycle. The
+    first cycle cannot reorganize. A later rise in prediction error restores
+    the previous weights and layout.
 12. Transfer may soften depth for an unknown regime. It does not mark that
     regime as evidenced, and it does not authorize an action.
 13. Applied LinUCB, Kalman, and NARS/monopoly participation scales the
@@ -63,11 +65,15 @@ the criteria that certify its own evolution.
     the same workload fingerprint the adaptive layer uses as its regime,
     after that cycle's mode is classified. Assistant-only ticks without that
     stamp keep the observational JEPA regime bits.
+17. A reorganization candidate is not scored with the same realized accuracy
+    on both sides of the audit. Incumbent quality is the previous cycle;
+    candidate quality is the current cycle. Self-score remains ignored.
 
 ## Remaining gaps
 
 | Gap | Why it stays open |
 | --- | --- |
+| Shadow score of candidate weights or layout | Current quality is the live policy, not a counterfactual of the candidate. A rise in later prediction error still restores the previous weights and layout |
 | RL, causal-graph, and freeze-intelligence weights | Those subsystems are already debiased or safety-gated; scaling them here would duplicate MetaCognition or touch freeze authority |
 | `increase-exploration` as an actuator | Opening an exploration arm would loosen an existing gate |
 | Production observation of this layer | No deploy in this campaign; live daemon evidence is still required |

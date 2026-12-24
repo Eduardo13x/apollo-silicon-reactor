@@ -101,6 +101,12 @@ pub struct CognitiveTickInputs {
     pub causal_predicted_delta_norm: f32,
     pub causal_actual_delta_norm: f32,
     pub causal_observation_ready: bool,
+    /// World-model imagined pressure drop for the latest applied action,
+    /// already normalized the same way as the causal pair.
+    pub world_predicted_delta_norm: f32,
+    /// True only when the world model can imagine the latest action and a
+    /// realized causal outcome exists on the same scale.
+    pub world_observation_ready: bool,
 }
 
 impl Default for CognitiveTickInputs {
@@ -126,6 +132,8 @@ impl Default for CognitiveTickInputs {
             causal_predicted_delta_norm: 0.0,
             causal_actual_delta_norm: 0.0,
             causal_observation_ready: false,
+            world_predicted_delta_norm: 0.0,
+            world_observation_ready: false,
         }
     }
 }
@@ -379,10 +387,15 @@ pub fn run_cognitive_tick(
         .latest_action
         .clone()
         .unwrap_or_else(|| "observe".to_string());
-    // Prefer the causal imagined-versus-realized pair when the outcome
-    // tracker has closed enough observations. Otherwise keep the existing
-    // RL score versus realized effectiveness pair.
-    let (predicted, actual) = if inputs.causal_observation_ready {
+    // Prefer the world-model imagined drop versus the realized causal
+    // outcome when both are ready. Otherwise use the causal pair, then the
+    // RL score versus realized effectiveness.
+    let (predicted, actual) = if inputs.world_observation_ready {
+        (
+            inputs.world_predicted_delta_norm,
+            inputs.causal_actual_delta_norm,
+        )
+    } else if inputs.causal_observation_ready {
         (
             inputs.causal_predicted_delta_norm,
             inputs.causal_actual_delta_norm,
@@ -634,6 +647,29 @@ mod tests {
         assert!(
             cog.adaptive.prediction_error_ema() > 0.5,
             "causal pair must drive prediction error, got {}",
+            cog.adaptive.prediction_error_ema()
+        );
+    }
+
+    #[test]
+    fn adaptive_observation_prefers_world_model_imagination_when_ready() {
+        let mut cog = CognitiveState::new();
+        let inputs = CognitiveTickInputs {
+            cycle: 12,
+            predicted_score: 0.10,
+            outcome_effectiveness: 0.10,
+            causal_observation_ready: true,
+            causal_predicted_delta_norm: 0.20,
+            causal_actual_delta_norm: 0.20,
+            world_observation_ready: true,
+            world_predicted_delta_norm: 0.90,
+            latest_action: Some("throttle:Safari".into()),
+            ..Default::default()
+        };
+        run_cognitive_tick(&mut cog, &inputs, None);
+        assert!(
+            cog.adaptive.prediction_error_ema() > 0.5,
+            "world-model imagination must drive prediction error, got {}",
             cog.adaptive.prediction_error_ema()
         );
     }

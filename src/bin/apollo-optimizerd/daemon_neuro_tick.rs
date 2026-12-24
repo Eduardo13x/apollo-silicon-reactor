@@ -163,6 +163,7 @@ pub fn run_neurocognitive_tick(
     signal_digest: &SignalDigest,
     action_names_for_outcome: &[String],
     workload_mode_str: &str,
+    world_model: &apollo_engine::engine::world_model::WorldModel,
 ) -> CognitiveDecision {
     // ── Derive real epistemic signals from subsystems ─────────────────
     let rl_q_variance = {
@@ -266,6 +267,16 @@ pub fn run_neurocognitive_tick(
         causal_predicted_delta_norm,
         causal_actual_delta_norm,
         causal_observation_ready,
+        world_predicted_delta_norm: action_names_for_outcome
+            .first()
+            .and_then(|action| world_model.imagined_pressure_drop(action))
+            .map(|drop| (drop.abs() / 0.10).clamp(0.0, 1.0) as f32)
+            .unwrap_or(0.0),
+        world_observation_ready: causal_observation_ready
+            && action_names_for_outcome
+                .first()
+                .and_then(|action| world_model.imagined_pressure_drop(action))
+                .is_some(),
     };
     let drift = &mut lctx.outcome_tracker.drift_detector;
     cognitive_tick::run_cognitive_tick(cognitive_state, &cog_inputs, Some(drift))

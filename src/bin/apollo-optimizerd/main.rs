@@ -13929,6 +13929,7 @@ fn main() -> anyhow::Result<()> {
                     &signal_digest,
                     &action_names_for_outcome,
                     workload_mode.as_str(),
+                    &world_model,
                 );
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::ReasonNeuro,

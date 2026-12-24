@@ -670,6 +670,16 @@ impl WorldModel {
         self.predicted.len()
     }
 
+    /// Imagined pressure drop for an action, using the same evidence gates as
+    /// [`imagine`]. `None` means the model must abstain.
+    pub fn imagined_pressure_drop(&self, action_key: &str) -> Option<f64> {
+        let &(avg_delta, confidence, evidence) = self.predicted.get(action_key)?;
+        if evidence < MIN_EVIDENCE || confidence < MIN_DATA_QUALITY || !avg_delta.is_finite() {
+            return None;
+        }
+        Some(avg_delta)
+    }
+
     /// Do-nothing arm. Distinct from [`imagine`] so callers cannot confuse
     /// an observational forecast with an interventional one.
     pub fn observational_prediction(&self) -> Imagined {
@@ -3011,6 +3021,15 @@ mod tests {
 
         let unsure = model_with("freeze:App", 0.08, MIN_DATA_QUALITY - 0.05, 50, 0.0);
         assert_eq!(unsure.imagine("freeze:App"), Imagined::Unknown);
+    }
+
+    #[test]
+    fn imagined_pressure_drop_uses_the_same_abstention_gates() {
+        let ready = model_with("throttle:Safari", 0.06, 1.0, 40, 0.01);
+        assert_eq!(ready.imagined_pressure_drop("throttle:Safari"), Some(0.06));
+        assert_eq!(ready.imagined_pressure_drop("throttle:Ghost"), None);
+        let young = model_with("throttle:Safari", 0.06, 1.0, MIN_EVIDENCE - 1, 0.0);
+        assert_eq!(young.imagined_pressure_drop("throttle:Safari"), None);
     }
 
     #[test]

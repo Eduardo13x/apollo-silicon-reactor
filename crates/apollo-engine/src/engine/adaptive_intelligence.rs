@@ -233,6 +233,8 @@ pub struct AdaptiveIntelligence {
     error_at_reorganization: Option<f32>,
     #[serde(default)]
     current_regime: Option<u64>,
+    #[serde(default)]
+    previous_quality: Option<f32>,
 }
 
 impl Default for AdaptiveIntelligence {
@@ -267,6 +269,7 @@ impl AdaptiveIntelligence {
             transferred_confidence: None,
             error_at_reorganization: None,
             current_regime: None,
+            previous_quality: None,
         }
     }
 
@@ -501,6 +504,7 @@ impl AdaptiveIntelligence {
         self.revoke_contradicted();
         self.restore_if_regressed();
         self.consider_reorganization(meta, observation.cycle);
+        self.previous_quality = Some((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
     }
 
     fn restore_if_regressed(&mut self) {
@@ -519,13 +523,17 @@ impl AdaptiveIntelligence {
             if let Some(subsystem) = subsystem_from_name(&name) {
                 let recommended = self.recommended_specialist_weights();
                 if recommended != self.specialist_weights {
-                    if let Some(actual) = meta.subsystem_actual(subsystem) {
+                    if meta.subsystem_actual(subsystem).is_some() {
+                        let Some(previous_quality) = self.previous_quality else {
+                            return;
+                        };
+                        let quality = (1.0 - self.prediction_error_ema).clamp(0.0, 1.0);
                         let proposal_id = 1_000_000_000u64.saturating_add(cycle);
                         let verdict = self.accept_improvement(SelfImprovementProposal {
                             id: proposal_id,
                             self_score: f64::from(self.diagnosis.gap),
-                            exogenous_incumbent: f64::from(actual),
-                            exogenous_candidate: f64::from(actual),
+                            exogenous_incumbent: f64::from(previous_quality),
+                            exogenous_candidate: f64::from(quality),
                             exogenous_samples: meta.subsystem_observations(subsystem),
                         });
                         if matches!(verdict, AcceptanceVerdict::Accept)
@@ -544,13 +552,16 @@ impl AdaptiveIntelligence {
                 .find(|regime| Some(regime.regime) == self.current_regime)
                 .map(|regime| regime.evidence)
                 .unwrap_or(0);
+            let Some(previous_quality) = self.previous_quality else {
+                return;
+            };
             let quality = f64::from((1.0 - self.prediction_error_ema).clamp(0.0, 1.0));
             let proposal_id = 2_000_000_000u64.saturating_add(cycle);
             let layout = self.recommended_layout;
             let verdict = self.accept_improvement(SelfImprovementProposal {
                 id: proposal_id,
                 self_score: quality,
-                exogenous_incumbent: quality,
+                exogenous_incumbent: f64::from(previous_quality),
                 exogenous_candidate: quality,
                 exogenous_samples: samples,
             });
@@ -952,6 +963,46 @@ mod tests {
         assert!(ai.recommended_specialist_weights()[3] < 1.0);
         assert!(ai.specialist_weight(SubsystemId::CausalGraph) < 1.0);
         assert!(ai.specialist_weight(SubsystemId::CausalGraph) >= 0.25);
+    }
+
+    #[test]
+    fn reorganization_waits_for_a_prior_exogenous_quality() {
+        let mut meta = MetaCognition::new();
+        for _ in 0..20 {
+            meta.observe(SubsystemId::CausalGraph, 0.95, 0.40);
+        }
+        meta.tick();
+        let mut ai = AdaptiveIntelligence::new();
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 1,
+                drift: 0.0,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.9,
+                actual: 0.4,
+                lineage: 11,
+                claim: "causal-delta".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.specialist_weight(SubsystemId::CausalGraph), 1.0);
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 2,
+                regime: 1,
+                drift: 0.0,
+                pressure: 0.2,
+                uncertainty: 0.2,
+                predicted: 0.9,
+                actual: 0.4,
+                lineage: 11,
+                claim: "causal-delta".into(),
+            },
+            &meta,
+        );
+        assert!(ai.specialist_weight(SubsystemId::CausalGraph) < 1.0);
     }
 
     #[test]
