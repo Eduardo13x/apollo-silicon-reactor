@@ -2104,16 +2104,26 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
             "Adapt n/d".to_string()
         } else {
             format!(
-                "Adapt {} {} err{:.2} q{} rej{}",
+                "Adapt {} {} {} err{:.2} q{} rej{} curr{}",
                 metrics.adaptive_depth,
                 if metrics.adaptive_strategy.is_empty() {
                     "hold"
                 } else {
                     &metrics.adaptive_strategy
                 },
+                if metrics.adaptive_layout.is_empty() {
+                    "recency"
+                } else {
+                    &metrics.adaptive_layout
+                },
                 metrics.adaptive_prediction_error,
                 metrics.adaptive_quarantined,
                 metrics.adaptive_exogenous_rejects,
+                if metrics.adaptive_curriculum_collecting {
+                    metrics.adaptive_curriculum_regime
+                } else {
+                    0
+                },
             )
         },
     ]
@@ -2805,7 +2815,7 @@ mod tests {
         status.metrics.adaptive_exogenous_rejects = 3;
         assert!(render_learning_band(&status)
             .iter()
-            .any(|line| line == "Adapt reflex recalibrate err0.25 q2 rej3"));
+            .any(|line| line == "Adapt reflex recalibrate recency err0.25 q2 rej3 curr0"));
     }
     #[test]
     fn foreground_row_distinguishes_sensor_unavailable_from_idle_and_legacy_unknown() {

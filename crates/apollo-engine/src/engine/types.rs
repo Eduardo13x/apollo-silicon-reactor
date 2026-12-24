@@ -3450,6 +3450,12 @@ pub struct RuntimeMetrics {
     /// EMA of imagined-versus-observed prediction error.
     #[serde(default)]
     pub adaptive_prediction_error: f32,
+    /// Applied cognitive memory layout after a sealed exogenous accept.
+    #[serde(default)]
+    pub adaptive_layout: String,
+    /// True when the live workload is the curriculum regime that still needs experience.
+    #[serde(default)]
+    pub adaptive_curriculum_collecting: bool,
 
     /// Predicted thermal throttle level from ThermalManager (0–100).
     /// Non-zero = ThermalManager forecasts throttling based on temperature trend.

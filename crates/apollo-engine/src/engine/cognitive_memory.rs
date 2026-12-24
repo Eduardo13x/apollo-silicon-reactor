@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::engine::adaptive_intelligence::MemoryLayout;
+
 const RING: usize = 48;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +42,23 @@ pub struct MemoryTrace {
     pub cycle: u64,
     pub summary: String,
     pub hash: u64,
+    #[serde(default)]
+    pub regime: u64,
+    #[serde(default)]
+    pub contradicted: bool,
+}
+
+impl MemoryTrace {
+    pub fn plain(kind: MemoryKind, cycle: u64, summary: String, hash: u64) -> Self {
+        Self {
+            kind,
+            cycle,
+            summary,
+            hash,
+            regime: 0,
+            contradicted: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -54,6 +73,8 @@ pub struct CognitiveMemory {
     interaction: Vec<MemoryTrace>,
     #[serde(default)]
     consent: Vec<MemoryTrace>,
+    #[serde(default)]
+    layout: MemoryLayout,
 }
 
 impl CognitiveMemory {
@@ -68,7 +89,61 @@ impl CognitiveMemory {
         }
     }
 
+    pub fn set_layout(&mut self, layout: MemoryLayout) {
+        self.layout = layout;
+    }
+
+    pub fn layout(&self) -> MemoryLayout {
+        self.layout
+    }
+
+    /// Align traces written this cycle with the daemon workload fingerprint.
+    /// Insertion order is unchanged.
+    pub fn stamp_cycle_regime(&mut self, cycle: u64, regime: u64) {
+        for kind in [
+            MemoryKind::Episodic,
+            MemoryKind::Prediction,
+            MemoryKind::Causal,
+            MemoryKind::Semantic,
+            MemoryKind::Scar,
+            MemoryKind::Generation,
+            MemoryKind::Capability,
+            MemoryKind::Interaction,
+            MemoryKind::Consent,
+        ] {
+            for trace in self.ring_mut(kind) {
+                if trace.cycle == cycle {
+                    trace.regime = regime;
+                }
+            }
+        }
+    }
+
     pub fn query(&self, kind: MemoryKind) -> &[MemoryTrace] {
+        self.ring(kind)
+    }
+
+    /// Layout-ordered view. Storage order stays insertion order so existing
+    /// callers that take the latest trace with `query().last()` keep working.
+    pub fn recall(&self, kind: MemoryKind) -> Vec<MemoryTrace> {
+        let mut traces = self.ring(kind).to_vec();
+        match self.layout {
+            MemoryLayout::Recency => traces.sort_by(|a, b| b.cycle.cmp(&a.cycle)),
+            MemoryLayout::RegimePartitioned => {
+                traces.sort_by(|a, b| a.regime.cmp(&b.regime).then(b.cycle.cmp(&a.cycle)));
+            }
+            MemoryLayout::ContradictionAware => {
+                traces.sort_by(|a, b| {
+                    b.contradicted
+                        .cmp(&a.contradicted)
+                        .then(b.cycle.cmp(&a.cycle))
+                });
+            }
+        }
+        traces
+    }
+
+    fn ring(&self, kind: MemoryKind) -> &[MemoryTrace] {
         match kind {
             MemoryKind::Episodic => &self.episodic,
             MemoryKind::Prediction => &self.prediction,
@@ -101,23 +176,84 @@ impl CognitiveMemory {
 mod tests {
     use super::*;
 
+    fn trace(kind: MemoryKind, cycle: u64, regime: u64, contradicted: bool) -> MemoryTrace {
+        MemoryTrace {
+            kind,
+            cycle,
+            summary: format!("c{cycle}"),
+            hash: cycle,
+            regime,
+            contradicted,
+        }
+    }
+
     #[test]
     fn kinds_do_not_share_a_ring() {
         let mut memory = CognitiveMemory::default();
-        memory.remember(MemoryTrace {
-            kind: MemoryKind::Scar,
-            cycle: 1,
-            summary: "thermal regression".to_string(),
-            hash: 1,
-        });
-        memory.remember(MemoryTrace {
-            kind: MemoryKind::Episodic,
-            cycle: 1,
-            summary: "pressure eased".to_string(),
-            hash: 2,
-        });
+        memory.remember(MemoryTrace::plain(
+            MemoryKind::Scar,
+            1,
+            "thermal regression".to_string(),
+            1,
+        ));
+        memory.remember(MemoryTrace::plain(
+            MemoryKind::Episodic,
+            1,
+            "pressure eased".to_string(),
+            2,
+        ));
         assert_eq!(memory.query(MemoryKind::Scar).len(), 1);
         assert_eq!(memory.query(MemoryKind::Episodic).len(), 1);
         assert!(memory.query(MemoryKind::Causal).is_empty());
+    }
+
+    #[test]
+    fn recall_follows_the_applied_layout() {
+        let mut memory = CognitiveMemory::default();
+        memory.remember(trace(MemoryKind::Prediction, 1, 2, false));
+        memory.remember(trace(MemoryKind::Prediction, 2, 1, true));
+        memory.remember(trace(MemoryKind::Prediction, 3, 2, false));
+
+        memory.set_layout(MemoryLayout::Recency);
+        let recency: Vec<u64> = memory
+            .recall(MemoryKind::Prediction)
+            .iter()
+            .map(|item| item.cycle)
+            .collect();
+        assert_eq!(recency, vec![3, 2, 1]);
+
+        memory.set_layout(MemoryLayout::RegimePartitioned);
+        let partitioned: Vec<(u64, u64)> = memory
+            .recall(MemoryKind::Prediction)
+            .iter()
+            .map(|item| (item.regime, item.cycle))
+            .collect();
+        assert_eq!(partitioned, vec![(1, 2), (2, 3), (2, 1)]);
+
+        memory.set_layout(MemoryLayout::ContradictionAware);
+        let contradicted: Vec<u64> = memory
+            .recall(MemoryKind::Prediction)
+            .iter()
+            .map(|item| item.cycle)
+            .collect();
+        assert_eq!(contradicted, vec![2, 3, 1]);
+        assert_eq!(
+            memory.query(MemoryKind::Prediction).last().unwrap().cycle,
+            3
+        );
+    }
+
+    #[test]
+    fn stamp_cycle_regime_rewrites_only_that_cycle() {
+        let mut memory = CognitiveMemory::default();
+        memory.remember(trace(MemoryKind::Episodic, 4, 1, false));
+        memory.remember(trace(MemoryKind::Episodic, 5, 1, false));
+        memory.stamp_cycle_regime(5, 42);
+        let regimes: Vec<(u64, u64)> = memory
+            .query(MemoryKind::Episodic)
+            .iter()
+            .map(|item| (item.cycle, item.regime))
+            .collect();
+        assert_eq!(regimes, vec![(4, 1), (5, 42)]);
     }
 }

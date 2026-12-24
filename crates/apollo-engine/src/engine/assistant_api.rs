@@ -307,6 +307,8 @@ pub struct CognitiveCore {
     last_disagreement: f64,
     last_chosen: String,
     companion: CompanionState,
+    /// Daemon-stamped workload fingerprint. Zero keeps the observational JEPA regime.
+    memory_regime: u64,
 }
 
 impl Default for CognitiveCore {
@@ -337,6 +339,26 @@ impl CognitiveCore {
             last_disagreement: 0.0,
             last_chosen: "noop".to_string(),
             companion: CompanionState::default(),
+            memory_regime: 0,
+        }
+    }
+
+    pub fn set_memory_layout(
+        &mut self,
+        layout: crate::engine::adaptive_intelligence::MemoryLayout,
+    ) {
+        self.memory.set_layout(layout);
+    }
+
+    pub fn set_memory_regime(&mut self, regime: u64) {
+        self.memory_regime = regime;
+    }
+
+    fn stamped_regime(&self, observational: f64) -> u64 {
+        if self.memory_regime != 0 {
+            self.memory_regime
+        } else {
+            observational.to_bits() as u64
         }
     }
 
@@ -352,14 +374,12 @@ impl CognitiveCore {
         scars: u64,
     ) {
         if generation != self.generation {
-            self.memory.remember(MemoryTrace {
-                kind: MemoryKind::Generation,
-                cycle: self.last_observation.map(|obs| obs.cycle).unwrap_or(0),
-                summary: format!(
-                    "G_{generation} parent={parent:?} rollback={rollback:?} scars={scars}"
-                ),
-                hash: generation ^ parent.unwrap_or(0),
-            });
+            self.memory.remember(MemoryTrace::plain(
+                MemoryKind::Generation,
+                self.last_observation.map(|obs| obs.cycle).unwrap_or(0),
+                format!("G_{generation} parent={parent:?} rollback={rollback:?} scars={scars}"),
+                generation ^ parent.unwrap_or(0),
+            ));
             self.censor_observation_gap();
         }
         self.generation = generation;
@@ -376,17 +396,17 @@ impl CognitiveCore {
             .map(|current| current.revision != snapshot.revision)
             .unwrap_or(true)
         {
-            self.memory.remember(MemoryTrace {
-                kind: MemoryKind::Capability,
-                cycle: self.last_observation.map(|obs| obs.cycle).unwrap_or(0),
-                summary: format!(
+            self.memory.remember(MemoryTrace::plain(
+                MemoryKind::Capability,
+                self.last_observation.map(|obs| obs.cycle).unwrap_or(0),
+                format!(
                     "rev={} infer={} reason={}",
                     snapshot.revision,
                     snapshot.preferred_inference.as_str(),
                     snapshot.accelerator_reason
                 ),
-                hash: snapshot.revision,
-            });
+                snapshot.revision,
+            ));
             if self.capabilities.is_some() {
                 self.censor_observation_gap();
             }
@@ -552,9 +572,12 @@ impl CognitiveCore {
                     cycle,
                     summary: format!("pressure-persistence-error={error:.2} (baseline only)"),
                     hash,
+                    regime: self.stamped_regime(observation.regime),
+                    contradicted: error >= 0.25,
                 });
             }
         }
+        let regime = self.stamped_regime(observation.regime);
         self.memory.remember(MemoryTrace {
             kind: MemoryKind::Episodic,
             cycle: observation.cycle,
@@ -563,6 +586,8 @@ impl CognitiveCore {
                 observation.pressure, observation.qos, observational.residual
             ),
             hash: observational.latent_hash,
+            regime,
+            contradicted: false,
         });
         self.memory.remember(MemoryTrace {
             kind: MemoryKind::Prediction,
@@ -572,6 +597,8 @@ impl CognitiveCore {
                 observational.horizon, observational.confidence
             ),
             hash: observational.latent_hash,
+            regime,
+            contradicted: observational.residual.abs() >= 0.25,
         });
         self.memory.remember(MemoryTrace {
             kind: MemoryKind::Semantic,
@@ -581,6 +608,8 @@ impl CognitiveCore {
                 observation.regime, observational.novelty
             ),
             hash: observational.latent_hash,
+            regime,
+            contradicted: false,
         });
         let decision = self.router.decide(RouterQuery {
             regime: observation.regime,
@@ -745,7 +774,7 @@ impl CognitiveCore {
                 },
             },
             CognitiveRequest::MemoryQuery { kind } => CognitiveReply::Memory {
-                traces: self.memory.query(kind).to_vec(),
+                traces: self.memory.recall(kind),
             },
             CognitiveRequest::PredictionQuery { candidate, horizon } => {
                 let Some(observation) = self.last_observation else {
@@ -837,12 +866,12 @@ impl CognitiveCore {
                 if self.goals.len() > MAX_GOALS {
                     self.goals.remove(0);
                 }
-                self.memory.remember(MemoryTrace {
-                    kind: MemoryKind::Interaction,
-                    cycle: self.cycle(),
-                    summary: format!("goal:{}", goal.intent),
-                    hash: goal.id,
-                });
+                self.memory.remember(MemoryTrace::plain(
+                    MemoryKind::Interaction,
+                    self.cycle(),
+                    format!("goal:{}", goal.intent),
+                    goal.id,
+                ));
                 if goal.intent.contains("fluid") {
                     self.companion
                         .remember_preference(GoalClass::MaximizeFluidity);
@@ -905,12 +934,12 @@ impl CognitiveCore {
                         message: message.to_string(),
                     };
                 }
-                self.memory.remember(MemoryTrace {
-                    kind: MemoryKind::Interaction,
-                    cycle: self.cycle(),
-                    summary: format!("observe-context seq={}", summary.sequence),
-                    hash: summary.sequence,
-                });
+                self.memory.remember(MemoryTrace::plain(
+                    MemoryKind::Interaction,
+                    self.cycle(),
+                    format!("observe-context seq={}", summary.sequence),
+                    summary.sequence,
+                ));
                 self.twin_reply()
             }
             CognitiveRequest::InferIntent => {
@@ -929,12 +958,12 @@ impl CognitiveCore {
             }
             CognitiveRequest::CorrectIntent { goal_class } => {
                 self.companion.correct(goal_class, self.cycle());
-                self.memory.remember(MemoryTrace {
-                    kind: MemoryKind::Interaction,
-                    cycle: self.cycle(),
-                    summary: format!("correct:{}", goal_class.as_str()),
-                    hash: self.companion.twin_revision,
-                });
+                self.memory.remember(MemoryTrace::plain(
+                    MemoryKind::Interaction,
+                    self.cycle(),
+                    format!("correct:{}", goal_class.as_str()),
+                    self.companion.twin_revision,
+                ));
                 self.twin_reply()
             }
             CognitiveRequest::GrantConsent {
@@ -958,10 +987,10 @@ impl CognitiveCore {
                     .grant(parsed, self.cycle(), ttl_cycles, max_uses)
                 {
                     Ok(grant) => {
-                        self.memory.remember(MemoryTrace {
-                            kind: MemoryKind::Consent,
-                            cycle: self.cycle(),
-                            summary: format!(
+                        self.memory.remember(MemoryTrace::plain(
+                            MemoryKind::Consent,
+                            self.cycle(),
+                            format!(
                                 "grant#{} verbs={} ttl={}",
                                 grant.id,
                                 grant
@@ -972,8 +1001,8 @@ impl CognitiveCore {
                                     .join(","),
                                 ttl_cycles
                             ),
-                            hash: grant.id,
-                        });
+                            grant.id,
+                        ));
                         self.twin_reply()
                     }
                     Err(message) => CognitiveReply::Error {
@@ -987,12 +1016,12 @@ impl CognitiveCore {
                         message: "unknown-grant".to_string(),
                     };
                 }
-                self.memory.remember(MemoryTrace {
-                    kind: MemoryKind::Consent,
-                    cycle: self.cycle(),
-                    summary: format!("revoke#{grant_id}"),
-                    hash: grant_id,
-                });
+                self.memory.remember(MemoryTrace::plain(
+                    MemoryKind::Consent,
+                    self.cycle(),
+                    format!("revoke#{grant_id}"),
+                    grant_id,
+                ));
                 self.twin_reply()
             }
             CognitiveRequest::CoverageQuery => CognitiveReply::Coverage {
@@ -1508,6 +1537,61 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(core.memory.query(MemoryKind::Consent).len(), 1);
+    }
+
+    #[test]
+    fn memory_query_follows_applied_layout_without_changing_latest() {
+        let mut core = CognitiveCore::new();
+        core.memory.remember(MemoryTrace {
+            kind: MemoryKind::Prediction,
+            cycle: 1,
+            summary: "old-contradiction".to_string(),
+            hash: 1,
+            regime: 2,
+            contradicted: true,
+        });
+        core.memory.remember(MemoryTrace {
+            kind: MemoryKind::Prediction,
+            cycle: 2,
+            summary: "newer".to_string(),
+            hash: 2,
+            regime: 1,
+            contradicted: false,
+        });
+        core.set_memory_layout(
+            crate::engine::adaptive_intelligence::MemoryLayout::ContradictionAware,
+        );
+        match core.handle(CognitiveRequest::MemoryQuery {
+            kind: MemoryKind::Prediction,
+        }) {
+            CognitiveReply::Memory { traces } => {
+                assert_eq!(
+                    traces.iter().map(|trace| trace.cycle).collect::<Vec<_>>(),
+                    vec![1, 2]
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            core.memory
+                .query(MemoryKind::Prediction)
+                .last()
+                .unwrap()
+                .cycle,
+            2
+        );
+    }
+
+    #[test]
+    fn daemon_regime_stamp_overrides_observational_regime_bits() {
+        let mut core = CognitiveCore::new();
+        core.set_memory_regime(42);
+        for cycle in 1..=12 {
+            core.tick(obs(cycle), &[], true, false, true);
+        }
+        let traces = core.memory.query(MemoryKind::Episodic);
+        assert!(!traces.is_empty());
+        assert!(traces.iter().all(|trace| trace.regime == 42));
     }
 
     #[test]

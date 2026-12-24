@@ -16,8 +16,8 @@ the criteria that certify its own evolution.
 | Epistemic accounting | composite `EpistemicUncertainty` | Per-knowledge-unit belief, evidence, confidence, validity, contradictions, lineage |
 | Cognitive immune system | adversarial probe, evidence promotion, saga reject | Quarantine, revoke, and restore of knowledge units |
 | Cognitive budget | value-scheduler optional-work tiers | Depth selection from expected utility, cost, and risk |
-| Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime that still needs experience |
-| Memory organization | typed `cognitive_memory` rings | Switch among authorized layouts only after exogenous accept |
+| Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime and mark when the live workload is collecting |
+| Memory organization | typed `cognitive_memory` rings | Applied layout reorders `recall`; `query()` keeps insertion order |
 | Neuroplasticity | RSI/`evolvable` catalog, StableCore refused | Reweight specialist participation inside floors/ceilings, reversible |
 | Drift / unknown situations | `DriftDetector`, cognitive router OOD abstention | Invalidate stale units; unknown regimes choose conservative or exploratory stance |
 | Transfer | `ReptileMeta` workload fingerprints | Transfer only when source and target regimes both have unquarantined evidence |
@@ -49,6 +49,16 @@ the criteria that certify its own evolution.
     regime as evidenced, and it does not authorize an action.
 13. Applied LinUCB and Kalman participation scales the existing specialist
     votes. It cannot bypass accuracy weights, Guardian, or saga authority.
+14. An applied memory layout reorders `CognitiveMemory::recall` and the
+    assistant `MemoryQuery` reply. Insertion order and `query().last()`
+    stay unchanged so explain still reports the newest trace.
+15. Curriculum names the least-evidenced workload fingerprint. It can mark
+    that the live workload is the one still collecting experience. It cannot
+    switch the user's workload or open an exploration arm.
+16. In the daemon, traces written during the current cycle are stamped with
+    the same workload fingerprint the adaptive layer uses as its regime,
+    after that cycle's mode is classified. Assistant-only ticks without that
+    stamp keep the observational JEPA regime bits.
 
 ## Papers consulted
 

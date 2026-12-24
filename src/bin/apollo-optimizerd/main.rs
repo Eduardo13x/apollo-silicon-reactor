@@ -2955,6 +2955,12 @@ fn main() -> anyhow::Result<()> {
             if let Some(adaptive) = restored_adaptive_intelligence {
                 cognitive_state.adaptive = adaptive;
             }
+            {
+                let mut core = cognitive_core
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                core.set_memory_layout(cognitive_state.adaptive.layout());
+            }
             // CognitiveDecision from the PREVIOUS cycle — gates current cycle's
             // aggressive actions. None on first cycle (no restriction). [Sutton 2018]
             let mut prev_cog_decision: Option<cognitive_tick::CognitiveDecision> = None;
@@ -5785,6 +5791,18 @@ fn main() -> anyhow::Result<()> {
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     core.set_lineage(jepa_scope.generation, rsi_parent, rsi_parent, rsi_rollbacks);
                     core.attach_capabilities(runtime_capability_graph.snapshot());
+                    core.set_memory_layout(cognitive_state.adaptive.layout());
+                    // This cycle's workload mode is classified later. Stamp the
+                    // previous mode now; traces written this cycle are realigned
+                    // once the live fingerprint is known.
+                    core.set_memory_regime(
+                        prev_workload_mode
+                            .as_str()
+                            .bytes()
+                            .fold(0u64, |hash, byte| {
+                                hash.wrapping_mul(31).wrapping_add(byte as u64)
+                            }),
+                    );
                     let world_ready = world_model.has_ready_actions();
                     let status = jepa_tick::tick_prepared(
                         &mut core,
@@ -7521,6 +7539,16 @@ fn main() -> anyhow::Result<()> {
                     let (mode, _confidence) = classify_workload_mode(&features);
                     mode
                 };
+                {
+                    let fingerprint = workload_mode.as_str().bytes().fold(0u64, |hash, byte| {
+                        hash.wrapping_mul(31).wrapping_add(byte as u64)
+                    });
+                    let mut core = cognitive_core
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    core.set_memory_regime(fingerprint);
+                    core.memory.stamp_cycle_regime(cycle_count, fingerprint);
+                }
                 if let Some(fabric) = fabric_metrics
                     .as_ref()
                     .filter(|fabric| fabric.prediction_authoritative)
@@ -13904,6 +13932,12 @@ fn main() -> anyhow::Result<()> {
                     _t_neuro_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                 );
                 prev_cog_decision = Some(cog_decision);
+                {
+                    let mut core = cognitive_core
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    core.set_memory_layout(cognitive_state.adaptive.layout());
+                }
                 // Autonomous rule induction every 100 cycles.
                 // Extracted to daemon_skill_tick::run_rule_induction (Wave 22).
                 if continuity_budget.persistence_allowed && cycle_count.is_multiple_of(100) {

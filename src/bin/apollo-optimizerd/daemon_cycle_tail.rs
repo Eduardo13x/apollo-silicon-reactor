@@ -4838,6 +4838,13 @@ pub fn wire_enriched_telemetry(
         .curriculum_regime()
         .unwrap_or(0);
     m.metrics.adaptive_prediction_error = inputs.cognitive_state.adaptive.prediction_error_ema();
+    m.metrics.adaptive_layout = inputs
+        .cognitive_state
+        .adaptive
+        .layout()
+        .as_str()
+        .to_string();
+    m.metrics.adaptive_curriculum_collecting = inputs.cognitive_state.adaptive.curriculum_active();
     // Causal QoS upgrades this cycle (FreezeProcess → ThrottleProcess).
     m.metrics.causal_qos_upgrades_cycle = inputs.causal_qos_upgrades_cycle;
     // Predictive thermal state from ThermalManager (previously discarded).
