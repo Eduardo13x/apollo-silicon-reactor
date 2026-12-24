@@ -282,10 +282,18 @@ impl AdaptiveIntelligence {
         self.depth
     }
 
-    /// Reflex depth may only withdraw optional cognitive work. It cannot
-    /// loosen continuity, overhead, or survival gates.
+    /// Reflex depth, conservative observation, and knowledge recheck may
+    /// only withdraw optional cognitive work. They cannot loosen continuity,
+    /// overhead, survival, or exploration gates. Increase-exploration never
+    /// opens an arm that those gates already closed.
     pub fn allows_optional_work(&self) -> bool {
-        !matches!(self.depth, CognitiveDepth::Reflex)
+        if matches!(self.depth, CognitiveDepth::Reflex) {
+            return false;
+        }
+        !matches!(
+            self.diagnosis.strategy,
+            LearningStrategy::ConservativeObserve | LearningStrategy::RecheckKnowledge
+        )
     }
 
     /// Map a lower-is-better exogenous pair into the sealed higher-is-better audit.
@@ -1005,6 +1013,75 @@ mod tests {
         }
         assert_eq!(ai.depth(), CognitiveDepth::Reflex);
         assert!(!ai.allows_optional_work());
+    }
+
+    #[test]
+    fn conservative_and_recheck_strategies_withdraw_optional_work_only() {
+        let mut humble = MetaCognition::new();
+        humble.humble_mode = true;
+        let mut conservative = AdaptiveIntelligence::new();
+        conservative.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 7,
+                drift: 0.0,
+                pressure: 0.20,
+                uncertainty: 0.20,
+                predicted: 0.50,
+                actual: 0.50,
+                lineage: 1,
+                claim: "unknown".into(),
+            },
+            &humble,
+        );
+        assert_eq!(
+            conservative.diagnosis().strategy,
+            LearningStrategy::ConservativeObserve
+        );
+        assert!(!conservative.allows_optional_work());
+
+        let meta = MetaCognition::new();
+        let mut recheck = AdaptiveIntelligence::new();
+        recheck.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 1,
+                drift: 0.40,
+                pressure: 0.20,
+                uncertainty: 0.20,
+                predicted: 0.50,
+                actual: 0.50,
+                lineage: 1,
+                claim: "drift".into(),
+            },
+            &meta,
+        );
+        assert_eq!(
+            recheck.diagnosis().strategy,
+            LearningStrategy::RecheckKnowledge
+        );
+        assert!(!recheck.allows_optional_work());
+
+        let mut collecting = AdaptiveIntelligence::new();
+        collecting.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 99,
+                drift: 0.0,
+                pressure: 0.20,
+                uncertainty: 0.20,
+                predicted: 0.50,
+                actual: 0.50,
+                lineage: 1,
+                claim: "collect".into(),
+            },
+            &meta,
+        );
+        assert_eq!(
+            collecting.diagnosis().strategy,
+            LearningStrategy::CollectCurriculum
+        );
+        assert!(collecting.allows_optional_work());
     }
 
     #[test]

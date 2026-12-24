@@ -324,6 +324,7 @@ pub fn apply_specialist_voting(
     // existing accuracy-weighted confidence.
     adaptive_linucb_weight: f64,
     adaptive_kalman_weight: f64,
+    adaptive_nars_weight: f64,
 ) -> SpecialistVotingOutput {
     // A skipped model is not a correct negative, and neither an OOM
     // forecast nor a process recommendation predicts a one-tick delta.
@@ -390,8 +391,9 @@ pub fn apply_specialist_voting(
         let confidence = (signal_digest.monopoly_risk.min(1.0)
             * lctx.specialist_accuracy.weight(specialist::MONOPOLY)
             * stability_boost
-            * maturity_factor)
-            .min(1.0);
+            * maturity_factor
+            * adaptive_nars_weight.clamp(0.25, 1.25))
+        .min(1.0);
         // Log NARS maturity horizon every 30 cycles to avoid journal spam.
         if cycle_count.is_multiple_of(30) {
             if let Some(rem) = obs_remaining {

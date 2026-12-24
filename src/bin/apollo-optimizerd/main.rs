@@ -8416,6 +8416,9 @@ fn main() -> anyhow::Result<()> {
                         f64::from(cognitive_state.adaptive.specialist_weight(
                             apollo_engine::engine::meta_cognition::SubsystemId::SignalKalman,
                         )),
+                        f64::from(cognitive_state.adaptive.specialist_weight(
+                            apollo_engine::engine::meta_cognition::SubsystemId::NarsBelief,
+                        )),
                     );
                     (voting_out.intervention, voting_out.applied_intervention)
                 };

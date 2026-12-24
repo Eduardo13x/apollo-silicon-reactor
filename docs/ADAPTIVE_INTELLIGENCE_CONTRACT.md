@@ -10,7 +10,7 @@ the criteria that certify its own evolution.
 
 | Requested capability | Already present | Remaining gap closed here |
 | --- | --- | --- |
-| Intrinsic metacognition | `MetaCognition` ECE, humble mode, per-subsystem debias | Diagnose which engine is deficient, why, and which sealed strategy to use |
+| Intrinsic metacognition | `MetaCognition` ECE, humble mode, per-subsystem debias | Diagnose the deficient engine and apply the sealed strategy to existing gates |
 | External verification (SEAL) | Saga, Guardian, `PolicyRollbackGuard`, foundry shadow-only | Self-authored scores cannot accept a candidate; sealed exogenous audit decides |
 | World model / counterfactuals | `world_model`, GPU imagination, prediction ledger, Rubin drift | Learn from prediction error of imagined vs observed outcomes |
 | Epistemic accounting | composite `EpistemicUncertainty` | Per-knowledge-unit belief, evidence, confidence, validity, contradictions, lineage |
@@ -18,7 +18,7 @@ the criteria that certify its own evolution.
 | Cognitive budget | value-scheduler optional-work tiers | Depth selection from expected utility, cost, and risk |
 | Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime and mark when the live workload is collecting |
 | Memory organization | typed `cognitive_memory` rings | Applied layout reorders `recall`; `query()` keeps insertion order |
-| Neuroplasticity | RSI/`evolvable` catalog, StableCore refused | Reweight specialist participation inside floors/ceilings, reversible |
+| Neuroplasticity | RSI/`evolvable` catalog, StableCore refused | Reweight LinUCB, Kalman, and NARS/monopoly participation inside floors/ceilings |
 | Drift / unknown situations | `DriftDetector`, cognitive router OOD abstention | Invalidate stale units; unknown regimes choose conservative or exploratory stance |
 | Transfer | `ReptileMeta` workload fingerprints | Transfer only when source and target regimes both have unquarantined evidence |
 
@@ -37,8 +37,11 @@ the criteria that certify its own evolution.
    pair is ready; otherwise it keeps the RL score versus realized effectiveness.
 8. RSI promotion consults the sealed exogenous audit on the canary
    treatment/control pair. A self-score cannot promote a regressing candidate.
-9. Reflex depth may only withdraw optional work already gated by continuity.
-   It cannot loosen Guardian, saga, or survival authority.
+9. Reflex depth, `conservative-observe`, and `recheck-knowledge` may only
+   withdraw optional work already gated by continuity. They cannot loosen
+   Guardian, saga, survival, or exploration authority. `increase-exploration`
+   cannot open an arm those gates already closed. `recalibrate` continues to
+   use the existing MetaCognition debias.
 10. Knowledge contradicted past the quarantine threshold is revoked on the
     same observation cycle. Drift quarantine remains reversible until an
     explicit revoke.
@@ -47,8 +50,9 @@ the criteria that certify its own evolution.
     A later rise in prediction error restores the previous weights and layout.
 12. Transfer may soften depth for an unknown regime. It does not mark that
     regime as evidenced, and it does not authorize an action.
-13. Applied LinUCB and Kalman participation scales the existing specialist
-    votes. It cannot bypass accuracy weights, Guardian, or saga authority.
+13. Applied LinUCB, Kalman, and NARS/monopoly participation scales the
+    existing specialist votes. It cannot bypass accuracy weights, Guardian,
+    or saga authority.
 14. An applied memory layout reorders `CognitiveMemory::recall` and the
     assistant `MemoryQuery` reply. Insertion order and `query().last()`
     stay unchanged so explain still reports the newest trace.
@@ -59,6 +63,15 @@ the criteria that certify its own evolution.
     the same workload fingerprint the adaptive layer uses as its regime,
     after that cycle's mode is classified. Assistant-only ticks without that
     stamp keep the observational JEPA regime bits.
+
+## Remaining gaps
+
+| Gap | Why it stays open |
+| --- | --- |
+| RL, causal-graph, and freeze-intelligence weights | Those subsystems are already debiased or safety-gated; scaling them here would duplicate MetaCognition or touch freeze authority |
+| `increase-exploration` as an actuator | Opening an exploration arm would loosen an existing gate |
+| Production observation of this layer | No deploy in this campaign; live daemon evidence is still required |
+| Paper benchmarks | The cited PDFs that returned 403 were not reproduced |
 
 ## Papers consulted
 
