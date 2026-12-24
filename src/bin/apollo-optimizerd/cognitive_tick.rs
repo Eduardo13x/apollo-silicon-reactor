@@ -379,6 +379,17 @@ pub fn run_cognitive_tick(
         .latest_action
         .clone()
         .unwrap_or_else(|| "observe".to_string());
+    // Prefer the causal imagined-versus-realized pair when the outcome
+    // tracker has closed enough observations. Otherwise keep the existing
+    // RL score versus realized effectiveness pair.
+    let (predicted, actual) = if inputs.causal_observation_ready {
+        (
+            inputs.causal_predicted_delta_norm,
+            inputs.causal_actual_delta_norm,
+        )
+    } else {
+        (inputs.predicted_score, inputs.outcome_effectiveness as f32)
+    };
     cog.adaptive.observe_cycle(
         AdaptiveObservation {
             cycle,
@@ -386,8 +397,8 @@ pub fn run_cognitive_tick(
             drift: inputs.drift_score,
             pressure: inputs.pressure,
             uncertainty: cog.epistemic.composite,
-            predicted: inputs.predicted_score,
-            actual: inputs.outcome_effectiveness as f32,
+            predicted,
+            actual,
             lineage: cycle,
             claim,
         },
@@ -604,6 +615,27 @@ mod tests {
         assert!(cog.meta_cognition.total_observations() > 0);
         assert!(cog.adaptive.knowledge_units() > 0);
         assert!(cog.adaptive.prediction_error_ema() >= 0.0);
+    }
+
+    #[test]
+    fn adaptive_observation_uses_causal_counterfactual_when_ready() {
+        let mut cog = CognitiveState::new();
+        let inputs = CognitiveTickInputs {
+            cycle: 12,
+            predicted_score: 0.10,
+            outcome_effectiveness: 0.10,
+            causal_observation_ready: true,
+            causal_predicted_delta_norm: 0.90,
+            causal_actual_delta_norm: 0.20,
+            latest_action: Some("throttle".into()),
+            ..Default::default()
+        };
+        run_cognitive_tick(&mut cog, &inputs, None);
+        assert!(
+            cog.adaptive.prediction_error_ema() > 0.5,
+            "causal pair must drive prediction error, got {}",
+            cog.adaptive.prediction_error_ema()
+        );
     }
 
     #[test]

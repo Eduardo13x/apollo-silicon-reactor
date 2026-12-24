@@ -270,6 +270,29 @@ impl AdaptiveIntelligence {
         self.depth
     }
 
+    /// Reflex depth may only withdraw optional cognitive work. It cannot
+    /// loosen continuity, overhead, or survival gates.
+    pub fn allows_optional_work(&self) -> bool {
+        !matches!(self.depth, CognitiveDepth::Reflex)
+    }
+
+    /// Map a lower-is-better exogenous pair into the sealed higher-is-better audit.
+    pub fn lower_is_better_proposal(
+        id: u64,
+        self_score: f64,
+        incumbent: f64,
+        candidate: f64,
+        samples: u32,
+    ) -> SelfImprovementProposal {
+        SelfImprovementProposal {
+            id,
+            self_score,
+            exogenous_incumbent: -incumbent,
+            exogenous_candidate: -candidate,
+            exogenous_samples: samples,
+        }
+    }
+
     pub fn layout(&self) -> MemoryLayout {
         self.layout
     }
@@ -437,6 +460,7 @@ impl AdaptiveIntelligence {
         );
         self.curriculum_regime = self.least_evidenced_regime();
         self.recommended_layout = self.preferred_layout();
+        self.revoke_contradicted();
     }
 
     pub fn recommended_layout(&self) -> MemoryLayout {
@@ -551,6 +575,26 @@ impl AdaptiveIntelligence {
                 self.revoked = self.revoked.saturating_add(1);
             }
         }
+        self.recount_quarantine();
+    }
+
+    fn revoke_contradicted(&mut self) {
+        for unit in &mut self.units {
+            if unit.quarantined && !unit.revoked && unit.contradictions >= QUARANTINE_CONTRADICTIONS
+            {
+                unit.revoked = true;
+                self.revoked = self.revoked.saturating_add(1);
+            }
+        }
+        self.recount_quarantine();
+    }
+
+    fn recount_quarantine(&mut self) {
+        self.quarantined = self
+            .units
+            .iter()
+            .filter(|unit| unit.quarantined && !unit.revoked)
+            .count() as u64;
     }
 
     fn least_evidenced_regime(&self) -> Option<u64> {
@@ -815,7 +859,7 @@ mod tests {
     fn repeated_prediction_error_quarantines_knowledge() {
         let meta = MetaCognition::new();
         let mut ai = AdaptiveIntelligence::new();
-        for cycle in 1..=4 {
+        for cycle in 1..=3 {
             ai.observe_cycle(
                 AdaptiveObservation {
                     cycle,
@@ -831,10 +875,45 @@ mod tests {
                 &meta,
             );
         }
-        assert!(ai.quarantined() >= 1);
         assert!(ai.usable_confidence(3).is_none());
-        ai.revoke_quarantined();
         assert_eq!(ai.knowledge_units(), 0);
+    }
+
+    #[test]
+    fn lower_is_better_canary_cannot_pass_on_a_self_score() {
+        let mut ai = AdaptiveIntelligence::new();
+        let proposal = AdaptiveIntelligence::lower_is_better_proposal(9, 0.99, 10.0, 12.0, 16);
+        assert_eq!(
+            ai.accept_improvement(proposal),
+            AcceptanceVerdict::RejectSelfAuthoredOnly
+        );
+        let accepted = AdaptiveIntelligence::lower_is_better_proposal(10, 0.10, 10.0, 9.8, 16);
+        assert_eq!(ai.accept_improvement(accepted), AcceptanceVerdict::Accept);
+    }
+
+    #[test]
+    fn reflex_depth_withdraws_optional_work_only() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        assert!(ai.allows_optional_work());
+        for cycle in 1..=10 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 4,
+                    drift: 0.0,
+                    pressure: 0.05,
+                    uncertainty: 0.05,
+                    predicted: 0.95,
+                    actual: 0.10,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        assert_eq!(ai.depth(), CognitiveDepth::Reflex);
+        assert!(!ai.allows_optional_work());
     }
 
     #[test]

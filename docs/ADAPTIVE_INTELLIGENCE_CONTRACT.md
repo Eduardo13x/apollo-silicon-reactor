@@ -33,6 +33,15 @@ the criteria that certify its own evolution.
 5. Safety, Guardian, saga verifiers, and StableCore stay outside this layer.
 6. The layer advises and reorganizes cognitive participation. It does not
    emit `RootAction`s.
+7. Production observation uses the causal predicted/realized pair when that
+   pair is ready; otherwise it keeps the RL score versus realized effectiveness.
+8. RSI promotion consults the sealed exogenous audit on the canary
+   treatment/control pair. A self-score cannot promote a regressing candidate.
+9. Reflex depth may only withdraw optional work already gated by continuity.
+   It cannot loosen Guardian, saga, or survival authority.
+10. Knowledge contradicted past the quarantine threshold is revoked on the
+    same observation cycle. Drift quarantine remains reversible until an
+    explicit revoke.
 
 ## Papers consulted
 

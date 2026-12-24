@@ -88,6 +88,32 @@ static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 /// A swap/CPU-only publication is not a new host_statistics64 VM reading.
 /// The receipt must belong to the physical VM acquisition, not cache age.
+fn rsi_exogenous_accept(
+    adaptive: &mut apollo_engine::engine::adaptive_intelligence::AdaptiveIntelligence,
+    rsi: &apollo_engine::engine::rsi::RsiRuntime,
+    candidate_id: apollo_engine::engine::rsi::CandidateId,
+) -> bool {
+    let Some(attribution) = rsi.attribution(candidate_id) else {
+        return false;
+    };
+    let samples = attribution
+        .treatment_cycles
+        .min(attribution.control_cycles)
+        .min(u32::MAX as u64) as u32;
+    let proposal =
+        apollo_engine::engine::adaptive_intelligence::AdaptiveIntelligence::lower_is_better_proposal(
+            candidate_id.0,
+            1.0,
+            attribution.control_value,
+            attribution.treatment_value,
+            samples,
+        );
+    matches!(
+        adaptive.accept_improvement(proposal),
+        apollo_engine::engine::adaptive_intelligence::AcceptanceVerdict::Accept
+    )
+}
+
 fn physical_vm_pressure_receipt(
     pd: &apollo_engine::engine::background_collectors::PressureData,
     now: Instant,
@@ -5235,8 +5261,9 @@ fn main() -> anyhow::Result<()> {
                 // One Foundry: the runtime owns the advisory backlog. The
                 // daemon never constructs a second instance that could diverge
                 // from the persisted RSI artefacts.
-                let optional_work_allowed =
-                    continuity_budget.speculation_allowed && continuity_budget.persistence_allowed;
+                let optional_work_allowed = continuity_budget.speculation_allowed
+                    && continuity_budget.persistence_allowed
+                    && cognitive_state.adaptive.allows_optional_work();
                 // Observing a parked cycle is not a Foundry weakness: optional
                 // work did not run, so there is no miss to propose against.
                 let foundry_status =
@@ -5492,6 +5519,30 @@ fn main() -> anyhow::Result<()> {
                                 candidate_id = candidate_id.0,
                                 "RSI promotion withheld: complete cognitive generation is not staged"
                             );
+                            } else if !rsi_exogenous_accept(
+                                &mut cognitive_state.adaptive,
+                                &rsi_runtime,
+                                candidate_id,
+                            ) {
+                                let reason = if rsi_runtime.attribution(candidate_id).is_none() {
+                                    "missing-attribution".to_string()
+                                } else {
+                                    cognitive_state
+                                        .adaptive
+                                        .last_verdict()
+                                        .map(|verdict| format!("{verdict:?}"))
+                                        .unwrap_or_else(|| "exogenous-audit-reject".to_string())
+                                };
+                                let _ = rsi_runtime.reject_exogenous_promotion(
+                                    candidate_id,
+                                    rsi_clock,
+                                    "exogenous-audit-reject",
+                                );
+                                tracing::warn!(
+                                    candidate_id = candidate_id.0,
+                                    %reason,
+                                    "RSI promotion withheld: sealed exogenous audit rejected the candidate"
+                                );
                             } else {
                                 let rsi_transaction_before = rsi_runtime.clone();
                                 let runtime_transaction_before = cognitive_runtime.clone();

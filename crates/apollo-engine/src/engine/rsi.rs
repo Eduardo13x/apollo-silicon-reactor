@@ -2497,6 +2497,37 @@ impl RsiRuntime {
         self.episodes.push(episode);
     }
 
+    pub fn attribution(&self, candidate_id: CandidateId) -> Option<&RsiAttribution> {
+        self.candidates.iter().find_map(|candidate| {
+            if candidate.proposal.candidate_id == candidate_id {
+                candidate.attribution.as_ref()
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Terminal refusal after the sealed exogenous audit. This does not
+    /// promote and does not rewrite Guardian or saga authority.
+    pub fn reject_exogenous_promotion(
+        &mut self,
+        candidate_id: CandidateId,
+        clock: RsiClock,
+        reason: &str,
+    ) -> Result<(), &'static str> {
+        self.observe_clock(clock)?;
+        let index = self
+            .candidates
+            .iter()
+            .position(|candidate| candidate.proposal.candidate_id == candidate_id)
+            .ok_or("missing-candidate")?;
+        if self.candidates[index].lifecycle != RsiLifecycle::PromotionPending {
+            return Err("not-promotion-pending");
+        }
+        self.fail(index, RsiLifecycle::Rejected, reason, clock);
+        Ok(())
+    }
+
     pub fn promotable_pair(&self) -> Option<(CandidateId, u64)> {
         self.candidates.iter().find_map(|candidate| {
             if candidate.lifecycle == RsiLifecycle::PromotionPending

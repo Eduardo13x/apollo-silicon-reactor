@@ -2100,6 +2100,22 @@ fn render_learning_band(status: &DaemonStatus) -> Vec<String> {
         worst,
         latest,
         ledger_orphans,
+        if metrics.adaptive_depth.is_empty() {
+            "Adapt n/d".to_string()
+        } else {
+            format!(
+                "Adapt {} {} err{:.2} q{} rej{}",
+                metrics.adaptive_depth,
+                if metrics.adaptive_strategy.is_empty() {
+                    "hold"
+                } else {
+                    &metrics.adaptive_strategy
+                },
+                metrics.adaptive_prediction_error,
+                metrics.adaptive_quarantined,
+                metrics.adaptive_exogenous_rejects,
+            )
+        },
     ]
     .into_iter()
     .map(bounded_learning_line)
@@ -2774,6 +2790,22 @@ mod tests {
         assert!(render_learning_band(&status)
             .iter()
             .any(|line| line == "Check utility blocked: censored-experiment"));
+    }
+
+    #[test]
+    fn learning_band_shows_adaptive_diagnosis_without_claiming_legacy_metrics() {
+        let mut status = dashboard_status();
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| line == "Adapt n/d"));
+        status.metrics.adaptive_depth = "reflex".into();
+        status.metrics.adaptive_strategy = "recalibrate".into();
+        status.metrics.adaptive_prediction_error = 0.25;
+        status.metrics.adaptive_quarantined = 2;
+        status.metrics.adaptive_exogenous_rejects = 3;
+        assert!(render_learning_band(&status)
+            .iter()
+            .any(|line| line == "Adapt reflex recalibrate err0.25 q2 rej3"));
     }
     #[test]
     fn foreground_row_distinguishes_sensor_unavailable_from_idle_and_legacy_unknown() {
