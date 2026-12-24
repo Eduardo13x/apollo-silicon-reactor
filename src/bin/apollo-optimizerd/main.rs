@@ -10357,7 +10357,6 @@ fn main() -> anyhow::Result<()> {
                 let cognitive_early_terminal_overflow;
                 let mut cognitive_mechanical_exceptions =
                     apollo_engine::engine::cognitive_contract::MechanicalExceptionCounts::default();
-                let mut admitted_markov_prewarm = None;
                 let mut admitted_markov_prewarm_context = None;
                 let (mut actions, _adaptive_projection_expected, adaptive_after) = if let Some((
                     planner_state,
@@ -10486,40 +10485,7 @@ fn main() -> anyhow::Result<()> {
                         }
                         if output.may_materialize {
                             adaptive_projection_expected = plan.decisions.len();
-                            admitted_markov_prewarm = plan.decisions.iter().find_map(|decision| {
-                                if decision.source
-                                    != apollo_engine::engine::cognitive_contract::NominationSource::Markov
-                                {
-                                    return None;
-                                }
-                                match &decision.intent {
-                                    apollo_engine::engine::cognitive_contract::UnifiedIntent::Prewarm(intent) => {
-                                        Some(intent.clone())
-                                    }
-                                    _ => None,
-                                }
-                            });
-                            admitted_markov_prewarm_context = plan.decisions.iter().find_map(|decision| {
-                                if decision.source
-                                    != apollo_engine::engine::cognitive_contract::NominationSource::Markov
-                                    || !matches!(
-                                        &decision.intent,
-                                        apollo_engine::engine::cognitive_contract::UnifiedIntent::Prewarm(_)
-                                    )
-                                {
-                                    return None;
-                                }
-                                apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
-                                    plan.identity,
-                                    decision.intent.clone(),
-                                    decision.support.clone(),
-                                    decision.expected.clone(),
-                                    decision.producer_probability,
-                                    decision.producer_confidence,
-                                    Some(decision.proposal_id),
-                                )
-                                .ok()
-                            });
+                            let first_plan_context = cycle_cognitive_contexts.len();
                             cycle_cognitive_contexts.extend(plan.decisions.iter().filter_map(
                                 |decision| {
                                     apollo_engine::engine::cognitive_contract::CognitiveDecisionContext::try_new_scored_with_proposal(
@@ -10547,18 +10513,20 @@ fn main() -> anyhow::Result<()> {
                                         cognitive_funnel_mismatch.saturating_add(1);
                                 }
                             }
-                            if let Some(context) = admitted_markov_prewarm_context.as_mut() {
-                                if let Some(outcome) =
-                                    materialization.outcomes.iter().find(|outcome| {
-                                        context.proposal_id() == Some(outcome.proposal_id)
-                                    })
-                                {
-                                    context.stamp_materialization(
-                                        outcome.materialization_id,
-                                        outcome.terminal_reason,
-                                    );
-                                }
-                            }
+                            // Markov is a side bridge, not an exception to
+                            // projection. Use only a receipt from this plan.
+                            admitted_markov_prewarm_context = cycle_cognitive_contexts
+                                .iter()
+                                .skip(first_plan_context)
+                                .find(|context| {
+                                    context.materialization_id().is_some()
+                                        && context.materialization_reason() == "materialized"
+                                        && matches!(
+                                            &context.intent,
+                                            apollo_engine::engine::cognitive_contract::UnifiedIntent::Prewarm(_)
+                                        )
+                                })
+                                .cloned();
                             if !materialization.reconciles(adaptive_projection_expected) {
                                 cognitive_funnel_mismatch =
                                     cognitive_funnel_mismatch.saturating_add(1);
@@ -10694,7 +10662,6 @@ fn main() -> anyhow::Result<()> {
                 };
                 let mut prewarm = daemon_markov_tick::apply_pending_prewarm(
                     markov_pending_prewarm,
-                    admitted_markov_prewarm.as_ref(),
                     admitted_markov_prewarm_context.as_ref(),
                     &state,
                     &collector,

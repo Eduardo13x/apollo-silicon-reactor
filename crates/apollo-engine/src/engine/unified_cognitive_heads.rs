@@ -771,14 +771,6 @@ impl UnifiedHeads {
                 estimate_decision(&nomination, uncertainty, action_authority);
             let (expected_cost, expected_risk) = action_cost_and_risk(&nomination.intent);
             let prudence_kappa = 1.5 - action_authority.get();
-            let conservative_lcb = conservative_utility_lcb(
-                probability,
-                confidence,
-                uncertainty,
-                prudence_kappa,
-                expected_cost,
-                expected_risk,
-            );
             let systemic_capped = if matches!(
                 route_decision(&nomination.intent, probability, confidence),
                 Some(DecisionRoute::Apply)
@@ -794,6 +786,14 @@ impl UnifiedHeads {
                         .max(RECOMMEND_PROBABILITY_FLOOR),
                 );
             }
+            let conservative_lcb = conservative_utility_lcb(
+                probability,
+                confidence,
+                uncertainty,
+                prudence_kappa,
+                expected_cost,
+                expected_risk,
+            );
             if uncertainty >= ABSTAIN_UNCERTAINTY {
                 push_rejection(&mut rejections, PlanRejection::UncertainContext);
                 if !push_abstention(
@@ -1202,7 +1202,7 @@ pub enum PlanRejection {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct DecisionCertificate {
+pub struct DecisionCertificate<'a> {
     pub proposal_id: ProposalId,
     pub source: crate::engine::cognitive_contract::NominationSource,
     pub expected_benefit: f32,
@@ -1213,7 +1213,46 @@ pub struct DecisionCertificate {
     pub conservative_utility_lcb: f32,
     pub route: DecisionRoute,
     pub withhold: Option<WithholdReason>,
-    pub support: BoundedSupportSet,
+    pub support: &'a BoundedSupportSet,
+}
+
+impl DecisionCertificate<'_> {
+    /// A planning score is not authority. Recheck policy and exact proposal
+    /// scope before either actuator bridge can be formed.
+    pub(crate) fn permits_projection(
+        &self,
+        decision: &UnifiedDecision,
+        plan_identity: crate::engine::cognitive_contract::CognitiveIdentity,
+    ) -> bool {
+        if self.proposal_id.identity != plan_identity
+            || self.route != DecisionRoute::Apply
+            || self.withhold.is_some()
+            || decision.floor_binding.is_some()
+            || !(0.5..=1.5).contains(&self.prudence_kappa)
+            || self.uncertainty >= ABSTAIN_UNCERTAINTY
+            || route_decision(
+                &decision.intent,
+                decision.probability.get(),
+                decision.confidence.get(),
+            ) != Some(DecisionRoute::Apply)
+        {
+            return false;
+        }
+        let (cost, risk) = action_cost_and_risk(&decision.intent);
+        let expected_lcb = conservative_utility_lcb(
+            decision.probability.get(),
+            decision.confidence.get(),
+            self.uncertainty,
+            self.prudence_kappa,
+            cost,
+            risk,
+        );
+        self.expected_cost == cost
+            && self.expected_risk == risk
+            && (self.conservative_utility_lcb - expected_lcb).abs() <= f32::EPSILON
+            && (matches!(decision.intent, UnifiedIntent::ProcessUnfreeze(_))
+                || (self.conservative_utility_lcb > 0.0 && expected_lcb > 0.0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1244,7 +1283,7 @@ pub struct UnifiedDecision {
 impl UnifiedDecision {
     /// Compact mathematical certificate for audit, causal attribution, and
     /// downstream verification (`U_c = B - C - R - kappa * sigma`).
-    pub fn certificate(&self) -> DecisionCertificate {
+    pub fn certificate(&self) -> DecisionCertificate<'_> {
         DecisionCertificate {
             proposal_id: self.proposal_id,
             source: self.source,
@@ -1256,7 +1295,7 @@ impl UnifiedDecision {
             conservative_utility_lcb: self.conservative_utility_lcb,
             route: self.route,
             withhold: self.withhold,
-            support: self.support.clone(),
+            support: &self.support,
         }
     }
 }
@@ -1657,7 +1696,7 @@ fn decision_quality(probability: f32, confidence: f32, uncertainty: f32) -> f32 
     probability * confidence * (1.0 - uncertainty).clamp(0.0, 1.0)
 }
 
-fn action_cost_and_risk(intent: &UnifiedIntent) -> (f32, f32) {
+pub(crate) fn action_cost_and_risk(intent: &UnifiedIntent) -> (f32, f32) {
     if matches!(intent, UnifiedIntent::ProcessUnfreeze(_)) {
         (0.0, 0.0)
     } else if is_disruptive(intent) {

@@ -69,3 +69,52 @@ ejecuto el workspace completo, replay integral, Shadow, ni gate C0.
 
 El mapa `graphify-out/GRAPH_REPORT.md` se consulto como indice de rutas. Las
 observaciones arriba se vinculan al codigo actual, no a la edad del grafo.
+
+## C0.6: validacion local de proyeccion
+
+Criterios congelados en `72737f8`. El commit que agrega esta seccion
+contiene exactamente el codigo evaluado. Sin sudo, servicio, despliegue,
+gates relajados, dependencias ni cambios de esquema persistido.
+
+- La utilidad del certificado se calcula con la probabilidad despues del
+  recorte contextual. Antes de emitir la proyeccion, se revalidan la identidad
+  exacta de propuesta, pisos, prudencia, costos/riesgo y coherencia del puntaje.
+  Un rechazo termina una sola vez, conservando `unsupported` o
+  `invalid-precondition` cuando corresponde. Unfreeze conserva su excepcion
+  de utilidad, sin eximir identidad, certificado ni autorizacion posterior.
+- Markov ya no despacha desde una nominacion seleccionada. Deriva la solicitud
+  lateral del contexto con proyeccion exitosa de ese plan; al consumirla
+  vuelve a comprobar la propuesta y el nacimiento exacto del destino.
+
+Una lane bajo el lock de Apollo. Rustc 1.88.0, perfil portable
+`adaptive-multicore`; tests del engine sin features adicionales. Fixtures
+deterministas, sin semilla, sin fuentes de produccion. Runner local de
+artefactos `scripts/run-test-executable.sh`.
+
+```bash
+source scripts/hardware-build-profile.sh
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="/bin/bash $APOLLO_SOURCE_ROOT/scripts/run-test-executable.sh"
+cargo test --offline --locked -j 2 -p apollo-engine --lib -- cognitive_model::tests:: unified_cognitive_heads::ux_expansion_tests:: execute_actions::pass21_native_prewrite_contract_tests:: freeze_saga_ numeric_sysctl_transaction --test-threads=1
+cargo test --offline --locked -j 2 -p apollo-engine --test actuation_funnel_terminals --test cognitive_core_unique_producer --test level3_mediator_disallowed_methods -- --test-threads=1
+cargo test --offline --locked -j 2 "${APOLLO_CARGO_FEATURE_ARGS[@]}" --bin apollo-optimizerd -- rejected_prewarm_keeps_the_decision_that_refused_it execution_rechecks_pressure_freshness_media_continuity_and_budget daemon_feature_gates::tests:: markov_member_rollback_requires_the_original_process_identity --test-threads=1
+```
+
+```text
+test result: ok. 38 passed; 0 failed; 0 ignored
+test result: ok. 31 passed; 0 failed; 0 ignored
+test result: ok. 18 passed; 0 failed; 0 ignored
+test result: ok. 4 passed; 0 failed; 0 ignored
+test result: ok. 8 passed; 0 failed; 0 ignored
+```
+
+La primera pasada de integracion detecto un cambio en el motivo terminal
+(`unsupported` se convertia en `policy-block`). Se corrigio el orden sin
+retirar la verificacion previa a la emision. La segunda pasada termino exit 0.
+`git diff --check` y `rustfmt --check` de los cuatro archivos Rust modificados
+terminaron exit 0. `cargo fmt --all -- --check` sigue informando una diferencia
+preexistente en la linea del match `Commands::Evaluate` del cliente; no se
+modifico ese archivo.
+
+La validacion local no prueba cobertura completa de WAL y restauracion,
+inyeccion fisica de caidas ni beneficio. Los escenarios reservados y C0
+completo no se ejecutaron.

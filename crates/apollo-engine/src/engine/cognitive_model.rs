@@ -1414,9 +1414,18 @@ impl CognitiveCore {
                     MaterializationDisposition::Expired
                 } else if let Some(disposition) = identity_block {
                     disposition
+                } else if decision.proposal_id.identity != plan.identity {
+                    MaterializationDisposition::InvalidPrecondition
                 } else {
                     let (action, disposition) = project_apply(&decision.intent, decision.source);
-                    if disposition == MaterializationDisposition::Materialized {
+                    if disposition != MaterializationDisposition::Materialized {
+                        disposition
+                    } else if !decision
+                        .certificate()
+                        .permits_projection(decision, plan.identity)
+                    {
+                        MaterializationDisposition::PolicyBlock
+                    } else {
                         let key = format!("{:?}", decision.intent.semantic_key());
                         if materialized_keys.iter().any(|seen| seen == &key) {
                             MaterializationDisposition::Duplicate
@@ -1427,8 +1436,6 @@ impl CognitiveCore {
                             }
                             disposition
                         }
-                    } else {
-                        disposition
                     }
                 };
             outcomes.push(MaterializationOutcome {
@@ -1929,19 +1936,27 @@ mod tests {
     }
 
     fn materialization_decision(
+        identity: crate::engine::cognitive_contract::CognitiveIdentity,
+        sequence: u32,
         intent: UnifiedIntent,
         source: crate::engine::cognitive_contract::NominationSource,
     ) -> crate::engine::unified_cognitive_heads::UnifiedDecision {
         let probability =
             crate::engine::cognitive_contract::BoundedProbability::try_new(0.90).unwrap();
+        let (expected_cost, expected_risk) =
+            crate::engine::unified_cognitive_heads::action_cost_and_risk(&intent);
+        let uncertainty = 0.05;
+        let conservative_utility_lcb =
+            crate::engine::unified_cognitive_heads::conservative_utility_lcb(
+                probability.get(),
+                probability.get(),
+                uncertainty,
+                1.0,
+                expected_cost,
+                expected_risk,
+            );
         crate::engine::unified_cognitive_heads::UnifiedDecision {
-            proposal_id: crate::engine::cognitive_contract::ProposalId::new(
-                crate::engine::cognitive_contract::CognitiveIdentity {
-                    world: crate::engine::world_state::WorldIdentity::default(),
-                    generation: GenerationId(0),
-                },
-                0,
-            ),
+            proposal_id: crate::engine::cognitive_contract::ProposalId::new(identity, sequence),
             intent,
             source,
             expected: crate::engine::cognitive_contract::ExpectedOutcome {
@@ -1954,20 +1969,21 @@ mod tests {
             producer_probability: probability,
             confidence: probability,
             producer_confidence: probability,
-            uncertainty: crate::engine::cognitive_contract::BoundedProbability::try_new(0.05)
-                .unwrap(),
-            conservative_utility_lcb: 0.72,
+            uncertainty: crate::engine::cognitive_contract::BoundedProbability::try_new(
+                uncertainty,
+            )
+            .unwrap(),
+            conservative_utility_lcb,
             prudence_kappa: 1.0,
-            expected_cost: 0.02,
-            expected_risk: 0.02,
+            expected_cost,
+            expected_risk,
             route: crate::engine::unified_cognitive_heads::DecisionRoute::Apply,
             withhold: None,
             floor_binding: None,
         }
     }
 
-    #[test]
-    fn every_selected_apply_gets_one_terminal_materialization_disposition() {
+    fn mixed_materialization_plan() -> UnifiedPlan {
         let boost =
             UnifiedIntent::from_root_action(&boost_action()).expect("boost is a typed intent");
         let unsupported =
@@ -1990,20 +2006,26 @@ mod tests {
             GenerationId(1),
         )
         .unwrap();
-        let plan = crate::engine::unified_cognitive_heads::UnifiedPlan {
+        crate::engine::unified_cognitive_heads::UnifiedPlan {
             identity,
             terminal_records: Vec::new(),
             terminal_overflow: None,
             decisions: vec![
                 materialization_decision(
+                    identity,
+                    0,
                     boost,
                     crate::engine::cognitive_contract::NominationSource::NativeTargeting,
                 ),
                 materialization_decision(
+                    identity,
+                    1,
                     prewarm,
                     crate::engine::cognitive_contract::NominationSource::Markov,
                 ),
                 materialization_decision(
+                    identity,
+                    2,
                     unsupported,
                     crate::engine::cognitive_contract::NominationSource::NativeTargeting,
                 ),
@@ -2021,8 +2043,12 @@ mod tests {
             candidate_capacity_dropped: 0,
             abstentions_dropped: 0,
             floor_gap: crate::engine::unified_cognitive_heads::ApplyFloorGap::default(),
-        };
+        }
+    }
 
+    #[test]
+    fn every_selected_apply_gets_one_terminal_materialization_disposition() {
+        let plan = mixed_materialization_plan();
         let report = CognitiveCore::materialize_unified_report(&plan);
         assert!(report.reconciles(3));
         assert_eq!(report.materialized_count(), 2);
@@ -2038,6 +2064,84 @@ mod tests {
             report.count(MaterializationDisposition::MaterializationError),
             0
         );
+    }
+
+    #[test]
+    fn invalid_certificates_cannot_project_root_or_markov_bridge() {
+        let run = |edit: fn(&mut crate::engine::unified_cognitive_heads::UnifiedDecision),
+                   expected: MaterializationDisposition| {
+            let mut plan = mixed_materialization_plan();
+            plan.decisions.truncate(2);
+            for decision in &mut plan.decisions {
+                edit(decision);
+            }
+            let report = CognitiveCore::materialize_unified_report(&plan);
+            assert!(report.reconciles(2));
+            assert_eq!(report.count(expected), 2, "{report:?}");
+            assert!(report.actions.is_empty());
+            assert_eq!(report.side_bridge_count(), 0);
+        };
+        for score in [0.0, -0.01, f32::NAN, f32::INFINITY, 0.95] {
+            let mut plan = mixed_materialization_plan();
+            plan.decisions[0].conservative_utility_lcb = score;
+            plan.decisions[1].conservative_utility_lcb = score;
+            assert_eq!(
+                CognitiveCore::materialize_unified_report(&plan)
+                    .count(MaterializationDisposition::PolicyBlock),
+                2
+            );
+        }
+        run(
+            |d| d.prudence_kappa = 0.0,
+            MaterializationDisposition::PolicyBlock,
+        );
+        run(
+            |d| d.expected_cost = 0.0,
+            MaterializationDisposition::PolicyBlock,
+        );
+        run(
+            |d| d.proposal_id.identity.world.session_revision += 1,
+            MaterializationDisposition::InvalidPrecondition,
+        );
+    }
+
+    #[test]
+    fn exact_unfreeze_certificate_preserves_recovery_without_positive_utility() {
+        use crate::engine::cognitive_contract::{BoundedProbability, NominationSource};
+        use crate::engine::unified_cognitive_heads::conservative_utility_lcb;
+
+        let mut plan = mixed_materialization_plan();
+        let restore = RootAction::UnfreezeProcess {
+            pid: 42,
+            name: "Editor".into(),
+            reason: "release owned freeze".into(),
+            decision_reason: DecisionReason::PressureContext,
+            start_sec: 10,
+            start_usec: 1,
+        };
+        let mut decision = materialization_decision(
+            plan.identity,
+            0,
+            UnifiedIntent::from_root_action(&restore).unwrap(),
+            NominationSource::NativeTargeting,
+        );
+        decision.uncertainty = BoundedProbability::try_new(0.85).unwrap();
+        decision.conservative_utility_lcb = conservative_utility_lcb(
+            decision.probability.get(),
+            decision.confidence.get(),
+            decision.uncertainty.get(),
+            decision.prudence_kappa,
+            decision.expected_cost,
+            decision.expected_risk,
+        );
+        assert!(decision.conservative_utility_lcb < 0.0);
+        plan.decisions = vec![decision];
+        assert!(matches!(
+            CognitiveCore::materialize_unified_report(&plan)
+                .actions
+                .as_slice(),
+            [RootAction::UnfreezeProcess { pid: 42, .. }]
+        ));
     }
 
     #[test]
@@ -2088,6 +2192,8 @@ mod tests {
             terminal_records: Vec::new(),
             terminal_overflow: None,
             decisions: vec![materialization_decision(
+                identity,
+                0,
                 named.clone(),
                 crate::engine::cognitive_contract::NominationSource::NativeTargeting,
             )],

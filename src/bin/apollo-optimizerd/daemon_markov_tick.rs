@@ -1710,11 +1710,15 @@ fn annotate_prewarm_event(
 
 fn block_if_prewarm_not_admitted(
     pending: &PendingMarkovPrewarm,
-    admitted: Option<&PrewarmIntent>,
     cognitive_context: Option<&CognitiveDecisionContext>,
     cycle: u64,
 ) -> Option<PrewarmApplication> {
-    if admitted.is_some_and(|intent| pending.matches_intent(intent)) {
+    if cognitive_context.is_some_and(|context| {
+        context.materialization_id().is_some()
+            && context.materialization_reason() == "materialized"
+            && context.proposal_id().is_some_and(|id| id.identity == context.identity)
+            && matches!(&context.intent, UnifiedIntent::Prewarm(intent) if pending.matches_intent(intent))
+    }) {
         return None;
     }
     let event = annotate_prewarm_event(
@@ -1722,7 +1726,7 @@ fn block_if_prewarm_not_admitted(
             pending.predicted_app.clone(),
             cycle,
             ActuatorDecisionOutcome::Blocked,
-            "CognitiveRuntime did not admit this exact Markov prewarm",
+            "CognitiveRuntime did not admit this exact Markov prewarm from a valid projection",
         ),
         cognitive_context,
         &pending.forecasts,
@@ -1804,7 +1808,6 @@ fn serve_admitted_markov_canary(
 #[allow(clippy::too_many_arguments)]
 pub fn apply_pending_prewarm(
     pending: Option<PendingMarkovPrewarm>,
-    admitted: Option<&PrewarmIntent>,
     cognitive_context: Option<&CognitiveDecisionContext>,
     state: &SharedState,
     collector: &SystemCollector,
@@ -1827,9 +1830,7 @@ pub fn apply_pending_prewarm(
             owner_member_births: Vec::new(),
         };
     };
-    if let Some(blocked) =
-        block_if_prewarm_not_admitted(&pending, admitted, cognitive_context, cycle)
-    {
+    if let Some(blocked) = block_if_prewarm_not_admitted(&pending, cognitive_context, cycle) {
         return blocked;
     }
     let application_block = if existing_lease {
@@ -3783,7 +3784,7 @@ mod tests {
             ),
             ttl_cycles: 12,
         });
-        let context = CognitiveDecisionContext::try_new_scored_with_proposal(
+        let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
             identity,
             intent,
             BoundedSupportSet::new(),
@@ -3798,7 +3799,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut blocked = block_if_prewarm_not_admitted(&pending, None, Some(&context), 31)
+        let mut blocked = block_if_prewarm_not_admitted(&pending, Some(&context), 31)
             .expect("an unadmitted prewarm is a terminal block");
         assert_eq!(blocked.admitted, 0);
         assert_eq!(
@@ -3817,16 +3818,22 @@ mod tests {
         assert!((event.proposal.predictions[0].expected_utility - (-0.25)).abs() < 1e-9);
         assert_ne!(event.outcome, ActuatorDecisionOutcome::Pending);
 
-        let matching = PrewarmIntent {
-            application_class: "Terminal".to_string(),
-            target: Some(
-                CognitiveProcessTarget::try_new(42, "Terminal".to_string(), 10, 1).unwrap(),
-            ),
-            ttl_cycles: 12,
+        assert!(block_if_prewarm_not_admitted(&pending, None, 31).is_some());
+        for rejected in ["expired", "policy-block", "invalid-precondition"] {
+            context.stamp_materialization(9, rejected);
+            assert!(block_if_prewarm_not_admitted(&pending, Some(&context), 31).is_some());
+        }
+
+        context.stamp_materialization(9, "materialized");
+        assert!(block_if_prewarm_not_admitted(&pending, Some(&context), 31).is_none());
+        let mut foreign_context = context.clone();
+        foreign_context.identity.world.session_revision += 1;
+        assert!(block_if_prewarm_not_admitted(&pending, Some(&foreign_context), 31).is_some());
+        let UnifiedIntent::Prewarm(ref mut intent) = context.intent else {
+            unreachable!()
         };
-        assert!(
-            block_if_prewarm_not_admitted(&pending, Some(&matching), Some(&context), 31).is_none()
-        );
+        intent.target.as_mut().unwrap().start_usec += 1;
+        assert!(block_if_prewarm_not_admitted(&pending, Some(&context), 31).is_some());
     }
 
     #[test]
