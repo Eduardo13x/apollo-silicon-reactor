@@ -10,7 +10,6 @@ use std::sync::atomic::Ordering;
 use apollo_engine::engine::actuation_broker::{
     ActuationBroker, ActuationRequest, BrokerContinuity, BrokerMode,
 };
-use apollo_engine::engine::audit_types::DecisionReason;
 use apollo_engine::engine::continuity::{
     ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
 };
@@ -28,7 +27,7 @@ use apollo_engine::engine::io_tiering::{apply_io_tier, IOTier};
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::mach_qos::{MachQoSManager, QoSAuditDisposition, SchedulingTier};
 use apollo_engine::engine::mediator::{
-    mediate, BlockReason, Effect, MachPolicyEffector, MachPolicyKind, PreCondition, SignalEffector,
+    mediate, BlockReason, Effect, MachPolicyEffector, MachPolicyKind, PreCondition,
 };
 use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::safety::is_protected_name;
@@ -36,8 +35,7 @@ use apollo_engine::engine::thermal_interrupt::{
     ResourceInterruptActuationWindow, ResourceInterruptProposal, ResourceInterruptProposalBatch,
     ResourceInterruptUnfreezeReason,
 };
-use apollo_engine::engine::types::{CapabilityReport, FreezeSource, FrozenEntry, RootAction};
-use chrono::Utc;
+use apollo_engine::engine::types::{CapabilityReport, FreezeSource, FrozenEntry};
 
 const MIGRATION_OWNER: &str = "thermal: E-core migration";
 
@@ -137,6 +135,10 @@ pub struct ResourceInterruptExecutor<'a> {
     pub cycle: u64,
     pub memory_pressure: f64,
     pub continuity_guardian: &'a mut ContinuityGuardian,
+    pub saga_authority: Option<&'a (
+        apollo_engine::engine::external_anchor_client::ExternalAnchorClient,
+        [u8; 32],
+    )>,
 }
 
 impl ResourceInterruptExecutor<'_> {
@@ -502,96 +504,16 @@ impl ResourceInterruptExecutor<'_> {
             );
         }
 
-        let mut frozen: HashSet<u32> = self
-            .state
-            .frozen_state
-            .lock_recover()
-            .keys()
-            .copied()
-            .collect();
-        let (learned_protected, learned_interactive) = {
-            let policy = self.state.policy.lock_recover();
-            (
-                policy.learned_policy.protected_patterns.clone(),
-                policy.learned_policy.interactive_patterns.clone(),
-            )
-        };
-
-        // Sentinel freeze historically meant one SIGSTOP. Keep that exact
-        // surface while using the broker's safety, identity, and saga path;
-        // scheduling migration has its own independently receipted proposal.
-        let mut freeze_caps = self.caps.clone();
-        freeze_caps.can_memorystatus = false;
-        freeze_caps.can_taskpolicy = false;
-        let execution =
-            ActuationBroker::from_runtime(&freeze_caps, false).execute(ActuationRequest {
-                actions: vec![RootAction::FreezeProcess {
-                    pid,
-                    name: identity.name.clone(),
-                    reason: "resource interrupt emergency".to_string(),
-                    decision_reason: DecisionReason::CriticalBypass,
-                    start_sec: identity.start_sec,
-                    start_usec: identity.start_usec,
-                }],
-                caps: &freeze_caps,
-                journal_path: self.journal_path,
-                frozen: &mut frozen,
-                learned_protected: learned_protected.as_slice(),
-                learned_interactive: learned_interactive.as_slice(),
-                qos_mgr: None,
-                async_commands: None,
-                memory_pressure: self.memory_pressure,
-                thrashing_score: 0.0,
-                coalition_guard: None,
-                cpu_pegged_fraction: 0.0,
-                continuity: BrokerContinuity::Guarded {
-                    guardian: self.continuity_guardian,
-                    purpose: AuthorityPurpose::Normal,
-                },
-            });
-        let broker_event = execution.outcomes.decision_events.as_slice().first();
-        let outcome = broker_event
-            .map(|event| event.outcome)
-            .unwrap_or(ActuatorDecisionOutcome::Failed);
-        let detail = broker_event
-            .map(|event| event.detail.clone())
-            .unwrap_or_else(|| "actuation broker returned no freeze receipt".to_string());
-
-        if execution.outcomes.newly_frozen_pids.contains(&pid) {
-            let original_jetsam_priority = execution
-                .outcomes
-                .newly_frozen_identity
-                .iter()
-                .find(|(frozen_pid, _, _, _)| *frozen_pid == pid)
-                .and_then(|(_, _, _, priority)| *priority);
-            self.state
-                .resource_interrupt
-                .interrupt_frozen_pids
-                .lock_recover()
-                .insert(pid);
-            let mut frozen_state = self.state.frozen_state.lock_recover();
-            frozen_state.insert(
-                pid,
-                FrozenEntry {
-                    frozen_at: Utc::now(),
-                    source: FreezeSource::Sentinel,
-                    pressure_at_freeze: self.memory_pressure,
-                    process_name: Some(identity.name),
-                    start_sec: identity.start_sec,
-                    start_usec: Some(identity.start_usec),
-                    original_jetsam_priority,
-                },
-            );
-            write_frozen_state(self.frozen_state_path, &frozen_state);
-            self.state
-                .resource_interrupt
-                .total_frozen
-                .fetch_add(1, Ordering::Relaxed);
-            let mut metrics = self.state.metrics.lock_recover();
-            metrics.metrics.freezes_applied = metrics.metrics.freezes_applied.saturating_add(1);
-        }
-
-        self.single(ACTION_KEY, pid, outcome, detail)
+        // Live freeze requires a consumed cognitive permit and a durable exact
+        // restoration capability. This interrupt lane has no retained
+        // nomination, so it fails closed instead of issuing SIGSTOP.
+        let _ = identity;
+        self.single(
+            ACTION_KEY,
+            pid,
+            ActuatorDecisionOutcome::Blocked,
+            "durable-saga-freeze-authorization-required",
+        )
     }
 
     fn restore_scheduling(
@@ -918,30 +840,6 @@ impl ResourceInterruptExecutor<'_> {
             );
         }
 
-        let effect = Effect::SigCont {
-            pid,
-            start_sec: identity.start_sec,
-        };
-        let precondition = PreCondition {
-            pid_identity: Some((pid, identity.start_sec, identity.start_usec)),
-            ..PreCondition::default()
-        };
-        if let Err(blocker) = self.continuity_guardian.authorize_direct_effect(
-            ActionRisk::Restorative,
-            DirectActionTarget {
-                pid,
-                start_sec: identity.start_sec,
-                start_usec: identity.start_usec,
-            },
-            AuthorityPurpose::Restore,
-        ) {
-            return self.single(
-                action_key,
-                pid,
-                ActuatorDecisionOutcome::Blocked,
-                format!("continuity-guardian:{}", blocker.as_str()),
-            );
-        }
         if !identity.is_still_valid() {
             if apollo_engine::engine::daemon_helpers::frozen_birth_definitively_stale(
                 pid,
@@ -957,36 +855,105 @@ impl ResourceInterruptExecutor<'_> {
                 "process changed before SIGCONT",
             );
         }
-        match mediate(&effect, &precondition, &SignalEffector) {
-            Ok(receipt) if receipt.applied_count > 0 => {
-                self.finish_unfreeze(pid, entry.as_ref());
-                self.state
-                    .resource_interrupt
-                    .total_recoveries
-                    .fetch_add(1, Ordering::Relaxed);
-                let mut metrics = self.state.metrics.lock_recover();
-                metrics.metrics.unfreezes_applied =
-                    metrics.metrics.unfreezes_applied.saturating_add(1);
-                self.single(
+
+        let mut frozen: HashSet<u32> = self
+            .state
+            .frozen_state
+            .lock_recover()
+            .keys()
+            .copied()
+            .collect();
+        let (learned_protected, learned_interactive) = {
+            let policy = self.state.policy.lock_recover();
+            (
+                policy.learned_policy.protected_patterns.clone(),
+                policy.learned_policy.interactive_patterns.clone(),
+            )
+        };
+        let directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_absolute());
+        let action = match (self.saga_authority, directory.as_ref()) {
+            (Some((_, key)), Some(directory)) => {
+                match apollo_engine::engine::durable_restore::load_restore_action(
+                    directory,
+                    pid,
+                    identity.start_sec,
+                    identity.start_usec,
+                    key,
+                ) {
+                    Ok(action) => action,
+                    Err(_) => {
+                        return self.single(
+                            action_key,
+                            pid,
+                            ActuatorDecisionOutcome::Failed,
+                            "durable restore capability unavailable",
+                        );
+                    }
+                }
+            }
+            _ => {
+                return self.single(
                     action_key,
                     pid,
-                    ActuatorDecisionOutcome::Reverted,
-                    "verified SIGCONT applied",
-                )
+                    ActuatorDecisionOutcome::Failed,
+                    "durable-saga-unfreeze-authorization-required",
+                );
             }
-            Ok(_) => self.single(
-                action_key,
-                pid,
-                ActuatorDecisionOutcome::NoOp,
-                "SIGCONT produced no mutation",
-            ),
-            Err(error) => self.single(
-                action_key,
-                pid,
-                mediator_outcome(&error),
-                format!("SIGCONT failed: {error:?}"),
-            ),
+        };
+        let request = ActuationRequest {
+            actions: vec![action],
+            caps: self.caps,
+            journal_path: self.journal_path,
+            frozen: &mut frozen,
+            learned_protected: learned_protected.as_slice(),
+            learned_interactive: learned_interactive.as_slice(),
+            qos_mgr: None,
+            async_commands: None,
+            memory_pressure: self.memory_pressure,
+            thrashing_score: 0.0,
+            coalition_guard: None,
+            cpu_pegged_fraction: 0.0,
+            continuity: BrokerContinuity::Guarded {
+                guardian: self.continuity_guardian,
+                purpose: AuthorityPurpose::Restore,
+            },
+        };
+        let broker = ActuationBroker::from_runtime(self.caps, self.dry_run);
+        let execution = if self.dry_run || broker.mode() != BrokerMode::InProcessRoot {
+            broker.execute(request)
+        } else {
+            let directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute());
+            match (self.saga_authority, directory) {
+                (Some((client, key)), Some(directory)) => {
+                    broker.execute_mechanical_durable(request, &directory, client, key)
+                }
+                _ => broker.execute_restore_only(request),
+            }
+        };
+        let broker_event = execution.outcomes.decision_events.as_slice().first();
+        let outcome = broker_event
+            .map(|event| event.outcome)
+            .unwrap_or(ActuatorDecisionOutcome::Failed);
+        let detail = broker_event
+            .map(|event| event.detail.clone())
+            .unwrap_or_else(|| "actuation broker returned no unfreeze receipt".to_string());
+        if matches!(
+            outcome,
+            ActuatorDecisionOutcome::Applied | ActuatorDecisionOutcome::Reverted
+        ) {
+            self.finish_unfreeze(pid, entry.as_ref());
+            self.state
+                .resource_interrupt
+                .total_recoveries
+                .fetch_add(1, Ordering::Relaxed);
+            let mut metrics = self.state.metrics.lock_recover();
+            metrics.metrics.unfreezes_applied = metrics.metrics.unfreezes_applied.saturating_add(1);
         }
+        self.single(action_key, pid, outcome, detail)
     }
 
     fn finish_unfreeze(&self, pid: u32, entry: Option<&FrozenEntry>) {

@@ -275,10 +275,15 @@ fn malformed_or_noncanonical_gate_keys_cannot_gain_suppression_on_restore() {
     let json = serde_json::to_value(&state).unwrap();
     assert!(json["gate_memory"][0].get("compiled_key").is_none());
     let key = json["gate_memory"][0]["key"].as_str().unwrap();
+    assert!(
+        key.bytes().all(|b| b.is_ascii_hexdigit()),
+        "gate keys must be canonical binary hex, not JSON"
+    );
     for changed in [
         format!("{key} "),
-        key.replace("\"boost\"", "\"unknown-action\""),
+        format!("00{key}"),
         "{".to_string(),
+        serde_json::to_string(&intent().semantic_key()).unwrap(),
     ] {
         let mut corrupt = json.clone();
         corrupt["gate_memory"][0]["key"] = serde_json::json!(changed);
@@ -293,7 +298,7 @@ fn malformed_or_noncanonical_gate_keys_cannot_gain_suppression_on_restore() {
         );
     }
     let mut oversized = json.clone();
-    oversized["gate_memory"][0]["key"] = serde_json::json!("x".repeat(2049));
+    oversized["gate_memory"][0]["key"] = serde_json::json!("x".repeat(4097));
     let restored: UnifiedLearningState = serde_json::from_value(oversized).unwrap();
     assert!(restored.validate().is_err());
     let mut injected = json;

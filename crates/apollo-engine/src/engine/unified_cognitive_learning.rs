@@ -38,7 +38,7 @@ struct ProcessedDecision {
     decision_id: crate::engine::decision_ledger::DecisionId,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GateOutcome {
     Admitted,
     Blocked,
@@ -50,13 +50,13 @@ pub enum GateOutcome {
     NoOp,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AttributionQuality {
     Local,
     ImportedOrUnknown,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LearningEpisode {
     pub identity: CognitiveIdentity,
     pub decision_id: crate::engine::decision_ledger::DecisionId,
@@ -85,13 +85,13 @@ pub struct LearningEpisode {
     pub execution_result: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredEffect {
     pub utility_delta: f32,
     pub confidence: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct RlcdOutcomeFeedback {
     pub objective: ActuatorObjective,
     pub horizon_cycles: u64,
@@ -102,6 +102,30 @@ pub struct RlcdOutcomeFeedback {
     /// Objective-independent utility after subtracting natural no-action drift.
     pub utility: f32,
     pub quality: f32,
+}
+
+impl LearningEpisode {
+    /// Closed binary v2 contract. The independent structural decoder rejects
+    /// missing/extra bytes, nonfinite IEEE-754 fields and unknown schema tags.
+    /// Legacy JSON v1 is intentionally not eligible for new causal advancement.
+    pub fn commitment_bytes(&self) -> Result<Vec<u8>, &'static str> {
+        let frame = super::canonical_binary::encode(self)?;
+        let mut bytes = b"apollo-learning-episode-frame-v2\0".to_vec();
+        bytes.extend_from_slice(&frame);
+        Ok(bytes)
+    }
+
+    /// Independently parses the binary frame and compares every field against
+    /// the retained original. An arbitrary rehashed candidate is insufficient.
+    pub fn verifies_original_frame(&self, frame: &[u8]) -> bool {
+        frame
+            .strip_prefix(b"apollo-learning-episode-frame-v2\0")
+            .is_some_and(|candidate| {
+                super::canonical_binary::verify_original(self, candidate).is_ok()
+                    && super::canonical_binary_decode::decode::<LearningEpisode>(candidate)
+                        .is_ok_and(|decoded| decoded == *self)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -667,6 +691,9 @@ pub struct HeadUpdate {
 /// store owns versioning later; this value makes a failed update atomic now.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedLearningState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) resource_responses:
+        Option<super::model_calibration::expert_memory::resources::DurableResponses>,
     action_authority: f32,
     representation_observations: u64,
     #[serde(default, deserialize_with = "deserialize_processed_decisions")]
@@ -798,6 +825,7 @@ where
 impl Default for UnifiedLearningState {
     fn default() -> Self {
         Self {
+            resource_responses: None,
             action_authority: DEFAULT_ACTION_AUTHORITY,
             representation_observations: 0,
             processed_decisions: VecDeque::with_capacity(MAX_PROCESSED_DECISIONS),
@@ -1116,6 +1144,9 @@ impl UnifiedLearningState {
     }
 
     pub fn validate(&self) -> Result<(), &'static str> {
+        if self.resource_responses.as_ref().is_some_and(|r| !r.valid()) {
+            return Err("invalid durable resource responses");
+        }
         if !self.action_authority.is_finite()
             || !(0.0..=1.0).contains(&self.action_authority)
             || self.processed_decisions.len() > MAX_PROCESSED_DECISIONS
@@ -1166,7 +1197,7 @@ impl UnifiedLearningState {
         let mut gate_keys = std::collections::HashSet::with_capacity(self.gate_memory.len());
         for record in &self.gate_memory {
             if record.key.is_empty()
-                || record.key.len() > 2048
+                || record.key.len() > 4096
                 || record.streak == 0
                 || record.total == 0
                 || u32::from(record.streak) > record.total
@@ -1193,6 +1224,9 @@ impl UnifiedLearningState {
         generation: GenerationId,
         id: crate::engine::decision_ledger::DecisionId,
     ) {
+        if self.has_processed(generation, id) {
+            return;
+        }
         if self.processed_decisions.len() >= MAX_PROCESSED_DECISIONS {
             self.processed_decisions.pop_front();
         }
@@ -1260,6 +1294,7 @@ impl UnifiedLearningState {
             evidence_identity: None,
             compiled: RlcdCompiledBounds::default(),
         });
+        let before = record.clone();
         let first_observation = record.observations == 0;
         record.observations = record.observations.saturating_add(1);
         // The calibrated binary target is host usefulness. The narrow actuator
@@ -1304,6 +1339,9 @@ impl UnifiedLearningState {
         record.last_sequence = self.rlcd_sequence;
         record.evidence_identity = Some(newest_identity);
         record.compile_bounds();
+        if !verifies_rlcd_numeric_transition(&before, &record, feedback, predicted_effectiveness) {
+            return Err("independent rlcd mathematical verification failed");
+        }
         self.rlcd_memory.push_back(record);
         Ok(())
     }
@@ -1375,20 +1413,36 @@ impl UnifiedLearningState {
     }
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
 fn intent_gate_key(intent: &UnifiedIntent) -> Option<String> {
-    let key = serde_json::to_string(&intent.semantic_key()).ok()?;
-    (key.len() <= 2048).then_some(key)
+    let bytes = crate::engine::canonical_binary::encode(&intent.semantic_key()).ok()?;
+    let key = hex_encode(&bytes);
+    (key.len() <= 4096).then_some(key)
 }
 
 fn compile_gate_key(key: &str) -> Option<Arc<IntentSemanticKey>> {
-    if key.len() > 2048 {
+    if key.len() > 4096 {
         return None;
     }
-    let mut compiled: IntentSemanticKey = serde_json::from_str(key).ok()?;
+    // Historical JSON gate keys are not recertified as current binary evidence.
+    let bytes = hex_decode(key)?;
+    let mut compiled: IntentSemanticKey =
+        crate::engine::canonical_binary_decode::decode(&bytes).ok()?;
     restore_gate_discriminants(&mut compiled);
-    // Preserve exact legacy matching: malformed or noncanonical JSON must not
-    // acquire a suppression capability by being normalized during restore.
-    (serde_json::to_string(&compiled).ok()?.as_str() == key).then(|| Arc::new(compiled))
+    (crate::engine::canonical_binary::encode(&compiled).ok()? == bytes).then(|| Arc::new(compiled))
 }
 
 fn restore_gate_discriminants(key: &mut IntentSemanticKey) {
@@ -1538,6 +1592,114 @@ fn validate_rlcd_feedback(feedback: RlcdOutcomeFeedback) -> Result<(), &'static 
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UnifiedLearner;
+
+/// Reverse-check the staged sufficient statistics independently of the
+/// mutating RLCD observer. Preserve the specified IEEE operation order.
+fn verifies_rlcd_numeric_transition(
+    before: &RlcdMemoryRecord,
+    after: &RlcdMemoryRecord,
+    feedback: RlcdOutcomeFeedback,
+    prediction: Option<f32>,
+) -> bool {
+    if validate_rlcd_feedback(feedback).is_err()
+        || prediction.is_some_and(|p| !p.is_finite() || !(0.0..=1.0).contains(&p))
+    {
+        return false;
+    }
+    let useful = feedback.utility > 0.0;
+    let weight = feedback.quality.clamp(0.0, 1.0);
+    let (mut positive, mut negative) = if useful {
+        (before.effective_mass + weight, before.ineffective_mass)
+    } else {
+        (before.effective_mass, before.ineffective_mass + weight)
+    };
+    let total = positive + negative;
+    if total > RLCD_EVIDENCE_MASS_CAP {
+        let factor = RLCD_EVIDENCE_MASS_CAP / total;
+        positive *= factor;
+        negative *= factor;
+    }
+    let alpha = (RLCD_EMA_ALPHA * weight).clamp(0.01, RLCD_EMA_ALPHA);
+    let ema = |previous: f32, sample: f32| {
+        if before.observations == 0 {
+            sample
+        } else {
+            alpha * sample + (1.0 - alpha) * previous
+        }
+    };
+    let (brier, count) = match prediction {
+        None => (before.brier_ema, before.brier_count),
+        Some(p) => {
+            let error = (p - if useful { 1.0 } else { 0.0 }).powi(2).clamp(0.0, 1.0);
+            let average = if before.brier_count == 0 {
+                error
+            } else {
+                RLCD_EMA_ALPHA * error + (1.0 - RLCD_EMA_ALPHA) * before.brier_ema
+            };
+            (average, before.brier_count.saturating_add(1))
+        }
+    };
+    let equal = |a: f32, b: f32| a.is_finite() && b.is_finite() && a.to_bits() == b.to_bits();
+    let a = positive + 1.0;
+    let b = negative + 1.0;
+    let n = a + b;
+    let probability =
+        (a / n + RLCD_ONE_SIDED_Z * ((a * b) / (n * n * (n + 1.0))).sqrt()).clamp(0.0, 1.0);
+    let confidence = if count >= RLCD_MIN_OBSERVATIONS {
+        (1.0 - brier).clamp(0.50, 1.0)
+    } else {
+        1.0
+    };
+    after.observations == before.observations.saturating_add(1)
+        && after.useful_observations == before.useful_observations.saturating_add(u32::from(useful))
+        && after.harmful_observations
+            == before
+                .harmful_observations
+                .saturating_add(u32::from(feedback.utility < 0.0))
+        && equal(after.effective_mass, positive)
+        && equal(after.ineffective_mass, negative)
+        && equal(after.utility_ema, ema(before.utility_ema, feedback.utility))
+        && equal(after.quality_ema, ema(before.quality_ema, feedback.quality))
+        && equal(after.brier_ema, brier)
+        && after.brier_count == count
+        && equal(after.compiled.probability_ceiling, probability)
+        && equal(after.compiled.confidence_ceiling, confidence)
+}
+
+/// Independently check the numerical authority transition before publishing
+/// the staged learning state. Compare IEEE representations, not tolerances.
+fn verifies_authority_transition(
+    before: f32,
+    after: f32,
+    delta: f32,
+    effect: Option<MeasuredEffect>,
+    feedback: Option<RlcdOutcomeFeedback>,
+) -> bool {
+    let expected_delta = match effect {
+        None => 0.0,
+        Some(effect) => {
+            let lesson = feedback.map_or(effect.utility_delta, |value| value.utility);
+            if !lesson.is_finite()
+                || !effect.confidence.is_finite()
+                || !(0.0..=1.0).contains(&effect.confidence)
+            {
+                return false;
+            }
+            (lesson.min(0.0) * effect.confidence * 0.05).clamp(-0.05, 0.0)
+        }
+    };
+    let expected_after = if effect.is_some() {
+        (before + expected_delta).clamp(0.0, 1.0)
+    } else {
+        before
+    };
+    before.is_finite()
+        && (0.0..=1.0).contains(&before)
+        && delta.to_bits() == expected_delta.to_bits()
+        && after.to_bits() == expected_after.to_bits()
+        && after <= before
+}
+
 impl UnifiedLearner {
     pub fn close(&self, episode: LearningEpisode) -> Result<HeadUpdate, &'static str> {
         let gate_context = match episode.gate {
@@ -1628,6 +1790,15 @@ impl UnifiedLearner {
             )?;
         }
         next.validate()?;
+        if !verifies_authority_transition(
+            state.action_authority,
+            next.action_authority,
+            update.authority_delta,
+            update.actuator_effect,
+            episode.rlcd_feedback,
+        ) {
+            return Err("independent learning authority verification failed");
+        }
         *state = next;
         Ok(update)
     }
@@ -1635,6 +1806,99 @@ impl UnifiedLearner {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn independent_rlcd_verifier_rejects_mutated_statistics() {
+        use super::*;
+        let feedback = RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 10,
+            pressure_before: 0.5,
+            effective: true,
+            utility: 0.5,
+            quality: 0.5,
+        };
+        let before = RlcdMemoryRecord {
+            key: RlcdMemoryKey {
+                family: RlcdActionFamily::ProcessBoost,
+                objective: feedback.objective,
+                pressure: RlcdPressureBand::Moderate,
+                horizon: RlcdHorizonBand::Sec5,
+            },
+            observations: 0,
+            useful_observations: 0,
+            harmful_observations: 0,
+            effective_mass: 0.0,
+            ineffective_mass: 0.0,
+            utility_ema: 0.0,
+            quality_ema: 0.0,
+            brier_ema: 0.0,
+            brier_count: 0,
+            last_sequence: 1,
+            evidence_identity: None,
+            compiled: RlcdCompiledBounds::default(),
+        };
+        let mut after = before.clone();
+        after.observations = 1;
+        after.useful_observations = 1;
+        after.effective_mass = 0.5;
+        after.utility_ema = 0.5;
+        after.quality_ema = 0.5;
+        after.brier_ema = 0.25;
+        after.brier_count = 1;
+        after.compile_bounds();
+        assert!(verifies_rlcd_numeric_transition(
+            &before,
+            &after,
+            feedback,
+            Some(0.5)
+        ));
+        let mut forged = after.clone();
+        forged.effective_mass = f32::from_bits(0.5f32.to_bits() + 1);
+        assert!(!verifies_rlcd_numeric_transition(
+            &before,
+            &forged,
+            feedback,
+            Some(0.5)
+        ));
+        forged = after.clone();
+        forged.brier_ema = 0.0;
+        assert!(!verifies_rlcd_numeric_transition(
+            &before,
+            &forged,
+            feedback,
+            Some(0.5)
+        ));
+        forged = after.clone();
+        forged.compiled.confidence_ceiling = 0.9;
+        assert!(!verifies_rlcd_numeric_transition(
+            &before,
+            &forged,
+            feedback,
+            Some(0.5)
+        ));
+        forged = after;
+        forged.harmful_observations = 1;
+        assert!(!verifies_rlcd_numeric_transition(
+            &before,
+            &forged,
+            feedback,
+            Some(0.5)
+        ));
+    }
+    #[test]
+    fn independent_authority_verifier_rejects_forged_transition() {
+        use super::verifies_authority_transition;
+        assert!(verifies_authority_transition(0.5, 0.5, 0.0, None, None));
+        assert!(!verifies_authority_transition(0.5, 0.6, 0.0, None, None));
+        assert!(!verifies_authority_transition(0.5, 0.5, -0.01, None, None));
+        assert!(!verifies_authority_transition(
+            0.5,
+            f32::from_bits(0.5f32.to_bits() - 1),
+            0.0,
+            None,
+            None
+        ));
+    }
     use super::{
         authoritative_actuator_gold, curated_actuator_tier, AttributionQuality, GateOutcome,
         LearningEpisode, MeasuredEffect, RlcdOutcomeFeedback, UnifiedLearner, UnifiedLearningState,
@@ -1755,6 +2019,112 @@ mod tests {
             execution_id: None,
             execution_result: String::new(),
         }
+    }
+
+    #[test]
+    fn episode_commitment_preserves_float_bits_and_rejects_nonfinite() {
+        let mut e = waiting_episode(GateOutcome::Expired);
+        e.predicted_effectiveness = Some(0.0);
+        let original = e.commitment_bytes().unwrap();
+        assert_eq!(original, e.clone().commitment_bytes().unwrap());
+        e.predicted_effectiveness = Some(-0.0);
+        assert_ne!(original, e.commitment_bytes().unwrap());
+        e.predicted_effectiveness = Some(f32::NAN);
+        assert!(e.commitment_bytes().is_err());
+    }
+
+    #[test]
+    fn episode_binary_commits_nested_fields_and_denies_legacy_frames() {
+        let episode = waiting_episode(GateOutcome::Expired);
+        let frame = episode.commitment_bytes().unwrap();
+        assert!(episode.verifies_original_frame(&frame));
+        assert!(!episode.verifies_original_frame(b"apollo-learning-episode-frame-v1\0{}"));
+        let mut altered = episode.clone();
+        altered.identity.world.revision += 1;
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.decision_id = DecisionId(19);
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        if let UnifiedIntent::ProcessBoost(ref mut intent) = altered.proposed {
+            intent.target.name.push('x');
+        }
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.terminal_reason.push('x');
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.gate = GateOutcome::Failed;
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.materialization_id = Some(1);
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.effect = Some(MeasuredEffect {
+            utility_delta: -0.0,
+            confidence: 0.75,
+        });
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered = episode.clone();
+        altered.rlcd_feedback = Some(RlcdOutcomeFeedback {
+            objective: ActuatorObjective::Responsiveness,
+            horizon_cycles: 2,
+            pressure_before: 0.1,
+            effective: true,
+            utility: -0.0,
+            quality: 0.75,
+        });
+        assert!(!episode.verifies_original_frame(&altered.commitment_bytes().unwrap()));
+        altered.rlcd_feedback.as_mut().unwrap().quality = f32::INFINITY;
+        assert!(altered.commitment_bytes().is_err());
+    }
+
+    #[test]
+    fn nested_learning_contracts_are_canonical_binary_and_reject_forgeries() {
+        let episode = waiting_episode(GateOutcome::Expired);
+        let frame = episode.commitment_bytes().unwrap();
+        assert!(frame.starts_with(b"apollo-learning-episode-frame-v2\0APCB\0\x01"));
+        assert_eq!(frame, episode.clone().commitment_bytes().unwrap());
+
+        for contract in [
+            crate::engine::canonical_binary::encode(&GateOutcome::Admitted).unwrap(),
+            crate::engine::canonical_binary::encode(&AttributionQuality::Local).unwrap(),
+            crate::engine::canonical_binary::encode(&MeasuredEffect {
+                utility_delta: -0.0,
+                confidence: 0.75,
+            })
+            .unwrap(),
+            crate::engine::canonical_binary::encode(&RlcdOutcomeFeedback {
+                objective: ActuatorObjective::Responsiveness,
+                horizon_cycles: 2,
+                pressure_before: 0.1,
+                effective: true,
+                utility: -0.0,
+                quality: 0.75,
+            })
+            .unwrap(),
+        ] {
+            crate::engine::canonical_binary::verify(&contract).unwrap();
+        }
+
+        let mut truncated = frame.clone();
+        truncated.pop();
+        assert!(!episode.verifies_original_frame(&truncated));
+        let mut extended = frame.clone();
+        extended.push(0);
+        assert!(!episode.verifies_original_frame(&extended));
+        assert!(!episode.verifies_original_frame(b"apollo-learning-episode-frame-v1\0{}"));
+
+        let mut altered = episode.clone();
+        altered.tier = EvidenceTier::Gold;
+        altered.attribution = AttributionQuality::Local;
+        altered.execution_result = "applied".into();
+        altered.admission_id = Some(2);
+        altered.execution_id = Some(3);
+        let forged = altered.commitment_bytes().unwrap();
+        let _recomputed = crate::engine::proof_chain::sha256(&forged);
+        assert!(!episode.verifies_original_frame(&forged));
+        assert!(episode.verifies_original_frame(&frame));
     }
 
     #[test]

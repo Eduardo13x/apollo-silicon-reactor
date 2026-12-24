@@ -267,6 +267,29 @@ fn an_eligible_apply_is_materialized_before_admission_can_see_it() {
         stamped.materialization_id(),
         Some(report.outcomes[0].materialization_id)
     );
+    let mut withheld_context = admitted_contexts[0].clone();
+    assert!(
+        apollo_engine::engine::cognitive_model::restamp_authority_withhold(
+            &mut withheld_context,
+            apollo_engine::engine::cognitive_model::SAGA_AUTHORITY_UNCONFIGURED,
+        )
+    );
+    assert_eq!(
+        withheld_context.materialization_id(),
+        Some(report.outcomes[0].materialization_id)
+    );
+    assert_eq!(
+        apollo_engine::engine::cognitive_model::materialization_terminal_detail(
+            withheld_context.materialization_reason()
+        ),
+        Some(apollo_engine::engine::cognitive_model::SAGA_AUTHORITY_UNCONFIGURED)
+    );
+    assert_eq!(
+        apollo_engine::engine::cognitive_model::classify_post_admission_stop(
+            withheld_context.materialization_reason()
+        ),
+        None
+    );
     assert_eq!(stamped.admission_reason(), "admitted");
     assert_eq!(stamped.execution_result(), "applied");
     let admission_id = stamped.admission_id().unwrap();
@@ -717,7 +740,10 @@ fn hosted_root_families_project_without_lowering_floors() {
         NominationSource::SysctlGovernor,
         UnifiedIntent::KernelTuning(KernelTuningIntent {
             key: "kern.maxfiles".into(),
-            value: "1024".into(),
+            // Exact RootAction bytes must equal the authorized intent.
+            // 1024 is below this sysctl's safe minimum and would be clamped
+            // to 65536, which requires a fresh decision/authorization.
+            value: "65536".into(),
             rationale: IntentRationale {
                 reason: "catalog".into(),
                 decision_reason: DecisionReason::PressureContext,
@@ -733,6 +759,29 @@ fn hosted_root_families_project_without_lowering_floors() {
         report.actions[0],
         apollo_engine::engine::types::RootAction::SetSysctl(_)
     ));
+    let unsafe_tuning = scored(
+        &state,
+        NominationSource::SysctlGovernor,
+        UnifiedIntent::KernelTuning(KernelTuningIntent {
+            key: "kern.maxfiles".into(),
+            value: "1024".into(),
+            rationale: IntentRationale {
+                reason: "catalog".into(),
+                decision_reason: DecisionReason::PressureContext,
+            },
+        }),
+        0.80,
+        444,
+    );
+    let unsafe_plan = plan(&state, vec![unsafe_tuning]);
+    assert_eq!(unsafe_plan.decisions.len(), 1);
+    let unsafe_report = CognitiveCore::materialize_unified_report(&unsafe_plan);
+    assert!(unsafe_report.actions.is_empty());
+    assert_eq!(
+        unsafe_report.outcomes[0].disposition,
+        MaterializationDisposition::PolicyBlock,
+        "a clamp that changes bytes cannot inherit an existing authorization"
+    );
 
     let quiet = scored(
         &state,
@@ -1157,6 +1206,7 @@ fn every_materialization_disposition_has_its_own_counter() {
     ];
     let report = UnifiedMaterializationReport {
         actions: Vec::new(),
+        action_proposals: Vec::new(),
         outcomes: dispositions
             .into_iter()
             .enumerate()

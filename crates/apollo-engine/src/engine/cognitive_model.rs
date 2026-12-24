@@ -39,7 +39,7 @@ pub const COGNITIVE_CONTRACT: u8 = 8;
 /// host's actuation seams. Selection and recommendation are upstream; this
 /// enum exists so an Apply can never disappear between those stages and
 /// dispatch without an explicit reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MaterializationDisposition {
     Materialized,
     Duplicate,
@@ -80,7 +80,7 @@ impl MaterializationDisposition {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MaterializationOutcome {
     pub proposal_id: crate::engine::cognitive_contract::ProposalId,
     pub intent: UnifiedIntent,
@@ -122,6 +122,7 @@ fn intent_family(intent: &UnifiedIntent) -> &'static str {
 pub struct UnifiedMaterializationReport {
     pub actions: Vec<RootAction>,
     pub outcomes: Vec<MaterializationOutcome>,
+    pub action_proposals: Vec<crate::engine::cognitive_contract::ProposalId>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -250,6 +251,77 @@ pub enum PostAdmissionStop {
     QueueSuperseded,
 }
 
+/// Adaptive projection succeeded, but Saga authority is absent. The action
+/// must not enter the real queue, and the withhold is a named resolution.
+pub const SAGA_AUTHORITY_UNCONFIGURED: &str = "saga-authority-unconfigured";
+/// Authority is configured, but the retained pre-effect inputs are missing.
+pub const SAGA_PRE_EFFECT_UNAVAILABLE: &str = "saga-pre-effect-unavailable";
+/// Authority is configured, and pre-effect publication was rejected.
+pub const SAGA_PRE_EFFECT_REJECTED: &str = "saga-pre-effect-rejected";
+
+/// Terminal of one materialized adaptive action at the Saga commit seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdaptiveCommitTerminal {
+    Commit,
+    Withhold(&'static str),
+}
+
+/// Decide whether a materialized adaptive action may enter the execution
+/// queue. Dry-run may still simulate when authority is absent. A live daemon
+/// without authority withholds. Publication failure is a withhold, not a
+/// reconciliation mismatch.
+pub fn adaptive_commit_terminal(
+    authority_configured: bool,
+    dry_run: bool,
+    publication_available: bool,
+    publication_accepted: bool,
+) -> AdaptiveCommitTerminal {
+    if !authority_configured {
+        return if dry_run {
+            AdaptiveCommitTerminal::Commit
+        } else {
+            AdaptiveCommitTerminal::Withhold(SAGA_AUTHORITY_UNCONFIGURED)
+        };
+    }
+    if !publication_available {
+        AdaptiveCommitTerminal::Withhold(SAGA_PRE_EFFECT_UNAVAILABLE)
+    } else if publication_accepted {
+        AdaptiveCommitTerminal::Commit
+    } else {
+        AdaptiveCommitTerminal::Withhold(SAGA_PRE_EFFECT_REJECTED)
+    }
+}
+
+/// True when materialized adaptive actions cannot progress to an effect
+/// because authority is absent. The named withhold is the exit from that
+/// cycle; executing without authority is not.
+pub fn authorization_cycle_unresolved(
+    authority_configured: bool,
+    materialized_root_actions: u64,
+    committed_root_actions: u64,
+    named_withholds: u64,
+) -> bool {
+    !authority_configured
+        && materialized_root_actions > 0
+        && committed_root_actions.saturating_add(named_withholds) != materialized_root_actions
+}
+
+/// Replace a successful projection stamp with the later authority withhold.
+/// The materialization id stays the same so the proposal keeps one identity.
+pub fn restamp_authority_withhold(
+    context: &mut crate::engine::cognitive_contract::CognitiveDecisionContext,
+    reason: &str,
+) -> bool {
+    let Some(materialization_id) = context.materialization_id() else {
+        return false;
+    };
+    if context.materialization_reason() != "materialized" || reason.is_empty() {
+        return false;
+    }
+    context.stamp_materialization(materialization_id, reason);
+    context.materialization_reason() == reason
+}
+
 /// A floor-passing nomination that did not materialize already has its
 /// terminal. `None` means the projection did materialize, so a missing queue
 /// entry is a later stop. Any other reason stays a materialization terminal
@@ -271,6 +343,9 @@ pub fn materialization_terminal_detail(reason: &str) -> Option<&'static str> {
         "materialization-error" => Some("materialization-error"),
         "expired" => Some("expired"),
         "other" => Some("other"),
+        SAGA_AUTHORITY_UNCONFIGURED => Some(SAGA_AUTHORITY_UNCONFIGURED),
+        SAGA_PRE_EFFECT_UNAVAILABLE => Some(SAGA_PRE_EFFECT_UNAVAILABLE),
+        SAGA_PRE_EFFECT_REJECTED => Some(SAGA_PRE_EFFECT_REJECTED),
         _ => Some("materialization-unstamped"),
     }
 }
@@ -750,6 +825,31 @@ impl UnifiedMaterializationReport {
 
     pub fn reconciles(&self, selected_apply: usize) -> bool {
         self.outcomes.len() == selected_apply
+            && self.action_proposals.len() == self.actions.len()
+            && self
+                .action_proposals
+                .iter()
+                .enumerate()
+                .all(|(index, proposal)| {
+                    !self.action_proposals[..index].contains(proposal)
+                        && self
+                            .outcomes
+                            .iter()
+                            .filter(|outcome| {
+                                outcome.proposal_id == *proposal
+                                    && outcome.disposition
+                                        == MaterializationDisposition::Materialized
+                            })
+                            .count()
+                            == 1
+                })
+            && self.actions.len() <= self.materialized_count()
+            && self.outcomes.iter().enumerate().all(|(index, outcome)| {
+                u32::try_from(index).ok() == Some(outcome.decision_index)
+                    && outcome.materialization_id
+                        == materialization_id(outcome.input_revision, outcome.decision_index)
+                    && outcome.terminal_reason == outcome.disposition.as_str()
+            })
     }
 }
 
@@ -771,6 +871,22 @@ fn materialization_identity_block(
 
 fn process_target_ok(target: &crate::engine::cognitive_contract::CognitiveProcessTarget) -> bool {
     target.pid != 0 && !target.name.is_empty()
+}
+
+/// Independent reverse verification of a projected root or side-bridge action.
+fn verifies_apply_projection(
+    intent: &UnifiedIntent,
+    source: NominationSource,
+    action: Option<&RootAction>,
+) -> bool {
+    match action {
+        Some(action) => intent.verifies_root_projection(action),
+        None => {
+            matches!(intent, UnifiedIntent::Prewarm(_))
+                && source == NominationSource::Markov
+                && intent.validate().is_ok()
+        }
+    }
 }
 
 fn project_apply(
@@ -1405,6 +1521,7 @@ impl CognitiveCore {
         let mut actions = Vec::with_capacity(plan.decisions.len());
         let mut outcomes = Vec::with_capacity(plan.decisions.len());
         let mut materialized_keys = Vec::new();
+        let mut action_proposals = Vec::new();
         let identity_block = materialization_identity_block(plan.identity, current);
         for (decision_index, decision) in plan.decisions.iter().enumerate() {
             let disposition =
@@ -1423,6 +1540,11 @@ impl CognitiveCore {
                     } else if !decision
                         .certificate()
                         .permits_projection(decision, plan.identity)
+                        || !verifies_apply_projection(
+                            &decision.intent,
+                            decision.source,
+                            action.as_ref(),
+                        )
                     {
                         MaterializationDisposition::PolicyBlock
                     } else {
@@ -1433,6 +1555,7 @@ impl CognitiveCore {
                             materialized_keys.push(key);
                             if let Some(action) = action {
                                 actions.push(action);
+                                action_proposals.push(decision.proposal_id);
                             }
                             disposition
                         }
@@ -1453,7 +1576,11 @@ impl CognitiveCore {
                 disposition,
             });
         }
-        UnifiedMaterializationReport { actions, outcomes }
+        UnifiedMaterializationReport {
+            actions,
+            outcomes,
+            action_proposals,
+        }
     }
 
     /// Native heads from [`SharedZ`] + teachers + packed perception.
@@ -1841,6 +1968,42 @@ pub fn publish_legacy_teachers(
 }
 
 #[cfg(test)]
+mod independent_projection_tests {
+    use super::*;
+    use crate::engine::audit_types::DecisionReason;
+
+    #[test]
+    fn substituted_root_and_missing_root_are_rejected() {
+        let action = RootAction::ToggleSpotlight {
+            enabled: true,
+            reason: "authorized".into(),
+            decision_reason: DecisionReason::PressureContext,
+        };
+        let intent = UnifiedIntent::from_root_action(&action).unwrap();
+        let substituted = RootAction::ToggleSpotlight {
+            enabled: false,
+            reason: "authorized".into(),
+            decision_reason: DecisionReason::PressureContext,
+        };
+        assert!(verifies_apply_projection(
+            &intent,
+            NominationSource::Markov,
+            Some(&action)
+        ));
+        assert!(!verifies_apply_projection(
+            &intent,
+            NominationSource::Markov,
+            Some(&substituted)
+        ));
+        assert!(!verifies_apply_projection(
+            &intent,
+            NominationSource::Markov,
+            None
+        ));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::audit_types::DecisionReason;
@@ -1897,6 +2060,9 @@ mod tests {
             "materialization-error",
             "expired",
             "other",
+            SAGA_AUTHORITY_UNCONFIGURED,
+            SAGA_PRE_EFFECT_UNAVAILABLE,
+            SAGA_PRE_EFFECT_REJECTED,
         ] {
             assert_eq!(materialization_terminal_detail(reason), Some(reason));
             assert_eq!(classify_post_admission_stop(reason), None);
@@ -1913,6 +2079,29 @@ mod tests {
             classify_post_admission_stop("materialization-unstamped"),
             None
         );
+        assert_eq!(
+            adaptive_commit_terminal(false, false, false, false),
+            AdaptiveCommitTerminal::Withhold(SAGA_AUTHORITY_UNCONFIGURED)
+        );
+        assert_eq!(
+            adaptive_commit_terminal(false, true, false, false),
+            AdaptiveCommitTerminal::Commit
+        );
+        assert_eq!(
+            adaptive_commit_terminal(true, false, true, true),
+            AdaptiveCommitTerminal::Commit
+        );
+        assert_eq!(
+            adaptive_commit_terminal(true, false, false, false),
+            AdaptiveCommitTerminal::Withhold(SAGA_PRE_EFFECT_UNAVAILABLE)
+        );
+        assert_eq!(
+            adaptive_commit_terminal(true, false, true, false),
+            AdaptiveCommitTerminal::Withhold(SAGA_PRE_EFFECT_REJECTED)
+        );
+        assert!(!authorization_cycle_unresolved(false, 3, 0, 3));
+        assert!(authorization_cycle_unresolved(false, 3, 0, 0));
+        assert!(!authorization_cycle_unresolved(true, 3, 3, 0));
     }
 
     #[test]

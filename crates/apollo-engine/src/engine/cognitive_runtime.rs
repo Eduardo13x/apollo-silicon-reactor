@@ -421,6 +421,7 @@ fn valid_positive_metric(value: f32) -> bool {
 #[derive(Debug, Clone)]
 pub struct CognitiveCycleOutput {
     pub plan: Option<UnifiedPlan>,
+    pub retained_nominations: Vec<ActionNomination>,
     /// Bounded source-level terminals for failures before the planner can run.
     /// Missing world state has no ProposalId; sequence/source still make the
     /// rejected input count and cause observable without retaining payloads.
@@ -664,6 +665,11 @@ impl CognitiveRuntime {
 
     pub fn decide(&mut self, request: CognitiveRequest) -> CognitiveCycleOutput {
         self.begin_cycle();
+        let committed_resource_history = self.learning.resource_responses.as_ref();
+        let resource_history_ready = committed_resource_history.is_none()
+            || self
+                .resources
+                .consume_committed_history(committed_resource_history);
         let CognitiveRequest {
             state,
             factors,
@@ -674,6 +680,7 @@ impl CognitiveRuntime {
             performance_awareness,
             canary_eligible,
         } = request;
+        let state = if resource_history_ready { state } else { None };
         self.status.nominations_seen = self.status.nominations_seen.saturating_add(
             nominations
                 .len()
@@ -691,6 +698,7 @@ impl CognitiveRuntime {
             );
             return CognitiveCycleOutput {
                 plan: None,
+                retained_nominations: Vec::new(),
                 early_terminals,
                 early_terminal_overflow,
                 may_materialize: false,
@@ -711,6 +719,7 @@ impl CognitiveRuntime {
             );
             return CognitiveCycleOutput {
                 plan: None,
+                retained_nominations: Vec::new(),
                 early_terminals,
                 early_terminal_overflow,
                 may_materialize: false,
@@ -731,6 +740,7 @@ impl CognitiveRuntime {
             );
             return CognitiveCycleOutput {
                 plan: None,
+                retained_nominations: Vec::new(),
                 early_terminals,
                 early_terminal_overflow,
                 may_materialize: false,
@@ -753,6 +763,7 @@ impl CognitiveRuntime {
                 );
                 return CognitiveCycleOutput {
                     plan: None,
+                    retained_nominations: Vec::new(),
                     early_terminals,
                     early_terminal_overflow,
                     may_materialize: false,
@@ -777,6 +788,7 @@ impl CognitiveRuntime {
             );
             return CognitiveCycleOutput {
                 plan: None,
+                retained_nominations: Vec::new(),
                 early_terminals,
                 early_terminal_overflow,
                 may_materialize: false,
@@ -850,6 +862,7 @@ impl CognitiveRuntime {
                 );
                 return CognitiveCycleOutput {
                     plan: None,
+                    retained_nominations: Vec::new(),
                     early_terminals,
                     early_terminal_overflow,
                     may_materialize: false,
@@ -865,6 +878,11 @@ impl CognitiveRuntime {
         self.performance_awareness = performance_awareness;
         self.current_world = Some(state.identity.world);
         let nominations_considered = nominations.len();
+        let retained_nominations = nominations
+            .iter()
+            .take(super::unified_cognitive_heads::MAX_ACTION_NOMINATIONS)
+            .cloned()
+            .collect();
         let plan =
             self.heads
                 .plan_with_nomination_authorities(&state, factors, nominations, &authorities);
@@ -944,6 +962,7 @@ impl CognitiveRuntime {
             || matches!(self.rollout, CognitiveRollout::Canary) && canary_eligible;
         CognitiveCycleOutput {
             plan: Some(plan),
+            retained_nominations,
             early_terminals: Vec::new(),
             early_terminal_overflow: 0,
             may_materialize,
@@ -971,7 +990,7 @@ impl CognitiveRuntime {
         )
     }
 
-    pub fn observe(&mut self, episode: LearningEpisode) -> Result<(), &'static str> {
+    fn validate_learning_scope(&mut self, episode: &LearningEpisode) -> Result<(), &'static str> {
         if episode.decision_id.0 == 0 {
             return Err("learning-decision-id-zero");
         }
@@ -1010,6 +1029,109 @@ impl CognitiveRuntime {
         {
             return Err("duplicate-learning-episode");
         }
+        Ok(())
+    }
+
+    /// Durable learning entrypoint. The trusted outcome producer must verify
+    /// the exact episode against the authenticated outcome commitment; a
+    /// caller-supplied unverified digest is not sufficient.
+    /// On ambiguous CAS failure, recover the committed state before retrying.
+    pub fn observe_durable<S: super::causal_saga_consumption::AnchorCas>(
+        &mut self,
+        episode: LearningEpisode,
+        directory: &std::path::Path,
+        store: &S,
+        expected: &super::causal_saga::AuthenticatedAnchor,
+        evidence: super::causal_saga::Digest,
+        key: &super::causal_saga::Digest,
+        response: Option<expert_memory::resources::ResponseSample>,
+        verify_outcome: impl FnOnce(&LearningEpisode, &super::causal_saga::AuthenticatedAnchor) -> bool,
+    ) -> Result<
+        super::causal_saga::AuthenticatedAnchor,
+        super::unified_learning_publication::PublicationError<S::Error>,
+    > {
+        use super::unified_learning_publication::PublicationError;
+        self.validate_learning_scope(&episode)
+            .map_err(PublicationError::Invalid)?;
+        if expected.stage != super::causal_saga::SagaStage::Outcome
+            || !expected.verifies(key)
+            || !verify_outcome(&episode, expected)
+        {
+            return Err(PublicationError::Invalid(
+                "learning-outcome-binding-mismatch",
+            ));
+        }
+        let mut staged_resources = self.resources.clone();
+        let resource_responses = if let Some(sample) = response {
+            if !staged_resources.accepts_sample(&sample, episode.decision_id) {
+                return Err(PublicationError::Invalid(
+                    "resource sample lineage mismatch",
+                ));
+            }
+            staged_resources.learn_accepted(sample.clone());
+            if !self
+                .resources
+                .verifies_response_update(&sample, &staged_resources)
+            {
+                return Err(PublicationError::Invalid(
+                    "resource response mathematical verification failed",
+                ));
+            }
+            staged_resources.durable_responses()
+        } else {
+            None
+        };
+        let (update, anchor) = match self.learner.apply_durable(
+            &mut self.learning,
+            episode,
+            directory,
+            store,
+            expected,
+            evidence,
+            key,
+            resource_responses,
+        ) {
+            Ok(value) => value,
+            Err(error) => {
+                if matches!(&error, PublicationError::Invalid("actuator learning requires materialization, admission, and execution lineage")) {
+                    self.status.learning_lineage_rejected =
+                        self.status.learning_lineage_rejected.saturating_add(1);
+                }
+                return Err(error);
+            }
+        };
+        self.resources = staged_resources;
+        if update.actuator_effect.is_some() {
+            self.status.effects = self.status.effects.saturating_add(1);
+        }
+        Ok(anchor)
+    }
+
+    /// Recover the authenticated publication before accepting another episode.
+    pub fn recover_durable_learning<S: super::causal_saga_consumption::AnchorCas>(
+        &mut self,
+        directory: &std::path::Path,
+        store: &S,
+        key: &super::causal_saga::Digest,
+    ) -> Result<(), super::unified_learning_publication::PublicationError<S::Error>> {
+        self.learning = super::unified_learning_publication::recover_global_learning(
+            directory,
+            store,
+            self.generation.id,
+            key,
+        )?;
+        self.restore_committed_resource_responses();
+        Ok(())
+    }
+
+    pub fn restore_committed_resource_responses(&mut self) {
+        let _ = self
+            .resources
+            .consume_committed_history(self.learning.resource_responses.as_ref());
+    }
+
+    pub fn observe(&mut self, episode: LearningEpisode) -> Result<(), &'static str> {
+        self.validate_learning_scope(&episode)?;
         let decision_id = episode.decision_id;
         let update = match self.learner.apply(&mut self.learning, episode) {
             Ok(update) => update,

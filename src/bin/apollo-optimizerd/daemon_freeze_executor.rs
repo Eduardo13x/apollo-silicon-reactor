@@ -13,14 +13,15 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use apollo_engine::engine::continuity::ContinuityGuardian;
 use apollo_engine::engine::daemon_helpers::{
-    should_rotate_oldest, should_unfreeze, unfreeze_outcome_events, unfreeze_pids_verified_outcome,
-    write_frozen_state,
+    should_rotate_oldest, should_unfreeze, unfreeze_outcome_events, write_frozen_state,
 };
 use apollo_engine::engine::daemon_state::{MetricsState, SharedState};
 use apollo_engine::engine::decision_ledger::CycleDecisionEvents;
 use apollo_engine::engine::fluidity::FluidityState;
 use apollo_engine::engine::lock_ext::LockRecover;
+use apollo_engine::engine::types::CapabilityReport;
 use apollo_engine::engine::types::RootAction;
 use chrono::Utc;
 
@@ -42,6 +43,11 @@ pub fn run_ttl_unfreeze_sweep(
     cycle: u64,
     decision_events: &mut CycleDecisionEvents,
     metrics: &mut MetricsState,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    continuity_guardian: &mut ContinuityGuardian,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) {
     let now = Utc::now();
     let interrupt_pids = state
@@ -51,7 +57,7 @@ pub fn run_ttl_unfreeze_sweep(
         .ok()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let mut frozen_state = state.frozen_state.lock_recover();
+    let frozen_state = state.frozen_state.lock_recover();
     let total_frozen = frozen_state.len();
     let mut expired: Vec<u32> = frozen_state
         .iter()
@@ -77,11 +83,21 @@ pub fn run_ttl_unfreeze_sweep(
         }
     }
     if !expired.is_empty() {
-        let entries = expired
+        let entries: HashMap<u32, apollo_engine::engine::types::FrozenEntry> = expired
             .iter()
             .filter_map(|pid| frozen_state.get(pid).cloned().map(|entry| (*pid, entry)))
             .collect();
-        let outcome = unfreeze_pids_verified_outcome(&entries);
+        drop(frozen_state);
+        let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+            &entries,
+            state,
+            caps,
+            journal_path,
+            dry_run,
+            continuity_guardian,
+            saga_authority,
+        );
+        let mut frozen_state = state.frozen_state.lock_recover();
         for pid in outcome.forgettable_pids() {
             frozen_state.remove(&pid);
         }

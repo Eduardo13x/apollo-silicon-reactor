@@ -4814,6 +4814,30 @@ pub fn wire_enriched_telemetry(
     m.metrics.self_eval_quality = inputs.cognitive_state.self_evaluator.evaluator_trust();
     m.metrics.reptile_cached_workloads = inputs.cognitive_state.reptile.cached_workloads();
     m.metrics.drift_early_warning = inputs.lctx.outcome_tracker.drift_detector.early_warning();
+    m.metrics.adaptive_depth = inputs.cognitive_state.adaptive.depth().as_str().to_string();
+    m.metrics.adaptive_deficient_engine = inputs
+        .cognitive_state
+        .adaptive
+        .diagnosis()
+        .deficient
+        .clone()
+        .unwrap_or_default();
+    m.metrics.adaptive_strategy = inputs
+        .cognitive_state
+        .adaptive
+        .diagnosis()
+        .strategy
+        .as_str()
+        .to_string();
+    m.metrics.adaptive_knowledge_units = inputs.cognitive_state.adaptive.knowledge_units() as u64;
+    m.metrics.adaptive_quarantined = inputs.cognitive_state.adaptive.quarantined();
+    m.metrics.adaptive_exogenous_rejects = inputs.cognitive_state.adaptive.exogenous_rejects();
+    m.metrics.adaptive_curriculum_regime = inputs
+        .cognitive_state
+        .adaptive
+        .curriculum_regime()
+        .unwrap_or(0);
+    m.metrics.adaptive_prediction_error = inputs.cognitive_state.adaptive.prediction_error_ema();
     // Causal QoS upgrades this cycle (FreezeProcess → ThrottleProcess).
     m.metrics.causal_qos_upgrades_cycle = inputs.causal_qos_upgrades_cycle;
     // Predictive thermal state from ThermalManager (previously discarded).

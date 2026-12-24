@@ -4,8 +4,8 @@
 //! [Fowler 2004] Strangler Fig — pure move, no semantic change.
 //!
 //! ## Responsibilities
-//! - Phase3/Phase4: SIGSTOP background processes before hardware throttles (5-10°C ahead)
-//! - Cooled: SIGCONT processes frozen by thermal (hysteresis via ThermalBailout)
+//! - Phase3/Phase4: nominate FreezeProcess candidates for CognitiveCore
+//! - Cooled: durable saga unfreeze of processes frozen by thermal
 //!
 //! ## Safety
 //! - `freeze_is_permitted` is the single freeze chokepoint [Saltzer & Kaashoek 2009]
@@ -13,19 +13,15 @@
 //!
 //! ## Ordering invariant
 //! Must run AFTER thermal_action is computed (thermal_bailout.evaluate()) and BEFORE
-//! the main decide_actions pass (thermal_frozen PIDs visible to downstream dedup).
+//! CognitiveCore planning so nominations can enter the accumulator.
 
 #![allow(clippy::too_many_arguments)]
 
 use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;
-use apollo_engine::engine::continuity::{
-    ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, DirectActionTarget,
-};
-use apollo_engine::engine::daemon_helpers::{
-    unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state,
-};
+use apollo_engine::engine::continuity::ContinuityGuardian;
+use apollo_engine::engine::daemon_helpers::{unfreeze_outcome_events, write_frozen_state};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
@@ -36,8 +32,8 @@ use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::protection_lineage::{freeze_forbidden_pids, LineageSample};
 use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::thermal_bailout::ThermalAction;
+use apollo_engine::engine::types::CapabilityReport;
 use apollo_engine::engine::types::{FreezeSource, FrozenEntry};
-use chrono::Utc;
 
 /// Apply thermal pre-throttle freeze or unfreeze for this cycle.
 ///
@@ -52,9 +48,18 @@ use chrono::Utc;
 ///   freeze candidate skipped here is `record_blocked` so the learning
 ///   loop can later infer (counterfactually) whether the block was a
 ///   missed opportunity. SHADOW-MODE-ONLY signal.
+#[derive(Debug, Clone)]
+pub struct ThermalFreezeCandidate {
+    pub pid: u32,
+    pub name: String,
+    pub start_sec: u64,
+    pub start_usec: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct ThermalFreezeOutput {
     pub decision_events: CycleDecisionEvents,
+    pub freeze_candidates: Vec<ThermalFreezeCandidate>,
 }
 
 fn thermal_freeze_event(
@@ -84,6 +89,10 @@ pub fn run_thermal_freeze(
     outcome_tracker: &mut OutcomeTracker,
     continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> ThermalFreezeOutput {
     let mut output = ThermalFreezeOutput::default();
     if thermal_action.freeze_background || thermal_action.freeze_all_non_critical {
@@ -121,8 +130,8 @@ pub fn run_thermal_freeze(
                 .collect::<Vec<_>>(),
             &policy_protected,
         );
-        let mut frozen_guard = state.frozen_state.lock_recover();
-        let mut thermal_frozen = 0u32;
+        let frozen_guard = state.frozen_state.lock_recover();
+        let mut thermal_nominated = 0u32;
         let cpu_threshold: f32 = if thermal_action.freeze_all_non_critical {
             100.0 // Phase4: no CPU filter
         } else {
@@ -185,7 +194,7 @@ pub fn run_thermal_freeze(
                 ));
                 continue;
             }
-            if thermal_frozen >= 80 {
+            if thermal_nominated >= 80 {
                 output.decision_events.push(thermal_freeze_event(
                     pid_u32,
                     &name,
@@ -205,27 +214,6 @@ pub fn run_thermal_freeze(
                 ));
                 continue;
             };
-            if let Err(blocker) = continuity_guardian.authorize_direct_effect(
-                ActionRisk::Disruptive,
-                DirectActionTarget {
-                    pid: pid_u32,
-                    start_sec: identity.start_sec,
-                    start_usec: identity.start_usec,
-                },
-                AuthorityPurpose::Normal,
-            ) {
-                output.decision_events.push(thermal_freeze_event(
-                    pid_u32,
-                    &name,
-                    cycle,
-                    ActuatorDecisionOutcome::Blocked,
-                    blocker.as_str(),
-                ));
-                if blocker == ContinuityBlocker::DisruptiveSettling {
-                    break;
-                }
-                continue;
-            }
             if !identity.is_still_valid() {
                 output.decision_events.push(thermal_freeze_event(
                     pid_u32,
@@ -236,44 +224,20 @@ pub fn run_thermal_freeze(
                 ));
                 continue;
             }
-            if unsafe { libc::kill(pid_u32 as i32, libc::SIGSTOP) } == 0 {
-                frozen_guard.insert(
-                    pid_u32,
-                    FrozenEntry {
-                        frozen_at: Utc::now(),
-                        source: FreezeSource::ThermalPreThrottle,
-                        pressure_at_freeze: memory_pressure,
-                        process_name: Some(name.clone()),
-                        start_sec: identity.start_sec,
-                        start_usec: Some(identity.start_usec),
-                        original_jetsam_priority: None,
-                    },
-                );
-                thermal_frozen += 1;
-                output.decision_events.push(thermal_freeze_event(
-                    pid_u32,
-                    &name,
-                    cycle,
-                    ActuatorDecisionOutcome::Applied,
-                    "SIGSTOP applied",
-                ));
-            } else {
-                output.decision_events.push(thermal_freeze_event(
-                    pid_u32,
-                    &name,
-                    cycle,
-                    ActuatorDecisionOutcome::Failed,
-                    "SIGSTOP failed",
-                ));
-            }
-        }
-        if thermal_frozen > 0 {
-            write_frozen_state(frozen_state_path, &frozen_guard);
-            state.metrics.lock_recover().metrics.freezes_applied += thermal_frozen as u64;
-            println!(
-                "[thermal] Phase {:?}: froze {} background processes (pre-throttle)",
-                thermal_action.phase, thermal_frozen
-            );
+            output.freeze_candidates.push(ThermalFreezeCandidate {
+                pid: pid_u32,
+                name: name.clone(),
+                start_sec: identity.start_sec,
+                start_usec: identity.start_usec,
+            });
+            thermal_nominated = thermal_nominated.saturating_add(1);
+            output.decision_events.push(thermal_freeze_event(
+                pid_u32,
+                &name,
+                cycle,
+                ActuatorDecisionOutcome::Blocked,
+                "cognitive freeze nomination; dispatch owns FreezeProcess",
+            ));
         }
         drop(frozen_guard);
     } else {
@@ -287,7 +251,15 @@ pub fn run_thermal_freeze(
                 .collect()
         };
         if !thermal_frozen_entries.is_empty() {
-            let outcome = unfreeze_pids_verified_outcome(&thermal_frozen_entries);
+            let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+                &thermal_frozen_entries,
+                state,
+                caps,
+                journal_path,
+                dry_run,
+                continuity_guardian,
+                saga_authority,
+            );
             output
                 .decision_events
                 .extend_buffer(&unfreeze_outcome_events(

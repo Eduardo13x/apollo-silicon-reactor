@@ -1,6 +1,10 @@
 //! Read-only paired forecast evaluation. Keep only additive, anonymous counters
 //! between reads. Missing wire fields must never look like a measured zero.
 use anyhow::{bail, ensure, Context, Result};
+use apollo_engine::engine::causal_saga::{AuthenticatedAnchor, Digest, SagaStage};
+use apollo_engine::engine::causal_saga_journal;
+use apollo_engine::engine::causal_saga_replay;
+use apollo_engine::engine::proof_chain::{verify_sequence, ChainLink, ProofChain};
 use apollo_engine::engine::protocol::DaemonRequest;
 use serde::Deserialize;
 use std::io::{self, Write};
@@ -249,6 +253,67 @@ impl Snapshot {
             })
             .collect()
     }
+
+    /// Canonical byte encoding using exact integer and IEEE-754 bit patterns
+    /// so any 1-bit change in a counter, loss, or scope breaks the proof chain.
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + self.rows.len() * 80);
+        out.extend_from_slice(b"apollo-eval-snapshot-v1\0");
+        out.extend_from_slice(&self.cycle.to_le_bytes());
+        out.extend_from_slice(&self.scope.epoch.to_le_bytes());
+        out.extend_from_slice(&self.scope.since.to_le_bytes());
+        out.extend_from_slice(&self.scope.revision.to_le_bytes());
+        match self.scope.generation {
+            Some(g) => {
+                out.push(1);
+                out.extend_from_slice(&g.to_le_bytes());
+            }
+            None => out.push(0),
+        }
+        match &self.scope.last_wake {
+            Some(w) => {
+                out.push(1);
+                out.extend_from_slice(&(w.len() as u32).to_le_bytes());
+                out.extend_from_slice(w.as_bytes());
+            }
+            None => out.push(0),
+        }
+        out.extend_from_slice(&(self.rows.len() as u32).to_le_bytes());
+        for (name, a) in &self.rows {
+            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            for v in [a.pairs, a.changed, a.wins, a.losses] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for f in [
+                a.baseline_error,
+                a.changed_baseline_error,
+                a.changed_pick_error,
+            ] {
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        out
+    }
+}
+
+fn build_snapshot_chain(snapshots: &[Snapshot]) -> Result<(Vec<ChainLink>, Vec<Vec<u8>>, String)> {
+    let mut chain = ProofChain::new();
+    let mut links = Vec::with_capacity(snapshots.len());
+    let mut payloads = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        let bytes = snap.canonical_bytes();
+        let link = chain.append(&bytes).context("error al encadenar lectura")?;
+        links.push(link);
+        payloads.push(bytes);
+    }
+    let head = verify_sequence(links.iter().zip(payloads.iter().map(Vec::as_slice)))
+        .context("cadena de auditoría inválida")?;
+    Ok((
+        links,
+        payloads,
+        apollo_engine::engine::proof_chain::short_hex(&head),
+    ))
 }
 
 fn verdict(rows: &[Audit]) -> &'static str {
@@ -358,6 +423,190 @@ fn proof(rows: &[Audit], axes_count: usize, pooled: Audit) -> ProofResult {
     }
 }
 
+/// Optional read-only diagnostic inputs. The anchor and key must originate
+/// from a trusted source independent of the journal, never from its replay.
+#[derive(Deserialize)]
+struct JournalTrust {
+    identity: Digest,
+    initial: Digest,
+    count: u64,
+    head: Digest,
+    output: Digest,
+    stage: u8,
+    tag: Digest,
+    key: Digest,
+}
+
+fn journal_classification(path: &std::path::Path, trust: &JournalTrust) -> String {
+    let stage = match trust.stage {
+        1 => SagaStage::Observed,
+        2 => SagaStage::Proposed,
+        3 => SagaStage::Decided,
+        4 => SagaStage::Materialized,
+        5 => SagaStage::Executed,
+        6 => SagaStage::Outcome,
+        7 => SagaStage::Learned,
+        8 => SagaStage::Rejected,
+        9 => SagaStage::Failed,
+        10 => SagaStage::Compensated,
+        _ => return "invalid:anchor-stage".to_owned(),
+    };
+    let anchor = AuthenticatedAnchor {
+        identity: trust.identity,
+        initial: trust.initial,
+        count: trust.count,
+        head: trust.head,
+        output: trust.output,
+        stage,
+        tag: trust.tag,
+    };
+    match causal_saga_journal::read_events(path) {
+        Ok(events) => match causal_saga_replay::verify(
+            trust.identity,
+            trust.initial,
+            &events,
+            &anchor,
+            &trust.key,
+        ) {
+            Ok((output, replayed_stage)) if output == anchor.output && replayed_stage == stage => {
+                if stage == SagaStage::Learned {
+                    "not-demonstrable:authenticated-learned-journal-operational-proof-unavailable"
+                        .to_owned()
+                } else if stage.terminal() {
+                    "verified:authenticated-terminal-journal-independent-replay-ok".to_owned()
+                } else {
+                    "incomplete:authenticated-incomplete-journal-independent-replay-ok".to_owned()
+                }
+            }
+            Ok(_) => "invalid:independent-replay-anchor-state-mismatch".to_owned(),
+            Err(violation) => format!("invalid:independent-replay-violation:{violation}"),
+        },
+        Err(error) => format!("invalid:journal-verification-failed:{error:?}"),
+    }
+}
+
+fn newest_daemon_journal(directory: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut newest: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    let entries = std::fs::read_dir(directory).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("saga") {
+            continue;
+        }
+        let modified = entry.metadata().ok()?.modified().ok()?;
+        if newest.as_ref().is_none_or(|(seen, _)| modified > *seen) {
+            newest = Some((modified, path));
+        }
+    }
+    newest.map(|(_, path)| path)
+}
+
+fn render_journal_diagnostic(out: &mut impl Write) -> Result<()> {
+    let trust_path = std::env::var_os("APOLLO_EVALUATE_SAGA_TRUST");
+    let journal_path = std::env::var_os("APOLLO_EVALUATE_SAGA_JOURNAL").or_else(|| {
+        std::env::var_os("APOLLO_SAGA_JOURNAL_DIR").and_then(|directory| {
+            newest_daemon_journal(std::path::Path::new(&directory))
+                .map(|path| path.into_os_string())
+        })
+    });
+    let classification = match (journal_path, trust_path) {
+        (None, None) => {
+            "not-demonstrable:authenticated-learned-journal-operational-proof-unavailable"
+                .to_owned()
+        }
+        (Some(journal), Some(trust)) => {
+            use std::io::Read;
+            let parsed = std::fs::File::open(trust).ok().and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(16385).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 16384 {
+                    return None;
+                }
+                serde_json::from_slice::<JournalTrust>(&bytes).ok()
+            });
+            match parsed {
+                Some(trust) => journal_classification(std::path::Path::new(&journal), &trust),
+                None => "invalid:independent-trust".to_owned(),
+            }
+        }
+        _ => "not-demonstrable:independent-trust-or-journal-missing".to_owned(),
+    };
+    writeln!(out, "Saga journal: {classification}; autenticación condicionada a confianza externa, no prueba de beneficio causal ni de origen operativo.")?;
+    let reasoning = match (
+        std::env::var_os("APOLLO_SAGA_JOURNAL_DIR").or_else(|| {
+            std::env::var_os("APOLLO_EVALUATE_SAGA_JOURNAL").and_then(|journal| {
+                std::path::Path::new(&journal)
+                    .parent()
+                    .map(|parent| parent.as_os_str().to_os_string())
+            })
+        }),
+        std::env::var_os("APOLLO_EVALUATE_SAGA_TRUST"),
+    ) {
+        (Some(directory), Some(trust)) => {
+            use std::io::Read;
+            let parsed = std::fs::File::open(trust).ok().and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(16385).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 16384 {
+                    return None;
+                }
+                serde_json::from_slice::<JournalTrust>(&bytes).ok()
+            });
+            match parsed {
+                Some(trust) => {
+                    apollo_engine::engine::causal_saga_pre_effect::classify_retained_pre_effects(
+                        std::path::Path::new(&directory),
+                        &trust.key,
+                    )
+                }
+                None => "invalid:independent-trust".to_owned(),
+            }
+        }
+        _ => "not-demonstrable:retained-pre-effect-originals-or-trust-missing".to_owned(),
+    };
+    writeln!(
+        out,
+        "Razonamiento pre-efecto: {reasoning}; replay local de originales retenidos, no prueba operativa de producción."
+    )?;
+    let outcome = match (
+        std::env::var_os("APOLLO_SAGA_JOURNAL_DIR").or_else(|| {
+            std::env::var_os("APOLLO_EVALUATE_SAGA_JOURNAL").and_then(|journal| {
+                std::path::Path::new(&journal)
+                    .parent()
+                    .map(|parent| parent.as_os_str().to_os_string())
+            })
+        }),
+        std::env::var_os("APOLLO_EVALUATE_SAGA_TRUST"),
+    ) {
+        (Some(directory), Some(trust)) => {
+            use std::io::Read;
+            let parsed = std::fs::File::open(trust).ok().and_then(|file| {
+                let mut bytes = Vec::new();
+                file.take(16385).read_to_end(&mut bytes).ok()?;
+                if bytes.len() > 16384 {
+                    return None;
+                }
+                serde_json::from_slice::<JournalTrust>(&bytes).ok()
+            });
+            match parsed {
+                Some(trust) => {
+                    apollo_engine::engine::causal_saga_outcome::classify_retained_outcomes(
+                        std::path::Path::new(&directory),
+                        &trust.key,
+                    )
+                }
+                None => "invalid:independent-trust".to_owned(),
+            }
+        }
+        _ => "not-demonstrable:retained-outcome-originals-or-trust-missing".to_owned(),
+    };
+    writeln!(
+        out,
+        "Razonamiento Outcome: {outcome}; replay local de Gold y atribución retenidos, no prueba operativa de producción."
+    )?;
+    Ok(())
+}
+
 fn render(out: &mut impl Write, snapshots: &[Snapshot]) -> Result<()> {
     ensure!(snapshots.len() >= 2, "Se requieren al menos dos lecturas");
     let first = &snapshots[0];
@@ -368,7 +617,14 @@ fn render(out: &mut impl Write, snapshots: &[Snapshot]) -> Result<()> {
         .collect::<Result<Vec<_>>>()?;
     // Pool sums, not window averages: different windows can have different exposure.
     let totals = last.since(first)?;
+    let (_, _, chain_head) = build_snapshot_chain(snapshots)?;
     let axes_count = first.rows.len();
+    writeln!(
+        out,
+        "Cadena SHA-256 de snapshots sintéticos de evaluación: {chain_head} ({} lecturas; integridad local, no prueba operativa)",
+        snapshots.len()
+    )?;
+    render_journal_diagnostic(out)?;
     writeln!(
         out,
         "Eje                Pares Cambios  MAE base -> elegido       Solo cambios: base -> elegido  Unid  Veredicto      Prueba(FWER<=0.05,>=2%)"
@@ -462,6 +718,39 @@ pub(super) fn run(minutes: u64, windows: u8) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn journal_diagnostic_rejects_stale_and_tampered_anchors() {
+        use apollo_engine::engine::causal_saga::CausalSaga;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("saga");
+        let mut saga = CausalSaga::new([1; 32], [2; 32]).unwrap();
+        let event = saga
+            .append(SagaStage::Observed, [2; 32], [3; 32], [9; 32])
+            .unwrap();
+        let anchor = saga.anchor(&[8; 32]).unwrap();
+        causal_saga_journal::persist(&path, [1; 32], [2; 32], &[event], &anchor, &[8; 32]).unwrap();
+        let mut trust = JournalTrust {
+            identity: anchor.identity,
+            initial: anchor.initial,
+            count: anchor.count,
+            head: anchor.head,
+            output: anchor.output,
+            stage: anchor.stage as u8,
+            tag: anchor.tag,
+            key: [8; 32],
+        };
+        assert_eq!(
+            journal_classification(&path, &trust),
+            "incomplete:authenticated-incomplete-journal-independent-replay-ok"
+        );
+        trust.count += 1;
+        assert!(journal_classification(&path, &trust)
+            .starts_with("invalid:independent-replay-violation:"));
+        trust.count -= 1;
+        trust.key[0] ^= 1;
+        assert!(journal_classification(&path, &trust)
+            .starts_with("invalid:independent-replay-violation:"));
+    }
     use crate::{Cli, Commands};
     use clap::Parser;
     use serde_json::{json, Value};
@@ -798,5 +1087,32 @@ mod tests {
         let bad = row(12, 8, 2.0, 4.0);
         let pooled_bad = row(144, 96, 24.0, 48.0);
         assert_eq!(proof(&vec![bad; 12], 21, pooled_bad).status, "refutado");
+    }
+
+    #[test]
+    fn snapshot_proof_chain_detects_bit_flip_and_reorder() {
+        let s1 = parse_snapshot(status_json(legacy_metrics(10, 1.0))).unwrap();
+        let s2 = parse_snapshot(status_json(legacy_metrics(20, 2.0))).unwrap();
+        let (links, payloads, head) = build_snapshot_chain(&[s1, s2]).unwrap();
+        assert_eq!(head.len(), 16);
+        assert_eq!(links.len(), 2);
+
+        // Single-bit flip in serialized snapshot breaks the chain.
+        let mut flipped = payloads[1].clone();
+        if let Some(last) = flipped.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(verify_sequence([
+            (&links[0], payloads[0].as_slice()),
+            (&links[1], flipped.as_slice()),
+        ])
+        .is_err());
+
+        // Swapping snapshot order breaks the chain.
+        assert!(verify_sequence([
+            (&links[1], payloads[1].as_slice()),
+            (&links[0], payloads[0].as_slice()),
+        ])
+        .is_err());
     }
 }

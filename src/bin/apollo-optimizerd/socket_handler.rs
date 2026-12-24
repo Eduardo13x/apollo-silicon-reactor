@@ -27,10 +27,7 @@ use apollo_engine::engine::capabilities::{
     detect_capabilities, detect_capabilities_with_write_probes,
 };
 use apollo_engine::engine::context_agent::MAX_CONTEXT_PAYLOAD_BYTES;
-use apollo_engine::engine::daemon_helpers::{
-    frozen_state_path, kill_switch_path, metrics_path, socket_path, unfreeze_outcome_events,
-    unfreeze_pids_verified_outcome, write_frozen_state,
-};
+use apollo_engine::engine::daemon_helpers::{kill_switch_path, metrics_path, socket_path};
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::policy_store::{append_jsonl, FeedbackEntry};
 use apollo_engine::engine::protocol::{DaemonRequest, DaemonResponse};
@@ -359,35 +356,20 @@ pub fn broadcast_current_status(state: &SharedState) {
 
 // ── Request Dispatcher ─────────────────────────────────────────────────────
 
-fn restore_frozen_processes(
-    state: &SharedState,
-    action_key: &str,
-    source: &str,
-) -> Result<u64, String> {
-    let mut frozen_state = state.frozen_state.lock_recover();
-    let outcome = unfreeze_pids_verified_outcome(&frozen_state);
-    for pid in outcome.forgettable_pids() {
-        frozen_state.remove(&pid);
-    }
-    write_frozen_state(Path::new(frozen_state_path()), &frozen_state);
-    let applied = outcome.applied_count();
-    let failed = outcome.failed_pids.clone();
-    drop(frozen_state);
+pub const RESTORE_QUEUED_MESSAGE: &str =
+    "restore-queued: unfreeze has not occurred; the main loop will attempt durable saga restore";
 
-    {
-        let mut metrics = state.metrics.lock_recover();
-        let cycle = metrics.metrics.cycles;
-        let receipt_events = unfreeze_outcome_events(action_key, source, cycle, &outcome);
-        metrics.metrics.unfreezes_applied += applied;
-        metrics
-            .metrics
-            .actuation
-            .record_external_events(cycle, &receipt_events);
-    }
-    if failed.is_empty() {
-        Ok(applied)
-    } else {
-        Err(format!("SIGCONT failed for PIDs: {failed:?}"))
+fn restore_frozen_processes(state: &SharedState, action_key: &str, source: &str) -> DaemonResponse {
+    // Socket thread has no ContinuityGuardian. Queue durable restore for the
+    // main loop; never issue SIGCONT from this path. The response must not
+    // claim that unfreeze already happened.
+    let _ = (action_key, source);
+    state
+        .restore_frozen_requested
+        .store(true, std::sync::atomic::Ordering::Release);
+    DaemonResponse::RestoreQueued {
+        unfreeze_applied: false,
+        message: RESTORE_QUEUED_MESSAGE.to_string(),
     }
 }
 
@@ -549,20 +531,11 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
             DaemonResponse::Ok
         }
         DaemonRequest::Restore => {
-            // F3 — A-B-A defense: verify PID identity (name + start_sec) before
-            // SIGCONT. If a frozen PID died and was recycled before this CLI-
-            // triggered restore arrived, the new occupant must NOT receive our
-            // SIGCONT. `unfreeze_pids_verified` re-reads each current PID's
-            // kernel start-time and skips mismatches (or gone PIDs) silently.
-            // [Gray & Reuter 1992 §11] crash recovery identity invariants.
-            // NOTE: kill switch (/var/run/apollo.disable) is intentionally NOT
-            // cleared here. Restore reverts Apollo's mutations (frozen PIDs,
-            // sysctls) but does not override a manual operator pause.
-            // PanicRestore is the correct path to toggle the kill switch.
-            match restore_frozen_processes(state, "unfreeze:cli_restore", "cli-restore") {
-                Ok(_) => DaemonResponse::Ok,
-                Err(message) => DaemonResponse::Error { message },
-            }
+            // Queue durable restore for the main loop. Identity checks and
+            // SIGCONT happen later through the saga broker, not on this socket
+            // thread. Kill switch (/var/run/apollo.disable) is intentionally
+            // NOT cleared here. PanicRestore is the path that creates it.
+            restore_frozen_processes(state, "unfreeze:cli_restore", "cli-restore")
         }
         DaemonRequest::PanicRestore => {
             // Symlink protection: open with O_NOFOLLOW so the check and create
@@ -580,16 +553,9 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
                 };
             }
             state.policy.lock_recover().governor.set_auto_profile(false);
-            // F3 — A-B-A defense (PanicRestore path): same identity check as
-            // Restore. PanicRestore is usually invoked during emergencies where
-            // the system may have been under severe pressure — higher odds of
-            // frozen PIDs having died + been recycled. `unfreeze_pids_verified`
-            // skips any PID whose (name, start_sec) no longer matches.
-            // [Gray & Reuter 1992 §11] crash recovery identity invariants.
-            match restore_frozen_processes(state, "unfreeze:panic_restore", "panic-restore") {
-                Ok(_) => DaemonResponse::Ok,
-                Err(message) => DaemonResponse::Error { message },
-            }
+            // Kill switch is created here. Unfreeze is only queued; the caller
+            // must not treat this response as a completed SIGCONT.
+            restore_frozen_processes(state, "unfreeze:panic_restore", "panic-restore")
         }
         DaemonRequest::Doctor => {
             let caps = detect_capabilities_with_write_probes();

@@ -2263,13 +2263,14 @@ fn render_survival_evolution_band(status: &DaemonStatus) -> Vec<String> {
         ),
     )));
     lines.push(bounded_learning_line(format!(
-        "Reconcile mismatch{} plan{}",
+        "Reconcile mismatch{} plan{} auth{}",
         compact_counter(status.metrics.cognitive_funnel_mismatch_total),
         compact_counter(
             status
                 .metrics
                 .cognitive_plan_terminal_conservation_mismatch_total
         ),
+        compact_counter(status.metrics.cognitive_authority_withheld_total),
     )));
     let receipts = &status.metrics.actuation.cognitive_receipts;
     lines.push(bounded_learning_line(format!(
@@ -3093,7 +3094,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("Reconcile mismatch0 plan0")),
+                .any(|line| line.contains("Reconcile mismatch0 plan0 auth0")),
             "a reconciled funnel must say so: {lines:?}"
         );
         status
@@ -3103,7 +3104,7 @@ mod tests {
         assert!(
             broken
                 .iter()
-                .any(|line| line.contains("Reconcile mismatch0 plan3")),
+                .any(|line| line.contains("Reconcile mismatch0 plan3 auth0")),
             "a nomination without a terminal must stay visible: {broken:?}"
         );
         assert!(diagnostic.contains("not execution"), "{diagnostic}");

@@ -350,7 +350,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Whisper { .. } => unreachable!(),
         Commands::PerceptualDoctor => unreachable!(),
         Commands::DistillGold => unreachable!(),
-        Commands::Evaluate {minutes,windows} => return evaluate::run(minutes,windows),
+        Commands::Evaluate { minutes, windows } => return evaluate::run(minutes, windows),
         Commands::Status => send_request(DaemonRequest::GetStatus),
         Commands::Metrics => send_request(DaemonRequest::GetMetrics),
         Commands::Understanding {
@@ -559,6 +559,17 @@ fn main() -> anyhow::Result<()> {
         }
         DaemonResponse::Error { message } => {
             anyhow::bail!(message);
+        }
+        DaemonResponse::RestoreQueued {
+            unfreeze_applied,
+            message,
+        } => {
+            println!("{message}");
+            if unfreeze_applied {
+                anyhow::bail!(
+                    "restore response claimed unfreeze already applied; durable restore is asynchronous"
+                );
+            }
         }
     }
 

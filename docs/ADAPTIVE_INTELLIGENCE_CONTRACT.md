@@ -1,0 +1,53 @@
+# Adaptive intelligence contract
+
+Apollo already owns calibration, world-model imagination, drift detection,
+shadow self-improvement, dual-rate learning, exploration, and policy rollback.
+This contract adds the missing transversal layer. It does not add eight new
+engines, does not grant actuator authority, and does not let a learner rewrite
+the criteria that certify its own evolution.
+
+## Existing coverage
+
+| Requested capability | Already present | Remaining gap closed here |
+| --- | --- | --- |
+| Intrinsic metacognition | `MetaCognition` ECE, humble mode, per-subsystem debias | Diagnose which engine is deficient, why, and which sealed strategy to use |
+| External verification (SEAL) | Saga, Guardian, `PolicyRollbackGuard`, foundry shadow-only | Self-authored scores cannot accept a candidate; sealed exogenous audit decides |
+| World model / counterfactuals | `world_model`, GPU imagination, prediction ledger, Rubin drift | Learn from prediction error of imagined vs observed outcomes |
+| Epistemic accounting | composite `EpistemicUncertainty` | Per-knowledge-unit belief, evidence, confidence, validity, contradictions, lineage |
+| Cognitive immune system | adversarial probe, evidence promotion, saga reject | Quarantine, revoke, and restore of knowledge units |
+| Cognitive budget | value-scheduler optional-work tiers | Depth selection from expected utility, cost, and risk |
+| Curriculum | exploration scheduler, microexperiment lab | Name the least-evidenced regime that still needs experience |
+| Memory organization | typed `cognitive_memory` rings | Switch among authorized layouts only after exogenous accept |
+| Neuroplasticity | RSI/`evolvable` catalog, StableCore refused | Reweight specialist participation inside floors/ceilings, reversible |
+| Drift / unknown situations | `DriftDetector`, cognitive router OOD abstention | Invalidate stale units; unknown regimes choose conservative or exploratory stance |
+| Transfer | `ReptileMeta` workload fingerprints | Transfer only when source and target regimes both have unquarantined evidence |
+
+## Sealed rules
+
+1. Exogenous criteria are compile-time constants. No runtime setter exists.
+2. A candidate's self-score is logged and ignored for acceptance.
+3. Acceptance requires enough exogenous samples and no regression beyond
+   `max(delta_min, rho * |incumbent|)`.
+4. Memory-layout and specialist-weight changes apply only after an accepted
+   exogenous verdict for that proposal.
+5. Safety, Guardian, saga verifiers, and StableCore stay outside this layer.
+6. The layer advises and reorganizes cognitive participation. It does not
+   emit `RootAction`s.
+
+## Papers consulted
+
+- Liu & van der Schaar, arXiv:2506.05109 — intrinsic metacognitive learning.
+- Guo et al., arXiv:2607.24300 — sealed exogenous acceptance.
+- Feng et al., arXiv:2502.05907 — continual world model and curriculum.
+- Experience-driven lifelong learning, arXiv:2508.19005.
+- ALMA repository `zksha/alma` — memory design as a learnable object. The
+  OpenReview PDF returned HTTP 403.
+- Dual-Process Agent, Electronics 2026, 15(6):1232.
+- MUSE, Neural Networks / arXiv:2411.13537 abstract. ScienceDirect returned 403.
+- Recalibrate SSRN 6411378 returned 403. Drift invalidation uses Apollo's
+  existing `DriftDetector` plus this contract's knowledge-unit expiry.
+
+## Non-claims
+
+This contract does not claim production AIS change, deployed daemon behavior,
+or reproduction of the papers' original benchmarks.

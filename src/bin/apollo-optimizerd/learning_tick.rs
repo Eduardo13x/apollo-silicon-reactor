@@ -203,10 +203,29 @@ pub fn run_learning_tick<'a>(
     _ode_t_sat_urgency: f64,
     maintenance_state: &MaintenanceState,
     meta_cognition: &MetaCognition,
+    adaptive_intelligence: &apollo_engine::engine::adaptive_intelligence::AdaptiveIntelligence,
     local_consolidator: &LocalConsolidator,
     exploration_scheduler: &ExplorationScheduler,
     microexperiment_lab: Option<&MicroexperimentLabPersisted>,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) {
+    let saga_configured = saga_authority.is_some();
+    if saga_configured {
+        if let (Some((_, key)), Some(directory)) = (
+            saga_authority,
+            std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|path| path.is_absolute()),
+        ) {
+            if let Err(error) = apollo_engine::engine::decision_ledger::persist_saga_ledger(
+                &directory,
+                decision_ledger,
+                key,
+            ) {
+                tracing::error!(%error, "saga decision ledger APCB persist failed");
+            }
+        }
+    }
     // Live context and universal actuator evidence are observed by the daemon
     // before this function so cognitive learning pauses cannot create holes in
     // the machine timeline. This reference remains the persistence owner.
@@ -1014,6 +1033,7 @@ pub fn run_learning_tick<'a>(
                 ),
                 neuro_state: Some(lctx.neuromod.snapshot()),
                 meta_cognition: Some(meta_cognition.clone()),
+                adaptive_intelligence: Some(adaptive_intelligence.clone()),
                 medallion_state: Some(learning_pipeline.medallion_snapshot()),
                 telemetry_medallion_state: Some(telemetry_medallion.snapshot()),
                 decision_ledger: Some(decision_ledger.clone()),
@@ -1021,6 +1041,7 @@ pub fn run_learning_tick<'a>(
                 cognitive_runtime: Some(cognitive_runtime.checkpoint()),
                 exploration_scheduler: Some(exploration_scheduler.persisted()),
                 microexperiment_lab: microexperiment_lab.cloned(),
+                omit_saga_json_authority: saga_configured,
                 ..LearnedStateSupplement::default()
             },
         );

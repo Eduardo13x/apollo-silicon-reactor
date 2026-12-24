@@ -10,7 +10,7 @@ use crate::engine::webflow_types::WebFlowEvent;
 ///
 /// Cross-crate visibility: read by apollo-optimizerctl to detect daemon version mismatches.
 /// Audited 2026-05-09 during Sprint 5 Mes 0 workspace split.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 use crate::engine::assistant_api::{CognitiveReply, CognitiveRequest};
 use crate::engine::machine_understanding::{UnderstandingQuery, UnderstandingReply};
 use crate::engine::types::{
@@ -215,6 +215,12 @@ pub enum DaemonResponse {
         reason: String,
     },
     Error {
+        message: String,
+    },
+    /// Restore/PanicRestore queued durable unfreeze for the main loop.
+    /// `unfreeze_applied` is false until that later cycle finishes.
+    RestoreQueued {
+        unfreeze_applied: bool,
         message: String,
     },
 }

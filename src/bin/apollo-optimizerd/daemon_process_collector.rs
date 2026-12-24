@@ -12,8 +12,9 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use apollo_engine::collector::SystemCollector;
+use apollo_engine::engine::continuity::ContinuityGuardian;
 use apollo_engine::engine::daemon_helpers::{
-    unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state, UnfreezeOutcome,
+    unfreeze_outcome_events, write_frozen_state, UnfreezeOutcome,
 };
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::CycleDecisionEvents;
@@ -22,6 +23,7 @@ use apollo_engine::engine::identity_cache_manager::IdentityCacheManager;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::process_tree::{ProcessEntry, ProcessTree};
 use apollo_engine::engine::sleep_notifier::SleepNotifier;
+use apollo_engine::engine::types::CapabilityReport;
 
 /// Build the parent/child process tree from the latest sysinfo snapshot.
 ///
@@ -58,13 +60,29 @@ pub fn run_pre_sleep_unfreeze(
     display_turbo: &mut DisplayTurbo,
     sleep_notifier: &SleepNotifier,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    continuity_guardian: &mut ContinuityGuardian,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> CycleDecisionEvents {
     if !sleep_notifier.will_sleep_pending() {
         return CycleDecisionEvents::default();
     }
-    let mut frozen_guard = state.frozen_state.lock_recover();
+    let frozen_guard = state.frozen_state.lock_recover();
     // Turbo PIDs live in frozen_guard too, so this covers both regular + turbo.
-    let outcome = unfreeze_pids_verified_outcome(&frozen_guard);
+    let entries = frozen_guard.clone();
+    drop(frozen_guard);
+    let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+        &entries,
+        state,
+        caps,
+        journal_path,
+        dry_run,
+        continuity_guardian,
+        saga_authority,
+    );
+    let mut frozen_guard = state.frozen_state.lock_recover();
     let count = outcome.applied_count();
     if !outcome.applied_pids.is_empty() || !outcome.stale_pids.is_empty() {
         tracing::info!(
@@ -260,6 +278,7 @@ pub(super) mod tests {
             )),
             stop: Arc::new(AtomicBool::new(false)),
             revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
+            restore_frozen_requested: Arc::new(AtomicBool::new(false)),
             rsi_enabled: Arc::new(AtomicBool::new(true)),
             rsi_rollback_requested: Arc::new(AtomicBool::new(false)),
             cycle_condvar: Arc::new((Mutex::new(false), Condvar::new())),

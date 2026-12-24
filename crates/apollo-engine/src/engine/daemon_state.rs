@@ -630,6 +630,9 @@ pub struct SharedState {
     /// Set by socket handler when a `RevertSysctls` RPC is received.
     /// Main loop checks this flag each cycle, executes the revert, then clears it.
     pub revert_sysctls_requested: Arc<AtomicBool>,
+    /// Set by socket Restore/PanicRestore. The main loop performs the durable
+    /// saga unfreeze; the socket thread never issues SIGCONT.
+    pub restore_frozen_requested: Arc<AtomicBool>,
     /// RSI learning switch. Off stops proposals and promotion; overlay of the
     /// last promoted generation remains until `rsi_rollback_requested`.
     pub rsi_enabled: Arc<AtomicBool>,

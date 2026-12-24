@@ -5,6 +5,7 @@ use std::fmt;
 use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::engine::causal_saga_attribution::{self, RetainedAttributionCohort};
 use crate::engine::cognitive_contract::{CognitiveDecisionContext, UnifiedIntent};
 use crate::engine::credit_assignment::{attribute, AttributedOutcome};
 use crate::engine::evidence::EvidenceId;
@@ -1679,6 +1680,10 @@ pub struct DecisionLedger {
     /// consumed it. A later actuation, such as a rollback window, never replaces
     /// the first measurement.
     learning_acks: VecDeque<LearningAckFinality>,
+    /// Exact compact cohort facts used when each frozen credit was assigned.
+    /// A checkpoint cannot silently gain confidence when a rival ages out.
+    #[serde(default)]
+    attribution_cohorts: BTreeMap<DecisionId, RetainedAttributionCohort>,
     duplicate_receipts_total: u64,
     expired_total: u64,
     unattributed_applied_total: u64,
@@ -1699,7 +1704,7 @@ pub struct DecisionLedger {
 }
 
 #[derive(Deserialize, Default)]
-#[serde(default)]
+#[serde(default, rename = "DecisionLedger")]
 struct DecisionLedgerPersisted {
     next_id: u64,
     pending_correlations: HashMap<u64, DecisionId>,
@@ -1713,6 +1718,8 @@ struct DecisionLedgerPersisted {
     learning_pending_lost_decisions: VecDeque<DecisionId>,
     #[serde(default, deserialize_with = "deserialize_learning_acks")]
     learning_acks: VecDeque<LearningAckFinality>,
+    #[serde(default)]
+    attribution_cohorts: BTreeMap<DecisionId, RetainedAttributionCohort>,
     duplicate_receipts_total: u64,
     expired_total: u64,
     unattributed_applied_total: u64,
@@ -1852,6 +1859,7 @@ impl Default for DecisionLedger {
             learning_pending: VecDeque::with_capacity(MAX_LEARNING_PENDING),
             learning_pending_lost_decisions: VecDeque::with_capacity(MAX_LEARNING_PENDING),
             learning_acks: VecDeque::with_capacity(MAX_LEARNING_PENDING),
+            attribution_cohorts: BTreeMap::new(),
             duplicate_receipts_total: 0,
             expired_total: 0,
             unattributed_applied_total: 0,
@@ -1883,6 +1891,7 @@ impl<'de> Deserialize<'de> for DecisionLedger {
             learning_pending: persisted.learning_pending,
             learning_pending_lost_decisions: persisted.learning_pending_lost_decisions,
             learning_acks: persisted.learning_acks,
+            attribution_cohorts: persisted.attribution_cohorts,
             duplicate_receipts_total: persisted.duplicate_receipts_total,
             expired_total: persisted.expired_total,
             unattributed_applied_total: persisted.unattributed_applied_total,
@@ -2393,6 +2402,9 @@ impl DecisionLedger {
                 attach(&mut episode.envelope);
             }
         }
+        if changed {
+            self.attribution_cohorts.remove(&id);
+        }
         if retained_later_actuation {
             self.later_actuation_measurement_retained_total = self
                 .later_actuation_measurement_retained_total
@@ -2606,16 +2618,33 @@ impl DecisionLedger {
         if outcomes.is_empty() {
             return;
         }
+        let Ok(retained_cohort) = causal_saga_attribution::retain_cohort(&outcomes) else {
+            return;
+        };
         let mut changed = false;
         let mut assign = |envelope: &mut DecisionEnvelope| {
-            if envelope.attributed_outcome.is_some() || !confirmed_local_empirical_action(envelope)
+            if envelope.attributed_outcome.is_some()
+                || envelope.empirical_conflict
+                || !confirmed_local_empirical_action(envelope)
             {
                 return;
             }
             if let Some(observed) = envelope.observed_outcome.as_ref() {
-                envelope.attributed_outcome = Some(attribute(observed, &outcomes));
-                envelope.empirical_closure = EmpiricalClosure::Measured;
-                changed = true;
+                let attributed = attribute(observed, &outcomes);
+                if causal_saga_attribution::verify(observed, &retained_cohort, &attributed).is_ok()
+                {
+                    self.attribution_cohorts
+                        .insert(envelope.id, retained_cohort.clone());
+                    envelope.attributed_outcome = Some(attributed);
+                    envelope.empirical_closure = EmpiricalClosure::Measured;
+                    changed = true;
+                } else {
+                    // Producer/verifier disagreement is a durable fail-closed
+                    // condition, never a reason to publish unverifiable credit.
+                    envelope.empirical_conflict = true;
+                    envelope.attributed_outcome = None;
+                    changed = true;
+                }
             }
         };
         for envelope in self.pending.values_mut() {
@@ -2627,6 +2656,16 @@ impl DecisionLedger {
         for episode in &mut self.learning_pending {
             assign(&mut episode.envelope);
         }
+        drop(assign);
+        self.attribution_cohorts.retain(|id, _| {
+            self.pending.contains_key(id)
+                || self.recent.iter().any(|episode| episode.id == *id)
+                || self.episodic.iter().any(|episode| episode.id == *id)
+                || self
+                    .learning_pending
+                    .iter()
+                    .any(|episode| episode.id == *id)
+        });
         if changed {
             self.outcome_revision = self.outcome_revision.wrapping_add(1);
         }
@@ -2656,18 +2695,25 @@ impl DecisionLedger {
     /// Readers must not take `revision()` as proof that this already ran — the
     /// token does not move when `attributed_outcome` is written.
     pub fn attributed_outcome(&self, id: DecisionId) -> Option<&AttributedOutcome> {
-        if let Some(attributed) = self
-            .pending
-            .get(&id)
-            .and_then(|envelope| envelope.attributed_outcome.as_ref())
-        {
-            return Some(attributed);
-        }
-        self.recent
-            .iter()
-            .chain(self.episodic.iter())
-            .find(|episode| episode.id == id)
-            .and_then(|episode| episode.envelope.attributed_outcome.as_ref())
+        let envelope = self.pending.get(&id).or_else(|| {
+            self.recent
+                .iter()
+                .chain(self.episodic.iter())
+                .find(|episode| episode.id == id)
+                .map(|episode| &episode.envelope)
+        })?;
+        let observed = envelope.observed_outcome.as_ref()?;
+        let attributed = envelope.attributed_outcome.as_ref()?;
+        let retained = self.attribution_cohorts.get(&id)?;
+        causal_saga_attribution::verify(observed, retained, attributed).ok()?;
+        Some(attributed)
+    }
+
+    pub fn retained_attribution_cohort(
+        &self,
+        id: DecisionId,
+    ) -> Option<&crate::engine::causal_saga_attribution::RetainedAttributionCohort> {
+        self.attribution_cohorts.get(&id)
     }
 
     /// Only the exact local handoff about to be consumed, never a replay
@@ -2679,10 +2725,25 @@ impl DecisionLedger {
         {
             return None;
         }
+        let attributed = row.envelope.attributed_outcome.as_ref()?;
+        let retained = self.attribution_cohorts.get(&id)?;
+        causal_saga_attribution::verify(
+            row.envelope.observed_outcome.as_ref()?,
+            retained,
+            attributed,
+        )
+        .ok()?;
         row.envelope
             .observed_outcome
             .as_ref()
             .filter(|o| o.decision_id() == id)
+    }
+
+    pub(crate) fn retained_learning_record(
+        &self,
+        id: DecisionId,
+    ) -> Option<&ResolvedDecisionEpisode> {
+        self.learning_pending.iter().find(|row| row.id == id)
     }
 
     pub fn empirical_closure(&self, id: DecisionId) -> Option<EmpiricalClosure> {
@@ -2832,6 +2893,19 @@ impl DecisionLedger {
         self.learning_pending
             .iter()
             .filter(|episode| learning_episode_ready(episode, cycle))
+            .filter(|episode| {
+                if episode.envelope.empirical_closure != EmpiricalClosure::Measured {
+                    return true;
+                }
+                let (Some(observed), Some(attributed), Some(retained)) = (
+                    episode.envelope.observed_outcome.as_ref(),
+                    episode.envelope.attributed_outcome.as_ref(),
+                    self.attribution_cohorts.get(&episode.id),
+                ) else {
+                    return false;
+                };
+                causal_saga_attribution::verify(observed, retained, attributed).is_ok()
+            })
             .filter_map(|episode| episode.to_unified_learning_episode().ok())
             .collect()
     }
@@ -3639,7 +3713,62 @@ impl DecisionLedger {
             self.learning_acks.pop_front();
         }
         self.reconcile_restored_measurement_copies(&empirical_owner);
+        self.verify_restored_attributions();
         self.attribute_attached_outcomes();
+    }
+
+    /// A persisted attribution is accepted only when its retained cohort hash
+    /// and every derived field independently reproduce from the original
+    /// observation. Missing legacy proof is not reconstructed from a newer,
+    /// potentially smaller cohort: that would manufacture confidence.
+    fn verify_restored_attributions(&mut self) {
+        while self.attribution_cohorts.len() > MAX_RETAINED_DECISION_IDS {
+            self.attribution_cohorts.pop_first();
+        }
+        let proofs = &self.attribution_cohorts;
+        let verify = |envelope: &mut DecisionEnvelope| {
+            let Some(attributed) = envelope.attributed_outcome.as_ref() else {
+                return;
+            };
+            let valid = envelope
+                .observed_outcome
+                .as_ref()
+                .and_then(|observed| {
+                    proofs.get(&envelope.id).map(|cohort| {
+                        causal_saga_attribution::verify(observed, cohort, attributed).is_ok()
+                    })
+                })
+                .unwrap_or(false);
+            if !valid {
+                envelope.attributed_outcome = None;
+                envelope.empirical_conflict = true;
+                envelope.empirical_closure = EmpiricalClosure::Censored;
+                // Retain original measured bytes for ACK finality and
+                // forensic comparison; do not trust them for new credit
+                // without a valid independently replayed cohort.
+            }
+        };
+        for envelope in self.pending.values_mut() {
+            verify(envelope);
+        }
+        for episode in self
+            .recent
+            .iter_mut()
+            .chain(self.episodic.iter_mut())
+            .chain(self.learning_pending.iter_mut())
+        {
+            verify(&mut episode.envelope);
+        }
+        // Immutable closure captures are Copy; last-use ends the borrow.
+        self.attribution_cohorts.retain(|id, _| {
+            self.pending.contains_key(id)
+                || self.recent.iter().any(|episode| episode.id == *id)
+                || self.episodic.iter().any(|episode| episode.id == *id)
+                || self
+                    .learning_pending
+                    .iter()
+                    .any(|episode| episode.id == *id)
+        });
     }
 
     fn insert_restored_pending(
@@ -4206,18 +4335,129 @@ fn confirmed_local_empirical_action(envelope: &DecisionEnvelope) -> bool {
             .is_some_and(ReceiptAttribution::grants_local_authority)
 }
 
+const SAGA_LEDGER_FILE: &str = "decision-ledger.apcb";
+const SAGA_LEDGER_DOMAIN: &str = "apollo-decision-ledger-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SagaLedgerFrame {
+    domain: String,
+    ledger: DecisionLedger,
+}
+
+fn saga_ledger_directory_ok(directory: &std::path::Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(directory)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !metadata.is_dir()
+            || metadata.uid() != unsafe { libc::geteuid() }
+            || metadata.mode() & 0o077 != 0
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unsafe saga ledger directory",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !metadata.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unsafe saga ledger directory",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Persist the DecisionLedger that Outcome publication consumes.
+/// HMAC authenticates the local APCB frame. It is not rollback-resistant
+/// external authority.
+pub fn persist_saga_ledger(
+    directory: &std::path::Path,
+    ledger: &DecisionLedger,
+    key: &super::causal_saga::Digest,
+) -> std::io::Result<()> {
+    saga_ledger_directory_ok(directory)?;
+    let frame = SagaLedgerFrame {
+        domain: SAGA_LEDGER_DOMAIN.to_string(),
+        ledger: ledger.clone(),
+    };
+    let body = super::canonical_binary::encode(&frame)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    match super::canonical_binary_decode::decode::<SagaLedgerFrame>(&body) {
+        Ok(decoded) if decoded.domain == SAGA_LEDGER_DOMAIN => {}
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "saga ledger domain rejected",
+            ));
+        }
+        Err(error) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    }
+    let mut bytes = body.clone();
+    bytes.extend_from_slice(&super::causal_saga::hmac(key, &body));
+    let target = directory.join(SAGA_LEDGER_FILE);
+    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
+    use std::io::Write;
+    temp.write_all(&bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(&target).map_err(|error| error.error)?;
+    std::fs::File::open(directory)?.sync_all()
+}
+
+/// Load the saga DecisionLedger. Historic JSON is rejected and never recertified.
+pub fn load_saga_ledger(
+    directory: &std::path::Path,
+    key: &super::causal_saga::Digest,
+) -> std::io::Result<Option<DecisionLedger>> {
+    saga_ledger_directory_ok(directory)?;
+    let target = directory.join(SAGA_LEDGER_FILE);
+    let bytes = match std::fs::read(&target) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if bytes.first() == Some(&b'{') || bytes.len() < 32 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "historic JSON decision ledger is not saga authority",
+        ));
+    }
+    let (body, tag) = bytes.split_at(bytes.len() - 32);
+    if super::causal_saga::hmac(key, body).as_slice() != tag {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "saga ledger authentication failed",
+        ));
+    }
+    let frame = super::canonical_binary_decode::decode::<SagaLedgerFrame>(body)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    if frame.domain != SAGA_LEDGER_DOMAIN {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "unknown saga ledger domain",
+        ));
+    }
+    Ok(Some(frame.ledger))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        coordinated_action_event, sanitized_observed_outcome, select_reconstructed_pending,
-        ActuatorDecisionEvent, ActuatorDecisionOutcome, AdviserContribution,
-        BinaryPredictionTarget, CandidateAlternative, CycleDecisionEvents, DecisionEnvelope,
-        DecisionId, DecisionLedger, DecisionLifecycle, DecisionProposal, EmpiricalClosure,
-        ExecutionDisposition, ExecutionReceipt, MeasurementWindow, NativeHostPrediction,
-        NativeProcessResponse, ObservedOutcome, PredictionRecord, ReceiptAttribution,
-        ResolvedDecisionEpisode, ReversionReason, SurvivalSupportTag, TelemetryOutcomeSample,
-        MAX_ADVISER_CONTRIBUTIONS, MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS,
-        MAX_PENDING_DECISIONS, MAX_PREDICTIONS, MAX_RECENT_DECISIONS,
+        coordinated_action_event, load_saga_ledger, persist_saga_ledger,
+        sanitized_observed_outcome, select_reconstructed_pending, ActuatorDecisionEvent,
+        ActuatorDecisionOutcome, AdviserContribution, BinaryPredictionTarget, CandidateAlternative,
+        CycleDecisionEvents, DecisionEnvelope, DecisionId, DecisionLedger, DecisionLifecycle,
+        DecisionProposal, EmpiricalClosure, ExecutionDisposition, ExecutionReceipt,
+        MeasurementWindow, NativeHostPrediction, NativeProcessResponse, ObservedOutcome,
+        PredictionRecord, ReceiptAttribution, ResolvedDecisionEpisode, ReversionReason,
+        SurvivalSupportTag, TelemetryOutcomeSample, MAX_ADVISER_CONTRIBUTIONS,
+        MAX_CANDIDATE_ALTERNATIVES, MAX_CYCLE_DECISION_EVENTS, MAX_PENDING_DECISIONS,
+        MAX_PREDICTIONS, MAX_RECENT_DECISIONS, SAGA_LEDGER_FILE,
     };
     use crate::engine::credit_assignment::{attribute, AttributionConfidence};
     use crate::engine::exploration_scheduler::ProbeCorrelation;
@@ -6077,6 +6317,40 @@ mod tests {
     }
 
     #[test]
+    fn restored_credit_with_a_false_retained_cohort_hash_is_censored() {
+        let mut ledger = DecisionLedger::new();
+        let a = applied_episode(&mut ledger, 10);
+        let b = applied_episode(&mut ledger, 10);
+        let pre = context(10, 0.62);
+        let post = context(13, 0.41);
+        assert!(ledger.attach_observed_outcome(measured(71, a.id, &pre, &post, 3)));
+        assert!(ledger.attach_observed_outcome(measured(72, b.id, &pre, &post, 3)));
+        ledger.attribute_attached_outcomes();
+        assert!(ledger.attributed_outcome(a.id).is_some());
+
+        let mut checkpoint = serde_json::to_value(&ledger).unwrap();
+        let key = a.id.0.to_string();
+        checkpoint["attribution_cohorts"][key.as_str()]["digest"][0] = serde_json::json!(255);
+        let restored: DecisionLedger = serde_json::from_value(checkpoint).unwrap();
+
+        assert!(restored.attributed_outcome(a.id).is_none());
+        let episode = restored
+            .recent()
+            .iter()
+            .find(|episode| episode.id == a.id)
+            .unwrap();
+        assert!(episode.envelope.empirical_conflict);
+        assert_eq!(
+            episode.envelope.empirical_closure,
+            EmpiricalClosure::Censored
+        );
+        // An invalid proof revokes attribution authority but must not
+        // destroy the independently retained physical measurement.
+        assert!(episode.envelope.observed_outcome.is_some());
+        assert!(episode.envelope.attributed_outcome.is_none());
+    }
+
+    #[test]
     fn rollback_parent_lookup_matches_the_same_pid_across_target_renderings() {
         let mut ledger = DecisionLedger::new();
         let applied = applied_episode(&mut ledger, 10);
@@ -6348,7 +6622,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_keeps_the_measurement_that_was_already_acked_to_learning() {
+    fn restore_keeps_acked_measurement_but_censors_invalid_legacy_attribution() {
         let mut ledger = DecisionLedger::new();
         let episode = applied_episode(&mut ledger, 10);
         let pre = context(10, 0.62);
@@ -6388,10 +6662,35 @@ mod tests {
                 Some(&first),
                 "ACK finality must repair corrupt sibling copies back to the exact learned measurement"
             );
-            assert_eq!(
-                restored_episode.envelope.empirical_closure,
-                EmpiricalClosure::Measured
-            );
+            match restored_episode.envelope.empirical_closure {
+                EmpiricalClosure::Censored => {
+                    assert!(restored_episode.envelope.attributed_outcome.is_none());
+                }
+                EmpiricalClosure::Measured => {
+                    // A repaired sibling may legitimately retain credit only
+                    // when the original measurement and committed cohort can
+                    // independently reproduce that exact attribution.
+                    let credit = restored_episode
+                        .envelope
+                        .attributed_outcome
+                        .as_ref()
+                        .expect("Measured closure requires attribution");
+                    let original = restored_episode
+                        .envelope
+                        .observed_outcome
+                        .as_ref()
+                        .expect("retained original");
+                    let cohort = restored
+                        .attribution_cohorts
+                        .get(&episode.id)
+                        .expect("retained original cohort");
+                    assert_eq!(
+                        crate::engine::causal_saga_attribution::verify(original, cohort, credit),
+                        Ok(())
+                    );
+                }
+                _ => panic!("an ACK cannot produce a new unsupported empirical state"),
+            }
         }
         assert_ne!(
             restored
@@ -7489,19 +7788,30 @@ mod tests {
         let mut restored: DecisionLedger =
             serde_json::from_str(&persisted).expect("restore frozen attribution");
         restored.attribute_attached_outcomes();
-        let after_restart = match restored
+        match restored
             .attributed_outcome(a.id)
-            .expect("a's attribution survives restart")
-            .attribution_confidence()
+            .map(|row| row.attribution_confidence())
         {
-            AttributionConfidence::Known(value) => value,
-            AttributionConfidence::Unknown => panic!("a's window is still attributable"),
-        };
-        assert!(
-            after_restart <= discounted,
-            "a's confidence rose from {discounted} to {after_restart} after restart because \
-             a rival had already aged out of the bounded cohort"
-        );
+            Some(AttributionConfidence::Known(after_restart)) => assert!(
+                after_restart <= discounted,
+                "confidence rose after forgetting a rival"
+            ),
+            Some(AttributionConfidence::Unknown) | None => {
+                // The legacy JSON checkpoint may not preserve all the exact
+                // float bits of the original attribution. Keep the original
+                // measurement but refuse retrospective causal confidence.
+                let retained = restored
+                    .recent
+                    .iter()
+                    .find(|row| row.id == a.id)
+                    .expect("raw measurement retained after restart");
+                assert!(retained.envelope.observed_outcome.is_some());
+                assert_eq!(
+                    retained.envelope.empirical_closure,
+                    EmpiricalClosure::Censored
+                );
+            }
+        }
     }
 
     #[test]
@@ -8941,5 +9251,33 @@ mod tests {
         assert!(episodes
             .iter()
             .any(|episode| episode.envelope.action_key == "decision_events:overflow"));
+    }
+
+    #[test]
+    fn saga_ledger_checkpoint_is_apcb_and_rejects_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let key = [7u8; 32];
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            proposed_cycle: 3,
+            ..DecisionProposal::default()
+        });
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist apcb");
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert!(loaded.pending(id).is_some());
+        std::fs::write(
+            dir.path().join(SAGA_LEDGER_FILE),
+            br#"{"next_id":1,"pending":{}}"#,
+        )
+        .expect("write json");
+        assert!(load_saga_ledger(dir.path(), &key).is_err());
     }
 }

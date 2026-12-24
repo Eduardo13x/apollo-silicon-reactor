@@ -227,7 +227,239 @@ fn default_decision_reason() -> crate::engine::audit_types::DecisionReason {
     crate::engine::audit_types::DecisionReason::PressureContext
 }
 
+#[cfg(test)]
+mod canonical_encoding_tests {
+    use super::*;
+    use crate::engine::audit_types::DecisionReason;
+
+    #[test]
+    fn spotlight_encoding_has_stable_wire_bytes() {
+        let action = RootAction::ToggleSpotlight {
+            enabled: true,
+            reason: "x".into(),
+            decision_reason: DecisionReason::PressureContext,
+        };
+        let mut expected = b"apollo/root-action/binary/v1\0".to_vec();
+        expected.extend_from_slice(&[6, 1, 0, 0, 0, 0, 0, 0, 0, 1, b'x', 13]);
+        assert_eq!(action.canonical_bytes(), expected);
+    }
+
+    #[test]
+    fn thread_affinity_and_identity_are_bound() {
+        let make = |affinity_tag, start_usec| RootAction::SetThreadQoS {
+            pid: 42,
+            name: "test".into(),
+            thread_id: 9,
+            tier: "utility".into(),
+            reason: "test".into(),
+            decision_reason: DecisionReason::Other("test".into()),
+            affinity_tag,
+            start_sec: 10,
+            start_usec,
+        };
+        let original = make(None, 1).canonical_bytes();
+        assert_ne!(original, make(Some(0), 1).canonical_bytes());
+        assert_ne!(original, make(None, 2).canonical_bytes());
+        assert_eq!(original, make(None, 1).canonical_bytes());
+    }
+
+    #[test]
+    fn string_boundaries_are_unambiguous() {
+        let make = |daemon: &str, reason: &str| RootAction::QuarantineDaemon {
+            daemon: daemon.into(),
+            active: true,
+            reason: reason.into(),
+            decision_reason: DecisionReason::PressureContext,
+        };
+        assert_ne!(
+            make("ab", "c").canonical_bytes(),
+            make("a", "bc").canonical_bytes()
+        );
+    }
+}
+
 impl RootAction {
+    /// Versioned, unambiguous binary representation of every action field.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        use crate::engine::audit_types::DecisionReason;
+        fn string(out: &mut Vec<u8>, value: &str) {
+            out.extend_from_slice(&(value.len() as u64).to_be_bytes());
+            out.extend_from_slice(value.as_bytes());
+        }
+        fn encode_reason(out: &mut Vec<u8>, value: &DecisionReason) {
+            match value {
+                DecisionReason::WaitGraphBlocker => out.push(1),
+                DecisionReason::InteractiveFocus => out.push(2),
+                DecisionReason::CausalInference => out.push(3),
+                DecisionReason::OutcomeIneffective => out.push(4),
+                DecisionReason::IpcProtected => out.push(5),
+                DecisionReason::AnomalyDetected => out.push(6),
+                DecisionReason::IoBurst => out.push(7),
+                DecisionReason::WakeupVampire => out.push(8),
+                DecisionReason::DramBandwidth => out.push(9),
+                DecisionReason::MLWorkload => out.push(10),
+                DecisionReason::DisplayPipeline => out.push(11),
+                DecisionReason::CompositorPriority => out.push(12),
+                DecisionReason::PressureContext => out.push(13),
+                DecisionReason::MemoryBudget => out.push(14),
+                DecisionReason::CriticalBypass => out.push(15),
+                DecisionReason::HysteresisRecovery => out.push(16),
+                DecisionReason::UserActiveSkip => out.push(17),
+                DecisionReason::HrpoSkip => out.push(18),
+                DecisionReason::SwarmThrottling => out.push(19),
+                DecisionReason::GraduatedIdle => out.push(20),
+                DecisionReason::ThreadQoSRouting => out.push(21),
+                DecisionReason::Other(value) => {
+                    out.push(22);
+                    string(out, value);
+                }
+            }
+        }
+        let mut out = b"apollo/root-action/binary/v1\0".to_vec();
+        match self {
+            Self::BoostProcess {
+                pid,
+                name,
+                reason,
+                decision_reason,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(1);
+                out.extend_from_slice(&pid.to_be_bytes());
+                string(&mut out, name);
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::ThrottleProcess {
+                pid,
+                name,
+                aggressive,
+                reason,
+                decision_reason,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(2);
+                out.extend_from_slice(&pid.to_be_bytes());
+                string(&mut out, name);
+                out.push(u8::from(*aggressive));
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::FreezeProcess {
+                pid,
+                name,
+                reason,
+                decision_reason,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(3);
+                out.extend_from_slice(&pid.to_be_bytes());
+                string(&mut out, name);
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::UnfreezeProcess {
+                pid,
+                name,
+                reason,
+                decision_reason,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(4);
+                out.extend_from_slice(&pid.to_be_bytes());
+                string(&mut out, name);
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::SetMemorystatus {
+                pid,
+                priority,
+                reason,
+                decision_reason,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(5);
+                out.extend_from_slice(&pid.to_be_bytes());
+                out.extend_from_slice(&priority.to_be_bytes());
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::ToggleSpotlight {
+                enabled,
+                reason,
+                decision_reason,
+            } => {
+                out.push(6);
+                out.push(u8::from(*enabled));
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+            }
+            Self::QuarantineDaemon {
+                daemon,
+                active,
+                reason,
+                decision_reason,
+            } => {
+                out.push(7);
+                string(&mut out, daemon);
+                out.push(u8::from(*active));
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+            }
+            Self::SetThreadQoS {
+                pid,
+                name,
+                thread_id,
+                tier,
+                reason,
+                decision_reason,
+                affinity_tag,
+                start_sec,
+                start_usec,
+            } => {
+                out.push(8);
+                out.extend_from_slice(&pid.to_be_bytes());
+                string(&mut out, name);
+                out.extend_from_slice(&thread_id.to_be_bytes());
+                string(&mut out, tier);
+                string(&mut out, reason);
+                encode_reason(&mut out, decision_reason);
+                match affinity_tag {
+                    None => out.push(0),
+                    Some(tag) => {
+                        out.push(1);
+                        out.extend_from_slice(&tag.to_be_bytes());
+                    }
+                }
+                out.extend_from_slice(&start_sec.to_be_bytes());
+                out.extend_from_slice(&start_usec.to_be_bytes());
+            }
+            Self::SetSysctl(action) => {
+                out.push(9);
+                string(&mut out, action.key());
+                string(&mut out, action.value());
+                string(&mut out, action.reason());
+                encode_reason(&mut out, action.decision_reason());
+            }
+        }
+        out
+    }
+
     /// One-word action-class label used by the audit `Rationale` and any
     /// dashboard that aggregates by action kind. Static-string return so
     /// the rationale builder pays zero allocation per journal line.

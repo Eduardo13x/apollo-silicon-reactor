@@ -242,6 +242,10 @@ pub fn run_chromium_tick(
     workload: &str,
     continuity_guardian: &mut ContinuityGuardian,
     wake_profile: &mut Option<super::daemon_wake_handler::WakeProfile>,
+    caps: &apollo_engine::engine::types::CapabilityReport,
+    journal_path: &std::path::Path,
+    dry_run: bool,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> ChromiumTickOutput {
     let mut output = ChromiumTickOutput::default();
     // Step 2 (2026-05-11): conditional SIGSTOP enablement on crisis only.
@@ -794,24 +798,6 @@ pub fn run_chromium_tick(
                         ));
                         continue;
                     };
-                    if let Err(blocker) = continuity_guardian.authorize_direct_effect(
-                        ActionRisk::Disruptive,
-                        DirectActionTarget {
-                            pid: *pid,
-                            start_sec: identity.start_sec,
-                            start_usec: identity.start_usec,
-                        },
-                        AuthorityPurpose::Normal,
-                    ) {
-                        chromium_mgr.confirm_freeze(*pid, false);
-                        output.decision_events.push(chromium_event(
-                            action,
-                            cycle_count,
-                            ActuatorDecisionOutcome::Blocked,
-                            format!("continuity-guardian:{}", blocker.as_str()),
-                        ));
-                        continue;
-                    }
                     tracing::info!(
                         pid = pid,
                         name = name.as_str(),
@@ -828,25 +814,27 @@ pub fn run_chromium_tick(
                         ));
                         continue;
                     }
-                    let ok = ChromiumManager::freeze_renderer(&identity);
-                    // Confirm or roll back optimistic internal state from update().
-                    // Keeps chromium_manager in sync with reality when SIGSTOP fails.
-                    chromium_mgr.confirm_freeze(*pid, ok);
+                    // CognitiveCore is the unique freeze producer. This tick
+                    // runs after planning, so it cannot nominate a new freeze.
+                    // Dispatch owns any certified FreezeProcess later in the cycle.
+                    let _ = ChromiumManager::freeze_renderer(&identity);
+                    let already_frozen = state.frozen_state.lock_recover().contains_key(pid);
+                    chromium_mgr.confirm_freeze(*pid, already_frozen);
                     output.decision_events.push(chromium_event(
                         action,
                         cycle_count,
-                        if ok {
+                        if already_frozen {
                             ActuatorDecisionOutcome::Applied
                         } else {
-                            ActuatorDecisionOutcome::Failed
+                            ActuatorDecisionOutcome::Blocked
                         },
-                        if ok {
-                            "renderer SIGSTOP"
+                        if already_frozen {
+                            "already frozen by certified dispatch"
                         } else {
-                            "renderer SIGSTOP failed"
+                            "CognitiveCore is the unique freeze producer"
                         },
                     ));
-                    if ok {
+                    if already_frozen {
                         let mut fs = state.frozen_state.lock_recover();
                         if let std::collections::hash_map::Entry::Vacant(slot) = fs.entry(*pid) {
                             slot.insert(FrozenEntry {
@@ -905,7 +893,23 @@ pub fn run_chromium_tick(
                         name = name.as_str(),
                         "chromium: thawing renderer (became active)"
                     );
-                    let ok = ChromiumManager::thaw_renderer(&identity);
+                    let entries = std::collections::HashMap::from([(
+                        *pid,
+                        entry.clone().expect("frozen chromium entry"),
+                    )]);
+                    let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+                        &entries,
+                        state,
+                        caps,
+                        journal_path,
+                        dry_run,
+                        continuity_guardian,
+                        saga_authority,
+                    );
+                    let ok = outcome.applied_pids.contains(pid);
+                    if ok || outcome.stale_pids.contains(pid) {
+                        state.frozen_state.lock_recover().remove(pid);
+                    }
                     chromium_mgr.confirm_thaw(*pid, ok);
                     output.decision_events.push(chromium_event(
                         action,

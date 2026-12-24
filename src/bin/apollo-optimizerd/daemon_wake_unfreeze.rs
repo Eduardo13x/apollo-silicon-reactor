@@ -16,15 +16,14 @@ use std::collections::VecDeque;
 use std::path::Path;
 
 use apollo_engine::engine::background_collectors::PressureCollector;
-use apollo_engine::engine::daemon_helpers::{
-    unfreeze_pids_verified_outcome, write_frozen_state, UnfreezeOutcome,
-};
+use apollo_engine::engine::daemon_helpers::{write_frozen_state, UnfreezeOutcome};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
 };
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::mach_qos::{QoSAuditDisposition, SchedulingTier};
+use apollo_engine::engine::types::CapabilityReport;
 
 /// Maximum PIDs to SIGCONT per cycle under normal conditions.
 const WAKE_UNFREEZE_BATCH: usize = 5;
@@ -139,6 +138,11 @@ pub fn run_wake_unfreeze(
     pressure_collector: &PressureCollector,
     frozen_state_path: &Path,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    continuity_guardian: &mut apollo_engine::engine::continuity::ContinuityGuardian,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> WakeUnfreezeOutput {
     let mut output = WakeUnfreezeOutput::default();
     if wake_unfreeze_queue.is_empty() {
@@ -179,7 +183,15 @@ pub fn run_wake_unfreeze(
                 .iter()
                 .filter_map(|&pid| frozen_guard.get(&pid).map(|e| (pid, e.clone())))
                 .collect();
-        let outcome = unfreeze_pids_verified_outcome(&entries);
+        let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+            &entries,
+            state,
+            caps,
+            journal_path,
+            dry_run,
+            continuity_guardian,
+            saga_authority,
+        );
         for pid in outcome.forgettable_pids() {
             frozen_guard.remove(&pid);
         }

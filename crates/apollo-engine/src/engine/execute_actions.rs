@@ -1257,6 +1257,45 @@ fn measured_freeze_crisis(pressure: f64, thrashing: f64) -> bool {
 /// `memory_pressure` is the current kernel/compressor pressure in [0.0, 1.0]; at
 /// or above 0.70 the per-PID power-assertion gate is bypassed so OOM-pressure
 /// freezes can land even when a background app holds `PreventUserIdleSleep`.
+/// Legacy permit-only entrypoint retained for source compatibility. A Saga
+/// permit alone is insufficient here because this signature carries no
+/// ContinuityGuardian; callers must use ActuationBroker::execute_permitted
+/// with a guarded ActuationRequest instead.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_permitted_action(
+    permit: super::causal_saga_consumption::EffectPermit,
+    action: RootAction,
+    caps: &CapabilityReport,
+    journal_path: &std::path::Path,
+    frozen: &mut HashSet<u32>,
+    learned_protected: &[String],
+    learned_interactive: &[String],
+    qos_mgr: Option<&std::sync::Arc<std::sync::Mutex<MachQoSManager>>>,
+    async_commands: Option<&crate::engine::daemon_helpers::AsyncCommandQueue>,
+    dry_run: bool,
+    memory_pressure: f64,
+    thrashing_score: f64,
+    coalition_guard: Option<&CoalitionGuard<'_>>,
+    cpu_pegged_fraction: f64,
+) -> Result<ExecuteOutcomes, super::causal_saga::SagaError> {
+    permit.authorize_action(&action)?;
+    let _ = (
+        caps,
+        journal_path,
+        frozen,
+        learned_protected,
+        learned_interactive,
+        qos_mgr,
+        async_commands,
+        dry_run,
+        memory_pressure,
+        thrashing_score,
+        coalition_guard,
+        cpu_pegged_fraction,
+    );
+    Err(super::causal_saga::SagaError::InvalidEvidence)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_actions(
     actions: Vec<RootAction>,
@@ -1273,7 +1312,78 @@ pub fn execute_actions(
     // set_tier / set_thread_qos calls ARE the syscall, so each guard
     // wraps exactly 1-2 FFI calls and drops immediately).
     qos_mgr: Option<&std::sync::Arc<std::sync::Mutex<MachQoSManager>>>,
-    async_commands: Option<&crate::engine::daemon_helpers::AsyncCommandQueue>,
+    _async_commands: Option<&crate::engine::daemon_helpers::AsyncCommandQueue>,
+    dry_run: bool,
+    memory_pressure: f64,
+    thrashing_score: f64,
+    coalition_guard: Option<&CoalitionGuard<'_>>,
+    cpu_pegged_fraction: f64,
+) -> ExecuteOutcomes {
+    // This legacy public API has no Saga permit or Guardian parameter. Keep
+    // its dry-run and unprivileged compatibility surface, but never let a
+    // root caller use it as a second live actuator entrypoint. Production
+    // privileged execution must enter through ActuationBroker (which checks
+    // Guardian + durable Saga/restore authority) or execute_permitted_action.
+    #[cfg(not(test))]
+    let privileged_runtime = caps.is_root || unsafe { libc::geteuid() == 0 };
+    // Unit tests exercise the legacy compatibility contract with synthetic
+    // capability reports; the dedicated adversarial test sets is_root=true.
+    #[cfg(test)]
+    let privileged_runtime = caps.is_root;
+    if privileged_runtime && !dry_run {
+        let mut blocked = ExecuteOutcomes {
+            last_error: Some("root live execution requires durable Saga authority".into()),
+            ..ExecuteOutcomes::default()
+        };
+        for action in actions {
+            blocked.decision_events.push(decision_event_for_root_action(
+                &action,
+                ActuatorDecisionOutcome::Blocked,
+                "unauthorized-legacy-root-executor:durable-saga-required".into(),
+            ));
+            blocked.audit_traces.push(PolicyDecisionTrace {
+                t: Utc::now(),
+                cycle: 0,
+                intended_action: action,
+                decision_reason: crate::engine::audit_types::DecisionReason::PressureContext,
+                applied: false,
+                block_reason: Some(BlockReason::EpistemicHigh),
+                pressure: memory_pressure as f32,
+                swap_gb: 0.0,
+                thrashing: thrashing_score as f32,
+            });
+        }
+        return blocked;
+    }
+    execute_actions_authorized(
+        actions,
+        caps,
+        journal_path,
+        frozen,
+        learned_protected,
+        learned_interactive,
+        qos_mgr,
+        _async_commands,
+        dry_run,
+        memory_pressure,
+        thrashing_score,
+        coalition_guard,
+        cpu_pegged_fraction,
+    )
+}
+
+/// Internal actuator implementation. Callers must establish Guardian and
+/// Saga authority before reaching this function; it is not a public bypass.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_actions_authorized(
+    actions: Vec<RootAction>,
+    caps: &CapabilityReport,
+    journal_path: &std::path::Path,
+    frozen: &mut HashSet<u32>,
+    learned_protected: &[String],
+    learned_interactive: &[String],
+    qos_mgr: Option<&std::sync::Arc<std::sync::Mutex<MachQoSManager>>>,
+    _async_commands: Option<&crate::engine::daemon_helpers::AsyncCommandQueue>,
     dry_run: bool,
     memory_pressure: f64,
     thrashing_score: f64,
@@ -1417,7 +1527,6 @@ pub fn execute_actions(
         // remains a successful simulation in the journal, but it must not feed
         // learning or the cross-cycle recently-applied cache.
         let mut action_applied = false;
-        let mut async_submission = None;
         let mut receipt_detail = None;
 
         let decision_reason = match &action {
@@ -2633,16 +2742,11 @@ pub fn execute_actions(
                         }
                     }
                 }
-                RootAction::ToggleSpotlight { enabled, .. } => {
+                RootAction::ToggleSpotlight { .. } => {
                     if !dry_run && caps.can_mdutil {
-                        let commands = async_commands.ok_or_else(|| {
-                            anyhow::anyhow!("asynchronous command queue unavailable")
-                        })?;
-                        async_submission = Some(
-                            commands
-                                .submit_spotlight(*enabled, "actuation-broker")
-                                .map_err(|error| anyhow::anyhow!(error.to_string()))?,
-                        );
+                        return Err(anyhow::anyhow!(
+                            "Spotlight requires owned durable worker permit"
+                        ));
                     }
                 }
                 RootAction::QuarantineDaemon { daemon, active, .. } => {
@@ -2989,21 +3093,11 @@ pub fn execute_actions(
             .or_else(|| block_reason.map(|reason| format!("{reason:?}")))
             .or(receipt_detail)
             .unwrap_or_else(|| reason.clone());
-        if let Some(submission) = async_submission {
-            let mut event = submission.pending_event(0);
-            if let Ok(intent) =
-                crate::engine::cognitive_contract::UnifiedIntent::from_root_action(&action)
-            {
-                event = event.with_unified_intent(intent);
-            }
-            out.decision_events.push(event);
-        } else {
-            out.decision_events.push(decision_event_for_root_action(
-                &action,
-                decision_outcome,
-                decision_detail,
-            ));
-        }
+        out.decision_events.push(decision_event_for_root_action(
+            &action,
+            decision_outcome,
+            decision_detail,
+        ));
 
         out.audit_traces.push(PolicyDecisionTrace {
             t: Utc::now(),
@@ -3104,6 +3198,168 @@ pub fn execute_actions(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn legacy_public_executor_cannot_mutate_from_root_without_saga_authority() {
+        use super::*;
+        let mut caps = make_caps();
+        caps.is_root = true;
+        caps.can_mdutil = true;
+        let action = RootAction::ToggleSpotlight {
+            enabled: false,
+            reason: "adversarial direct-call bypass".into(),
+            decision_reason: crate::engine::audit_types::DecisionReason::PressureContext,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("unauthorized-live.jsonl");
+        let mut frozen = HashSet::new();
+        let outcomes = execute_actions(
+            vec![action],
+            &caps,
+            &journal,
+            &mut frozen,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            0.0,
+            0.0,
+            None,
+            0.0,
+        );
+        assert_eq!(
+            outcomes.failures, 0,
+            "authorization rejection is not a syscall failure"
+        );
+        assert_eq!(
+            outcomes.decision_events.as_slice()[0].outcome,
+            ActuatorDecisionOutcome::Blocked
+        );
+        assert!(outcomes.decision_events.as_slice()[0]
+            .detail
+            .contains("durable-saga-required"));
+        assert!(matches!(
+            outcomes.audit_traces.as_slice(),
+            [PolicyDecisionTrace {
+                applied: false,
+                block_reason: Some(BlockReason::EpistemicHigh),
+                ..
+            }]
+        ));
+        assert!(
+            !journal.exists(),
+            "rejected direct call must not reach executor/journal"
+        );
+        assert!(frozen.is_empty());
+    }
+
+    #[test]
+    fn root_legacy_executor_keeps_dry_run_simulation_available() {
+        use super::*;
+        let mut caps = make_caps();
+        caps.is_root = true;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("dry-run.jsonl");
+        let mut frozen = HashSet::new();
+        let outcomes = execute_actions(
+            vec![RootAction::UnfreezeProcess {
+                pid: GHOST_PID,
+                name: "dry-run-ghost".into(),
+                reason: "simulation".into(),
+                decision_reason: crate::engine::audit_types::DecisionReason::PressureContext,
+                start_sec: 0,
+                start_usec: 0,
+            }],
+            &caps,
+            &journal,
+            &mut frozen,
+            &[],
+            &[],
+            None,
+            None,
+            true,
+            0.0,
+            0.0,
+            None,
+            0.0,
+        );
+        assert_eq!(outcomes.failures, 0);
+        assert!(outcomes.audit_traces.iter().all(|trace| !trace.applied));
+    }
+
+    #[test]
+    fn permitted_executor_rejects_mismatch_before_effect() {
+        use super::*;
+        use crate::engine::causal_saga_consumption::EffectPermit;
+        let action = |enabled| RootAction::ToggleSpotlight {
+            enabled,
+            reason: "test".into(),
+            decision_reason: crate::engine::audit_types::DecisionReason::PressureContext,
+        };
+        let permit = EffectPermit::test_for_action(&action(true));
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("effects");
+        let mut frozen = HashSet::new();
+        let result = execute_permitted_action(
+            permit,
+            action(false),
+            &make_caps(),
+            &journal,
+            &mut frozen,
+            &[],
+            &[],
+            None,
+            None,
+            true,
+            0.0,
+            0.0,
+            None,
+            0.0,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::engine::causal_saga::SagaError::InvalidEvidence)
+        ));
+        assert!(!journal.exists());
+        assert!(frozen.is_empty());
+    }
+
+    #[test]
+    fn permit_without_guardian_cannot_reach_legacy_executor_even_for_matching_action() {
+        use super::*;
+        use crate::engine::causal_saga_consumption::EffectPermit;
+        let action = RootAction::ToggleSpotlight {
+            enabled: true,
+            reason: "valid Saga permit but no Guardian".into(),
+            decision_reason: crate::engine::audit_types::DecisionReason::PressureContext,
+        };
+        let permit = EffectPermit::test_for_action(&action);
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("permit-without-guardian.jsonl");
+        let mut frozen = HashSet::new();
+        let result = execute_permitted_action(
+            permit,
+            action,
+            &make_caps(),
+            &journal,
+            &mut frozen,
+            &[],
+            &[],
+            None,
+            None,
+            false,
+            0.0,
+            0.0,
+            None,
+            0.0,
+        );
+        assert!(matches!(
+            result,
+            Err(crate::engine::causal_saga::SagaError::InvalidEvidence)
+        ));
+        assert!(!journal.exists());
+        assert!(frozen.is_empty());
+    }
     #[test]
     fn invalid_samples_do_not_bypass_assertion_protection() {
         use super::measured_freeze_crisis;
@@ -4147,7 +4403,7 @@ mod tests {
     }
 
     #[test]
-    fn spotlight_queueing_is_pending_and_never_locally_applied() {
+    fn spotlight_direct_queueing_without_saga_is_rejected_not_pending() {
         let commands = crate::engine::daemon_helpers::AsyncCommandQueue::new();
         let mut caps = make_caps();
         caps.can_mdutil = true;
@@ -4177,11 +4433,11 @@ mod tests {
         assert_eq!(outcomes.decision_events.as_slice().len(), 1);
         assert_eq!(
             outcomes.decision_events.as_slice()[0].outcome,
-            ActuatorDecisionOutcome::Pending
+            ActuatorDecisionOutcome::Failed
         );
         assert!(outcomes.decision_events.as_slice()[0]
             .correlation_id
-            .is_some());
+            .is_none());
         assert!(matches!(
             outcomes.decision_events.as_slice()[0]
                 .proposal
@@ -4190,7 +4446,7 @@ mod tests {
                 _
             ))
         ));
-        assert_eq!(outcomes.failures, 0);
+        assert_eq!(outcomes.failures, 1);
     }
 
     #[test]

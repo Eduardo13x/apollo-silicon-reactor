@@ -142,15 +142,13 @@ fn freeze_renderer_asks_the_chokepoint_before_sigstop() {
         .find("pub fn freeze_renderer")
         .expect("freeze_renderer exists");
     let body = &src[fn_start..];
-    let kill_at = body
-        .find("libc::kill")
-        .expect("freeze_renderer still issues libc::kill");
-    let permit_at = body
-        .find("freeze_is_permitted")
-        .expect("freeze_renderer must ask freeze_is_permitted");
     assert!(
-        permit_at < kill_at,
-        "freeze_is_permitted must sit upstream of libc::kill in freeze_renderer"
+        !body.contains("libc::kill"),
+        "freeze_renderer must not SIGSTOP; durable saga authorization is required"
+    );
+    assert!(
+        body.contains("durable saga permit"),
+        "freeze_renderer must refuse freeze without saga authorization"
     );
 }
 
@@ -159,15 +157,24 @@ fn thermal_turbo_and_chromium_tick_ask_the_chokepoint_before_sigstop() {
     let thermal =
         fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_thermal_freeze.rs"))
             .expect("thermal");
-    let kill_at = thermal
-        .find("libc::kill")
-        .expect("thermal must still contain libc::kill");
-    let permit_at = thermal
-        .find("freeze_is_permitted")
-        .expect("thermal must call freeze_is_permitted");
     assert!(
-        permit_at < kill_at,
-        "thermal: freeze_is_permitted must appear before libc::kill"
+        !thermal.contains("libc::kill"),
+        "thermal must not SIGSTOP; durable saga authorization is required"
+    );
+    assert!(
+        thermal.contains("freeze_candidates") && thermal.contains("thermal-prethrottle"),
+        "thermal must nominate FreezeProcess candidates for CognitiveCore"
+    );
+    let main_src =
+        fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/main.rs")).expect("main");
+    assert!(
+        main_src.contains("thermal_freeze_output.freeze_candidates")
+            && main_src.contains("acc.push_freeze"),
+        "main must push thermal freeze nominations into the planner"
+    );
+    assert!(
+        thermal.contains("freeze_is_permitted"),
+        "thermal must still consult freeze_is_permitted when skipping candidates"
     );
 
     // Display turbo used to SIGSTOP; CognitiveCore is now the unique freeze
@@ -192,15 +199,47 @@ fn thermal_turbo_and_chromium_tick_ask_the_chokepoint_before_sigstop() {
     let tick =
         fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/daemon_chromium_tick.rs"))
             .expect("chromium tick");
-    let call_at = tick
-        .find("ChromiumManager::freeze_renderer")
-        .expect("tick still calls freeze_renderer");
-    let permit_at = tick
-        .find("freeze_is_permitted")
-        .expect("tick must call freeze_is_permitted");
     assert!(
-        permit_at < call_at,
-        "chromium tick: freeze_is_permitted must sit upstream of freeze_renderer"
+        !tick.contains("freeze_named") && !tick.contains("libc::kill"),
+        "chromium tick must not freeze outside CognitiveCore"
+    );
+    assert!(
+        tick.contains("freeze_is_permitted"),
+        "chromium tick must still consult freeze_is_permitted"
+    );
+    assert!(
+        tick.contains("CognitiveCore is the unique freeze producer"),
+        "chromium tick must refuse freeze actuation at the unique-producer seam"
+    );
+}
+
+#[test]
+fn unconfigured_saga_authority_does_not_force_dry_run_telemetry_blackout() {
+    let main_src =
+        fs::read_to_string(repo_root().join("src/bin/apollo-optimizerd/main.rs")).expect("main");
+    assert!(
+        !main_src.contains("dry_run || saga_authority.is_none()"),
+        "missing saga authority must not force dry-run; Gate 3 needs live AIS and epoch telemetry"
+    );
+    assert!(
+        main_src.contains("cannot admit"),
+        "unconfigured authority must still refuse adaptive admission"
+    );
+    assert!(
+        main_src.contains("adaptive_commit_terminal"),
+        "unconfigured authority must close each materialized action with a named withhold"
+    );
+    assert!(
+        main_src.contains("restamp_authority_withhold"),
+        "a withheld materialized action must keep its proposal identity"
+    );
+    assert!(
+        main_src.contains("cognitive_authority_withheld"),
+        "named authority withholds must be counted separately from funnel mismatches"
+    );
+    assert!(
+        main_src.contains("causal authority configuration loaded"),
+        "startup must still report whether saga authority is configured"
     );
 }
 

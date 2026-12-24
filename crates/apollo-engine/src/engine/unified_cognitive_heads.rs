@@ -14,6 +14,7 @@ use crate::engine::cognitive_contract::{
     ExpectedOutcome, ExpertId, IntentSemanticKey, NominationSource, OutcomeDirection, ProposalId,
     SignalFamily, UnifiedIntent, MAX_SUPPORT_ORIGINS,
 };
+use crate::engine::proof_chain::{sha256, ChainLink, GENESIS_DIGEST};
 use crate::engine::telemetry_medallion::EvidenceTier;
 use crate::engine::unified_cognitive_state::{BoundedLatent, UnifiedState};
 
@@ -1128,7 +1129,7 @@ impl PlannedCandidate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DecisionRoute {
     Apply,
     Recommend,
@@ -1172,7 +1173,7 @@ pub fn session_funnel_stops(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanAbstentionReason {
     NoCandidate,
     DecisiveVeto,
@@ -1181,13 +1182,13 @@ pub enum PlanAbstentionReason {
     LowConfidence,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanOutcome {
     Decided,
     Abstained(PlanAbstentionReason),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlanRejection {
     StaleIdentity,
     DuplicateIntent,
@@ -1239,23 +1240,106 @@ impl DecisionCertificate<'_> {
             return false;
         }
         let (cost, risk) = action_cost_and_risk(&decision.intent);
-        let expected_lcb = conservative_utility_lcb(
-            decision.probability.get(),
-            decision.confidence.get(),
-            self.uncertainty,
-            self.prudence_kappa,
-            cost,
-            risk,
-        );
-        self.expected_cost == cost
-            && self.expected_risk == risk
-            && (self.conservative_utility_lcb - expected_lcb).abs() <= f32::EPSILON
+        let benefit = decision.probability.get() * decision.confidence.get();
+        let expected_lcb = ((benefit - cost) - risk) - self.prudence_kappa * self.uncertainty;
+        self.proposal_id == decision.proposal_id
+            && self.source == decision.source
+            && self.support == &decision.support
+            && self.uncertainty.to_bits() == decision.uncertainty.get().to_bits()
+            && self.prudence_kappa.to_bits() == decision.prudence_kappa.to_bits()
+            && self.expected_benefit.to_bits() == benefit.to_bits()
+            && self.expected_cost.to_bits() == cost.to_bits()
+            && self.expected_risk.to_bits() == risk.to_bits()
+            && expected_lcb.is_finite()
+            && self.conservative_utility_lcb.to_bits() == expected_lcb.to_bits()
+            && self.conservative_utility_lcb.to_bits()
+                == decision.conservative_utility_lcb.to_bits()
             && (matches!(decision.intent, UnifiedIntent::ProcessUnfreeze(_))
                 || (self.conservative_utility_lcb > 0.0 && expected_lcb > 0.0))
     }
+
+    /// Canonical little-endian byte encoding of every certificate field.
+    /// Uses raw IEEE-754 bit patterns so even a 1-bit float change alters the digest.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(160);
+        out.extend_from_slice(b"apollo-decision-cert-v1\0");
+        let w = self.proposal_id.identity.world;
+        for v in [
+            w.daemon_epoch,
+            w.revision,
+            w.capability_revision,
+            w.thermal_revision,
+            w.process_revision,
+            w.session_revision,
+            w.workload_id,
+            self.proposal_id.identity.generation.0,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.push(u8::from(w.kill_switch));
+        out.push(u8::from(w.sleeping));
+        out.extend_from_slice(&self.proposal_id.sequence.to_le_bytes());
+        let source_bytes = format!("{:?}", self.source);
+        out.extend_from_slice(&(source_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(source_bytes.as_bytes());
+        for f in [
+            self.expected_benefit,
+            self.expected_cost,
+            self.expected_risk,
+            self.uncertainty,
+            self.prudence_kappa,
+            self.conservative_utility_lcb,
+        ] {
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        out.push(match self.route {
+            DecisionRoute::Apply => 1,
+            DecisionRoute::Recommend => 2,
+        });
+        let withhold_tag = match self.withhold {
+            None => 0,
+            Some(WithholdReason::BelowApplyFloor) => 1,
+            Some(WithholdReason::NoBridge) => 2,
+            Some(WithholdReason::UnsupportedFamily) => 3,
+            Some(WithholdReason::ActionBudget) => 4,
+        };
+        out.push(withhold_tag);
+        let mut origins: Vec<String> = self
+            .support
+            .origins()
+            .iter()
+            .map(|o| {
+                format!(
+                    "{}:{:?}:{:?}:{}",
+                    o.episode, o.signal_family, o.producer, o.correlation_group
+                )
+            })
+            .collect();
+        origins.sort_unstable();
+        out.extend_from_slice(&(origins.len() as u32).to_le_bytes());
+        for o in origins {
+            out.extend_from_slice(&(o.len() as u32).to_le_bytes());
+            out.extend_from_slice(o.as_bytes());
+        }
+        out
+    }
+
+    /// Exact SHA-256 digest of this certificate's canonical bytes.
+    pub fn digest(&self) -> [u8; 32] {
+        sha256(&self.canonical_bytes())
+    }
+
+    /// Append this certificate onto an ordered saga/event chain.
+    pub fn chain_after(&self, prev: Option<&ChainLink>) -> ChainLink {
+        let (seq, prev_digest) = match prev {
+            Some(link) => (link.seq.saturating_add(1), link.digest),
+            None => (0, GENESIS_DIGEST),
+        };
+        ChainLink::compute(seq, prev_digest, &self.canonical_bytes())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedDecision {
     pub proposal_id: ProposalId,
     pub intent: UnifiedIntent,
@@ -1305,7 +1389,7 @@ impl UnifiedDecision {
 /// These are mutually exclusive and ordered by cause: a producer that never
 /// cleared the floor is not blamed on a later cap, and a calibration ceiling
 /// is not blamed on authority.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FloorBinding {
     /// The producer's own probability or confidence is already under the floor.
     ProducerBelowFloor,
@@ -1324,7 +1408,7 @@ pub enum FloorBinding {
 /// `distance = min((p - p_floor) / p_floor, (c - c_floor) / c_floor)`.
 /// The buckets are the distribution requested for the floor diagnosis.
 /// Floors themselves are not stored here and are not changed by recording.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyFloorGap {
     pub producer: u64,
     pub uncertainty: u64,
@@ -1485,7 +1569,7 @@ impl ApplyFloorGap {
 }
 
 /// Terminal reason for a nomination that was seen and did not become Apply.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WithholdReason {
     BelowApplyFloor,
     NoBridge,
@@ -1495,7 +1579,7 @@ pub enum WithholdReason {
     ActionBudget,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedAbstention {
     pub proposal_id: ProposalId,
     pub intent: UnifiedIntent,
@@ -1506,7 +1590,7 @@ pub struct UnifiedAbstention {
     pub reason: PlanAbstentionReason,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnifiedPlan {
     pub identity: crate::engine::cognitive_contract::CognitiveIdentity,
     /// Bounded one-record-per-planned-candidate terminal history.
@@ -2389,6 +2473,18 @@ mod ux_expansion_tests {
         let cert = low_plan.decisions[0].certificate();
         assert_eq!(cert.route, DecisionRoute::Apply);
         assert!(cert.conservative_utility_lcb > 0.0);
+        assert!(cert.permits_projection(&low_plan.decisions[0], low_plan.identity));
+        let mut forged = low_plan.decisions[0].clone();
+        forged.conservative_utility_lcb =
+            f32::from_bits(forged.conservative_utility_lcb.to_bits() + 1);
+        let forged_cert = forged.certificate();
+        let forged_link = forged_cert.chain_after(None);
+        assert!(crate::engine::proof_chain::verify_sequence([(
+            &forged_link,
+            forged_cert.canonical_bytes().as_slice()
+        )])
+        .is_ok());
+        assert!(!forged_cert.permits_projection(&forged, low_plan.identity));
 
         // High uncertainty (0.38) -> probability/confidence still >= 0.60, but
         // LCB = 0.62*0.62 - 0.04 - 1.0*0.38 = -0.0356 <= 0 -> demoted to Recommend.
@@ -2409,5 +2505,34 @@ mod ux_expansion_tests {
             conservative_utility_lcb(f32::NAN, 0.8, 0.1, 1.0, 0.02, 0.02),
             f32::NEG_INFINITY
         );
+
+        // Chained byte-level verification over DecisionCertificates (saga style).
+        let cert0 = low_plan.decisions[0].certificate();
+        let cert1 = rec.certificate();
+        let link0 = cert0.chain_after(None);
+        let link1 = cert1.chain_after(Some(&link0));
+        let b0 = cert0.canonical_bytes();
+        let b1 = cert1.canonical_bytes();
+        assert!(crate::engine::proof_chain::verify_sequence([
+            (&link0, b0.as_slice()),
+            (&link1, b1.as_slice())
+        ])
+        .is_ok());
+        // Flipping 1 bit in certificate bytes breaks the chain immediately.
+        let mut tampered_b1 = b1.clone();
+        if let Some(last) = tampered_b1.last_mut() {
+            *last ^= 0x01;
+        }
+        assert!(crate::engine::proof_chain::verify_sequence([
+            (&link0, b0.as_slice()),
+            (&link1, tampered_b1.as_slice()),
+        ])
+        .is_err());
+        // Reordering certificates breaks the chain.
+        assert!(crate::engine::proof_chain::verify_sequence([
+            (&link1, b1.as_slice()),
+            (&link0, b0.as_slice()),
+        ])
+        .is_err());
     }
 }

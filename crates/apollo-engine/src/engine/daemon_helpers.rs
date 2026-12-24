@@ -1245,9 +1245,27 @@ fn send_sigcont_if(pid: u32, outcome: &mut UnfreezeOutcome, authorized: &mut imp
     }
 }
 
-/// Resume only the process instance that Apollo originally froze.
+/// Classify frozen identities without issuing SIGCONT.
+/// Live restoration requires the durable saga broker; this helper never
+/// mutates a process.
 pub fn unfreeze_pids_verified_outcome(entries: &HashMap<u32, FrozenEntry>) -> UnfreezeOutcome {
-    unfreeze_pids_verified_outcome_if(entries, || true)
+    let mut outcome = UnfreezeOutcome::default();
+    for (&pid, entry) in entries.iter() {
+        if crate::engine::proc_taskinfo::is_zombie_pid(pid) {
+            outcome.stale_pids.push(pid);
+            continue;
+        }
+        if frozen_process_identity(pid, entry).is_none() {
+            if frozen_birth_definitively_stale(pid, entry.start_sec, entry.start_usec) {
+                outcome.stale_pids.push(pid);
+            } else {
+                outcome.failed_pids.push(pid);
+            }
+            continue;
+        }
+        outcome.failed_pids.push(pid);
+    }
+    outcome
 }
 
 /// Identity-verified unfreeze with a revocable callback checked at each kernel
@@ -1581,7 +1599,12 @@ impl std::fmt::Display for AsyncCommandSubmitError {
 
 enum AsyncCommandKind {
     Purge,
-    Spotlight(bool),
+    Spotlight {
+        action: super::action_types::RootAction,
+        permit: super::causal_saga_consumption::EffectPermit,
+        directory: std::path::PathBuf,
+        key: super::causal_saga::Digest,
+    },
     #[cfg(test)]
     TestProgram(String),
     #[cfg(test)]
@@ -1664,16 +1687,27 @@ impl AsyncCommandQueue {
         self.submit(AsyncCommandKind::Purge, action_key, target, source, metric)
     }
 
-    pub fn submit_spotlight(
+    pub(crate) fn submit_spotlight(
         &self,
-        enabled: bool,
-        source: &str,
+        action: super::action_types::RootAction,
+        permit: super::causal_saga_consumption::EffectPermit,
+        directory: std::path::PathBuf,
+        key: super::causal_saga::Digest,
     ) -> Result<AsyncCommandSubmission, AsyncCommandSubmitError> {
+        let super::action_types::RootAction::ToggleSpotlight { enabled, .. } = &action else {
+            return Err(AsyncCommandSubmitError::InvalidAuthority);
+        };
+        let target = if *enabled { "enabled" } else { "disabled" };
         self.submit(
-            AsyncCommandKind::Spotlight(enabled),
+            AsyncCommandKind::Spotlight {
+                action,
+                permit,
+                directory,
+                key,
+            },
             "spotlight:indexing",
-            if enabled { "enabled" } else { "disabled" },
-            source,
+            target,
+            "actuation-broker",
             AsyncCommandMetric::Spotlight,
         )
     }
@@ -1867,13 +1901,99 @@ fn async_command_worker(
                     .stderr(std::process::Stdio::null())
                     .status(),
             ),
-            AsyncCommandKind::Spotlight(enabled) => async_command_result(
-                std::process::Command::new("/usr/bin/mdutil")
-                    .args(["-a", "-i", if enabled { "on" } else { "off" }])
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status(),
-            ),
+            AsyncCommandKind::Spotlight {
+                action,
+                permit,
+                directory,
+                key,
+            } => {
+                let anchor = *permit.anchor();
+                if !anchor.verifies(&key) || permit.authorize_action(&action).is_err() {
+                    (false, "invalid owned Spotlight permit".into())
+                } else if let super::action_types::RootAction::ToggleSpotlight { enabled, .. } =
+                    action
+                {
+                    // mdutil's mutation exit status is only command evidence. Query
+                    // the host independently and grant Applied only when every
+                    // reported volume agrees with the requested state.
+                    let mutation =
+                        run_mdutil_bounded(&["-a", "-i", if enabled { "on" } else { "off" }]);
+                    let (command_exit_code, mutation_ok, mutation_detail) = match mutation {
+                        Ok(output) => (
+                            output.status.code(),
+                            output.status.success(),
+                            format!(
+                                "mutation_stderr={}",
+                                String::from_utf8_lossy(&output.stderr)
+                                    .chars()
+                                    .take(512)
+                                    .collect::<String>()
+                            ),
+                        ),
+                        Err(error) => (None, false, format!("mutation_spawn_error={error}")),
+                    };
+                    let observation = run_mdutil_bounded(&["-a", "-s"]);
+                    let (observation_exit_code, volumes, observation_complete, observation_detail) =
+                        match observation {
+                            Ok(output) if output.status.success() => {
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                let (volumes, complete, detail) =
+                                    parse_spotlight_indexing_status(&stdout);
+                                (output.status.code(), volumes, complete, detail)
+                            }
+                            Ok(output) => (
+                                output.status.code(),
+                                Vec::new(),
+                                false,
+                                format!(
+                                    "observation_stderr={}",
+                                    String::from_utf8_lossy(&output.stderr)
+                                        .chars()
+                                        .take(512)
+                                        .collect::<String>()
+                                ),
+                            ),
+                            Err(error) => (
+                                None,
+                                Vec::new(),
+                                false,
+                                format!("observation_spawn_error={error}"),
+                            ),
+                        };
+                    let effect_verified = spotlight_effect_verified(
+                        mutation_ok,
+                        observation_exit_code,
+                        observation_complete,
+                        &volumes,
+                        enabled,
+                    );
+                    let evidence = super::causal_saga_receipt::SpotlightCompletionEvidence {
+                        schema: "spotlight-completion-v2".into(),
+                        correlation_id: job.submission.correlation_id,
+                        requested_enabled: enabled,
+                        command_exit_code,
+                        command_succeeded: mutation_ok,
+                        observation_exit_code,
+                        volumes,
+                        observation_complete,
+                        effect_verified,
+                        diagnostic: format!("{mutation_detail};{observation_detail}"),
+                    };
+                    let receipt_ok = super::causal_saga_receipt::persist_spotlight_completion(
+                        &directory, &anchor, &action, &evidence, &key,
+                    )
+                    .is_ok();
+                    if !receipt_ok {
+                        tracing::error!("Spotlight terminal evidence could not be durably persisted; do not retry");
+                    }
+                    (effect_verified && receipt_ok, format!(
+                        "spotlight_receipt_persisted={receipt_ok};effect_verified={effect_verified};correlation={}",
+                        evidence.correlation_id,
+                    ))
+                } else {
+                    (false, "invalid Spotlight action".into())
+                }
+            }
             #[cfg(test)]
             AsyncCommandKind::TestProgram(program) => async_command_result(
                 std::process::Command::new(program)
@@ -1897,6 +2017,102 @@ fn async_command_worker(
         {
             break;
         }
+    }
+}
+
+/// Parse the independent `mdutil -a -s` observation. Every volume status
+/// must be recognized and agree; empty, unknown or mixed output is not proof.
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_spotlight_indexing_status(
+    output: &str,
+) -> (
+    Vec<super::causal_saga_receipt::SpotlightVolumeObservation>,
+    bool,
+    String,
+) {
+    use super::causal_saga_receipt::{SpotlightVolumeObservation, SpotlightVolumeState};
+    let mut volumes = Vec::new();
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let (volume, status) = line.split_once(':').unwrap_or((line, ""));
+        let normalized = status.to_ascii_lowercase();
+        let state = if normalized.contains("indexing enabled") {
+            SpotlightVolumeState::Enabled
+        } else if normalized.contains("indexing disabled") {
+            SpotlightVolumeState::Disabled
+        } else {
+            SpotlightVolumeState::Unknown
+        };
+        volumes.push(SpotlightVolumeObservation {
+            volume: volume.trim().chars().take(512).collect(),
+            state,
+        });
+    }
+    let complete = !volumes.is_empty()
+        && volumes
+            .iter()
+            .all(|volume| volume.state != SpotlightVolumeState::Unknown);
+    let detail = format!(
+        "observed_volumes={};unknown_volumes={}",
+        volumes.len(),
+        volumes
+            .iter()
+            .filter(|volume| volume.state == SpotlightVolumeState::Unknown)
+            .count()
+    );
+    (volumes, complete, detail)
+}
+
+fn spotlight_effect_verified(
+    command_succeeded: bool,
+    observation_exit_code: Option<i32>,
+    observation_complete: bool,
+    volumes: &[super::causal_saga_receipt::SpotlightVolumeObservation],
+    requested_enabled: bool,
+) -> bool {
+    use super::causal_saga_receipt::SpotlightVolumeState;
+    command_succeeded
+        && observation_exit_code == Some(0)
+        && observation_complete
+        && !volumes.is_empty()
+        && volumes.iter().all(|volume| {
+            matches!(
+                (&volume.state, requested_enabled),
+                (SpotlightVolumeState::Enabled, true) | (SpotlightVolumeState::Disabled, false)
+            )
+        })
+}
+
+/// mdutil talks to Spotlight over XPC and can stall. Bound each child so one
+/// stuck indexing request cannot permanently occupy the shared worker.
+fn run_mdutil_bounded(args: &[&str]) -> std::io::Result<std::process::Output> {
+    run_command_bounded("/usr/bin/mdutil", args, Duration::from_secs(30))
+}
+
+fn run_command_bounded(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::io::Result<std::process::Output> {
+    use std::process::Stdio;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait()?.is_some() {
+            return child.wait_with_output();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "external command deadline exceeded",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -2028,6 +2244,113 @@ mod tests {
 
     use super::*;
     use crate::engine::decision_ledger::{ActuatorDecisionOutcome, CycleDecisionEvents};
+
+    #[test]
+    fn spotlight_status_requires_independent_agreement_for_every_volume() {
+        let enabled = "/: Indexing enabled.\n/System/Volumes/Data: Indexing enabled.\n";
+        let disabled = "/: Indexing disabled.\n/System/Volumes/Data: Indexing disabled.\n";
+        let (enabled_volumes, enabled_complete, _) = parse_spotlight_indexing_status(enabled);
+        let (disabled_volumes, disabled_complete, _) = parse_spotlight_indexing_status(disabled);
+        assert!(
+            enabled_complete
+                && spotlight_effect_verified(
+                    true,
+                    Some(0),
+                    enabled_complete,
+                    &enabled_volumes,
+                    true
+                )
+        );
+        assert!(
+            disabled_complete
+                && spotlight_effect_verified(
+                    true,
+                    Some(0),
+                    disabled_complete,
+                    &disabled_volumes,
+                    false
+                )
+        );
+        assert!(!spotlight_effect_verified(
+            true,
+            Some(0),
+            enabled_complete,
+            &enabled_volumes,
+            false
+        ));
+        assert!(!spotlight_effect_verified(
+            true,
+            Some(0),
+            disabled_complete,
+            &disabled_volumes,
+            true
+        ));
+        assert!(parse_spotlight_indexing_status("").0.is_empty());
+
+        let (unknown, complete, _) = parse_spotlight_indexing_status(
+            "/: Indexing enabled.\n/System/Volumes/Data: Error: unavailable.\n",
+        );
+        assert!(!complete);
+        assert_eq!(unknown[1].volume, "/System/Volumes/Data");
+        assert_eq!(
+            unknown[1].state,
+            super::super::causal_saga_receipt::SpotlightVolumeState::Unknown
+        );
+        assert!(!spotlight_effect_verified(
+            true,
+            Some(0),
+            complete,
+            &unknown,
+            true
+        ));
+
+        let (mismatch, complete, _) = parse_spotlight_indexing_status(
+            "/: Indexing enabled.\n/System/Volumes/Data: Indexing disabled.\n",
+        );
+        assert!(
+            complete,
+            "both statuses are known even though they disagree"
+        );
+        assert!(!spotlight_effect_verified(
+            true,
+            Some(0),
+            complete,
+            &mismatch,
+            true
+        ));
+        assert!(
+            !spotlight_effect_verified(false, Some(0), enabled_complete, &enabled_volumes, true),
+            "successful observation cannot upgrade a failed mutation command"
+        );
+        assert!(!spotlight_effect_verified(
+            true,
+            None,
+            enabled_complete,
+            &enabled_volumes,
+            true
+        ));
+    }
+
+    #[test]
+    fn bounded_command_captures_output_and_reaps_timeout_child() {
+        let output = run_command_bounded(
+            "/usr/bin/printf",
+            &["spotlight-test"],
+            Duration::from_secs(1),
+        )
+        .expect("controlled command should complete");
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "spotlight-test");
+
+        let started = std::time::Instant::now();
+        let error = run_command_bounded("/bin/sleep", &["2"], Duration::from_millis(25))
+            .expect_err("long command must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "timeout must be bounded"
+        );
+    }
 
     #[test]
     fn compute_p95_matches_full_sort_reference() {
@@ -2471,8 +2794,17 @@ mod tests {
             0
         );
         assert_eq!(
-            unfreeze_pids_verified_outcome(&restored).applied_pids,
+            unfreeze_pids_verified_outcome(&restored).failed_pids,
             vec![pid]
+        );
+        assert!(unfreeze_pids_verified_outcome(&restored)
+            .applied_pids
+            .is_empty());
+        // Live SIGCONT remains a test-only helper and must not target the
+        // runner process: a self-signal races other tests that inspect threads.
+        assert_eq!(
+            unfreeze_pids_verified_outcome_if(&restored, || false).applied_count(),
+            0
         );
     }
 

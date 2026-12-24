@@ -17,9 +17,7 @@ use apollo_engine::engine::background_collectors::PressureCollector;
 use apollo_engine::engine::continuity::{
     ActionRisk, AuthorityPurpose, ContinuityBlocker, ContinuityGuardian, DirectActionTarget,
 };
-use apollo_engine::engine::daemon_helpers::{
-    unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state,
-};
+use apollo_engine::engine::daemon_helpers::{unfreeze_outcome_events, write_frozen_state};
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
@@ -31,6 +29,7 @@ use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::protection_lineage::{freeze_forbidden_pids, LineageSample};
 use apollo_engine::engine::safety::freeze_is_permitted;
 use apollo_engine::engine::stability_oracle::StabilityOracle;
+use apollo_engine::engine::types::CapabilityReport;
 use apollo_engine::engine::types::FrozenEntry;
 
 /// Run one display-off turbo tick.
@@ -85,6 +84,10 @@ pub fn run_turbo_tick(
     continuity_guardian: &mut ContinuityGuardian,
     is_on_battery: bool,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> TurboTickOutput {
     let mut output = TurboTickOutput::default();
     // Battery-aware dwell: on battery shorten to 2s so turbo activates faster
@@ -231,7 +234,15 @@ pub fn run_turbo_tick(
                 .iter()
                 .filter_map(|&pid| frozen_guard.get(&pid).map(|e| (pid, e.clone())))
                 .collect();
-            let outcome = unfreeze_pids_verified_outcome(&entries_to_unfreeze);
+            let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+                &entries_to_unfreeze,
+                state,
+                caps,
+                journal_path,
+                dry_run,
+                continuity_guardian,
+                saga_authority,
+            );
             output
                 .decision_events
                 .extend_buffer(&unfreeze_outcome_events(

@@ -203,6 +203,19 @@ impl ActionQueue {
         action: RootAction,
         cognitive_context: CognitiveDecisionContext,
     ) -> bool {
+        if !crate::engine::cognitive_contract::UnifiedIntent::from_root_action(&action)
+            .ok()
+            .is_some_and(|intent| cognitive_context.intent.same_materialized_actuator(&intent))
+        {
+            self.record_dropped_context(cognitive_context, "cognitive-action-mismatch");
+            return false;
+        }
+        if cognitive_context.proposal_id().is_some()
+            && !cognitive_context.verifies_materialized_action(&action)
+        {
+            self.record_dropped_context(cognitive_context, "cognitive-action-digest-mismatch");
+            return false;
+        }
         self.push_queued(QueuedAction {
             action,
             cognitive_context: Some(cognitive_context),

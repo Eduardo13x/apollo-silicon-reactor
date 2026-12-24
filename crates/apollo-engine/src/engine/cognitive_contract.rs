@@ -142,6 +142,18 @@ impl EvidenceOrigin {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoundedProbability(f32);
 
+impl Serialize for BoundedProbability {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f32(self.0)
+    }
+}
+impl<'de> Deserialize<'de> for BoundedProbability {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = f32::deserialize(deserializer)?;
+        Self::try_new(value).map_err(D::Error::custom)
+    }
+}
+
 impl BoundedProbability {
     pub fn try_new(value: f32) -> Result<Self, &'static str> {
         if !value.is_finite() {
@@ -709,6 +721,15 @@ impl UnifiedIntent {
         }
     }
 
+    /// Independently reconstruct the actual actuator payload and compare it
+    /// with the authorized intent. Never call the forward projector here.
+    /// A clamped or otherwise rewritten value requires a new authorization.
+    pub fn verifies_root_projection(&self, action: &RootAction) -> bool {
+        self.validate().is_ok()
+            && Self::from_root_action(action)
+                .is_ok_and(|actual| self.same_materialized_actuator(&actual))
+    }
+
     /// Whether two intents are the same host actuation.
     ///
     /// `SetMemorystatus` has no process name, so reconstructing it produces an
@@ -806,6 +827,32 @@ impl UnifiedIntent {
     }
 }
 
+#[cfg(test)]
+mod independent_root_projection_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_identity_affinity_and_rationale_substitution() {
+        let make = |start_usec, affinity_tag, reason: &str| RootAction::SetThreadQoS {
+            pid: 42,
+            name: "worker".into(),
+            thread_id: 7,
+            tier: "utility".into(),
+            reason: reason.into(),
+            decision_reason: DecisionReason::PressureContext,
+            affinity_tag,
+            start_sec: 100,
+            start_usec,
+        };
+        let action = make(1, None, "authorized");
+        let intent = UnifiedIntent::from_root_action(&action).unwrap();
+        assert!(intent.verifies_root_projection(&action));
+        assert!(!intent.verifies_root_projection(&make(2, None, "authorized")));
+        assert!(!intent.verifies_root_projection(&make(1, Some(0), "authorized")));
+        assert!(!intent.verifies_root_projection(&make(1, None, "forged")));
+    }
+}
+
 fn memory_targets_same_actuation(
     left: &Option<CognitiveProcessTarget>,
     right: &Option<CognitiveProcessTarget>,
@@ -898,6 +945,8 @@ pub struct CognitiveDecisionContext {
     /// Terminal projection reason. Empty until materialization stamps it.
     #[serde(default)]
     materialization_reason: String,
+    #[serde(default)]
+    materialized_action_digest: Option<[u8; 32]>,
     /// Admission id derived from the materialization id and the terminal reason.
     /// Absent until admission stamps it. Zero is not a valid id.
     #[serde(default)]
@@ -937,6 +986,7 @@ impl CognitiveDecisionContext {
             proposal_confidence_q: None,
             materialization_id: None,
             materialization_reason: String::new(),
+            materialized_action_digest: None,
             admission_id: None,
             admission_reason: String::new(),
             execution_id: None,
@@ -1000,6 +1050,47 @@ impl CognitiveDecisionContext {
 
     pub fn materialization_reason(&self) -> &str {
         self.materialization_reason.as_str()
+    }
+
+    pub fn bind_materialized_action(
+        &mut self,
+        action: &crate::engine::action_types::RootAction,
+    ) -> bool {
+        if self.materialization_id().is_none()
+            || self.materialization_reason != "materialized"
+            || !self.intent.verifies_root_projection(action)
+        {
+            return false;
+        }
+        let Some(digest) = Self::action_digest(action) else {
+            return false;
+        };
+        if let Some(previous) = self.materialized_action_digest {
+            return previous == digest;
+        }
+        self.materialized_action_digest = Some(digest);
+        true
+    }
+
+    fn action_digest(action: &crate::engine::action_types::RootAction) -> Option<[u8; 32]> {
+        Some(crate::engine::proof_chain::sha256(
+            &action.canonical_bytes(),
+        ))
+    }
+
+    pub fn verifies_materialized_action(
+        &self,
+        action: &crate::engine::action_types::RootAction,
+    ) -> bool {
+        self.materialization_id().is_some()
+            && self.materialization_reason == "materialized"
+            && self.intent.verifies_root_projection(action)
+            && self.materialized_action_digest.is_some()
+            && self.materialized_action_digest == Self::action_digest(action)
+    }
+
+    pub(crate) fn committed_action_digest(&self) -> Option<[u8; 32]> {
+        self.materialized_action_digest
     }
 
     /// Attach the projection that already happened. Does not change the score.
@@ -1076,6 +1167,7 @@ impl CognitiveDecisionContext {
             _ => None,
         }?;
         rebuilt.proposal_id = proposal_id;
+        rebuilt.materialized_action_digest = self.materialized_action_digest;
         if let Some(id) = materialization_id {
             rebuilt.stamp_materialization(id, &materialization_reason);
         }
@@ -1181,7 +1273,7 @@ fn dequantize_probability(value: u16) -> Option<BoundedProbability> {
     BoundedProbability::try_new(value as f32 / COGNITIVE_PROBABILITY_SCALE).ok()
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActionNomination {
     pub identity: CognitiveIdentity,
     pub source: NominationSource,

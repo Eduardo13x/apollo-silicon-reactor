@@ -992,6 +992,7 @@ mod tests {
             )),
             stop: Arc::new(AtomicBool::new(false)),
             revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
+            restore_frozen_requested: Arc::new(AtomicBool::new(false)),
             rsi_enabled: Arc::new(AtomicBool::new(true)),
             rsi_rollback_requested: Arc::new(AtomicBool::new(false)),
             cycle_condvar: Arc::new((Mutex::new(false), Condvar::new())),

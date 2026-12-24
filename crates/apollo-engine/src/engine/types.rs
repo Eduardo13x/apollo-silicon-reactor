@@ -2988,6 +2988,11 @@ pub struct RuntimeMetrics {
     /// in test builds; this counter is what remains after they are stripped.
     #[serde(default)]
     pub cognitive_funnel_mismatch_total: u64,
+    /// Materialized adaptive RootActions withheld because Saga authority was
+    /// absent or pre-effect publication failed. This is a named resolution,
+    /// not a reconciliation mismatch and not an execution.
+    #[serde(default)]
+    pub cognitive_authority_withheld_total: u64,
     /// Typed nominations observed by the Unified Core. This is deliberately
     /// separate from legacy frame-level `cognitive_proposed_total`.
     #[serde(default)]
@@ -3421,6 +3426,30 @@ pub struct RuntimeMetrics {
     /// DriftDetector early warning score [0,1].
     #[serde(default)]
     pub drift_early_warning: f64,
+    /// Adaptive-intelligence cognitive depth selected this cycle.
+    #[serde(default)]
+    pub adaptive_depth: String,
+    /// Deficient learner named by intrinsic metacognition, if any.
+    #[serde(default)]
+    pub adaptive_deficient_engine: String,
+    /// Sealed strategy recommended for the deficient learner.
+    #[serde(default)]
+    pub adaptive_strategy: String,
+    /// Knowledge units currently retained and not revoked.
+    #[serde(default)]
+    pub adaptive_knowledge_units: u64,
+    /// Knowledge units quarantined by contradiction or drift.
+    #[serde(default)]
+    pub adaptive_quarantined: u64,
+    /// Self-improvement candidates rejected by the exogenous audit.
+    #[serde(default)]
+    pub adaptive_exogenous_rejects: u64,
+    /// Least-evidenced regime the curriculum still needs to experience.
+    #[serde(default)]
+    pub adaptive_curriculum_regime: u64,
+    /// EMA of imagined-versus-observed prediction error.
+    #[serde(default)]
+    pub adaptive_prediction_error: f32,
 
     /// Predicted thermal throttle level from ThermalManager (0–100).
     /// Non-zero = ThermalManager forecasts throttling based on temperature trend.

@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use std::collections::HashMap;
 
+use crate::engine::adaptive_intelligence::AdaptiveIntelligence;
 use crate::engine::causal_graph::{CausalEdge, CausalGraph};
 use crate::engine::companion_graph::CompanionGraph;
 use crate::engine::data_medallion::DataMedallionPersisted;
@@ -611,6 +612,11 @@ pub struct LearnedState {
     #[serde(default)]
     pub meta_cognition: Option<MetaCognition>,
 
+    /// Transversal adaptive intelligence: epistemic ledger, sealed acceptance,
+    /// curriculum, and cognitive-depth state. `None` cold-starts the layer.
+    #[serde(default)]
+    pub adaptive_intelligence: Option<AdaptiveIntelligence>,
+
     /// Wall-clock timestamp of last successful purge from any tick or CLI.
     /// SystemTime survives sleep/wake. Persisted so rate-limit survives crash.
     #[serde(default)]
@@ -680,6 +686,7 @@ pub struct LearnedStateSupplement {
     pub unfreeze_decay_tau: Option<HashMap<String, TauEstimate>>,
     pub neuro_state: Option<NeuroState>,
     pub meta_cognition: Option<MetaCognition>,
+    pub adaptive_intelligence: Option<AdaptiveIntelligence>,
     pub companion_graph: Option<CompanionGraph>,
     pub medallion_state: Option<DataMedallionPersisted>,
     pub telemetry_medallion_state: Option<TelemetryMedallionPersisted>,
@@ -690,6 +697,10 @@ pub struct LearnedStateSupplement {
     pub microexperiment_lab: Option<MicroexperimentLabPersisted>,
     pub perceptual_store: Option<crate::engine::perceptual::store::PerceptualStorePersisted>,
     pub reflex_matcher: Option<crate::engine::reflex_matcher::ReflexMatcher>,
+    /// When saga authority is configured, JSON must not remain the operational
+    /// source of DecisionLedger or cognitive runtime. Those snapshots stay in
+    /// APCB / durable learning recovery. This flag is not serialized.
+    pub omit_saga_json_authority: bool,
 }
 
 /// Current schema version for [`LearnedState`].
@@ -828,6 +839,9 @@ impl LearnedState {
         if self.meta_cognition.is_none() {
             self.meta_cognition = previous.meta_cognition;
         }
+        if self.adaptive_intelligence.is_none() {
+            self.adaptive_intelligence = previous.adaptive_intelligence;
+        }
         if self.companion_graph.is_none() {
             self.companion_graph = previous.companion_graph;
         }
@@ -903,6 +917,7 @@ impl LearnedState {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: maintenance_state.last_any_purge_at,
             last_cli_purge_at: maintenance_state.last_cli_purge_at,
             // Filled by patch_companion_graph after persist_improved (same
@@ -1293,6 +1308,7 @@ impl LearnedState {
         state.unfreeze_decay_tau = supplement.unfreeze_decay_tau;
         state.neuro_state = supplement.neuro_state;
         state.meta_cognition = supplement.meta_cognition;
+        state.adaptive_intelligence = supplement.adaptive_intelligence;
         state.companion_graph = supplement.companion_graph;
         state.medallion_state = supplement.medallion_state;
         state.telemetry_medallion_state = supplement.telemetry_medallion_state;
@@ -1307,6 +1323,12 @@ impl LearnedState {
         // snapshot. Load and parse once, then merge all such fields in memory.
         if let Some(previous) = Self::load(path) {
             state.preserve_uncollected_fields(previous);
+        }
+        if supplement.omit_saga_json_authority {
+            // Historic JSON ledger/runtime must not be rewritten as saga
+            // authority, including values preserved from the previous file.
+            state.decision_ledger = None;
+            state.cognitive_runtime = None;
         }
         state.self_improve();
         state.persist_checkpoint(path, supplement.single_checkpoint_encoding)
@@ -2130,6 +2152,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2175,6 +2198,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2218,6 +2242,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2280,6 +2305,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2339,6 +2365,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2399,6 +2426,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2785,6 +2813,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2863,6 +2892,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -2913,6 +2943,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -3091,6 +3122,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,
@@ -3257,6 +3289,7 @@ mod tests {
             unfreeze_decay_tau: None,
             neuro_state: None,
             meta_cognition: None,
+            adaptive_intelligence: None,
             last_any_purge_at: None,
             last_cli_purge_at: None,
             companion_graph: None,

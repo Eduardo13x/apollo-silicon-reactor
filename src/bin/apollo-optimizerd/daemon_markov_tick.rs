@@ -26,7 +26,7 @@ use apollo_engine::engine::cognitive_contract::{
 use apollo_engine::engine::continuity::{
     ActionRisk, AuthorityPurpose, ContinuityGuardian, DirectActionTarget,
 };
-use apollo_engine::engine::daemon_helpers::{unfreeze_pids_verified_outcome, write_frozen_state};
+use apollo_engine::engine::daemon_helpers::write_frozen_state;
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::{
     ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents, PredictionRecord,
@@ -51,6 +51,7 @@ use apollo_engine::engine::reflex::{
 };
 use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, ActuatorObjective, EvidenceTier};
 use apollo_engine::engine::temporal_predictor::TemporalPredictor;
+use apollo_engine::engine::types::CapabilityReport;
 use apollo_engine::engine::unified_cognitive_heads::TeacherIntent;
 use apollo_engine::engine::world_model::{ContextualActionBias, WorldModel};
 use chrono::{Timelike, Utc};
@@ -1818,6 +1819,10 @@ pub fn apply_pending_prewarm(
     continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
     existing_lease: bool,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
     mut open_canary_window: impl FnMut(CanaryWindowRequest) -> bool,
 ) -> PrewarmApplication {
     let mut decision_events = CycleDecisionEvents::default();
@@ -2011,6 +2016,10 @@ pub fn apply_pending_prewarm(
         markov_kernel_mutation_admitted(pending.allow_kernel_acceleration),
         continuity_guardian,
         cycle,
+        caps,
+        journal_path,
+        dry_run,
+        saga_authority,
     );
     decision_events.extend_buffer(&member_events);
     let applied = !members.is_empty();
@@ -2142,6 +2151,10 @@ fn acquire_coalition_prewarm(
     allow_kernel_acceleration: bool,
     continuity_guardian: &mut ContinuityGuardian,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> (
     Vec<PrewarmedMember>,
     u64,
@@ -2181,7 +2194,15 @@ fn acquire_coalition_prewarm(
             } else {
                 std::collections::HashMap::new()
             };
-        let outcome = unfreeze_pids_verified_outcome(&entries);
+        let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+            &entries,
+            state,
+            caps,
+            journal_path,
+            dry_run,
+            continuity_guardian,
+            saga_authority,
+        );
         for pid in outcome.forgettable_pids() {
             frozen_guard.remove(&pid);
         }

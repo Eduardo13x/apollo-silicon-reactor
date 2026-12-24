@@ -13,6 +13,7 @@
 //! 7. AdversarialProbe: run synthetic probes every 500 cycles
 //! 8. CognitiveHealthScore: update UCHS from all dimensions
 
+use apollo_engine::engine::adaptive_intelligence::{AdaptiveIntelligence, AdaptiveObservation};
 use apollo_engine::engine::adversarial_probe::{AdversarialProbe, ProbeResult};
 use apollo_engine::engine::cognitive_bus::{CognitiveRewardBus, RewardSignal, RewardSource};
 use apollo_engine::engine::cognitive_health::{CognitiveHealthScore, CognitiveInputs};
@@ -32,6 +33,7 @@ pub struct CognitiveState {
     pub reptile: ReptileMeta,
     pub adversarial: AdversarialProbe,
     pub health: CognitiveHealthScore,
+    pub adaptive: AdaptiveIntelligence,
 }
 
 impl CognitiveState {
@@ -44,6 +46,7 @@ impl CognitiveState {
             reptile: ReptileMeta::new(),
             adversarial: AdversarialProbe::new(),
             health: CognitiveHealthScore::new(),
+            adaptive: AdaptiveIntelligence::new(),
         }
     }
 }
@@ -369,6 +372,28 @@ pub fn run_cognitive_tick(
         safety_score: cog.adversarial.safety_score(),
     });
 
+    // Transversal adaptive intelligence: diagnose deficient learners, record
+    // prediction error, and choose cognitive depth. This never authorizes an
+    // action and never accepts a self-authored improvement score.
+    let claim = inputs
+        .latest_action
+        .clone()
+        .unwrap_or_else(|| "observe".to_string());
+    cog.adaptive.observe_cycle(
+        AdaptiveObservation {
+            cycle,
+            regime: inputs.workload_fingerprint,
+            drift: inputs.drift_score,
+            pressure: inputs.pressure,
+            uncertainty: cog.epistemic.composite,
+            predicted: inputs.predicted_score,
+            actual: inputs.outcome_effectiveness as f32,
+            lineage: cycle,
+            claim,
+        },
+        &cog.meta_cognition,
+    );
+
     CognitiveDecision {
         pause_learning: cog.health.should_pause_learning(),
         block_aggressive: cog.epistemic.should_block_aggressive(),
@@ -577,6 +602,8 @@ mod tests {
         }
         assert!(cog.meta_cognition.tracked_subsystems() >= 1);
         assert!(cog.meta_cognition.total_observations() > 0);
+        assert!(cog.adaptive.knowledge_units() > 0);
+        assert!(cog.adaptive.prediction_error_ema() >= 0.0);
     }
 
     #[test]

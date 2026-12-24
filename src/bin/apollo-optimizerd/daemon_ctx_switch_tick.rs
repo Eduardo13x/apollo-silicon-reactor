@@ -17,12 +17,14 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use apollo_engine::engine::continuity::ContinuityGuardian;
 use apollo_engine::engine::daemon_helpers::{
-    unfreeze_outcome_events, unfreeze_pids_verified_outcome, write_frozen_state, UnfreezeOutcome,
+    unfreeze_outcome_events, write_frozen_state, UnfreezeOutcome,
 };
 use apollo_engine::engine::daemon_state::SharedState;
 use apollo_engine::engine::decision_ledger::CycleDecisionEvents;
 use apollo_engine::engine::lock_ext::LockRecover;
+use apollo_engine::engine::types::CapabilityReport;
 
 /// Run context-switch burst detector and reactive foreground unfreeze.
 ///
@@ -41,6 +43,11 @@ pub fn run_ctx_switch_tick(
     state: &SharedState,
     frozen_state_path: &Path,
     cycle: u64,
+    caps: &CapabilityReport,
+    journal_path: &Path,
+    dry_run: bool,
+    continuity_guardian: &mut ContinuityGuardian,
+    saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) -> CycleDecisionEvents {
     let mut decision_events = CycleDecisionEvents::default();
     let fg_changed =
@@ -54,7 +61,15 @@ pub fn run_ctx_switch_tick(
         let mut frozen_guard = state.frozen_state.lock_recover();
         if let Some(entry) = frozen_guard.get(&fg_pid).cloned() {
             let entries = std::collections::HashMap::from([(fg_pid, entry)]);
-            let outcome = unfreeze_pids_verified_outcome(&entries);
+            let outcome = crate::daemon_durable_unfreeze::unfreeze_entries(
+                &entries,
+                state,
+                caps,
+                journal_path,
+                dry_run,
+                continuity_guardian,
+                saga_authority,
+            );
             for pid in outcome.forgettable_pids() {
                 frozen_guard.remove(&pid);
             }

@@ -1528,25 +1528,10 @@ impl ChromiumManager {
     /// Chrome helpers without signalling. Fail closed if the name cannot be
     /// read: a nameless PID is not a license to freeze.
     pub fn freeze_renderer(identity: &crate::engine::process_identity::ProcessIdentity) -> bool {
-        if crate::engine::mediator::NEW_FREEZE_BLOCKER.is_some() {
-            return false;
-        }
-        #[cfg(target_os = "macos")]
-        {
-            let pid = identity.pid;
-            let Some(name) = crate::engine::process_identity::proc_name_for_pid(pid) else {
-                return false;
-            };
-            if crate::engine::safety::freeze_is_permitted(&name, &[], None).is_err() {
-                return false;
-            }
-            identity.is_still_valid() && unsafe { libc::kill(pid as i32, libc::SIGSTOP) == 0 }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = identity;
-            false
-        }
+        // FreezeProcess requires a durable saga permit and restoration
+        // capability. Direct renderer SIGSTOP is not an authorization path.
+        let _ = identity;
+        false
     }
 
     /// Roll back optimistic freeze state if SIGSTOP failed.
@@ -1623,18 +1608,11 @@ impl ChromiumManager {
         }
     }
 
-    /// Send SIGCONT to a renderer process. Returns true if signal was delivered.
+    /// Direct renderer SIGCONT is not a restoration authority.
+    /// Callers must thaw through the durable saga broker.
     pub fn thaw_renderer(identity: &crate::engine::process_identity::ProcessIdentity) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            identity.is_still_valid()
-                && unsafe { libc::kill(identity.pid as i32, libc::SIGCONT) == 0 }
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = identity;
-            false
-        }
+        let _ = identity;
+        false
     }
 }
 

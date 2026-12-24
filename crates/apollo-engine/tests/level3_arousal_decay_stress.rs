@@ -121,6 +121,7 @@ fn fresh_state(ot: OutcomeTrackerPersisted, arousal: Option<ArousalState>) -> Le
         unfreeze_decay_tau: None,
         neuro_state: None,
         meta_cognition: None,
+        adaptive_intelligence: None,
         last_any_purge_at: None,
         last_cli_purge_at: None,
         companion_graph: None,

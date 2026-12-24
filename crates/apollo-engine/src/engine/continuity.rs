@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::action_types::RootAction;
 use super::capability_graph::{CapabilityGraph, CapabilityId};
+use super::causal_saga::{hmac, Digest};
 use super::memory_regime::MemoryRegimeEvidence;
 
 const RECOVERY_HOLD_MS: u64 = 30_000;
@@ -300,6 +301,43 @@ pub struct DirectActionTarget {
 }
 
 impl ContinuityPermit {
+    pub fn durable_evidence(&self, action: &RootAction, purpose: AuthorityPurpose) -> Vec<u8> {
+        let mut bytes = b"apollo/guardian-mechanical/v1\0".to_vec();
+        for value in [
+            self.identity.cycle,
+            self.identity.daemon_epoch,
+            self.identity.capability_revision,
+            self.identity.monotonic_ms,
+            self.target_key,
+            self.action_key,
+            self.expires_at_ms,
+        ] {
+            bytes.extend_from_slice(&value.to_be_bytes());
+        }
+        bytes.push(self.risk as u8);
+        bytes.push(purpose as u8);
+        bytes.extend_from_slice(&action.canonical_bytes());
+        bytes
+    }
+
+    /// Authenticated form consumed by the durable restore capability. The
+    /// MAC makes a copied action suffix insufficient to forge a live guardian
+    /// decision at the restore boundary.
+    pub fn durable_evidence_authenticated(
+        &self,
+        action: &RootAction,
+        purpose: AuthorityPurpose,
+        key: &Digest,
+    ) -> Vec<u8> {
+        let mut bytes = self.durable_evidence(action, purpose);
+        let tag = hmac(key, &bytes);
+        bytes.extend_from_slice(&tag);
+        bytes
+    }
+
+    pub const fn issued_at_ms(&self) -> u64 {
+        self.identity.monotonic_ms
+    }
     pub const fn risk(&self) -> ActionRisk {
         self.risk
     }
@@ -1127,4 +1165,44 @@ fn direct_fingerprint(risk: ActionRisk, target_key: u64) -> u64 {
         ActionRisk::GlobalDisruptive => 4,
     };
     target_key ^ (discriminator << 60)
+}
+
+#[cfg(test)]
+mod durable_guardian_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn authenticated_durable_evidence_binds_action_purpose_and_issuance_time() {
+        let key = [0x5a; 32];
+        let action = RootAction::FreezeProcess {
+            pid: 77,
+            name: "worker".into(),
+            reason: "pressure".into(),
+            decision_reason: crate::engine::audit_types::DecisionReason::CausalInference,
+            start_sec: 10,
+            start_usec: 20,
+        };
+        let permit = ContinuityPermit {
+            identity: ContinuityIdentity {
+                cycle: 7,
+                daemon_epoch: 11,
+                capability_revision: 13,
+                monotonic_ms: 100,
+            },
+            risk: ActionRisk::Disruptive,
+            target_key: action_target_key(&action),
+            action_key: action_fingerprint(&action),
+            expires_at_ms: 2_100,
+        };
+        let evidence =
+            permit.durable_evidence_authenticated(&action, AuthorityPurpose::Normal, &key);
+        assert_eq!(permit.issued_at_ms(), 100);
+        assert!(evidence.starts_with(b"apollo/guardian-mechanical/v1\0"));
+        let body_len = evidence.len() - 32;
+        let expected = hmac(&key, &evidence[..body_len]);
+        assert_eq!(&evidence[body_len..], &expected);
+        let changed_purpose =
+            permit.durable_evidence_authenticated(&action, AuthorityPurpose::Restore, &key);
+        assert_ne!(evidence, changed_purpose);
+    }
 }

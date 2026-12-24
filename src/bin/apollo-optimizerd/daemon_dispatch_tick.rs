@@ -1251,6 +1251,10 @@ pub struct CounterfactualHoldout {
 
 /// Input dependencies for the dispatch tick.
 pub struct DispatchTickInput<'a> {
+    pub saga_authority: Option<&'a (
+        apollo_engine::engine::external_anchor_client::ExternalAnchorClient,
+        [u8; 32],
+    )>,
     pub state: &'a SharedState,
     pub caps: &'a apollo_engine::engine::types::CapabilityReport,
     pub journal_path: &'a Path,
@@ -1450,6 +1454,7 @@ fn unambiguous_measurement_horizons(
 /// Runs the dispatch and execution orchestration logic.
 pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     let DispatchTickInput {
+        saga_authority,
         state,
         caps,
         journal_path,
@@ -2111,6 +2116,85 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
     // would now hold the lock across the entire cycle.
     let qos_arc = state.mach_qos.clone();
 
+    // Revalidate after dispatch filtering, which may have changed action bytes.
+    filtered_actions.retain(|action| {
+        let Ok(intent) =
+            apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(action)
+        else {
+            let allowed =
+                apollo_engine::engine::cognitive_contract::mechanical_exception(action).is_some();
+            if !allowed {
+                dispatch_decision_events.push(decision_event_for_root_action_from(
+                    action,
+                    ActuatorDecisionOutcome::Blocked,
+                    "cognitive-authorization",
+                    "dispatch-unprojectable-adaptive-action".to_string(),
+                ));
+            }
+            return allowed;
+        };
+        let mut matching = cognitive_contexts.iter().filter(|context| {
+            context.proposal_id().is_some() && context.intent.same_materialized_actuator(&intent)
+        });
+        let allowed = match matching.next() {
+            None => {
+                apollo_engine::engine::cognitive_contract::mechanical_exception(action).is_some()
+            }
+            Some(context) => {
+                context.verifies_materialized_action(action) && matching.next().is_none()
+            }
+        };
+        if !allowed {
+            dispatch_decision_events.push(decision_event_for_root_action_from(
+                action,
+                ActuatorDecisionOutcome::Blocked,
+                "cognitive-authorization",
+                "dispatch-action-digest-mismatch-or-ambiguity".to_string(),
+            ));
+        }
+        allowed
+    });
+    // Acquire each permit immediately before its own invocation, not for the
+    // whole batch. Preserve the original batch limit and trial eligibility.
+    let acquire_permit = |action: &RootAction| {
+        use apollo_engine::engine::{
+            causal_saga_consumption::{self, AnchorCas},
+            proof_chain::sha256,
+        };
+        let (client, key) = saga_authority?;
+        let directory = std::path::PathBuf::from(std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")?);
+        if !directory.is_absolute() {
+            return None;
+        }
+        let mut contexts = cognitive_contexts
+            .iter()
+            .filter(|c| c.verifies_materialized_action(action));
+        let context = contexts.next()?;
+        if contexts.next().is_some() {
+            return None;
+        }
+        let identity = apollo_engine::engine::causal_saga_pre_effect::proposal_saga_identity(
+            &context.proposal_id()?,
+        )?;
+        let digest = sha256(&action.canonical_bytes());
+        let anchor = client.load(&identity).ok()??;
+        if anchor.identity != identity {
+            return None;
+        }
+        let mut evidence = b"apollo/dispatch-consumption/v1\0".to_vec();
+        evidence.extend_from_slice(&identity);
+        evidence.extend_from_slice(&anchor.head);
+        evidence.extend_from_slice(&digest);
+        causal_saga_consumption::consume(
+            &directory,
+            client,
+            &anchor,
+            digest,
+            sha256(&evidence),
+            key,
+        )
+        .ok()
+    };
     let broker = ActuationBroker::from_runtime(caps, dry_run);
     let broker_execution = if cb_is_open {
         // Circuit Open: only dispatch unfreeze (always safe).
@@ -2131,8 +2215,78 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
                 ));
             }
         }
-        broker.execute(ActuationRequest {
+        let mut request = ActuationRequest {
             actions: safe_actions,
+            caps,
+            journal_path,
+            frozen: &mut frozen_set,
+            learned_protected: &learned_protected,
+            learned_interactive: &learned_interactive,
+            qos_mgr: Some(&qos_arc),
+            memory_pressure: snapshot.pressure.memory_pressure,
+            thrashing_score: snapshot.pressure.thrashing_score,
+            coalition_guard,
+            cpu_pegged_fraction,
+            async_commands: None,
+            continuity: BrokerContinuity::Guarded {
+                guardian: continuity_guardian,
+                purpose: AuthorityPurpose::Restore,
+            },
+        };
+        if dry_run
+            || request.actions.len() > 512
+            || broker.mode() != apollo_engine::engine::actuation_broker::BrokerMode::InProcessRoot
+        {
+            broker.execute(request)
+        } else {
+            let actions = std::mem::take(&mut request.actions);
+            let mut aggregate = apollo_engine::engine::actuation_broker::BrokerExecution {
+                outcomes: Default::default(),
+                requests: 0,
+                rejected: 0,
+                mode: broker.mode(),
+            };
+            let directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                .map(std::path::PathBuf::from)
+                .filter(|p| p.is_absolute());
+            for action in actions {
+                let single = ActuationRequest {
+                    actions: vec![action],
+                    caps: request.caps,
+                    journal_path: request.journal_path,
+                    frozen: &mut *request.frozen,
+                    learned_protected: request.learned_protected,
+                    learned_interactive: request.learned_interactive,
+                    qos_mgr: request.qos_mgr,
+                    async_commands: None,
+                    memory_pressure: request.memory_pressure,
+                    thrashing_score: request.thrashing_score,
+                    coalition_guard: request.coalition_guard,
+                    cpu_pegged_fraction: request.cpu_pegged_fraction,
+                    continuity: match &mut request.continuity {
+                        BrokerContinuity::Guarded { guardian, purpose } => {
+                            BrokerContinuity::Guarded {
+                                guardian: &mut **guardian,
+                                purpose: *purpose,
+                            }
+                        }
+                        BrokerContinuity::Observational => BrokerContinuity::Observational,
+                    },
+                };
+                let execution = match (saga_authority, directory.as_ref()) {
+                    (Some((client, key)), Some(directory)) => {
+                        broker.execute_mechanical_durable(single, directory, client, key)
+                    }
+                    _ => broker.execute_restore_only(single),
+                };
+                aggregate.merge(execution);
+            }
+            aggregate
+        }
+    } else {
+        // Circuit Closed or HalfOpen: run normally, then report outcome.
+        let mut request = ActuationRequest {
+            actions: filtered_actions,
             caps,
             journal_path,
             frozen: &mut frozen_set,
@@ -2146,103 +2300,212 @@ pub fn run_dispatch_tick(input: DispatchTickInput) -> DispatchTickOutput {
             async_commands,
             continuity: BrokerContinuity::Guarded {
                 guardian: continuity_guardian,
-                purpose: AuthorityPurpose::Restore,
+                purpose: AuthorityPurpose::Normal,
             },
-        })
-    } else {
-        // Circuit Closed or HalfOpen: run normally, then report outcome.
-        let out = broker.execute_with_boost_trial(
-            ActuationRequest {
-                actions: filtered_actions,
-                caps,
-                journal_path,
-                frozen: &mut frozen_set,
-                learned_protected: &learned_protected,
-                learned_interactive: &learned_interactive,
-                qos_mgr: Some(&qos_arc),
-                memory_pressure: snapshot.pressure.memory_pressure,
-                thrashing_score: snapshot.pressure.thrashing_score,
-                coalition_guard,
-                cpu_pegged_fraction,
-                async_commands,
-                continuity: BrokerContinuity::Guarded {
-                    guardian: continuity_guardian,
-                    purpose: AuthorityPurpose::Normal,
-                },
-            },
-            |action| {
-                let RootAction::BoostProcess {
-                    pid,
+        };
+        let mut trial = |action: &RootAction| {
+            let RootAction::BoostProcess {
+                pid,
+                name,
+                reason,
+                start_sec,
+                start_usec,
+                decision_reason,
+                ..
+            } = action
+            else {
+                return None;
+            };
+            // Closed discretionary catalogue. In particular, swap-driven
+            // DisplayPipeline and all pressure/recovery boosts stay out.
+            if !matches!(
+                decision_reason,
+                DecisionReason::CompositorPriority
+                    | DecisionReason::InteractiveFocus
+                    | DecisionReason::CausalInference
+            ) {
+                return None;
+            }
+            if !trial_context.healthy {
+                return None;
+            }
+            // Mach boosts reset to scheduler defaults, not captured
+            // priors. Only the existing nice-only path has exact undo.
+            if caps.can_taskpolicy && !apollo_engine::engine::mach_qos::MachQoSManager::boost_task_policy_will_be_skipped(*pid) {
+                    return None;
+                }
+            let effects = apollo_engine::engine::effect_ledger::effects_for_pid_global(*pid);
+            if !effects.is_empty() {
+                return None;
+            }
+            let mut gates = exploration_environment().0;
+            gates.identity_present = *start_sec > 0;
+            gates.identity_start_nonzero = *start_sec > 0;
+            gates.identity_recheck_ok =
+                apollo_engine::engine::process_identity::ProcessIdentity::verify(
+                    *pid,
+                    Some(name),
+                    *start_sec,
+                    *start_usec,
+                );
+            gates.target_foreground = foreground_pid == Some(*pid);
+            gates.target_launching = gates.app_launching;
+            gates.interactive_lease_active =
+                state.metrics.lock_recover().metrics.interaction_qos_active;
+            gates.coalition_conflict =
+                coalition_guard.is_some_and(|guard| guard.is_protected(*pid));
+            gates.recovery_required = reason.contains("recovery") || reason.contains("safety");
+            (gates.target_protected, gates.target_apple_owned) =
+                apollo_engine::engine::safety::boost_identity_blocks(
                     name,
-                    reason,
-                    start_sec,
-                    start_usec,
-                    decision_reason,
-                    ..
-                } = action
-                else {
-                    return None;
+                    apollo_engine::engine::apple_owned::is_apple_owned(*pid),
+                );
+            if !apollo_engine::engine::boost_trial::gates_allow(&gates) {
+                return None;
+            }
+            let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(action)?;
+            state.micro_canary.lock_recover().offer_boost(
+                apollo_engine::engine::boost_trial::BoostScope {
+                    pid: *pid,
+                    start_sec: *start_sec,
+                    start_usec: *start_usec,
+                    action_key: key,
+                },
+                trial_context,
+                cycle_count,
+            )
+        };
+        let out = if dry_run
+            || request.actions.len() > 512
+            || broker.mode() != apollo_engine::engine::actuation_broker::BrokerMode::InProcessRoot
+        {
+            broker.execute_with_boost_trial(request, trial)
+        } else {
+            let actions = std::mem::take(&mut request.actions);
+            let trial_eligible = actions.len() == 1;
+            let mut aggregate = apollo_engine::engine::actuation_broker::BrokerExecution {
+                outcomes: Default::default(),
+                requests: 0,
+                rejected: 0,
+                mode: broker.mode(),
+            };
+            for action in actions {
+                let mechanical =
+                    apollo_engine::engine::cognitive_contract::mechanical_exception(&action)
+                        .is_some();
+                let permit = if mechanical {
+                    None
+                } else {
+                    acquire_permit(&action)
                 };
-                // Closed discretionary catalogue. In particular, swap-driven
-                // DisplayPipeline and all pressure/recovery boosts stay out.
-                if !matches!(
-                    decision_reason,
-                    DecisionReason::CompositorPriority
-                        | DecisionReason::InteractiveFocus
-                        | DecisionReason::CausalInference
-                ) {
-                    return None;
+                if !mechanical && permit.is_none() {
+                    aggregate.requests += 1;
+                    aggregate.rejected += 1;
+                    aggregate
+                        .outcomes
+                        .decision_events
+                        .push(decision_event_for_root_action_from(
+                            &action,
+                            ActuatorDecisionOutcome::Blocked,
+                            "cognitive-authorization",
+                            "durable-permit-missing".into(),
+                        ));
+                    continue;
                 }
-                if !trial_context.healthy {
-                    return None;
-                }
-                // Mach boosts reset to scheduler defaults, not captured
-                // priors. Only the existing nice-only path has exact undo.
-                if caps.can_taskpolicy && !apollo_engine::engine::mach_qos::MachQoSManager::boost_task_policy_will_be_skipped(*pid) {
-                    return None;
-                }
-                let effects = apollo_engine::engine::effect_ledger::effects_for_pid_global(*pid);
-                if !effects.is_empty() {
-                    return None;
-                }
-                let mut gates = exploration_environment().0;
-                gates.identity_present = *start_sec > 0;
-                gates.identity_start_nonzero = *start_sec > 0;
-                gates.identity_recheck_ok =
-                    apollo_engine::engine::process_identity::ProcessIdentity::verify(
-                        *pid,
-                        Some(name),
-                        *start_sec,
-                        *start_usec,
-                    );
-                gates.target_foreground = foreground_pid == Some(*pid);
-                gates.target_launching = gates.app_launching;
-                gates.interactive_lease_active =
-                    state.metrics.lock_recover().metrics.interaction_qos_active;
-                gates.coalition_conflict =
-                    coalition_guard.is_some_and(|guard| guard.is_protected(*pid));
-                gates.recovery_required = reason.contains("recovery") || reason.contains("safety");
-                (gates.target_protected, gates.target_apple_owned) =
-                    apollo_engine::engine::safety::boost_identity_blocks(
-                        name,
-                        apollo_engine::engine::apple_owned::is_apple_owned(*pid),
-                    );
-                if !apollo_engine::engine::boost_trial::gates_allow(&gates) {
-                    return None;
-                }
-                let key = apollo_engine::engine::telemetry_medallion::actuator_action_key(action)?;
-                state.micro_canary.lock_recover().offer_boost(
-                    apollo_engine::engine::boost_trial::BoostScope {
-                        pid: *pid,
-                        start_sec: *start_sec,
-                        start_usec: *start_usec,
-                        action_key: key,
+                let single = ActuationRequest {
+                    actions: Vec::new(),
+                    caps: request.caps,
+                    journal_path: request.journal_path,
+                    frozen: &mut *request.frozen,
+                    learned_protected: request.learned_protected,
+                    learned_interactive: request.learned_interactive,
+                    qos_mgr: request.qos_mgr,
+                    // A consumed adaptive permit must not escape into an unbound async queue.
+                    async_commands: if mechanical {
+                        request.async_commands
+                    } else {
+                        None
                     },
-                    trial_context,
-                    cycle_count,
-                )
-            },
-        );
+                    memory_pressure: request.memory_pressure,
+                    thrashing_score: request.thrashing_score,
+                    coalition_guard: request.coalition_guard,
+                    cpu_pegged_fraction: request.cpu_pegged_fraction,
+                    continuity: match &mut request.continuity {
+                        BrokerContinuity::Guarded { guardian, purpose } => {
+                            BrokerContinuity::Guarded {
+                                guardian: &mut **guardian,
+                                purpose: *purpose,
+                            }
+                        }
+                        BrokerContinuity::Observational => BrokerContinuity::Observational,
+                    },
+                };
+                let execution = if let Some(permit) = permit {
+                    let restore_directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_absolute());
+                    let restore_authority = match (saga_authority, restore_directory.as_ref()) {
+                        (Some((_, key)), Some(directory)) => Some((directory.as_path(), key)),
+                        _ => None,
+                    };
+                    match apollo_engine::engine::causal_saga_receipt::execute_and_bind_with_restore(
+                        broker,
+                        permit,
+                        action,
+                        single,
+                        |a| if trial_eligible { trial(a) } else { None },
+                        restore_authority,
+                    ) {
+                        Ok((execution, receipt)) => {
+                            if let Ok(receipt) = receipt {
+                                let persisted = saga_authority.and_then(|(_, key)| {
+                                    let directory = std::path::PathBuf::from(std::env::var_os(
+                                        "APOLLO_SAGA_JOURNAL_DIR",
+                                    )?);
+                                    if !directory.is_absolute() {
+                                        return None;
+                                    }
+                                    Some(
+                                        apollo_engine::engine::causal_saga_receipt::persist_receipt(
+                                            &directory, &receipt, key,
+                                        ),
+                                    )
+                                });
+                                match persisted {
+                                    Some(Ok(())) => tracing::debug!(evidence = ?receipt.evidence_digest(), "durable synchronous saga receipt"),
+                                    _ => tracing::error!("effect executed but receipt persistence failed; do not retry effect"),
+                                }
+                            }
+                            execution
+                        }
+                        Err(_) => apollo_engine::engine::actuation_broker::BrokerExecution {
+                            outcomes: apollo_engine::engine::execute_actions::ExecuteOutcomes {
+                                failures: 1,
+                                last_error: Some("controlled dispatch rejected".into()),
+                                ..Default::default()
+                            },
+                            requests: 1,
+                            rejected: 1,
+                            mode: broker.mode(),
+                        },
+                    }
+                } else {
+                    let mut single = single;
+                    single.actions.push(action);
+                    let directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                        .map(std::path::PathBuf::from)
+                        .filter(|p| p.is_absolute());
+                    match (saga_authority, directory) {
+                        (Some((client, key)), Some(directory)) => {
+                            broker.execute_mechanical_durable(single, &directory, client, key)
+                        }
+                        _ => broker.execute_restore_only(single),
+                    }
+                };
+                aggregate.merge(execution);
+            }
+            aggregate
+        };
         // Report outcome to circuit breaker.
         {
             let mut pg = state.policy.lock_recover();
@@ -2827,6 +3090,7 @@ mod tests {
                 },
             })),
             revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
+            restore_frozen_requested: Arc::new(AtomicBool::new(false)),
             rsi_enabled: Arc::new(AtomicBool::new(true)),
             rsi_rollback_requested: Arc::new(AtomicBool::new(false)),
             cycle_condvar: Arc::new((Mutex::new(false), std::sync::Condvar::new())),
@@ -2922,6 +3186,7 @@ mod tests {
         };
 
         let input = DispatchTickInput {
+            saga_authority: None,
             state: &state,
             caps: &caps,
             journal_path: Path::new("/tmp/apollo_test_journal"),

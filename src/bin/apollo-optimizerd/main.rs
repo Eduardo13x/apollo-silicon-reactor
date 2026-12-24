@@ -24,6 +24,7 @@ mod daemon_cognitive_tick;
 mod daemon_ctx_switch_tick;
 mod daemon_cycle_tail;
 mod daemon_dispatch_tick;
+mod daemon_durable_unfreeze;
 mod daemon_feature_gates;
 mod daemon_fluidity_tick;
 mod daemon_freeze_executor;
@@ -401,8 +402,8 @@ use apollo_engine::engine::daemon_helpers::{
     reflex_state_path, remove_crash_sentinel, rl_threshold_path, rsi_state_path,
     signal_intelligence_path, skills_path, socket_path, survival_evolution_path,
     telemetry_output_dir, temporal_histograms_path, timeline_path, unfreeze_outcome_events,
-    unfreeze_pids_verified_outcome, wake_state_path, write_frozen_state, write_governor_state,
-    AsyncCommandMetric, AsyncCommandQueue, AsyncCommandSubmitError,
+    wake_state_path, write_frozen_state, write_governor_state, AsyncCommandMetric,
+    AsyncCommandQueue, AsyncCommandSubmitError,
 };
 use apollo_engine::engine::focus_markov::FocusMarkov;
 use apollo_engine::engine::foreground::{ForegroundDetector, ForegroundState};
@@ -494,6 +495,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Explicitly provision a fresh learning model; never import an untrusted checkpoint.
+    ProvisionLearning {
+        #[arg(long)]
+        directory: PathBuf,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        generation: u64,
+    },
+    /// Run the independently provisioned causal anchor authority.
+    AnchorAuthority {
+        #[arg(long)]
+        directory: std::path::PathBuf,
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        #[arg(long)]
+        key_file: std::path::PathBuf,
+        #[arg(long)]
+        client_uid: u32,
+    },
     Daemon {
         #[arg(long, default_value = "balanced-root")]
         profile: String,
@@ -1006,7 +1027,143 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::ProvisionLearning {
+            directory,
+            key_file,
+            generation,
+        } => {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            anyhow::ensure!(
+                directory.is_absolute() && key_file.is_absolute(),
+                "absolute provisioning paths required"
+            );
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(key_file)?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0
+                    && metadata.len() == 32,
+                "invalid provisioning key"
+            );
+            let mut key = [0u8; 32];
+            file.read_exact(&mut key)?;
+            let mut extra = [0u8; 1];
+            anyhow::ensure!(file.read(&mut extra)? == 0, "invalid key length");
+            apollo_engine::engine::unified_learning_publication::initialize_global_learning::<()>(
+                &directory,
+                &Default::default(),
+                apollo_engine::engine::rsi::GenerationId(generation),
+                &key,
+            )
+            .map_err(|error| anyhow::anyhow!("learning provisioning: {error:?}"))?;
+        }
+        Commands::AnchorAuthority {
+            directory,
+            socket,
+            key_file,
+            client_uid,
+        } => {
+            use std::io::Read;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+            anyhow::ensure!(
+                socket.is_absolute() && key_file.is_absolute(),
+                "absolute authority paths required"
+            );
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(key_file)?;
+            let metadata = file.metadata()?;
+            anyhow::ensure!(
+                metadata.is_file()
+                    && metadata.uid() == unsafe { libc::geteuid() }
+                    && metadata.mode() & 0o077 == 0
+                    && metadata.len() == 32,
+                "authority key must be a private, owned 32-byte regular file"
+            );
+            let mut key = [0u8; 32];
+            file.read_exact(&mut key)?;
+            let mut extra = [0u8; 1];
+            anyhow::ensure!(file.read(&mut extra)? == 0, "invalid authority key length");
+            let mut authority =
+                apollo_engine::engine::external_anchor_authority::AnchorAuthority::open(
+                    directory,
+                    key,
+                    client_uid,
+                    std::time::Duration::from_secs(2),
+                )?;
+            let listener = authority.bind(&socket)?;
+            loop {
+                if let Err(error) = authority.serve_one(&listener) {
+                    tracing::warn!(%error, "anchor authority request failed");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
         Commands::Daemon { profile, dry_run } => {
+            // Validate explicitly provisioned authority before starting the daemon.
+            // No journal-derived key or automatic local authority is accepted.
+            let saga_authority = if let Some(socket) =
+                std::env::var_os("APOLLO_SAGA_AUTHORITY_SOCKET")
+            {
+                use apollo_engine::engine::causal_saga_consumption::AnchorCas;
+                use std::io::Read;
+                use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+                let key_path = PathBuf::from(
+                    std::env::var_os("APOLLO_SAGA_AUTHORITY_KEY_FILE")
+                        .ok_or_else(|| anyhow::anyhow!("missing provisioned authority key path"))?,
+                );
+                let uid: u32 = std::env::var("APOLLO_SAGA_AUTHORITY_UID")?.parse()?;
+                anyhow::ensure!(
+                    key_path.is_absolute(),
+                    "absolute authority key path required"
+                );
+                let mut file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(key_path)?;
+                let metadata = file.metadata()?;
+                anyhow::ensure!(
+                    metadata.is_file()
+                        && metadata.uid() == unsafe { libc::geteuid() }
+                        && metadata.mode() & 0o077 == 0
+                        && metadata.len() == 32,
+                    "invalid provisioned authority key file"
+                );
+                let mut key = [0u8; 32];
+                file.read_exact(&mut key)?;
+                let mut extra = [0u8; 1];
+                anyhow::ensure!(file.read(&mut extra)? == 0, "invalid authority key length");
+                let client =
+                    apollo_engine::engine::external_anchor_client::ExternalAnchorClient::new(
+                        PathBuf::from(socket),
+                        uid,
+                        key,
+                        std::time::Duration::from_secs(2),
+                    )
+                    .map_err(|e| anyhow::anyhow!("authority configuration: {e:?}"))?;
+                // Reserved read-only probe; never creates an anchor or claims operational proof.
+                client
+                    .load(&[0u8; 32])
+                    .map_err(|e| anyhow::anyhow!("authority startup probe: {e:?}"))?;
+                Some((client, key))
+            } else {
+                None
+            };
+            // Unconfigured saga authority must not collapse the daemon into the
+            // dry-run fast path. That path skips sensing, AIS publication and
+            // last_cycle_at, which Gate 3 correctly classifies as fail-telemetry.
+            // Adaptive effects still cannot enter the real queue without a
+            // consumed permit; only an explicit --dry-run selects simulation.
+            tracing::info!(
+                configured = saga_authority.is_some(),
+                "causal authority configuration loaded"
+            );
             // sysinfo initializes Rayon's global pool on its first process census.
             // Configure it before startup recovery performs any such census.
             let parallel_runtime = daemon_init::configure_parallel_runtime();
@@ -1292,6 +1449,7 @@ fn main() -> anyhow::Result<()> {
                 cycle_condvar: Arc::new((Mutex::new(false), Condvar::new())),
                 resource_interrupt: Arc::new(ResourceInterruptState::new()),
                 revert_sysctls_requested: Arc::new(AtomicBool::new(false)),
+                restore_frozen_requested: Arc::new(AtomicBool::new(false)),
                 rsi_enabled: Arc::new(AtomicBool::new(true)),
                 rsi_rollback_requested: Arc::new(AtomicBool::new(false)),
 
@@ -1458,35 +1616,8 @@ fn main() -> anyhow::Result<()> {
             // `daemon_socket_handler::spawn_control_socket` for the full rationale.
             daemon_socket_handler::spawn_control_socket(&state);
 
-            // Only the dedicated same-boot snapshot owns crash recovery.
-            if !dry_run {
-                let mut frozen_state = state.frozen_state.lock_recover();
-                if !frozen_state.is_empty() {
-                    let outcome = unfreeze_pids_verified_outcome(&frozen_state);
-                    for pid in outcome.forgettable_pids() {
-                        frozen_state.remove(&pid);
-                    }
-                    write_frozen_state(&frozen_state_path, &frozen_state);
-                    drop(frozen_state);
-                    let count = outcome.applied_count();
-                    let recovery_events = unfreeze_outcome_events(
-                        "unfreeze:startup_recovery",
-                        "startup-recovery",
-                        0,
-                        &outcome,
-                    );
-                    {
-                        let mut metrics = state.metrics.lock_recover();
-                        metrics.metrics.post_wake_defensive_unfreezes += count;
-                        metrics.metrics.unfreezes_applied += count;
-                        metrics.metrics.throttle_reverted += count;
-                        metrics
-                            .metrics
-                            .actuation
-                            .record_external_events(0, &recovery_events);
-                    }
-                }
-            }
+            // Crash recovery is deferred until ContinuityGuardian and saga
+            // authority exist. Direct SIGCONT is not a restoration path.
 
             let stop = state.stop.clone();
             ctrlc::set_handler(move || {
@@ -1841,6 +1972,9 @@ fn main() -> anyhow::Result<()> {
             let mut restored_meta_cognition: Option<
                 apollo_engine::engine::meta_cognition::MetaCognition,
             > = None;
+            let mut restored_adaptive_intelligence: Option<
+                apollo_engine::engine::adaptive_intelligence::AdaptiveIntelligence,
+            > = None;
             let mut restored_local_consolidator: Option<LocalConsolidator> = None;
             let mut restored_reflex_matcher: Option<ReflexMatcher> = None;
             let mut restored_microexperiment_lab = None;
@@ -1855,8 +1989,14 @@ fn main() -> anyhow::Result<()> {
                 restored_reflex_matcher = learned.reflex_matcher.clone();
                 restored_microexperiment_lab = learned.microexperiment_lab.clone();
                 restored_perceptual_store = learned.perceptual_store.clone();
-                restored_decision_ledger = learned.decision_ledger.clone();
-                restored_cognitive_runtime = learned.cognitive_runtime.clone();
+                if saga_authority.is_none() {
+                    restored_decision_ledger = learned.decision_ledger.clone();
+                    restored_cognitive_runtime = learned.cognitive_runtime.clone();
+                } else {
+                    tracing::warn!(
+                        "learned_state.json decision ledger and cognitive runtime are not saga authority"
+                    );
+                }
                 if let Some(effect_ledger) = learned.effect_ledger.clone() {
                     let stats = apollo_engine::engine::effect_ledger::restore_global(effect_ledger);
                     tracing::info!(
@@ -1941,6 +2081,7 @@ fn main() -> anyhow::Result<()> {
                 // is constructed below. Cloned here because `learned` is consumed by
                 // the upcoming apply() call.
                 restored_meta_cognition = learned.meta_cognition.clone();
+                restored_adaptive_intelligence = learned.adaptive_intelligence.clone();
                 // apply() restores skills from learned_state.json if present,
                 // overwriting the legacy optimization_skills.json load above.
                 // If skill_registry field is absent (old file), the legacy load is kept.
@@ -1996,6 +2137,27 @@ fn main() -> anyhow::Result<()> {
             // An inherited or externally set nice value is not provenance.
 
             decision_ledger.seed_high_water(telemetry_medallion.decision_id_high_water());
+            if saga_authority.is_some() {
+                restored_decision_ledger = None;
+                if let (Some((_, key)), Some(directory)) = (
+                    saga_authority.as_ref(),
+                    std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute()),
+                ) {
+                    match apollo_engine::engine::decision_ledger::load_saga_ledger(&directory, key)
+                    {
+                        Ok(Some(ledger)) => restored_decision_ledger = Some(ledger),
+                        Ok(None) => tracing::warn!(
+                            "saga decision ledger APCB missing; historic JSON was not promoted"
+                        ),
+                        Err(error) => tracing::error!(
+                            %error,
+                            "saga decision ledger APCB rejected; starting empty rather than JSON"
+                        ),
+                    }
+                }
+            }
             if let Some(persisted) = restored_decision_ledger {
                 let recent = persisted.recent().len();
                 let episodic = persisted.episodic().len();
@@ -2245,6 +2407,49 @@ fn main() -> anyhow::Result<()> {
                         monotonic_ms: 0,
                     },
                 );
+            if !dry_run {
+                let entries = state.frozen_state.lock_recover().clone();
+                if !entries.is_empty() {
+                    let outcome = daemon_durable_unfreeze::unfreeze_entries(
+                        &entries,
+                        &state,
+                        &caps,
+                        &journal_path,
+                        dry_run,
+                        &mut continuity_guardian,
+                        saga_authority.as_ref(),
+                    );
+                    let mut frozen_state = state.frozen_state.lock_recover();
+                    for pid in outcome.forgettable_pids() {
+                        frozen_state.remove(&pid);
+                    }
+                    write_frozen_state(&frozen_state_path, &frozen_state);
+                    drop(frozen_state);
+                    let count = outcome.applied_count();
+                    let recovery_events = unfreeze_outcome_events(
+                        "unfreeze:startup_recovery",
+                        "startup-recovery",
+                        0,
+                        &outcome,
+                    );
+                    if !outcome.failed_pids.is_empty() {
+                        tracing::error!(
+                            failed = outcome.failed_pids.len(),
+                            "startup restore left frozen processes without durable saga authority"
+                        );
+                    }
+                    {
+                        let mut metrics = state.metrics.lock_recover();
+                        metrics.metrics.post_wake_defensive_unfreezes += count;
+                        metrics.metrics.unfreezes_applied += count;
+                        metrics.metrics.throttle_reverted += count;
+                        metrics
+                            .metrics
+                            .actuation
+                            .record_external_events(0, &recovery_events);
+                    }
+                }
+            }
             let mut overhead_governor = adaptive_overhead::AdaptiveOverheadGovernor::default();
             let mut optional_lanes = adaptive_overhead::OptionalLanes::default();
             let mut wake_checkpoint_schedule = learning_tick::WakeCheckpointSchedule::default();
@@ -2444,6 +2649,32 @@ fn main() -> anyhow::Result<()> {
                         "prior-crash rollback blocked because the cognitive generation store is unavailable"
                     );
                 }
+            }
+            if let Some((client, key)) = saga_authority.as_ref() {
+                let directory = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(|| anyhow::anyhow!("absolute saga journal directory required"))?;
+                let recovered =
+                    apollo_engine::engine::unified_learning_publication::recover_global_learning(
+                        &directory,
+                        client,
+                        cognitive_runtime.generation().id,
+                        key,
+                    )
+                    .map_err(|error| {
+                        anyhow::anyhow!("authenticated global learning recovery: {error:?}")
+                    })?;
+                let mut checkpoint = cognitive_runtime.checkpoint();
+                checkpoint.learning = recovered;
+                cognitive_runtime =
+                    apollo_engine::engine::cognitive_runtime::CognitiveRuntime::restore(
+                        runtime_rollout,
+                        cognitive_runtime.generation().clone(),
+                        Some(checkpoint),
+                    )
+                    .map_err(|error| anyhow::anyhow!("recovered learning runtime: {error}"))?;
+                cognitive_runtime.restore_committed_resource_responses();
             }
             state
                 .rsi_enabled
@@ -2694,6 +2925,9 @@ fn main() -> anyhow::Result<()> {
                     humble_mode = cognitive_state.meta_cognition.humble_mode,
                     "restored MetaCognition from learned_state"
                 );
+            }
+            if let Some(adaptive) = restored_adaptive_intelligence {
+                cognitive_state.adaptive = adaptive;
             }
             // CognitiveDecision from the PREVIOUS cycle — gates current cycle's
             // aggressive actions. None on first cycle (no restriction). [Sutton 2018]
@@ -3142,6 +3376,7 @@ fn main() -> anyhow::Result<()> {
                         cycle: cycle_count,
                         memory_pressure: pressure,
                         continuity_guardian: &mut continuity_guardian,
+                        saga_authority: saga_authority.as_ref(),
                     };
                     daemon_wake_handler::mark(&mut wake_profile, "pre_guard");
                     let events = executor.execute_batch(
@@ -3410,6 +3645,7 @@ fn main() -> anyhow::Result<()> {
                                 cycle: cycle_count,
                                 memory_pressure: pressure,
                                 continuity_guardian: &mut continuity_guardian,
+                                saga_authority: saga_authority.as_ref(),
                             };
                         let events = executor.execute_batch(
                             &resource_interrupt_window,
@@ -3576,6 +3812,11 @@ fn main() -> anyhow::Result<()> {
                     &pressure_collector,
                     &frozen_state_path,
                     cycle_count,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    &mut continuity_guardian,
+                    saga_authority.as_ref(),
                 );
                 cycle_decision_events.extend_buffer(&wake_unfreeze_output.decision_events);
 
@@ -3729,6 +3970,10 @@ fn main() -> anyhow::Result<()> {
                     &mut continuity_guardian,
                     power_mgr.is_on_battery(),
                     cycle_count,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    saga_authority.as_ref(),
                 );
                 cycle_decision_events.extend_buffer(&turbo_output.decision_events);
 
@@ -6055,6 +6300,11 @@ fn main() -> anyhow::Result<()> {
                     &state,
                     &frozen_state_path,
                     cycle_count,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    &mut continuity_guardian,
+                    saga_authority.as_ref(),
                 );
                 cycle_decision_events.extend_buffer(&ctx_switch_decision_events);
 
@@ -6094,6 +6344,11 @@ fn main() -> anyhow::Result<()> {
                     &mut display_turbo,
                     &sleep_notifier,
                     cycle_count,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    &mut continuity_guardian,
+                    saga_authority.as_ref(),
                 );
                 cycle_decision_events.extend_buffer(&pre_sleep_decisions);
 
@@ -6286,6 +6541,10 @@ fn main() -> anyhow::Result<()> {
                     lctx.outcome_tracker,
                     &mut continuity_guardian,
                     cycle_count,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    saga_authority.as_ref(),
                 );
                 cycle_decision_events.extend_buffer(&thermal_freeze_output.decision_events);
 
@@ -8944,6 +9203,22 @@ fn main() -> anyhow::Result<()> {
                     ),
                     lf_metrics,
                 );
+                for candidate in &thermal_freeze_output.freeze_candidates {
+                    acc.push_freeze(
+                        candidate.pid,
+                        candidate.name.clone(),
+                        "thermal-prethrottle",
+                        apollo_engine::engine::audit_types::DecisionReason::PressureContext,
+                        candidate.start_sec,
+                        candidate.start_usec,
+                        EmitContext::new(
+                            ActionPhase::Survival,
+                            "daemon_thermal_freeze::nominate",
+                            "thermal-prethrottle",
+                        ),
+                        lf_metrics,
+                    );
+                }
 
                 // Skills nominated before CognitiveCore::decide; trial
                 // accounting still runs there. No RootAction from this site.
@@ -10080,6 +10355,32 @@ fn main() -> anyhow::Result<()> {
                 }
 
                 // RevertSysctls RPC: if requested via socket, revert all sysctl changes now.
+                if state.restore_frozen_requested.swap(false, Ordering::AcqRel) {
+                    let entries = state.frozen_state.lock_recover().clone();
+                    let outcome = daemon_durable_unfreeze::unfreeze_entries(
+                        &entries,
+                        &state,
+                        &caps,
+                        &journal_path,
+                        dry_run,
+                        &mut continuity_guardian,
+                        saga_authority.as_ref(),
+                    );
+                    let mut frozen_state = state.frozen_state.lock_recover();
+                    for pid in outcome.forgettable_pids() {
+                        frozen_state.remove(&pid);
+                    }
+                    write_frozen_state(&frozen_state_path, &frozen_state);
+                    cycle_decision_events.extend_buffer(&unfreeze_outcome_events(
+                        "unfreeze:cli_restore",
+                        "cli-restore",
+                        cycle_count,
+                        &outcome,
+                    ));
+                    state.metrics.lock_recover().metrics.unfreezes_applied +=
+                        outcome.applied_count();
+                }
+
                 if state.revert_sysctls_requested.swap(false, Ordering::AcqRel) {
                     tracing::info!("RevertSysctls RPC: reverting sysctl changes to defaults");
                     let revert_actions = sysctl_governor.revert_to_defaults();
@@ -10375,6 +10676,7 @@ fn main() -> anyhow::Result<()> {
                 let mut cognitive_side_bridge_materialized = 0_u64;
                 let mut cognitive_root_actions = Vec::new();
                 let mut cognitive_funnel_mismatch = 0_u64;
+                let mut cognitive_authority_withheld = 0_u64;
                 let mut cognitive_nomination_capacity_drops = acc_telemetry.adaptive_capacity_drops;
                 let mut cognitive_planning_terminals = Vec::new();
                 let mut cognitive_planning_terminal_overflow = None;
@@ -10457,6 +10759,26 @@ fn main() -> anyhow::Result<()> {
                         thermal_veto,
                         stutter_veto,
                     );
+                    let retained_observation = value_metrics.world_snapshot.as_deref().cloned();
+                    let mut certified_learning_ready = saga_authority.is_none();
+                    if let Some((client, key)) = saga_authority.as_ref() {
+                        if let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                            .map(PathBuf::from)
+                            .filter(|path| path.is_absolute())
+                        {
+                            match cognitive_runtime
+                                .recover_durable_learning(&directory, client, key)
+                            {
+                                Ok(()) => certified_learning_ready = true,
+                                Err(error) => {
+                                    tracing::warn!(
+                                        ?error,
+                                        "durable learning recovery failed before decision; abstaining from certified mutation"
+                                    );
+                                }
+                            }
+                        }
+                    }
                     let output = cognitive_runtime.decide(
                         apollo_engine::engine::cognitive_runtime::CognitiveRequest {
                             state: Some(planner_state),
@@ -10508,7 +10830,7 @@ fn main() -> anyhow::Result<()> {
                             cognitive_confidence_last = abstention.confidence.get();
                             cognitive_uncertainty_last = abstention.uncertainty.get();
                         }
-                        if output.may_materialize {
+                        if output.may_materialize && certified_learning_ready {
                             adaptive_projection_expected = plan.decisions.len();
                             let first_plan_context = cycle_cognitive_contexts.len();
                             cycle_cognitive_contexts.extend(plan.decisions.iter().filter_map(
@@ -10577,7 +10899,151 @@ fn main() -> anyhow::Result<()> {
                                 materialization.root_action_count() as u64;
                             cognitive_side_bridge_materialized =
                                 materialization.side_bridge_count() as u64;
-                            cognitive_root_actions = materialization.actions.clone();
+                            let mut bound_actions = Vec::new();
+                            for (action, proposal) in materialization
+                                .actions
+                                .iter()
+                                .zip(&materialization.action_proposals)
+                            {
+                                if let Some(context) = cycle_cognitive_contexts
+                                    .iter_mut()
+                                    .find(|context| context.proposal_id() == Some(*proposal))
+                                {
+                                    if context.bind_materialized_action(action) {
+                                        let (publication_available, publication_accepted) =
+                                            if let Some((client, key)) = saga_authority.as_ref() {
+                                                use apollo_engine::engine::causal_saga_pre_effect::{
+                                                persist_retained_pre_effect, produce_pre_effect,
+                                                OriginalPreEffect, RetainedInputVerifier,
+                                            };
+                                                let directory =
+                                                    std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                                                        .map(PathBuf::from);
+                                                let outcome = materialization.outcomes.iter().find(
+                                                    |outcome| outcome.proposal_id == *proposal,
+                                                );
+                                                match (
+                                                    directory,
+                                                    retained_observation.as_ref(),
+                                                    output
+                                                        .retained_nominations
+                                                        .get(proposal.sequence as usize),
+                                                    outcome,
+                                                ) {
+                                                    (
+                                                        Some(directory),
+                                                        Some(observation),
+                                                        Some(nomination),
+                                                        Some(outcome),
+                                                    ) if directory.is_absolute()
+                                                        && materialization.reconciles(
+                                                            adaptive_projection_expected,
+                                                        ) =>
+                                                    {
+                                                        let verifier = RetainedInputVerifier {
+                                                            observation,
+                                                            nominations: &output
+                                                                .retained_nominations,
+                                                            plan,
+                                                        };
+                                                        let accepted =
+                                                            match persist_retained_pre_effect(
+                                                                &directory,
+                                                                observation,
+                                                                &output.retained_nominations,
+                                                                plan,
+                                                                context,
+                                                                action,
+                                                                outcome,
+                                                                key,
+                                                            ) {
+                                                                Ok(()) => match produce_pre_effect(
+                                                                    &directory,
+                                                                    client,
+                                                                    OriginalPreEffect {
+                                                                        observation,
+                                                                        nomination,
+                                                                        plan,
+                                                                        materialization: outcome,
+                                                                        context,
+                                                                        action,
+                                                                    },
+                                                                    &verifier,
+                                                                    key,
+                                                                ) {
+                                                                    Ok(_) => true,
+                                                                    Err(error) => {
+                                                                        tracing::warn!(?error, "pre-effect saga publication rejected");
+                                                                        false
+                                                                    }
+                                                                },
+                                                                Err(error) => {
+                                                                    tracing::warn!(?error, "retained pre-effect originals rejected");
+                                                                    false
+                                                                }
+                                                            };
+                                                        (true, accepted)
+                                                    }
+                                                    _ => (false, false),
+                                                }
+                                            } else {
+                                                // Unconfigured authority may simulate, but cannot admit
+                                                // an adaptive action into the real execution queue.
+                                                (false, dry_run)
+                                            };
+                                        match apollo_engine::engine::cognitive_model::adaptive_commit_terminal(
+                                            saga_authority.is_some(),
+                                            dry_run,
+                                            publication_available,
+                                            publication_accepted,
+                                        ) {
+                                            apollo_engine::engine::cognitive_model::AdaptiveCommitTerminal::Commit => {
+                                                bound_actions.push(action.clone());
+                                            }
+                                            apollo_engine::engine::cognitive_model::AdaptiveCommitTerminal::Withhold(reason) => {
+                                                if apollo_engine::engine::cognitive_model::restamp_authority_withhold(
+                                                    context,
+                                                    reason,
+                                                ) {
+                                                    cognitive_authority_withheld =
+                                                        cognitive_authority_withheld.saturating_add(1);
+                                                } else {
+                                                    cognitive_funnel_mismatch =
+                                                        cognitive_funnel_mismatch.saturating_add(1);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        cognitive_funnel_mismatch =
+                                            cognitive_funnel_mismatch.saturating_add(1);
+                                    }
+                                } else {
+                                    cognitive_funnel_mismatch =
+                                        cognitive_funnel_mismatch.saturating_add(1);
+                                }
+                            }
+                            if !materialization.reconciles(adaptive_projection_expected) {
+                                bound_actions.clear();
+                            }
+                            if materialization.reconciles(adaptive_projection_expected)
+                                && apollo_engine::engine::cognitive_model::authorization_cycle_unresolved(
+                                    saga_authority.is_some(),
+                                    materialization.root_action_count() as u64,
+                                    bound_actions.len() as u64,
+                                    cognitive_authority_withheld,
+                                )
+                            {
+                                cognitive_funnel_mismatch =
+                                    cognitive_funnel_mismatch.saturating_add(1);
+                            } else if materialization.reconciles(adaptive_projection_expected)
+                                && (bound_actions.len() as u64)
+                                    .saturating_add(cognitive_authority_withheld)
+                                    != materialization.root_action_count() as u64
+                            {
+                                cognitive_funnel_mismatch =
+                                    cognitive_funnel_mismatch.saturating_add(1);
+                            }
+                            cognitive_root_actions = bound_actions.clone();
                             cognitive_materialization = materialization.terminal_breakdown();
                             if cognitive_materialization.unclassified > 0
                                 || !cognitive_materialization
@@ -10592,7 +11058,7 @@ fn main() -> anyhow::Result<()> {
                                     && cognitive_materialization.unclassified == 0,
                                 "every Apply disposition must land in a named terminal counter"
                             );
-                            actions = materialization.actions;
+                            actions = bound_actions;
                             cognitive_runtime.record_materialized(adaptive_after);
                         } else {
                             let accounting = apollo_engine::engine::decision_ledger::record_shadow_withholds(
@@ -10697,6 +11163,10 @@ fn main() -> anyhow::Result<()> {
                     &mut continuity_guardian,
                     cycle_count,
                     last_markov_prethaw.is_some(),
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    saga_authority.as_ref(),
                     |req| {
                         req.experiment_id == req.issue.experiment_id
                             && req.served_ledger_id == req.issue.correlation.ledger_correlation_id()
@@ -10792,6 +11262,10 @@ fn main() -> anyhow::Result<()> {
                         .metrics
                         .cognitive_funnel_mismatch_total
                         .saturating_add(cognitive_funnel_mismatch);
+                    metrics.metrics.cognitive_authority_withheld_total = metrics
+                        .metrics
+                        .cognitive_authority_withheld_total
+                        .saturating_add(cognitive_authority_withheld);
                     metrics.metrics.cognitive_last_materialized = adaptive_after as u64;
                     // Cycle-local, zero-authority diagnosis: clear stale data
                     // when this cycle lacked a comparable measured trace.
@@ -11120,6 +11594,10 @@ fn main() -> anyhow::Result<()> {
                         workload_mode.as_str(),
                         &mut continuity_guardian,
                         &mut wake_profile,
+                        &caps,
+                        &journal_path,
+                        dry_run,
+                        saga_authority.as_ref(),
                     );
                     daemon_wake_handler::mark(&mut wake_profile, "chromium");
                     cycle_decision_events.extend_buffer(&chromium_output.decision_events);
@@ -11194,6 +11672,11 @@ fn main() -> anyhow::Result<()> {
                         cycle_count,
                         &mut cycle_decision_events,
                         &mut metrics,
+                        &caps,
+                        &journal_path,
+                        dry_run,
+                        &mut continuity_guardian,
+                        saga_authority.as_ref(),
                     );
                     metrics.metrics.budgets.cycle_boosts = 0;
                     metrics.metrics.budgets.cycle_throttles = 0;
@@ -11567,7 +12050,15 @@ fn main() -> anyhow::Result<()> {
                                 frozen_map.get(pid).cloned().map(|entry| (*pid, entry))
                             })
                             .collect();
-                        let outcome = unfreeze_pids_verified_outcome(&entries);
+                        let outcome = daemon_durable_unfreeze::unfreeze_entries(
+                            &entries,
+                            &state,
+                            &caps,
+                            &journal_path,
+                            dry_run,
+                            &mut continuity_guardian,
+                            saga_authority.as_ref(),
+                        );
                         let recovery_events = daemon_wake_unfreeze::recovery_unfreeze_events(
                             &outcome,
                             cycle_count,
@@ -12264,11 +12755,19 @@ fn main() -> anyhow::Result<()> {
                         .and_then(|intent| {
                             unmatched_cycle_contexts.iter().position(|context| {
                                 context.intent.same_materialized_actuator(&intent)
+                                    && (context.proposal_id().is_none()
+                                        || context.verifies_materialized_action(&action))
                             })
                         });
                     if let Some(index) = matched {
                         let context = unmatched_cycle_contexts.remove(index);
                         let _ = action_queue.push_with_cognitive_context(action, context);
+                    } else if unmatched_cycle_contexts.iter().any(|context| {
+                        context.proposal_id().is_some()
+                            && apollo_engine::engine::cognitive_contract::UnifiedIntent::from_root_action(&action)
+                                .is_ok_and(|intent| context.intent.same_materialized_actuator(&intent))
+                    }) {
+                        pre_dispatch_stage_drops.push((action, "queue-action-digest-mismatch"));
                     } else {
                         let _ = action_queue.push(action);
                     }
@@ -12389,7 +12888,11 @@ fn main() -> anyhow::Result<()> {
                 let mut final_actions: Vec<RootAction> = Vec::new();
                 let mut identity_lost_events = Vec::new();
                 for queued in action_queue.drain_cycle_tagged() {
-                    if pid_identity_still_valid(&queued.action, &identity_cache, lf_metrics) {
+                    if queued.cognitive_context.as_ref().is_none_or(|context| {
+                        context.proposal_id().is_none()
+                            || context.verifies_materialized_action(&queued.action)
+                    }) && pid_identity_still_valid(&queued.action, &identity_cache, lf_metrics)
+                    {
                         if let Some(context) = queued.cognitive_context {
                             dispatch_cognitive_contexts.push(context);
                         }
@@ -12655,6 +13158,7 @@ fn main() -> anyhow::Result<()> {
                         Vec::new()
                     };
                     let output = run_dispatch_tick(DispatchTickInput {
+                        saga_authority: saga_authority.as_ref(),
                         state: &state,
                         caps: &caps,
                         journal_path: &journal_path,
@@ -13278,9 +13782,11 @@ fn main() -> anyhow::Result<()> {
                         ode_t_sat_urgency,
                         &maintenance_state,
                         &cognitive_state.meta_cognition,
+                        &cognitive_state.adaptive,
                         &local_consolidator,
                         &exploration_scheduler,
                         microexperiment_checkpoint.as_ref(),
+                        saga_authority.as_ref(),
                     );
                     // Apply ws_spike_threshold / fluidity_degraded_threshold from LearnableParams.
                     // Keeps fluidity detection calibrated with learned values.
@@ -13298,6 +13804,24 @@ fn main() -> anyhow::Result<()> {
                             }
                         }
                         let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                    }
+                } else if let Some((_, key)) = saga_authority.as_ref() {
+                    if let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                    {
+                        if let Err(error) =
+                            apollo_engine::engine::decision_ledger::persist_saga_ledger(
+                                &directory,
+                                &decision_ledger,
+                                key,
+                            )
+                        {
+                            tracing::error!(
+                                %error,
+                                "saga decision ledger APCB persist failed during cognitive pause"
+                            );
+                        }
                     }
                 } // end if !cognitive_pause
                   // ── Neurocognitive tick ──────────────────────────────────────────────
@@ -13650,6 +14174,7 @@ fn main() -> anyhow::Result<()> {
                         cycle: cycle_count,
                         memory_pressure: pressure,
                         continuity_guardian: &mut continuity_guardian,
+                        saga_authority: saga_authority.as_ref(),
                     };
                     let events = executor.execute_batch(
                         &resource_interrupt_window,
@@ -13998,8 +14523,80 @@ fn main() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        let observed = cognitive_runtime.observe(episode);
-                        if observed.is_ok() {
+                        let observed = if let Some((client, key)) = saga_authority.as_ref() {
+                            if !measured_intervention {
+                                // No authenticated outcome for this episode yet.
+                                // Preserve the outbox rather than mutate certified state.
+                                continue;
+                            } else {
+                                let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                                    .map(PathBuf::from)
+                                    .filter(|p| p.is_absolute())
+                                else {
+                                    continue;
+                                };
+                                if let Err(error) = cognitive_runtime
+                                    .recover_durable_learning(&directory, client, key)
+                                {
+                                    tracing::warn!(
+                                        ?error,
+                                        "learning recovery failed; retaining outbox"
+                                    );
+                                    continue;
+                                }
+                                let verified = match apollo_engine::engine::causal_saga_outcome::publish_outcome(
+                                    &directory, client, &decision_ledger, &telemetry_medallion, &episode, key,
+                                ) {
+                                    Ok(verified) => verified,
+                                    Err(error) => {
+                                        tracing::warn!(?error, decision_id = decision_id.0, "durable outcome rejected; retaining learning outbox");
+                                        continue;
+                                    }
+                                };
+                                if verified.anchor().stage
+                                    == apollo_engine::engine::causal_saga::SagaStage::Learned
+                                {
+                                    if episode.identity.generation
+                                        == cognitive_runtime.generation().id
+                                        && cognitive_runtime
+                                            .learning()
+                                            .has_processed(episode.identity.generation, decision_id)
+                                        && decision_ledger.acknowledge_learning(decision_id)
+                                    {
+                                        telemetry_medallion
+                                            .acknowledge_learning_evidence(decision_id);
+                                    }
+                                    continue;
+                                }
+                                match cognitive_runtime.observe_durable(
+                                    episode,
+                                    &directory,
+                                    client,
+                                    verified.anchor(),
+                                    verified.evidence(),
+                                    key,
+                                    response.take(),
+                                    |candidate, anchor| verified.verifies(candidate, anchor),
+                                ) {
+                                    Ok(_) => Ok(()),
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            ?error,
+                                            decision_id = decision_id.0,
+                                            "durable learning rejected; retaining learning outbox"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        } else if dry_run {
+                            cognitive_runtime.observe(episode)
+                        } else {
+                            continue;
+                        };
+                        // Live response learning is published inside observe_durable.
+                        // Only the unconfigured dry-run path uses local learning.
+                        if observed.is_ok() && dry_run && saga_authority.is_none() {
                             if let Some(sample) = response {
                                 cognitive_runtime.resources.learn_accepted(sample);
                             }
@@ -14690,8 +15287,17 @@ fn main() -> anyhow::Result<()> {
 
             // All freeze producers share the verified ownership map.
             if !dry_run {
+                let entries = state.frozen_state.lock_recover().clone();
+                let outcome = daemon_durable_unfreeze::unfreeze_entries(
+                    &entries,
+                    &state,
+                    &caps,
+                    &journal_path,
+                    dry_run,
+                    &mut continuity_guardian,
+                    saga_authority.as_ref(),
+                );
                 let mut frozen_state = state.frozen_state.lock_recover();
-                let outcome = unfreeze_pids_verified_outcome(&frozen_state);
                 for pid in outcome.forgettable_pids() {
                     frozen_state.remove(&pid);
                 }
@@ -14804,6 +15410,7 @@ fn main() -> anyhow::Result<()> {
                     unfreeze_decay_tau: Some(unfreeze_decay.tau_snapshot()),
                     neuro_state: Some(neuromod.snapshot()),
                     meta_cognition: Some(cognitive_state.meta_cognition.clone()),
+                    adaptive_intelligence: Some(cognitive_state.adaptive.clone()),
                     companion_graph: Some(companion_graph.clone()),
                     medallion_state: Some(learning_pipeline.medallion_snapshot()),
                     telemetry_medallion_state: Some(telemetry_medallion.snapshot()),
@@ -14814,8 +15421,23 @@ fn main() -> anyhow::Result<()> {
                     microexperiment_lab: Some(microexperiment_runtime.persisted()),
                     perceptual_store: Some(perceptual_store.persisted()),
                     reflex_matcher: Some(reflex_matcher.clone()),
+                    omit_saga_json_authority: saga_authority.is_some(),
                 },
             );
+            if let Some((_, key)) = saga_authority.as_ref() {
+                if let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                {
+                    if let Err(error) = apollo_engine::engine::decision_ledger::persist_saga_ledger(
+                        &directory,
+                        &decision_ledger,
+                        key,
+                    ) {
+                        tracing::error!(%error, "shutdown saga decision ledger APCB persist failed");
+                    }
+                }
+            }
 
             // Phase B1.4 (Sprint 2 2026-05-07) — persist RecentlyApplied for next boot.
             // Best-effort: errors are logged but do NOT block shutdown.

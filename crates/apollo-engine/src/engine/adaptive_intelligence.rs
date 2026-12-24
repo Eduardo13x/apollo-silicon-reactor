@@ -1,0 +1,936 @@
+//! Transversal adaptive intelligence over Apollo's existing cognitive engines.
+//!
+//! This layer discovers deficient learners, records knowledge with epistemic
+//! properties, quarantines contradicted or drifted units, chooses cognitive
+//! depth, and names the next regime that needs experience. Self-improvement
+//! candidates are accepted only by a sealed exogenous audit. Self-authored
+//! scores are retained for diagnosis and never authorize a change.
+//!
+//! The layer cannot emit actions, rewrite safety policy, or mutate the
+//! exogenous criteria.
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::meta_cognition::{MetaCognition, SubsystemId};
+
+pub const EXOGENOUS_CRITERIA_VERSION: u32 = 1;
+pub const MIN_EXOGENOUS_SAMPLES: u32 = 8;
+pub const MAX_EXOGENOUS_REGRESSION: f64 = 0.03;
+pub const EXOGENOUS_SLACK_RATIO: f64 = 0.10;
+const MAX_KNOWLEDGE_UNITS: usize = 128;
+const MAX_CLAIM_BYTES: usize = 96;
+const MAX_REGIMES: usize = 32;
+const DEFICIENT_GAP: f32 = 0.25;
+const MIN_DIAGNOSIS_OBS: u32 = 12;
+const QUARANTINE_CONTRADICTIONS: u32 = 3;
+const DRIFT_INVALIDATE: f64 = 0.35;
+const SPECIALIST_FLOOR: f32 = 0.25;
+const SPECIALIST_CEILING: f32 = 1.25;
+const COST_WEIGHT: f64 = 0.35;
+const RISK_WEIGHT: f64 = 0.45;
+
+/// Compile-time acceptance criteria. There is no setter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExogenousCriteria {
+    pub version: u32,
+    pub min_samples: u32,
+    pub max_regression: f64,
+    pub slack_ratio: f64,
+}
+
+impl ExogenousCriteria {
+    pub const fn sealed() -> Self {
+        Self {
+            version: EXOGENOUS_CRITERIA_VERSION,
+            min_samples: MIN_EXOGENOUS_SAMPLES,
+            max_regression: MAX_EXOGENOUS_REGRESSION,
+            slack_ratio: EXOGENOUS_SLACK_RATIO,
+        }
+    }
+
+    pub fn fingerprint(self) -> String {
+        format!(
+            "v{}|n{}|r{:.4}|s{:.4}",
+            self.version, self.min_samples, self.max_regression, self.slack_ratio
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LearningStrategy {
+    Hold,
+    Recalibrate,
+    IncreaseExploration,
+    RecheckKnowledge,
+    ConservativeObserve,
+    CollectCurriculum,
+}
+
+impl LearningStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hold => "hold",
+            Self::Recalibrate => "recalibrate",
+            Self::IncreaseExploration => "increase-exploration",
+            Self::RecheckKnowledge => "recheck-knowledge",
+            Self::ConservativeObserve => "conservative-observe",
+            Self::CollectCurriculum => "collect-curriculum",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CognitiveDepth {
+    Reflex,
+    Standard,
+    Deep,
+}
+
+impl CognitiveDepth {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Reflex => "reflex",
+            Self::Standard => "standard",
+            Self::Deep => "deep",
+        }
+    }
+
+    fn cost(self) -> f64 {
+        match self {
+            Self::Reflex => 0.10,
+            Self::Standard => 0.40,
+            Self::Deep => 1.00,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum MemoryLayout {
+    #[default]
+    Recency,
+    RegimePartitioned,
+    ContradictionAware,
+}
+
+impl MemoryLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Recency => "recency",
+            Self::RegimePartitioned => "regime-partitioned",
+            Self::ContradictionAware => "contradiction-aware",
+        }
+    }
+
+    fn authorized(self) -> bool {
+        matches!(
+            self,
+            Self::Recency | Self::RegimePartitioned | Self::ContradictionAware
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnowledgeUnit {
+    pub id: u64,
+    pub claim: String,
+    pub regime: u64,
+    pub evidence: u32,
+    pub confidence: f32,
+    pub uncertainty: f32,
+    pub contradictions: u32,
+    pub lineage: u64,
+    pub last_cycle: u64,
+    pub quarantined: bool,
+    pub revoked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MetacognitiveDiagnosis {
+    pub deficient: Option<String>,
+    pub cause: String,
+    pub strategy: LearningStrategy,
+    pub gap: f32,
+}
+
+impl Default for MetacognitiveDiagnosis {
+    fn default() -> Self {
+        Self {
+            deficient: None,
+            cause: "insufficient-evidence".into(),
+            strategy: LearningStrategy::Hold,
+            gap: 0.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SelfImprovementProposal {
+    pub id: u64,
+    pub self_score: f64,
+    pub exogenous_incumbent: f64,
+    pub exogenous_candidate: f64,
+    pub exogenous_samples: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AcceptanceVerdict {
+    Accept,
+    RejectSelfAuthoredOnly,
+    RejectRegression,
+    RejectInsufficientEvidence,
+    RejectInvalid,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AdaptiveObservation {
+    pub cycle: u64,
+    pub regime: u64,
+    pub drift: f64,
+    pub pressure: f64,
+    pub uncertainty: f32,
+    pub predicted: f32,
+    pub actual: f32,
+    pub lineage: u64,
+    pub claim: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegimeEvidence {
+    pub regime: u64,
+    pub evidence: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdaptiveIntelligence {
+    units: Vec<KnowledgeUnit>,
+    regimes: Vec<RegimeEvidence>,
+    next_unit_id: u64,
+    diagnosis: MetacognitiveDiagnosis,
+    depth: CognitiveDepth,
+    layout: MemoryLayout,
+    previous_layout: MemoryLayout,
+    specialist_weights: [f32; 6],
+    previous_weights: [f32; 6],
+    curriculum_regime: Option<u64>,
+    recommended_layout: MemoryLayout,
+    last_self_score: f64,
+    last_verdict: Option<AcceptanceVerdict>,
+    accepted_proposal: Option<u64>,
+    exogenous_rejects: u64,
+    quarantined: u64,
+    revoked: u64,
+    prediction_error_ema: f32,
+    unknown_regime: bool,
+}
+
+impl Default for AdaptiveIntelligence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AdaptiveIntelligence {
+    pub fn new() -> Self {
+        Self {
+            units: Vec::new(),
+            regimes: Vec::new(),
+            next_unit_id: 1,
+            diagnosis: MetacognitiveDiagnosis::default(),
+            depth: CognitiveDepth::Standard,
+            layout: MemoryLayout::Recency,
+            previous_layout: MemoryLayout::Recency,
+            specialist_weights: [1.0; 6],
+            previous_weights: [1.0; 6],
+            curriculum_regime: None,
+            recommended_layout: MemoryLayout::Recency,
+            last_self_score: 0.0,
+            last_verdict: None,
+            accepted_proposal: None,
+            exogenous_rejects: 0,
+            quarantined: 0,
+            revoked: 0,
+            prediction_error_ema: 0.0,
+            unknown_regime: false,
+        }
+    }
+
+    pub fn criteria(&self) -> ExogenousCriteria {
+        ExogenousCriteria::sealed()
+    }
+
+    pub fn diagnosis(&self) -> &MetacognitiveDiagnosis {
+        &self.diagnosis
+    }
+
+    pub fn depth(&self) -> CognitiveDepth {
+        self.depth
+    }
+
+    pub fn layout(&self) -> MemoryLayout {
+        self.layout
+    }
+
+    pub fn curriculum_regime(&self) -> Option<u64> {
+        self.curriculum_regime
+    }
+
+    pub fn knowledge_units(&self) -> usize {
+        self.units.iter().filter(|unit| !unit.revoked).count()
+    }
+
+    pub fn quarantined(&self) -> u64 {
+        self.quarantined
+    }
+
+    pub fn exogenous_rejects(&self) -> u64 {
+        self.exogenous_rejects
+    }
+
+    pub fn prediction_error_ema(&self) -> f32 {
+        self.prediction_error_ema
+    }
+
+    pub fn last_verdict(&self) -> Option<AcceptanceVerdict> {
+        self.last_verdict
+    }
+
+    pub fn specialist_weight(&self, subsystem: SubsystemId) -> f32 {
+        self.specialist_weights[subsystem_index(subsystem)]
+    }
+
+    pub fn usable_confidence(&self, regime: u64) -> Option<f32> {
+        self.units
+            .iter()
+            .filter(|unit| unit.regime == regime && !unit.quarantined && !unit.revoked)
+            .map(|unit| unit.confidence)
+            .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+    }
+
+    /// Sealed exogenous acceptance. `self_score` is ignored.
+    pub fn accept_improvement(&mut self, proposal: SelfImprovementProposal) -> AcceptanceVerdict {
+        self.last_self_score = proposal.self_score;
+        let criteria = ExogenousCriteria::sealed();
+        let verdict = if !proposal.self_score.is_finite()
+            || !proposal.exogenous_incumbent.is_finite()
+            || !proposal.exogenous_candidate.is_finite()
+        {
+            AcceptanceVerdict::RejectInvalid
+        } else if proposal.exogenous_samples < criteria.min_samples {
+            AcceptanceVerdict::RejectInsufficientEvidence
+        } else {
+            let slack = criteria
+                .max_regression
+                .max(criteria.slack_ratio * proposal.exogenous_incumbent.abs());
+            if proposal.exogenous_candidate + f64::EPSILON < proposal.exogenous_incumbent - slack {
+                AcceptanceVerdict::RejectRegression
+            } else if proposal.self_score > proposal.exogenous_candidate
+                && proposal.exogenous_candidate + f64::EPSILON
+                    < proposal.exogenous_incumbent - slack
+            {
+                AcceptanceVerdict::RejectSelfAuthoredOnly
+            } else {
+                AcceptanceVerdict::Accept
+            }
+        };
+        // Self-authored optimism never flips a regression into an accept.
+        let verdict = if matches!(verdict, AcceptanceVerdict::RejectRegression)
+            && proposal.self_score >= proposal.exogenous_incumbent
+        {
+            AcceptanceVerdict::RejectSelfAuthoredOnly
+        } else {
+            verdict
+        };
+        if !matches!(verdict, AcceptanceVerdict::Accept) {
+            self.exogenous_rejects = self.exogenous_rejects.saturating_add(1);
+            self.accepted_proposal = None;
+        } else {
+            self.accepted_proposal = Some(proposal.id);
+        }
+        self.last_verdict = Some(verdict);
+        verdict
+    }
+
+    pub fn apply_memory_layout(&mut self, proposal_id: u64, layout: MemoryLayout) -> bool {
+        if self.accepted_proposal != Some(proposal_id) || !layout.authorized() {
+            return false;
+        }
+        self.previous_layout = self.layout;
+        self.layout = layout;
+        self.accepted_proposal = None;
+        true
+    }
+
+    pub fn restore_memory_layout(&mut self) {
+        self.layout = self.previous_layout;
+    }
+
+    pub fn apply_specialist_weights(&mut self, proposal_id: u64, weights: [f32; 6]) -> bool {
+        if self.accepted_proposal != Some(proposal_id) {
+            return false;
+        }
+        if weights.iter().any(|weight| {
+            !weight.is_finite() || *weight < SPECIALIST_FLOOR || *weight > SPECIALIST_CEILING
+        }) {
+            return false;
+        }
+        self.previous_weights = self.specialist_weights;
+        self.specialist_weights = weights;
+        self.accepted_proposal = None;
+        true
+    }
+
+    pub fn restore_specialist_weights(&mut self) {
+        self.specialist_weights = self.previous_weights;
+    }
+
+    pub fn transfer_confidence(&self, from: u64, to: u64, drift: f64) -> Option<f32> {
+        if from == to || drift >= DRIFT_INVALIDATE {
+            return None;
+        }
+        let source = self.usable_confidence(from)?;
+        let target_evidence = self
+            .regimes
+            .iter()
+            .find(|regime| regime.regime == to)
+            .map(|regime| regime.evidence)
+            .unwrap_or(0);
+        let source_evidence = self
+            .regimes
+            .iter()
+            .find(|regime| regime.regime == from)
+            .map(|regime| regime.evidence)
+            .unwrap_or(0);
+        if source_evidence < MIN_EXOGENOUS_SAMPLES || target_evidence == 0 {
+            return None;
+        }
+        Some((source * 0.5).clamp(0.0, 1.0))
+    }
+
+    pub fn observe_cycle(&mut self, observation: AdaptiveObservation, meta: &MetaCognition) {
+        let error = (observation.predicted - observation.actual).abs();
+        self.prediction_error_ema = if self.prediction_error_ema == 0.0 {
+            error
+        } else {
+            0.8 * self.prediction_error_ema + 0.2 * error
+        };
+        self.note_regime(observation.regime);
+        self.unknown_regime = self
+            .regimes
+            .iter()
+            .find(|regime| regime.regime == observation.regime)
+            .map(|regime| regime.evidence < MIN_EXOGENOUS_SAMPLES)
+            .unwrap_or(true);
+        self.record_or_update_unit(&observation, error);
+        if observation.drift >= DRIFT_INVALIDATE {
+            self.invalidate_drifted(observation.cycle);
+        }
+        self.diagnosis = diagnose(meta, observation.drift, self.unknown_regime);
+        self.depth = select_depth(
+            observation.uncertainty,
+            observation.pressure,
+            self.prediction_error_ema,
+            self.unknown_regime,
+        );
+        self.curriculum_regime = self.least_evidenced_regime();
+        self.recommended_layout = self.preferred_layout();
+    }
+
+    pub fn recommended_layout(&self) -> MemoryLayout {
+        self.recommended_layout
+    }
+
+    pub fn recommended_specialist_weights(&self) -> [f32; 6] {
+        let mut weights = self.specialist_weights;
+        if let Some(name) = self.diagnosis.deficient.as_deref() {
+            if let Some(subsystem) = subsystem_from_name(name) {
+                let index = subsystem_index(subsystem);
+                weights[index] =
+                    (weights[index] * 0.85).clamp(SPECIALIST_FLOOR, SPECIALIST_CEILING);
+            }
+        }
+        weights
+    }
+
+    fn note_regime(&mut self, regime: u64) {
+        if let Some(existing) = self.regimes.iter_mut().find(|item| item.regime == regime) {
+            existing.evidence = existing.evidence.saturating_add(1);
+            return;
+        }
+        if self.regimes.len() >= MAX_REGIMES {
+            if let Some((index, _)) = self
+                .regimes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, item)| item.evidence)
+            {
+                self.regimes.swap_remove(index);
+            }
+        }
+        self.regimes.push(RegimeEvidence {
+            regime,
+            evidence: 1,
+        });
+    }
+
+    fn record_or_update_unit(&mut self, observation: &AdaptiveObservation, error: f32) {
+        let claim = bound_claim(&observation.claim);
+        if let Some(unit) = self
+            .units
+            .iter_mut()
+            .find(|unit| unit.regime == observation.regime && unit.claim == claim && !unit.revoked)
+        {
+            unit.evidence = unit.evidence.saturating_add(1);
+            unit.last_cycle = observation.cycle;
+            unit.lineage = observation.lineage;
+            if error >= 0.25 {
+                unit.contradictions = unit.contradictions.saturating_add(1);
+                unit.confidence = (unit.confidence * 0.8).clamp(0.0, 1.0);
+                unit.uncertainty = (unit.uncertainty + 0.1).clamp(0.0, 1.0);
+            } else {
+                unit.confidence = (0.8 * unit.confidence + 0.2 * (1.0 - error)).clamp(0.0, 1.0);
+                unit.uncertainty = (unit.uncertainty * 0.9).clamp(0.0, 1.0);
+            }
+            if unit.contradictions >= QUARANTINE_CONTRADICTIONS && !unit.quarantined {
+                unit.quarantined = true;
+                self.quarantined = self.quarantined.saturating_add(1);
+            }
+            return;
+        }
+        if self.units.len() >= MAX_KNOWLEDGE_UNITS {
+            if let Some(index) = self
+                .units
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, unit)| (unit.quarantined || unit.revoked, unit.evidence))
+                .map(|(index, _)| index)
+            {
+                self.units.swap_remove(index);
+            }
+        }
+        let id = self.next_unit_id;
+        self.next_unit_id = self.next_unit_id.saturating_add(1);
+        self.units.push(KnowledgeUnit {
+            id,
+            claim,
+            regime: observation.regime,
+            evidence: 1,
+            confidence: (1.0 - error).clamp(0.0, 1.0),
+            uncertainty: error.clamp(0.0, 1.0),
+            contradictions: u32::from(error >= 0.25),
+            lineage: observation.lineage,
+            last_cycle: observation.cycle,
+            quarantined: false,
+            revoked: false,
+        });
+    }
+
+    fn invalidate_drifted(&mut self, cycle: u64) {
+        for unit in &mut self.units {
+            if unit.revoked {
+                continue;
+            }
+            if cycle.saturating_sub(unit.last_cycle) > 0 || unit.confidence < 0.5 {
+                unit.quarantined = true;
+            }
+        }
+        self.quarantined = self
+            .units
+            .iter()
+            .filter(|unit| unit.quarantined && !unit.revoked)
+            .count() as u64;
+    }
+
+    pub fn revoke_quarantined(&mut self) {
+        for unit in &mut self.units {
+            if unit.quarantined && !unit.revoked {
+                unit.revoked = true;
+                self.revoked = self.revoked.saturating_add(1);
+            }
+        }
+    }
+
+    fn least_evidenced_regime(&self) -> Option<u64> {
+        self.regimes
+            .iter()
+            .min_by_key(|regime| regime.evidence)
+            .map(|regime| regime.regime)
+    }
+
+    fn preferred_layout(&self) -> MemoryLayout {
+        let contradicted = self
+            .units
+            .iter()
+            .filter(|unit| unit.contradictions > 0 && !unit.revoked)
+            .count();
+        if contradicted >= 4 {
+            MemoryLayout::ContradictionAware
+        } else if self.regimes.len() >= 3 {
+            MemoryLayout::RegimePartitioned
+        } else {
+            MemoryLayout::Recency
+        }
+    }
+}
+
+fn diagnose(meta: &MetaCognition, drift: f64, unknown_regime: bool) -> MetacognitiveDiagnosis {
+    let subsystems = [
+        SubsystemId::RlAgent,
+        SubsystemId::LinUcb,
+        SubsystemId::NarsBelief,
+        SubsystemId::CausalGraph,
+        SubsystemId::SignalKalman,
+        SubsystemId::FreezeIntelligence,
+    ];
+    let mut worst: Option<(SubsystemId, f32, f32)> = None;
+    for subsystem in subsystems {
+        let observations = meta.subsystem_observations(subsystem);
+        let Some(gap) = meta.subsystem_gap(subsystem) else {
+            continue;
+        };
+        if observations < MIN_DIAGNOSIS_OBS || gap < DEFICIENT_GAP {
+            continue;
+        }
+        let direction = meta.subsystem_miscalibration(subsystem).unwrap_or(0.0);
+        if worst.map(|(_, current, _)| gap > current).unwrap_or(true) {
+            worst = Some((subsystem, gap, direction));
+        }
+    }
+    if drift >= DRIFT_INVALIDATE {
+        return MetacognitiveDiagnosis {
+            deficient: worst.map(|(id, _, _)| subsystem_name(id).to_string()),
+            cause: "environment-drift".into(),
+            strategy: LearningStrategy::RecheckKnowledge,
+            gap: worst.map(|(_, gap, _)| gap).unwrap_or(0.0),
+        };
+    }
+    if unknown_regime {
+        return MetacognitiveDiagnosis {
+            deficient: worst.map(|(id, _, _)| subsystem_name(id).to_string()),
+            cause: "unknown-regime".into(),
+            strategy: if meta.humble_mode {
+                LearningStrategy::ConservativeObserve
+            } else {
+                LearningStrategy::CollectCurriculum
+            },
+            gap: worst.map(|(_, gap, _)| gap).unwrap_or(0.0),
+        };
+    }
+    match worst {
+        Some((id, gap, direction)) if direction > 0.0 => MetacognitiveDiagnosis {
+            deficient: Some(subsystem_name(id).to_string()),
+            cause: "overconfident".into(),
+            strategy: LearningStrategy::Recalibrate,
+            gap,
+        },
+        Some((id, gap, _)) => MetacognitiveDiagnosis {
+            deficient: Some(subsystem_name(id).to_string()),
+            cause: "underconfident".into(),
+            strategy: LearningStrategy::IncreaseExploration,
+            gap,
+        },
+        None => MetacognitiveDiagnosis::default(),
+    }
+}
+
+fn select_depth(
+    uncertainty: f32,
+    pressure: f64,
+    prediction_error: f32,
+    unknown_regime: bool,
+) -> CognitiveDepth {
+    let risk = pressure.clamp(0.0, 1.0);
+    let uncertainty = f64::from(uncertainty.clamp(0.0, 1.0));
+    let expected = (1.0 - f64::from(prediction_error.clamp(0.0, 1.0))).clamp(0.0, 1.0);
+    let mut best = CognitiveDepth::Reflex;
+    let mut best_score = f64::NEG_INFINITY;
+    for depth in [
+        CognitiveDepth::Reflex,
+        CognitiveDepth::Standard,
+        CognitiveDepth::Deep,
+    ] {
+        let benefit = match depth {
+            CognitiveDepth::Reflex => expected * 0.55,
+            CognitiveDepth::Standard => expected * 0.80 + uncertainty * 0.10,
+            CognitiveDepth::Deep => {
+                expected * 0.90 + uncertainty * 0.35 + if unknown_regime { 0.15 } else { 0.0 }
+            }
+        };
+        let score = benefit - COST_WEIGHT * depth.cost() - RISK_WEIGHT * risk * depth.cost();
+        if score > best_score {
+            best_score = score;
+            best = depth;
+        }
+    }
+    if unknown_regime && risk >= 0.65 {
+        CognitiveDepth::Deep
+    } else {
+        best
+    }
+}
+
+fn bound_claim(claim: &str) -> String {
+    let trimmed = claim.trim();
+    if trimmed.len() <= MAX_CLAIM_BYTES {
+        trimmed.to_string()
+    } else {
+        trimmed.chars().take(MAX_CLAIM_BYTES).collect()
+    }
+}
+
+fn subsystem_index(subsystem: SubsystemId) -> usize {
+    match subsystem {
+        SubsystemId::RlAgent => 0,
+        SubsystemId::LinUcb => 1,
+        SubsystemId::NarsBelief => 2,
+        SubsystemId::CausalGraph => 3,
+        SubsystemId::SignalKalman => 4,
+        SubsystemId::FreezeIntelligence => 5,
+    }
+}
+
+fn subsystem_name(subsystem: SubsystemId) -> &'static str {
+    match subsystem {
+        SubsystemId::RlAgent => "rl-agent",
+        SubsystemId::LinUcb => "linucb",
+        SubsystemId::NarsBelief => "nars-belief",
+        SubsystemId::CausalGraph => "causal-graph",
+        SubsystemId::SignalKalman => "signal-kalman",
+        SubsystemId::FreezeIntelligence => "freeze-intelligence",
+    }
+}
+
+fn subsystem_from_name(name: &str) -> Option<SubsystemId> {
+    match name {
+        "rl-agent" => Some(SubsystemId::RlAgent),
+        "linucb" => Some(SubsystemId::LinUcb),
+        "nars-belief" => Some(SubsystemId::NarsBelief),
+        "causal-graph" => Some(SubsystemId::CausalGraph),
+        "signal-kalman" => Some(SubsystemId::SignalKalman),
+        "freeze-intelligence" => Some(SubsystemId::FreezeIntelligence),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proposal(
+        self_score: f64,
+        incumbent: f64,
+        candidate: f64,
+        samples: u32,
+    ) -> SelfImprovementProposal {
+        SelfImprovementProposal {
+            id: 7,
+            self_score,
+            exogenous_incumbent: incumbent,
+            exogenous_candidate: candidate,
+            exogenous_samples: samples,
+        }
+    }
+
+    #[test]
+    fn self_authored_score_cannot_accept_a_regressing_candidate() {
+        let mut ai = AdaptiveIntelligence::new();
+        let verdict = ai.accept_improvement(proposal(0.99, 0.80, 0.60, 16));
+        assert_eq!(verdict, AcceptanceVerdict::RejectSelfAuthoredOnly);
+        assert_eq!(ai.last_self_score, 0.99);
+        assert!(ai.exogenous_rejects() >= 1);
+    }
+
+    #[test]
+    fn exogenous_audit_accepts_non_regressing_candidate() {
+        let mut ai = AdaptiveIntelligence::new();
+        let verdict = ai.accept_improvement(proposal(0.10, 0.80, 0.79, 16));
+        assert_eq!(verdict, AcceptanceVerdict::Accept);
+    }
+
+    #[test]
+    fn insufficient_exogenous_samples_reject_even_if_self_score_is_perfect() {
+        let mut ai = AdaptiveIntelligence::new();
+        let verdict = ai.accept_improvement(proposal(1.0, 0.5, 0.9, 2));
+        assert_eq!(verdict, AcceptanceVerdict::RejectInsufficientEvidence);
+    }
+
+    #[test]
+    fn sealed_criteria_have_no_runtime_mutation_path() {
+        let ai = AdaptiveIntelligence::new();
+        assert_eq!(ai.criteria(), ExogenousCriteria::sealed());
+        assert_eq!(
+            ai.criteria().fingerprint(),
+            ExogenousCriteria::sealed().fingerprint()
+        );
+    }
+
+    #[test]
+    fn memory_layout_applies_only_after_exogenous_accept() {
+        let mut ai = AdaptiveIntelligence::new();
+        assert!(!ai.apply_memory_layout(7, MemoryLayout::ContradictionAware));
+        assert_eq!(
+            ai.accept_improvement(proposal(0.2, 0.7, 0.7, 12)),
+            AcceptanceVerdict::Accept
+        );
+        assert!(ai.apply_memory_layout(7, MemoryLayout::ContradictionAware));
+        assert_eq!(ai.layout(), MemoryLayout::ContradictionAware);
+        ai.restore_memory_layout();
+        assert_eq!(ai.layout(), MemoryLayout::Recency);
+    }
+
+    #[test]
+    fn deficient_overconfident_engine_is_diagnosed() {
+        let mut meta = MetaCognition::new();
+        for _ in 0..20 {
+            meta.observe(SubsystemId::CausalGraph, 0.95, 0.40);
+        }
+        meta.tick();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=8 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.2,
+                    uncertainty: 0.2,
+                    predicted: 0.9,
+                    actual: 0.4,
+                    lineage: 11,
+                    claim: "causal-delta".into(),
+                },
+                &meta,
+            );
+        }
+        assert_eq!(ai.diagnosis().deficient.as_deref(), Some("causal-graph"));
+        assert_eq!(ai.diagnosis().strategy, LearningStrategy::Recalibrate);
+        assert!(ai.recommended_specialist_weights()[3] < 1.0);
+        assert_eq!(ai.specialist_weight(SubsystemId::CausalGraph), 1.0);
+    }
+
+    #[test]
+    fn repeated_prediction_error_quarantines_knowledge() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=4 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 3,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.3,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: 4,
+                    claim: "pressure-falls".into(),
+                },
+                &meta,
+            );
+        }
+        assert!(ai.quarantined() >= 1);
+        assert!(ai.usable_confidence(3).is_none());
+        ai.revoke_quarantined();
+        assert_eq!(ai.knowledge_units(), 0);
+    }
+
+    #[test]
+    fn unknown_critical_regime_selects_deep_budget() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 1,
+                regime: 99,
+                drift: 0.0,
+                pressure: 0.80,
+                uncertainty: 0.9,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 1,
+                claim: "unknown".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.depth(), CognitiveDepth::Deep);
+        assert_eq!(ai.diagnosis().strategy, LearningStrategy::CollectCurriculum);
+    }
+
+    #[test]
+    fn curriculum_names_least_evidenced_regime() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=5 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.1,
+                    predicted: 0.5,
+                    actual: 0.5,
+                    lineage: 1,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 6,
+                regime: 2,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.1,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 1,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.curriculum_regime(), Some(2));
+    }
+
+    #[test]
+    fn transfer_requires_source_evidence_and_low_drift() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=8 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.1,
+                    predicted: 0.6,
+                    actual: 0.6,
+                    lineage: 2,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 9,
+                regime: 2,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.1,
+                predicted: 0.6,
+                actual: 0.6,
+                lineage: 2,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert!(ai.transfer_confidence(1, 2, 0.0).is_some());
+        assert!(ai.transfer_confidence(1, 2, 0.9).is_none());
+    }
+}
