@@ -118,3 +118,49 @@ modifico ese archivo.
 La validacion local no prueba cobertura completa de WAL y restauracion,
 inyeccion fisica de caidas ni beneficio. Los escenarios reservados y C0
 completo no se ejecutaron.
+
+## C0: WAL de sysctl numerico
+
+Aprobacion separada de Eduardo para el archivo v1, solo codigo y pruebas
+locales. Baseline de codigo `37072fb`; criterios congelados intactos.
+El commit de esta evidencia incluye el codigo evaluado. Ver el
+[contrato del WAL](C0-SYSCTL-WAL.md).
+
+El worker serial conserva una reserva exclusiva del archivo durante su vida.
+El prewrite sincronizado antecede a la mutacion; los vencimientos vuelven
+a comprobarse despues de fsync. Al arrancar, el daemon encola las entradas
+del mismo boot y las reintenta bajo el permiso normal del broker, sin
+actuar en DryRun ni cuando hay llamada o captura. El worker comprueba
+ancho/valor antes y despues de restaurar. No atribuye el resultado de
+recuperacion a una nueva actuacion.
+
+El primer fixture de fallo de WAL detecto que `HardPath` aceptaba enlaces
+simbolicos colgantes. Ahora comprueba metadatos sin seguir el enlace; el
+escritor transaccional no sigue enlaces al abrir el archivo de staging.
+La prueba de regresion exige cero invocaciones del setter simulado en ese
+escenario.
+
+Una lane, rustc 1.88.0, fixtures deterministas con boot sintetico y archivos
+temporales. Sin datos de produccion, sudo, ejecucion del daemon ni cambios
+en sysctls reales:
+
+```bash
+source scripts/hardware-build-profile.sh
+export CARGO_TARGET_AARCH64_APPLE_DARWIN_RUNNER="/bin/bash $APOLLO_SOURCE_ROOT/scripts/run-test-executable.sh"
+cargo test --offline --locked -j 2 -p apollo-engine --lib -- sysctl_wal::tests:: sysctl_wal_worker_tests:: numeric_sysctl_transaction abandoned_numeric_sysctl_receipt uncertain_sysctl_compensation candidate_encodes_once_and_commits_identical_bytes --test-threads=1
+cargo test --offline --locked -j 2 -p apollo-engine --test level3_mediator_disallowed_methods --test actuation_funnel_terminals -- --test-threads=1
+cargo check --offline --locked -j 2 "${APOLLO_CARGO_FEATURE_ARGS[@]}" --bin apollo-optimizerd
+```
+
+```text
+test result: ok. 13 passed; 0 failed; 0 ignored
+test result: ok. 31 passed; 0 failed; 0 ignored
+test result: ok. 4 passed; 0 failed; 0 ignored
+Checking apollo-optimizer v1.0.0
+Finished `dev` profile [unoptimized + debuginfo] target(s) in 17.83s
+```
+
+La lane completa, el formato de los archivos Rust tocados y
+`git diff --check` terminaron exit 0. No se hizo una prueba fisica de
+perdida de energia, una validacion reservada ni un despliegue. Sysctl
+numerico queda verificado en este alcance, no toda la cobertura C0.

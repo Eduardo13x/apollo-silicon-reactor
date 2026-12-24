@@ -1,4 +1,5 @@
 use crate::engine::sysctl_direct;
+use crate::engine::sysctl_wal;
 use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
@@ -290,7 +291,13 @@ enum SysctlRequest {
         deadline: SysctlRequestDeadline,
         before: sysctl_direct::NumericSysctlValue,
         requested: i64,
-        reply: std::sync::mpsc::Sender<NumericSysctlTransaction>,
+        reply: std::sync::mpsc::SyncSender<NumericSysctlTransaction>,
+    },
+    RecoverNumeric {
+        key: String,
+        original: i64,
+        deadline: SysctlRequestDeadline,
+        reply: std::sync::mpsc::SyncSender<NumericSysctlTransaction>,
     },
 }
 
@@ -345,6 +352,8 @@ fn sysctl_request_tx() -> &'static std::sync::mpsc::SyncSender<SysctlRequest> {
                 // Dedicated serial worker. A stuck syscall only blocks this
                 // single thread. At most one request waits, and enqueue never
                 // blocks. Expired work cannot later become a kernel mutation.
+                let mut owned = HashMap::new();
+                let mut wal_owner = None;
                 while let Ok(req) = rx.recv() {
                     match req {
                         SysctlRequest::ReadNumeric {
@@ -365,7 +374,14 @@ fn sysctl_request_tx() -> &'static std::sync::mpsc::SyncSender<SysctlRequest> {
                             requested,
                             reply,
                         } => {
-                            let outcome = run_numeric_sysctl_transaction_while_live(
+                            let Ok(wal) = reload_host_sysctl_wal(&mut wal_owner) else {
+                                let _ = reply.send(NumericSysctlTransaction::WalBlocked);
+                                continue;
+                            };
+                            transact_sysctl_with_wal(
+                                wal,
+                                &mut owned,
+                                &key,
                                 before,
                                 requested,
                                 || deadline.is_live(),
@@ -373,21 +389,30 @@ fn sysctl_request_tx() -> &'static std::sync::mpsc::SyncSender<SysctlRequest> {
                                 |value, width| {
                                     sysctl_direct::write_numeric_result(&key, value, width)
                                 },
+                                |outcome| reply.send(outcome).is_ok(),
                             );
-                            let outcome = reconcile_expired_numeric_outcome_with(
-                                outcome,
-                                before,
-                                deadline.is_live(),
-                                || sysctl_direct::read_numeric(&key),
-                                |value, width| sysctl_direct::write_numeric(&key, value, width),
-                            );
-                            deliver_numeric_sysctl_transaction_with(
-                                reply,
-                                outcome,
-                                before,
-                                || sysctl_direct::read_numeric(&key),
-                                |value, width| sysctl_direct::write_numeric(&key, value, width),
-                            );
+                        }
+                        SysctlRequest::RecoverNumeric {
+                            key,
+                            original,
+                            deadline,
+                            reply,
+                        } => {
+                            let outcome = match reload_host_sysctl_wal(&mut wal_owner) {
+                                Ok(wal) => recover_sysctl_worker_entry(
+                                    wal,
+                                    &owned,
+                                    &key,
+                                    Some(original),
+                                    || deadline.is_live(),
+                                    || sysctl_direct::read_numeric(&key),
+                                    |value, width| {
+                                        sysctl_direct::write_numeric_result(&key, value, width)
+                                    },
+                                ),
+                                Err(_) => NumericSysctlTransaction::WalBlocked,
+                            };
+                            let _ = reply.send(outcome);
                         }
                     }
                 }
@@ -419,7 +444,7 @@ fn sysctl_numeric_transaction_with_timeout(
     before: sysctl_direct::NumericSysctlValue,
     requested: i64,
 ) -> Option<NumericSysctlTransaction> {
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(0);
     if sysctl_request_tx()
         .try_send(SysctlRequest::TransactNumeric {
             key: key.to_string(),
@@ -452,6 +477,9 @@ enum NumericSysctlTransaction {
     PreconditionChanged,
     WriteFailed(i32),
     Uncertain(Option<sysctl_direct::NumericSysctlValue>),
+    WalBlocked,
+    RecoverySettled,
+    RecoveryPending,
 }
 
 #[inline]
@@ -478,8 +506,11 @@ where
 {
     // There is no kernel CAS primitive for sysctl. Re-read immediately before
     // compensation and abstain if another writer has taken ownership.
-    if !numeric_sysctl_matches(owned, read()) {
-        return true;
+    match read() {
+        Some(observed) if observed.width != owned.width => return false,
+        Some(observed) if observed != owned => return true,
+        None => return false,
+        _ => {}
     }
     write(before.value, before.width) && numeric_sysctl_matches(before, read())
 }
@@ -507,6 +538,7 @@ where
     outcome
 }
 
+#[cfg(test)]
 fn deliver_numeric_sysctl_transaction_with<Read, Write>(
     reply: std::sync::mpsc::Sender<NumericSysctlTransaction>,
     outcome: NumericSysctlTransaction,
@@ -523,6 +555,178 @@ fn deliver_numeric_sysctl_transaction_with<Read, Write>(
     if let NumericSysctlTransaction::Applied(owned) = undelivered.0 {
         if !restore_numeric_sysctl_if_owned_with(before, owned, read, write) {
             crate::engine::lse_counters::LSE_COUNTERS.inc_mediator_postcondition_violation();
+        }
+    }
+}
+
+fn reload_host_sysctl_wal(
+    owner: &mut Option<sysctl_wal::Wal>,
+) -> std::io::Result<&mut sysctl_wal::Wal> {
+    sysctl_wal::host_path_and_boot()
+        .and_then(move |(path, boot)| {
+            // Retain the exclusive lock for the worker lifetime. Reload after
+            // each request because a failed directory sync is ambiguous.
+            if let Some(wal) = owner {
+                wal.reload(boot)?;
+                return Ok(wal);
+            }
+            Ok(owner.insert(sysctl_wal::Wal::open(path, boot)?))
+        })
+        .inspect_err(|error| tracing::warn!(%error, "sysctl WAL unavailable; write withheld"))
+}
+
+pub(crate) fn startup_sysctl_recovery_keys() -> std::io::Result<Vec<(String, i64)>> {
+    Ok(sysctl_wal::host_recovery_entries()?
+        .into_iter()
+        .map(|entry| {
+            let original = entry.original();
+            (entry.key, original)
+        })
+        .collect())
+}
+
+pub(crate) fn recover_sysctl_with_timeout(key: &str, original: i64) -> bool {
+    let (reply, response) = std::sync::mpsc::sync_channel(0);
+    if sysctl_request_tx()
+        .try_send(SysctlRequest::RecoverNumeric {
+            key: key.to_owned(),
+            original,
+            deadline: SysctlRequestDeadline::new(),
+            reply,
+        })
+        .is_err()
+    {
+        return false;
+    }
+    response.recv_timeout(SYSCTL_REQUEST_TIMEOUT) == Ok(NumericSysctlTransaction::RecoverySettled)
+}
+
+fn recover_sysctl_worker_entry(
+    wal: &mut sysctl_wal::Wal,
+    owned: &HashMap<String, sysctl_wal::Intent>,
+    key: &str,
+    expected_original: Option<i64>,
+    live: impl FnMut() -> bool,
+    read: impl FnMut() -> Option<sysctl_direct::NumericSysctlValue>,
+    write: impl FnMut(i64, sysctl_direct::NumericSysctlWidth) -> Result<(), i32>,
+) -> NumericSysctlTransaction {
+    let Some(entry) = wal.entry(key) else {
+        return NumericSysctlTransaction::RecoverySettled;
+    };
+    if expected_original.is_some_and(|original| original != entry.original()) {
+        return NumericSysctlTransaction::RecoveryPending;
+    }
+    // A stale recovery task must not unwind a newer successful local write.
+    if owned.get(key) == Some(&entry) {
+        return NumericSysctlTransaction::RecoverySettled;
+    }
+    let result = entry.recover(live, read, write);
+    if result == sysctl_wal::Recovery::Pending {
+        return NumericSysctlTransaction::RecoveryPending;
+    }
+    match wal.replace(key, None) {
+        Ok(()) => {
+            tracing::info!(key, ?result, "sysctl WAL recovery settled");
+            NumericSysctlTransaction::RecoverySettled
+        }
+        Err(error) => {
+            tracing::warn!(key, %error, "sysctl WAL recovery retirement failed");
+            NumericSysctlTransaction::WalBlocked
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transact_sysctl_with_wal(
+    wal: &mut sysctl_wal::Wal,
+    owned: &mut HashMap<String, sysctl_wal::Intent>,
+    key: &str,
+    before: sysctl_direct::NumericSysctlValue,
+    requested: i64,
+    mut live: impl FnMut() -> bool,
+    mut read: impl FnMut() -> Option<sysctl_direct::NumericSysctlValue>,
+    mut write: impl FnMut(i64, sysctl_direct::NumericSysctlWidth) -> Result<(), i32>,
+    reply: impl FnOnce(NumericSysctlTransaction) -> bool,
+) {
+    if !live() {
+        reply(NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT));
+        return;
+    }
+    let previous = wal.entry(key);
+    if previous
+        .as_ref()
+        .is_some_and(|entry| owned.get(key) != Some(entry))
+    {
+        reply(recover_sysctl_worker_entry(
+            wal, owned, key, None, live, read, write,
+        ));
+        return;
+    }
+    let observed = read();
+    if observed != Some(before) {
+        reply(if observed.is_none() {
+            NumericSysctlTransaction::ReadFailed
+        } else {
+            NumericSysctlTransaction::PreconditionChanged
+        });
+        return;
+    }
+    if let Some(entry) = &previous {
+        if !entry.matches_request(before) {
+            // A known live owner lost its last verified value. Do not let an
+            // old baseline overwrite an independently changed value.
+            if wal.replace(key, None).is_ok() {
+                owned.remove(key);
+                reply(NumericSysctlTransaction::RecoverySettled);
+            } else {
+                reply(NumericSysctlTransaction::WalBlocked);
+            }
+            return;
+        }
+    }
+    if before.value == requested {
+        reply(NumericSysctlTransaction::NoOp);
+        return;
+    }
+    let initial = previous
+        .as_ref()
+        .map_or(before.value, sysctl_wal::Intent::original);
+    let entry = sysctl_wal::Intent::new(key, initial, before, requested);
+    if let Err(error) = wal.replace(key, Some(entry.clone())) {
+        tracing::warn!(key, %error, "sysctl prewrite WAL failed");
+        reply(NumericSysctlTransaction::WalBlocked);
+        return;
+    }
+    owned.remove(key);
+    let outcome = run_numeric_sysctl_transaction_while_live(
+        before, requested, &mut live, &mut read, &mut write,
+    );
+    let outcome = reconcile_expired_numeric_outcome_with(
+        outcome,
+        before,
+        live(),
+        &mut read,
+        |value, width| write(value, width).is_ok(),
+    );
+    let delivered = reply(outcome);
+    if let NumericSysctlTransaction::Applied(after) = outcome {
+        if delivered {
+            owned.insert(key.to_owned(), entry);
+            return;
+        }
+        if !restore_numeric_sysctl_if_owned_with(before, after, &mut read, |value, width| {
+            write(value, width).is_ok()
+        }) {
+            crate::engine::lse_counters::LSE_COUNTERS.inc_mediator_postcondition_violation();
+        }
+    }
+    // Neither an error nor a timeout answers whether XNU mutated. Only exact
+    // readback of the immediate preimage allows restoring the previous WAL.
+    if read() == Some(before) {
+        if let Err(error) = wal.replace(key, previous.clone()) {
+            tracing::warn!(key, %error, "sysctl WAL retained after uncertain retirement");
+        } else if let Some(previous) = previous {
+            owned.insert(key.to_owned(), previous);
         }
     }
 }
@@ -590,6 +794,225 @@ where
     // kernel CAS primitive Apollo cannot prove ownership, so it must not write
     // `before` over that value.
     NumericSysctlTransaction::Uncertain(observed)
+}
+
+#[cfg(test)]
+mod sysctl_wal_worker_tests {
+    use super::sysctl_direct::{NumericSysctlValue, NumericSysctlWidth};
+    use super::*;
+    use std::cell::Cell;
+
+    const KEY: &str = "net.inet.tcp.delayed_ack";
+    const BOOT: u64 = 100;
+
+    fn value(value: i64) -> NumericSysctlValue {
+        NumericSysctlValue {
+            value,
+            width: NumericSysctlWidth::I32,
+        }
+    }
+
+    #[test]
+    fn sysctl_worker_replays_crash_after_mutation_and_retires_once() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let path = dir.path().join("undo.json");
+        let native = Cell::new(value(1));
+        {
+            let mut wal = sysctl_wal::Wal::open(path.clone(), BOOT).unwrap();
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                transact_sysctl_with_wal(
+                    &mut wal,
+                    &mut HashMap::new(),
+                    KEY,
+                    value(1),
+                    2,
+                    || true,
+                    || Some(native.get()),
+                    |val, width| {
+                        let disk: serde_json::Value =
+                            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                        assert_eq!(disk["entries"][0]["before"], 1);
+                        assert_eq!(disk["entries"][0]["requested"], 2);
+                        native.set(NumericSysctlValue { value: val, width });
+                        panic!("injected crash after native write before ACK");
+                    },
+                    |_| panic!("must never return an application receipt"),
+                );
+            }));
+            assert!(crash.is_err());
+            assert_eq!(native.get(), value(2));
+        }
+        let mut recovered = sysctl_wal::Wal::open(path, BOOT).unwrap();
+        let writes = Cell::new(0);
+        for _ in 0..2 {
+            assert_eq!(
+                recover_sysctl_worker_entry(
+                    &mut recovered,
+                    &HashMap::new(),
+                    KEY,
+                    Some(1),
+                    || true,
+                    || Some(native.get()),
+                    |val, width| {
+                        writes.set(writes.get() + 1);
+                        native.set(NumericSysctlValue { value: val, width });
+                        Ok(())
+                    },
+                ),
+                NumericSysctlTransaction::RecoverySettled
+            );
+        }
+        assert_eq!(native.get(), value(1));
+        assert_eq!(writes.get(), 1);
+        assert!(recovered.entry(KEY).is_none());
+    }
+
+    #[test]
+    fn sysctl_worker_failed_prewrite_cannot_reach_setter() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let mut wal = sysctl_wal::Wal::open(dir.path().join("undo.json"), BOOT).unwrap();
+        std::os::unix::fs::symlink("foreign", dir.path().join(".undo.json.new")).unwrap();
+        transact_sysctl_with_wal(
+            &mut wal,
+            &mut HashMap::new(),
+            KEY,
+            value(1),
+            2,
+            || true,
+            || Some(value(1)),
+            |_, _| panic!("failed WAL must not call the setter"),
+            |result| {
+                assert_eq!(result, NumericSysctlTransaction::WalBlocked);
+                true
+            },
+        );
+        assert!(wal.entry(KEY).is_none());
+    }
+
+    #[test]
+    fn sysctl_worker_abandoned_reply_keeps_original_chain_and_recovers_once() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let path = dir.path().join("undo.json");
+        let mut wal = sysctl_wal::Wal::open(path.clone(), BOOT).unwrap();
+        let native = Cell::new(value(1));
+        let mut owned = HashMap::new();
+        for (requested, heard) in [(2, true), (3, false)] {
+            transact_sysctl_with_wal(
+                &mut wal,
+                &mut owned,
+                KEY,
+                native.get(),
+                requested,
+                || true,
+                || Some(native.get()),
+                |value, width| {
+                    native.set(NumericSysctlValue { value, width });
+                    Ok(())
+                },
+                |outcome| {
+                    assert_eq!(outcome, NumericSysctlTransaction::Applied(value(requested)));
+                    heard
+                },
+            );
+            assert_eq!(native.get(), value(2));
+        }
+        let entry = wal.entry(KEY).unwrap();
+        assert_eq!(entry.original(), 1);
+        assert!(entry.matches_request(value(2)));
+        assert_eq!(
+            recover_sysctl_worker_entry(
+                &mut wal,
+                &owned,
+                KEY,
+                Some(1),
+                || true,
+                || Some(native.get()),
+                |_, _| panic!("stale recovery cannot undo a new acknowledged write"),
+            ),
+            NumericSysctlTransaction::RecoverySettled
+        );
+        drop(wal);
+        let mut restarted = sysctl_wal::Wal::open(path, BOOT).unwrap();
+        assert_eq!(
+            recover_sysctl_worker_entry(
+                &mut restarted,
+                &HashMap::new(),
+                KEY,
+                Some(1),
+                || true,
+                || Some(native.get()),
+                |value, width| {
+                    native.set(NumericSysctlValue { value, width });
+                    Ok(())
+                },
+            ),
+            NumericSysctlTransaction::RecoverySettled
+        );
+        assert_eq!(native.get(), value(1));
+    }
+
+    #[test]
+    fn sysctl_worker_expiry_and_ambiguous_readback_never_supply_applied_credit() {
+        let dir = tempfile::tempdir_in("/private/tmp").unwrap();
+        let path = dir.path().join("undo.json");
+        let mut wal = sysctl_wal::Wal::open(path, BOOT).unwrap();
+        let remaining = Cell::new(2_u8);
+        let mut owned = HashMap::new();
+        transact_sysctl_with_wal(
+            &mut wal,
+            &mut owned,
+            KEY,
+            value(1),
+            2,
+            || {
+                let n = remaining.get();
+                remaining.set(n.saturating_sub(1));
+                n > 0
+            },
+            || Some(value(1)),
+            |_, _| panic!("generation lost after prewrite"),
+            |outcome| {
+                assert_eq!(
+                    outcome,
+                    NumericSysctlTransaction::WriteFailed(libc::ETIMEDOUT)
+                );
+                true
+            },
+        );
+        assert!(wal.entry(KEY).is_none());
+        let touched = Cell::new(false);
+        transact_sysctl_with_wal(
+            &mut wal,
+            &mut owned,
+            KEY,
+            value(1),
+            2,
+            || true,
+            || (!touched.get()).then_some(value(1)),
+            |_, _| {
+                touched.set(true);
+                Ok(())
+            },
+            |outcome| {
+                assert_eq!(outcome, NumericSysctlTransaction::Uncertain(None));
+                true
+            },
+        );
+        assert!(wal.entry(KEY).is_some());
+        assert_eq!(
+            recover_sysctl_worker_entry(
+                &mut wal,
+                &owned,
+                KEY,
+                Some(1),
+                || true,
+                || None,
+                |_, _| panic!("no readback must preserve recovery obligation"),
+            ),
+            NumericSysctlTransaction::RecoveryPending
+        );
+        assert!(wal.entry(KEY).is_some());
+    }
 }
 
 /// Aggregate counters returned by execute_actions so callers do not need to
@@ -2035,6 +2458,16 @@ pub fn execute_actions(
                                 ));
                                 block_reason = Some(BlockReason::SysctlFailed);
                                 return Ok(());
+                            }
+                            Some(NumericSysctlTransaction::RecoverySettled) => {
+                                out.push_skip(format!("sysctl-recovery-settled:{key}"));
+                                return Ok(());
+                            }
+                            Some(NumericSysctlTransaction::WalBlocked) => {
+                                anyhow::bail!("sysctl durable WAL unavailable: {key}");
+                            }
+                            Some(NumericSysctlTransaction::RecoveryPending) => {
+                                anyhow::bail!("sysctl recovery pending: {key}");
                             }
                             Some(NumericSysctlTransaction::WriteFailed(errno)) => {
                                 anyhow::bail!("sysctl write failed: {key}={value}: errno={errno}");

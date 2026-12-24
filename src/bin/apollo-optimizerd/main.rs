@@ -1644,6 +1644,14 @@ fn main() -> anyhow::Result<()> {
             let mut holt_winters = HoltWinters::load(&hw_path).unwrap_or_default();
             let mut hourly_pressure = daemon_holt_winters_tick::HourlyPressure::default();
             let mut sysctl_governor = SysctlGovernor::new(is_root);
+            let mut sysctl_recovery_queue = std::collections::VecDeque::from(
+                ActuationBroker::from_runtime(&caps, dry_run)
+                    .pending_sysctl_recovery(&caps)
+                    .unwrap_or_else(|error| {
+                        tracing::warn!(%error, "sysctl startup WAL unreadable; worker will withhold writes");
+                        Vec::new()
+                    }),
+            );
             // Hardware capability scaling for SafetyPolicy::for_capabilities().
             // Detected once at startup via detect_hw_caps() (~1ms sysinfo query).
             let (hw_cores, hw_ram_gb) = daemon_init::detect_hw_caps();
@@ -10013,6 +10021,23 @@ fn main() -> anyhow::Result<()> {
                     // Count only when the screen probe is the DECIDING
                     // signal — keeps the two inhibit counters disjoint.
                     lf_metrics.inc_sysctl_governor_screen_capture_inhibit();
+                }
+                if !sysctl_recovery_queue.is_empty()
+                    && !audio_call_active
+                    && !screen_capture_active
+                    && cycle_count.is_multiple_of(30)
+                    && !std::path::Path::new(kill_switch_path()).exists()
+                {
+                    if let Some((key, original)) = sysctl_recovery_queue.pop_front() {
+                        if !ActuationBroker::from_runtime(&caps, dry_run).try_recover_sysctl(
+                            &caps,
+                            &mut continuity_guardian,
+                            &key,
+                            original,
+                        ) {
+                            sysctl_recovery_queue.push_back((key, original));
+                        }
+                    }
                 }
                 let sysctl_actions = sysctl_governor.tick(&SysctlGovernorInput {
                     net_monitor: &network_monitor,

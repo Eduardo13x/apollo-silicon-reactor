@@ -22,10 +22,11 @@ impl HardPath {
     /// Verifies that a path exists and is NOT a symlink.
     /// Returns Ok(()) if it's a real file/dir, or an Err if it's a symlink or missing.
     pub fn verify_no_symlink(path: &Path) -> anyhow::Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
-        let meta = fs::symlink_metadata(path)?;
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
         if meta.file_type().is_symlink() {
             // macOS standard system symlinks are allowed
             #[cfg(target_os = "macos")]

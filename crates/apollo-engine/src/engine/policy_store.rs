@@ -209,6 +209,7 @@ fn write_checkpoint_bytes_locked(
             .create(true)
             .truncate(true)
             .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(path)?;
         file.write_all(bytes)?;
         file.sync_all()

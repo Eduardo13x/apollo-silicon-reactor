@@ -222,6 +222,7 @@ pub mod syscall_classifier;
 pub mod sysctl_direct;
 pub mod sysctl_governor;
 pub mod sysctl_limits;
+mod sysctl_wal;
 pub mod system_log_ingester;
 pub mod telemetry_context_admission;
 pub mod telemetry_logger;

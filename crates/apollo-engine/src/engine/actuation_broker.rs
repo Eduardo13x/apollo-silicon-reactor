@@ -13,7 +13,8 @@ use crate::engine::continuity::{AuthorityPurpose, ContinuityGuardian};
 use crate::engine::daemon_helpers::AsyncCommandQueue;
 use crate::engine::decision_ledger::ActuatorDecisionOutcome;
 use crate::engine::execute_actions::{
-    decision_event_for_root_action, execute_actions, ExecuteOutcomes,
+    decision_event_for_root_action, execute_actions, recover_sysctl_with_timeout,
+    startup_sysctl_recovery_keys, ExecuteOutcomes,
 };
 use crate::engine::mach_qos::MachQoSManager;
 use crate::engine::types::{CapabilityReport, RootAction};
@@ -100,6 +101,43 @@ impl ActuationBroker {
 
     pub fn mode(self) -> BrokerMode {
         self.mode
+    }
+
+    /// Read-only bootstrap inventory. Dry-run and denied clients do not open
+    /// the production WAL.
+    pub fn pending_sysctl_recovery(
+        self,
+        caps: &CapabilityReport,
+    ) -> std::io::Result<Vec<(String, i64)>> {
+        if self.mode != BrokerMode::InProcessRoot || !caps.can_sysctl {
+            return Ok(Vec::new());
+        }
+        startup_sysctl_recovery_keys()
+    }
+
+    /// Use the normal disruptive sysctl budget: restart recovery does not
+    /// bypass media, wake, protection, or settling guards. The worker alone
+    /// can restore an exact durable preimage; this call cannot submit a write.
+    pub fn try_recover_sysctl(
+        self,
+        caps: &CapabilityReport,
+        guardian: &mut ContinuityGuardian,
+        key: &str,
+        original: i64,
+    ) -> bool {
+        if self.mode != BrokerMode::InProcessRoot || !caps.can_sysctl {
+            return false;
+        }
+        let action = RootAction::set_sysctl(
+            key.to_owned(),
+            original.to_string(),
+            "sysctl WAL restart reconciliation",
+            crate::engine::audit_types::DecisionReason::PressureContext,
+        );
+        guardian
+            .authorize_root_action(&action, AuthorityPurpose::Normal)
+            .is_ok()
+            && recover_sysctl_with_timeout(key, original)
     }
 
     pub fn execute(self, request: ActuationRequest<'_>) -> BrokerExecution {

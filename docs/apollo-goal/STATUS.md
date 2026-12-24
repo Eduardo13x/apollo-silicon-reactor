@@ -12,8 +12,9 @@ implementacion en circuitos posteriores mientras el activo siga abierto.
 - Arbol original: `e8e131e9ec79083164b1421b0db48a011d6d7f05`; mismo
   arbol que el checkpoint. No habia cambios locales, archivos nuevos ni
   submodulos que agregar. `evaluate` nativo ya estaba en `3264e67`.
-- Fase: criterios C0.1-C0.6 aprobados y congelados en `72737f8`. C0.6 tiene
-  implementacion y evidencia focal local. C0 completo sigue abierto.
+- Fase: criterios C0.1-C0.6 aprobados y congelados en `72737f8`. C0.6 y el
+  WAL numerico de sysctl tienen implementacion y evidencia focal local.
+  C0 completo sigue abierto.
 
 ## Siguiente paso
 
@@ -24,10 +25,12 @@ implementacion en circuitos posteriores mientras el activo siga abierto.
    resultado; el prewarm lateral exige una proyeccion exitosa y la misma
    instancia de proceso. 99 pruebas focales positivas. Falta evaluacion
    reservada independiente.
-3. C0.1-C0.5: completar inventario de productores y la durabilidad de undo.
-   El sysctl numerico no registra una preimagen durable antes de delegar al
-   worker. Obtener aprobacion separada para introducir un WAL versionado
-   que pueda retener/reconciliar la preimagen y el valor aplicado. I/O y QoS
+3. C0.1-C0.5: el worker de sysctl numerico exige WAL v1 sincronizado antes
+   del setter. El daemon encola recuperacion del mismo boot bajo Continuity.
+   Ver [contrato](C0-SYSCTL-WAL.md) y [resultados](EVIDENCE.md). La prueba
+   fisica y los escenarios reservados no se ejecutaron.
+4. Siguiente: cubrir la repeticion de restauraciones NICE/Memlimit y
+   completar el inventario/recibos de las familias restantes. I/O y QoS
    sin undo exacto siguen vetados; un veto no demuestra restauracion.
    No iniciar C1 ni acreditar C0 por resultados parciales.
 
