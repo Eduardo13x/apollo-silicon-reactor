@@ -2473,8 +2473,8 @@ impl RsiRuntime {
         }
     }
 
-    /// Cheap identity of the durable RSI checkpoint. The daemon persists when
-    /// this changes so a crash cannot drop a promotion, rollback, or episode.
+    /// Authority identity of the durable RSI checkpoint. The daemon persists
+    /// when this changes so a crash cannot drop a promotion or rollback.
     pub fn checkpoint_token(&self) -> (bool, u64, u64, String, String, u64) {
         (
             self.enabled,
@@ -2483,11 +2483,36 @@ impl RsiRuntime {
             self.current_lifecycle().to_string(),
             self.last_rejection.clone(),
             // Episodes are a bounded replay cache and stay intentionally out of
-            // this token. Promoted-evidence consumption is authority state,
-            // though: losing it on crash would let one C6 promotion authorize
-            // more than one committed generation.
+            // this token. A sample must not look like a promotion. The daemon
+            // persists that cache through `replay_cache_token`.
+            // Promoted-evidence consumption is authority state: losing it on
+            // crash would let one C6 promotion authorize more than one
+            // committed generation.
             self.promoted_evidence_consumed_total,
         )
+    }
+
+    /// Identity of the replay cache that `persist_atomic` already writes.
+    /// Remembering a sample changes this token and leaves authority unchanged.
+    pub fn replay_cache_token(&self) -> u64 {
+        let mut token = (self.episodes.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for episode in &self.episodes {
+            token = token.rotate_left(7) ^ episode.cycle;
+            token ^= u64::from(episode.safe);
+            token ^= episode.user_latency_ms.to_bits();
+            token ^= episode.optional_cost_ms.to_bits();
+            token ^= episode.realized_value.to_bits();
+            token ^= match episode.kind {
+                ReplayKind::Normal => 1,
+                ReplayKind::Stutter => 2,
+                ReplayKind::Memory => 3,
+                ReplayKind::Pressure => 4,
+                ReplayKind::Thermal => 5,
+                ReplayKind::Failure => 6,
+                ReplayKind::Adversarial => 7,
+            };
+        }
+        token
     }
 
     pub fn remember_episode(&mut self, episode: ReplayEpisode) {
@@ -4211,6 +4236,47 @@ mod tests {
         assert_eq!(restored.episodes.len(), 1);
         assert_eq!(restored.episodes[0].cycle, 3);
         assert_eq!(restored.last_unix_ms, 0);
+        assert_eq!(restored.replay_cache_token(), runtime.replay_cache_token());
+    }
+
+    #[test]
+    fn replay_cache_token_changes_when_a_sample_is_remembered_or_replaced() {
+        let mut runtime = RsiRuntime::new();
+        let authority = runtime.checkpoint_token();
+        let empty = runtime.replay_cache_token();
+        runtime.remember_episode(ReplayEpisode {
+            cycle: 3,
+            safe: true,
+            user_latency_ms: 12.0,
+            optional_cost_ms: 8.0,
+            realized_value: -0.2,
+            kind: ReplayKind::Normal,
+        });
+        assert_eq!(runtime.checkpoint_token(), authority);
+        assert_ne!(runtime.replay_cache_token(), empty);
+        for cycle in 4..132 {
+            runtime.remember_episode(ReplayEpisode {
+                cycle,
+                safe: true,
+                user_latency_ms: 12.0,
+                optional_cost_ms: 8.0,
+                realized_value: -0.2,
+                kind: ReplayKind::Normal,
+            });
+        }
+        assert_eq!(runtime.episodes.len(), 128);
+        let full = runtime.replay_cache_token();
+        runtime.remember_episode(ReplayEpisode {
+            cycle: 132,
+            safe: true,
+            user_latency_ms: 18.0,
+            optional_cost_ms: 9.0,
+            realized_value: -0.1,
+            kind: ReplayKind::Stutter,
+        });
+        assert_eq!(runtime.episodes.len(), 128);
+        assert_eq!(runtime.checkpoint_token(), authority);
+        assert_ne!(runtime.replay_cache_token(), full);
     }
 
     fn stutter_episode(cycle: u64) -> ReplayEpisode {

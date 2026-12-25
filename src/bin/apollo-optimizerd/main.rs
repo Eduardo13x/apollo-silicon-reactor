@@ -2506,6 +2506,9 @@ fn main() -> anyhow::Result<()> {
             let mut rsi_runtime =
                 apollo_engine::engine::rsi::RsiRuntime::load(Path::new(rsi_state_path()))
                     .unwrap_or_else(|_| apollo_engine::engine::rsi::RsiRuntime::new());
+            // Replay samples stay out of the authority token. A failed cache
+            // write stays pending so the next cycle can conserve the episodes.
+            let mut rsi_replay_checkpoint_pending = false;
             // RSI can evolve only a complete Cognitive Core checkpoint. Keep
             // the authenticated active bundle even when RSI lineage disagrees
             // so the runtime can remain observable in fail-closed Shadow mode;
@@ -5303,6 +5306,7 @@ fn main() -> anyhow::Result<()> {
                 daemon_wake_handler::mark(&mut wake_profile, "machine");
                 let rsi_clock = apollo_engine::engine::rsi::RsiClock::wall_now(cycle_count);
                 let rsi_before = rsi_runtime.checkpoint_token();
+                let rsi_replay_before = rsi_runtime.replay_cache_token();
                 rsi_runtime.set_enabled(rsi_enabled);
                 rsi_runtime.set_survival_health_ok(
                     survival_evolution_runtime.status().blocker
@@ -5689,8 +5693,19 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                if rsi_runtime.checkpoint_token() != rsi_before {
-                    let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
+                if rsi_runtime.replay_cache_token() != rsi_replay_before {
+                    rsi_replay_checkpoint_pending = true;
+                }
+                if rsi_runtime.checkpoint_token() != rsi_before || rsi_replay_checkpoint_pending {
+                    // The authority token still ignores replay samples. The
+                    // cache token is what makes a remembered episode durable
+                    // before the next restart.
+                    match rsi_runtime.persist_atomic(Path::new(rsi_state_path())) {
+                        Ok(()) => rsi_replay_checkpoint_pending = false,
+                        Err(error) => {
+                            tracing::warn!(%error, "rsi checkpoint failed");
+                        }
+                    }
                 }
                 // The observational canary is NOT an RSI causal mutation.
                 // Only the current committed GenerationStore, aligned with
@@ -15669,6 +15684,10 @@ fn main() -> anyhow::Result<()> {
                 );
             }
 
+            if let Err(error) = rsi_runtime.persist_atomic(Path::new(rsi_state_path())) {
+                tracing::error!(%error, "shutdown rsi checkpoint failed");
+            }
+
             // Clean shutdown: remove crash sentinel so next startup knows this was graceful.
             remove_crash_sentinel();
             let _ = fs::remove_file(socket_path());
@@ -16267,6 +16286,27 @@ mod tests {
         assert_eq!(production.matches("SmcReader::spawn(").count(), 1);
         assert_eq!(production.matches("PressureCollector::spawn(").count(), 1);
         assert!(production.contains("smc_reader.cache_arc()"));
+    }
+
+    #[test]
+    fn replay_cache_is_checkpointed_without_dirtying_the_authority_token() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let remember = production
+            .find("rsi_runtime.remember_episode(")
+            .expect("a joined measurement must be remembered");
+        let cache = production
+            .find("rsi_runtime.replay_cache_token() != rsi_replay_before")
+            .expect("a remembered episode must dirty the replay cache");
+        let persist = production
+            .find("rsi_runtime.checkpoint_token() != rsi_before || rsi_replay_checkpoint_pending")
+            .expect("a dirty replay cache must be persisted");
+        let shutdown = production
+            .find("shutdown rsi checkpoint failed")
+            .expect("shutdown must conserve the replay cache");
+        assert!(remember < cache && cache < persist && persist < shutdown);
     }
     use apollo_engine::collector::ProcessStats;
     use std::collections::HashSet;
