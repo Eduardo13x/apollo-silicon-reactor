@@ -13901,6 +13901,9 @@ fn main() -> anyhow::Result<()> {
                         &exploration_scheduler,
                         &microexperiment_runtime,
                         &perceptual_store,
+                        &companion_graph,
+                        &unfreeze_decay,
+                        &reflex_matcher,
                         saga_authority.as_ref(),
                     );
                     // Apply ws_spike_threshold / fluidity_degraded_threshold from LearnableParams.

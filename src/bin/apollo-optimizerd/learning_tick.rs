@@ -211,6 +211,9 @@ pub fn run_learning_tick<'a>(
     exploration_scheduler: &ExplorationScheduler,
     microexperiment_runtime: &crate::microexperiment_tick::MicroexperimentRuntime,
     perceptual_store: &apollo_engine::engine::perceptual::PerceptualObservationStore,
+    companion_graph: &apollo_engine::engine::companion_graph::CompanionGraph,
+    unfreeze_decay: &apollo_engine::engine::unfreeze_decay::UnfreezeDecayModel,
+    reflex_matcher: &apollo_engine::engine::reflex_matcher::ReflexMatcher,
     saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) {
     let saga_configured = saga_authority.is_some();
@@ -1004,6 +1007,12 @@ pub fn run_learning_tick<'a>(
         // every lab observation made since the last allowed snapshot.
         let microexperiment_lab = lab_checkpoint_at_commit(true, microexperiment_runtime);
         let perceptual_checkpoint = perceptual_checkpoint_at_commit(true, perceptual_store);
+        // These three are restored from learned_state and keep learning after
+        // boot. The previous checkpoint preserved the boot copy when the tick
+        // omitted them, so a crash restored stale knowledge.
+        let companion_checkpoint = companion_graph.clone();
+        let tau_checkpoint = unfreeze_decay.tau_snapshot();
+        let reflex_checkpoint = reflex_matcher.clone();
         let arm = native_wake_epoch.and_then(|_| wake_checkpoint_trial_arm());
         let start = native_wake_epoch.map(|_| std::time::Instant::now());
         learning_pipeline.flush_remaining(
@@ -1051,6 +1060,9 @@ pub fn run_learning_tick<'a>(
                 exploration_scheduler: Some(exploration_scheduler.persisted()),
                 microexperiment_lab,
                 perceptual_store: perceptual_checkpoint,
+                companion_graph: Some(companion_checkpoint),
+                unfreeze_decay_tau: Some(tau_checkpoint),
+                reflex_matcher: Some(reflex_checkpoint),
                 omit_saga_json_authority: saga_configured,
                 ..LearnedStateSupplement::default()
             },
@@ -1453,6 +1465,34 @@ mod tests {
         let store = apollo_engine::engine::perceptual::PerceptualObservationStore::new();
         assert!(perceptual_checkpoint_at_commit(false, &store).is_none());
         assert!(perceptual_checkpoint_at_commit(true, &store).is_some());
+    }
+
+    #[test]
+    fn admitted_learned_checkpoint_carries_live_companion_tau_and_reflex() {
+        let daemon = include_str!("main.rs");
+        assert!(daemon.contains("&companion_graph,"));
+        assert!(daemon.contains("&unfreeze_decay,"));
+        assert!(daemon.contains("&reflex_matcher,"));
+        let production = include_str!("learning_tick.rs")
+            .split("mod tests {")
+            .next()
+            .expect("learning tick production source");
+        let admit = production
+            .find("if checkpoint_admitted {")
+            .expect("checkpoint admission");
+        for needle in [
+            "let companion_checkpoint = companion_graph.clone();",
+            "let tau_checkpoint = unfreeze_decay.tau_snapshot();",
+            "let reflex_checkpoint = reflex_matcher.clone();",
+            "companion_graph: Some(companion_checkpoint)",
+            "unfreeze_decay_tau: Some(tau_checkpoint)",
+            "reflex_matcher: Some(reflex_checkpoint)",
+        ] {
+            let at = production
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}"));
+            assert!(at > admit, "{needle} must follow checkpoint admission");
+        }
     }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;
