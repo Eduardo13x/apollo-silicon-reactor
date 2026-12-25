@@ -294,11 +294,11 @@ pub fn run_chromium_tick(
     //   watchdog kills the tab before SIGCONT can land. No threshold
     //   makes this safe.
     //
-    // Step 1 paths (DemoteToEcores + PurgePurgeable) remain ACTIVE —
-    // they are scheduling/RAM hints, not freezes, and have no IPC
-    // interaction risk. jetsam BACKGROUND demote under survival mode
-    // (commit 59b449d) still handles real OOM via kernel-managed
-    // discard. Maintenance Purge Gate (commit 41cf1161) cleans
+    // Step 1 paths (DemoteToEcores + PurgePurgeable) still nominate and
+    // audit, but a new Mach, purge, or jetsam write requires a consumed
+    // durable saga permit. This tick has no such permit, so those writes
+    // fail closed. Restorative QoS undo after thaw stays available.
+    // Maintenance Purge Gate (commit 41cf1161) cleans
     // pre-emptively at moderate pressure to prevent reaching the
     // crisis zone where Step 2 used to fire.
     //
@@ -512,73 +512,22 @@ pub fn run_chromium_tick(
                     ));
                     continue;
                 }
-                // RAM Switch-4 (2026-06-03): route chromium E-core demotion
-                // through MachPolicyEffector. Mediator chokepoint accounts
-                // for the dispatch via mediator_blocks/postcondition counters
-                // when applicable. The effector internally locks the manager
-                // once; no outer guard needed at this site.
-                let effector = apollo_engine::engine::mediator::MachPolicyEffector::new(
-                    state.mach_qos.clone(),
-                );
-                let eff = apollo_engine::engine::mediator::Effect::SetMachPolicy {
-                    pid: *pid,
-                    start_sec: identity.start_sec,
-                    policy: apollo_engine::engine::mediator::MachPolicyKind::Background,
-                };
-                let pre = apollo_engine::engine::mediator::PreCondition {
-                    pid_identity: Some((*pid, identity.start_sec, identity.start_usec)),
-                    require_not_protected: true,
-                    ..apollo_engine::engine::mediator::PreCondition::default()
-                };
-                let result = apollo_engine::engine::mediator::mediate(&eff, &pre, &effector);
-                if result.as_ref().is_err_and(is_task_port_denial) {
-                    chromium_mgr.note_ecore_task_port_denial(name, std::time::Instant::now());
-                }
-                let confirmed = result.as_ref().is_ok_and(|receipt| {
-                    receipt.after.mach_policy
-                        == Some(apollo_engine::engine::mediator::MachPolicyKind::Background)
-                });
-                chromium_mgr.confirm_ecore_demotion(*pid, confirmed);
-                let event_outcome = match &result {
-                    Ok(receipt) if confirmed && receipt.no_op => ActuatorDecisionOutcome::NoOp,
-                    Ok(_) if confirmed => ActuatorDecisionOutcome::Applied,
-                    Err(apollo_engine::engine::mediator::BlockReason::OsError { .. }) => {
-                        ActuatorDecisionOutcome::Failed
-                    }
-                    Err(apollo_engine::engine::mediator::BlockReason::NoOpDetected) => {
-                        ActuatorDecisionOutcome::NoOp
-                    }
-                    Err(_) => ActuatorDecisionOutcome::Blocked,
-                    Ok(_) => ActuatorDecisionOutcome::Failed,
-                };
-                let detail = match &result {
-                    Err(error) => mach_policy_error_detail(error),
-                    Ok(_) if event_outcome == ActuatorDecisionOutcome::Failed => {
-                        "Mach policy apply failed".to_string()
-                    }
-                    Ok(_) => "Mach policy receipt".to_string(),
-                };
+                // A background Mach policy is a new scheduling write. This
+                // side channel has no consumed durable saga permit, so it
+                // fails closed instead of calling the mediator.
+                let _ = identity;
+                chromium_mgr.confirm_ecore_demotion(*pid, false);
                 output.decision_events.push(chromium_event(
                     action,
                     cycle_count,
-                    event_outcome,
-                    detail,
+                    ActuatorDecisionOutcome::Blocked,
+                    "durable-saga-mach-authorization-required",
                 ));
-                if confirmed {
-                    let mut metrics = state.metrics.lock_recover();
-                    metrics.metrics.chromium_ecore_demotions_total = metrics
-                        .metrics
-                        .chromium_ecore_demotions_total
-                        .saturating_add(1);
-                }
-                if let Err(error) = result {
-                    tracing::debug!(
-                        pid,
-                        name = name.as_str(),
-                        error = ?error,
-                        "chromium: E-core demotion not confirmed"
-                    );
-                }
+                tracing::debug!(
+                    pid,
+                    name = name.as_str(),
+                    "chromium: E-core demotion withheld without durable saga authorization"
+                );
             }
             ChromiumAction::DemoteJetsam { pid, name } => {
                 let allowed = contextual_chromium_action_allowed(jetsam_bias, pressure_smooth);
@@ -638,6 +587,14 @@ pub fn run_chromium_tick(
                             cycle_count,
                             ActuatorDecisionOutcome::Blocked,
                             "stale process identity",
+                        ));
+                    }
+                    Ok(ReversibleJetsamOutcome::Blocked) => {
+                        output.decision_events.push(chromium_event(
+                            action,
+                            cycle_count,
+                            ActuatorDecisionOutcome::Blocked,
+                            "durable-saga-jetsam-authorization-required",
                         ));
                     }
                     Err(error) => {
@@ -704,63 +661,20 @@ pub fn run_chromium_tick(
                     ));
                     continue;
                 }
-                // RAM Switch-5 (2026-06-03): route through PurgeableEffector
-                // via mediator chokepoint. The effector internally walks
-                // purgeable VM regions and issues madvise; the no_op signal
-                // counts hits against the NLM-confirmed Brave Renderer
-                // pressure_no_change pattern (corpus 2026-05-30).
-                //
-                // Region-count plumbing through the Receipt is deferred so
-                // we avoid double-walking. The log line below loses the
-                // exact region count; the mediator counters
-                // (mediator_noop_writes_total) are the new ground truth.
-                let effector = apollo_engine::engine::mediator::PurgeableEffector;
-                let eff = apollo_engine::engine::mediator::Effect::PurgeHint {
-                    pid: *pid,
-                    start_sec: identity.start_sec,
-                    target_bytes: 0,
-                };
-                let pre = apollo_engine::engine::mediator::PreCondition {
-                    pid_identity: Some((*pid, identity.start_sec, identity.start_usec)),
-                    require_not_protected: true,
-                    ..apollo_engine::engine::mediator::PreCondition::default()
-                };
-                let receipt = apollo_engine::engine::mediator::mediate(&eff, &pre, &effector);
-                let purged: u32 = match &receipt {
-                    Ok(r) if !r.no_op => 1, // 1 = "at least one region purged"
-                    _ => 0,
-                };
-                let purge_noop = receipt.as_ref().is_ok_and(|result| result.no_op);
+                // A purge hint is a new memory write. This side channel has
+                // no consumed durable saga permit, so it fails closed.
+                let _ = identity;
+                chromium_mgr.confirm_purge_observation(*pid, false);
                 output.decision_events.push(chromium_event(
                     action,
                     cycle_count,
-                    match &receipt {
-                        Ok(result) if result.no_op => ActuatorDecisionOutcome::NoOp,
-                        Ok(_) if purged > 0 => ActuatorDecisionOutcome::Applied,
-                        _ => ActuatorDecisionOutcome::Failed,
-                    },
-                    receipt
-                        .as_ref()
-                        .err()
-                        .map(|error| format!("{error:?}"))
-                        .unwrap_or_else(|| format!("regions_purged={purged}")),
+                    ActuatorDecisionOutcome::Blocked,
+                    "durable-saga-purge-authorization-required",
                 ));
-                chromium_mgr.confirm_purge_observation(*pid, purged > 0);
-                {
-                    let mut metrics = state.metrics.lock_recover();
-                    if purged > 0 {
-                        metrics.metrics.chromium_purge_hints_total =
-                            metrics.metrics.chromium_purge_hints_total.saturating_add(1);
-                    } else if purge_noop {
-                        metrics.metrics.chromium_purge_noops_total =
-                            metrics.metrics.chromium_purge_noops_total.saturating_add(1);
-                    }
-                }
                 tracing::debug!(
                     pid = pid,
                     name = name.as_str(),
-                    regions_purged = purged,
-                    "chromium: velocity-anticipatory purgeable hint"
+                    "chromium: purge hint withheld without durable saga authorization"
                 );
             }
             _ => {} // SIGSTOP-related actions handled in the gated block below.
@@ -1173,5 +1087,49 @@ mod tests {
         assert_eq!(metrics.failed_execution, 0);
         assert_eq!(metrics.blocked_by_reason.unsupported_actuator, 1);
         assert!(failed.proposal.target.contains("pid:42"));
+    }
+
+    #[test]
+    fn chromium_new_side_effects_require_durable_saga_authorization() {
+        let production = include_str!("daemon_chromium_tick.rs")
+            .split("mod tests {")
+            .next()
+            .expect("chromium tick production source");
+        let execution = production
+            .split("Non-SIGSTOP actions retain their normal gates")
+            .nth(1)
+            .expect("chromium side-effect execution");
+        let demote = execution
+            .split("ChromiumAction::DemoteToEcores { pid, name } => {")
+            .nth(1)
+            .expect("ecore arm")
+            .split("ChromiumAction::DemoteJetsam")
+            .next()
+            .expect("ecore arm end");
+        assert!(demote.contains("durable-saga-mach-authorization-required"));
+        assert!(
+            !demote.contains("mediate("),
+            "ecore demotion must not write Mach policy without a saga permit"
+        );
+        let purge = execution
+            .split("ChromiumAction::PurgePurgeable { pid, name } => {")
+            .nth(1)
+            .expect("purge arm")
+            .split("_ => {}")
+            .next()
+            .expect("purge arm end");
+        assert!(purge.contains("durable-saga-purge-authorization-required"));
+        assert!(
+            !purge.contains("mediate("),
+            "purge hint must not write without a saga permit"
+        );
+        assert!(
+            production.contains("durable-saga-jetsam-authorization-required"),
+            "jetsam demotion must surface the saga withhold"
+        );
+        assert!(
+            production.contains("MachPolicyKind::Default"),
+            "thaw must still restore Mach scheduling after SIGCONT"
+        );
     }
 }

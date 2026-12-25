@@ -1562,6 +1562,22 @@ mod tests {
         assert!(snapshot > admit);
         assert!(persist_arg > snapshot);
     }
+
+    #[test]
+    fn shutdown_learned_checkpoint_carries_the_live_pending_trial() {
+        let daemon = include_str!("main.rs");
+        let shutdown = daemon
+            .split("LearnedState::persist_improved(")
+            .nth(1)
+            .expect("shutdown learned-state commit")
+            .split("shutdown saga decision ledger APCB persist failed")
+            .next()
+            .expect("shutdown persist precedes the saga checkpoint");
+        assert!(
+            shutdown.contains("pending_trial_skill.clone(),"),
+            "shutdown must conserve the live pending trial instead of writing None"
+        );
+    }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;
     use chrono::Utc;

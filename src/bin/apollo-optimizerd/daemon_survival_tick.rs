@@ -137,6 +137,15 @@ fn apply_survival_jetsam_demotions(
                     "stale process identity",
                 ));
             }
+            Ok(ReversibleJetsamOutcome::Blocked) => {
+                decision_events.push(survival_event(
+                    "chromium_jetsam:background_renderer",
+                    format!("{name}:pid:{pid}"),
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    "durable-saga-jetsam-authorization-required",
+                ));
+            }
             Err(error) => {
                 decision_events.push(survival_event(
                     "chromium_jetsam:background_renderer",

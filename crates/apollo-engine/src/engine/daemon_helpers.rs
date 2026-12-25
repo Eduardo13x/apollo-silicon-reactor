@@ -1407,12 +1407,14 @@ pub enum ReversibleJetsamOutcome {
     Refreshed,
     Unchanged,
     Stale,
+    Blocked,
 }
 
-/// Temporarily move one process to the background Jetsam band while retaining
-/// the exact prior band for TTL-based restoration. The live process identity
-/// is checked before the read and again by the mediator immediately before the
-/// write, so a recycled PID cannot inherit Apollo's mutation or ledger lease.
+/// Withhold a new background Jetsam write unless a durable saga permit exists.
+/// This helper has no such permit, so a process that is not already in the
+/// background band is left unchanged and reported as Blocked. An existing
+/// background lease may still be refreshed. Identity is checked before the
+/// priority read so a recycled PID cannot inherit a retained lease.
 pub fn apply_reversible_background_jetsam(
     pid: u32,
     expected_name: Option<&str>,
@@ -1420,11 +1422,8 @@ pub fn apply_reversible_background_jetsam(
     owner: &'static str,
     continuity_guardian: &mut ContinuityGuardian,
 ) -> Result<ReversibleJetsamOutcome, String> {
-    use crate::engine::effect_ledger::{
-        record_global, refresh_global_if_justification, AppliedEffect,
-    };
+    use crate::engine::effect_ledger::{refresh_global_if_justification, AppliedEffect};
     use crate::engine::jetsam_control::{self, priority};
-    use crate::engine::mediator::{mediate, Effect, JetsamEffector, JetsamTierKind, PreCondition};
 
     let Some(identity) = ProcessIdentity::from_pid(pid) else {
         return Ok(ReversibleJetsamOutcome::Stale);
@@ -1432,6 +1431,20 @@ pub fn apply_reversible_background_jetsam(
     if !identity.matches_exact(expected_name, identity.start_sec, identity.start_usec) {
         return Ok(ReversibleJetsamOutcome::Stale);
     }
+
+    let prior = jetsam_control::get_priority(pid)
+        .ok_or_else(|| format!("jetsam priority unreadable for pid {pid}"))?;
+    if !identity.is_still_valid() {
+        return Ok(ReversibleJetsamOutcome::Stale);
+    }
+
+    if prior != priority::BACKGROUND {
+        // A new background Jetsam band is a kernel write. This helper has no
+        // consumed durable saga permit, so the write fails closed before any
+        // continuity decision can be mistaken for authorization.
+        return Ok(ReversibleJetsamOutcome::Blocked);
+    }
+
     continuity_guardian
         .authorize_direct_effect(
             ActionRisk::Disruptive,
@@ -1444,50 +1457,19 @@ pub fn apply_reversible_background_jetsam(
         )
         .map_err(|blocker| format!("continuity-guardian:{}", blocker.as_str()))?;
 
-    let prior = jetsam_control::get_priority(pid)
-        .ok_or_else(|| format!("jetsam priority unreadable for pid {pid}"))?;
-    if !identity.is_still_valid() {
-        return Ok(ReversibleJetsamOutcome::Stale);
-    }
-
     let effect_key = AppliedEffect::JetsamPriority { pid, prior: 0 };
-    if prior == priority::BACKGROUND {
-        return Ok(
-            if refresh_global_if_justification(
-                &effect_key,
-                ttl,
-                (identity.start_sec, identity.start_usec),
-                owner,
-            ) {
-                ReversibleJetsamOutcome::Refreshed
-            } else {
-                ReversibleJetsamOutcome::Unchanged
-            },
-        );
-    }
-
-    let effect = Effect::SetJetsamTier {
-        pid,
-        start_sec: identity.start_sec,
-        tier: JetsamTierKind::Background,
-    };
-    let precondition = PreCondition {
-        pid_identity: Some((pid, identity.start_sec, identity.start_usec)),
-        ..Default::default()
-    };
-    match mediate(&effect, &precondition, &JetsamEffector) {
-        Ok(receipt) if receipt.applied_count > 0 => {
-            record_global(
-                AppliedEffect::JetsamPriority { pid, prior },
-                ttl,
-                (identity.start_sec, identity.start_usec),
-                owner,
-            );
-            Ok(ReversibleJetsamOutcome::Applied)
-        }
-        Ok(_) => Ok(ReversibleJetsamOutcome::Unchanged),
-        Err(error) => Err(format!("{error:?}")),
-    }
+    Ok(
+        if refresh_global_if_justification(
+            &effect_key,
+            ttl,
+            (identity.start_sec, identity.start_usec),
+            owner,
+        ) {
+            ReversibleJetsamOutcome::Refreshed
+        } else {
+            ReversibleJetsamOutcome::Unchanged
+        },
+    )
 }
 
 pub fn parse_profile(input: &str) -> OptimizationProfile {
@@ -2819,6 +2801,59 @@ mod tests {
         )
         .expect("identity rejection is a normal stale outcome");
         assert_eq!(outcome, ReversibleJetsamOutcome::Stale);
+    }
+
+    #[test]
+    fn reversible_jetsam_withholds_a_new_write_without_saga_permit() {
+        let identity =
+            crate::engine::process_identity::ProcessIdentity::from_pid(std::process::id())
+                .expect("test process identity");
+        let before = crate::engine::jetsam_control::get_priority(identity.pid);
+        let outcome = apply_reversible_background_jetsam(
+            identity.pid,
+            Some(&identity.name),
+            Duration::from_secs(1),
+            "test: saga withhold",
+            &mut crate::engine::continuity::ContinuityGuardian::new(Default::default()),
+        );
+        let after = crate::engine::jetsam_control::get_priority(identity.pid);
+        assert_eq!(
+            before, after,
+            "withheld jetsam must not change the live band"
+        );
+        if before.is_none() {
+            assert!(
+                matches!(&outcome, Err(error) if error.contains("jetsam priority unreadable")),
+                "unreadable priority must fail closed before any write: {outcome:?}"
+            );
+        } else if before == Some(crate::engine::jetsam_control::priority::BACKGROUND) {
+            assert!(
+                matches!(
+                    outcome,
+                    Ok(ReversibleJetsamOutcome::Refreshed | ReversibleJetsamOutcome::Unchanged)
+                        | Err(_)
+                ),
+                "an existing background lease must not be rewritten: {outcome:?}"
+            );
+        } else {
+            assert_eq!(outcome, Ok(ReversibleJetsamOutcome::Blocked));
+        }
+    }
+
+    #[test]
+    fn reversible_jetsam_helper_does_not_mediate_a_new_write() {
+        let production = include_str!("daemon_helpers.rs")
+            .split("pub fn apply_reversible_background_jetsam")
+            .nth(1)
+            .expect("jetsam helper")
+            .split("pub fn parse_profile")
+            .next()
+            .expect("jetsam helper end");
+        assert!(
+            !production.contains("mediate("),
+            "a new jetsam write must not reach the mediator without a saga permit"
+        );
+        assert!(production.contains("ReversibleJetsamOutcome::Blocked"));
     }
 
     /// Serialize sentinel tests — they share a global file path.

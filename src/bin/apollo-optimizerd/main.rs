@@ -15599,7 +15599,7 @@ fn main() -> anyhow::Result<()> {
                 ls_path,
                 persist_generations,
                 last_restore_quality,
-                None,
+                pending_trial_skill.clone(),
                 Some(arousal_state.clone()),
                 Some(&causal_graph),
                 Some(energy_pid_tracker.baseline.clone()),
