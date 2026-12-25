@@ -13885,7 +13885,7 @@ fn main() -> anyhow::Result<()> {
                         &mut log_ingester,
                         &mut learnable_params,
                         ls_path.to_str().unwrap_or(""),
-                        persist_generations,
+                        &mut persist_generations,
                         skills_path(),
                         &mut nested_learner,
                         !sleep_notifier.is_awake_epoch(cycle_power_epoch),

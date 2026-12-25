@@ -195,7 +195,7 @@ pub fn run_learning_tick<'a>(
     log_ingester: &mut SystemLogIngester,
     learnable_params: &mut LearnableParams,
     ls_path: &str,
-    persist_generations: u32,
+    persist_generations: &mut u32,
     skills_path: &str,
     nested_learner: &mut NestedLearner,
     in_sleep: bool,
@@ -1035,7 +1035,7 @@ pub fn run_learning_tick<'a>(
             Some(lctx.overflow_guard.export_history()),
             None,
             std::path::Path::new(ls_path),
-            persist_generations,
+            *persist_generations,
             *last_restore_quality,
             pending_trial_skill.clone(),
             Some(arousal_state.clone()),
@@ -1068,6 +1068,7 @@ pub fn run_learning_tick<'a>(
             },
         );
         record_checkpoint_if_committed(&LEARNED_STATE_CEILING, committed);
+        advance_persist_generation(persist_generations, committed);
         let commit_end = start.map(|_| std::time::Instant::now());
         // Native WAL tombstones protect the interval between a verified XNU
         // restore and the NEXT durable LearnedState snapshot. Do not prune by
@@ -1278,6 +1279,17 @@ fn record_checkpoint_if_committed(ceiling: &StalenessCeiling, committed: bool) {
     }
 }
 
+/// `persist_improved` writes `prev + 1`. The daemon has to adopt that value
+/// after the write lands. Leaving the restored generation in memory makes
+/// every later commit rewrite the same generation, and the `% 100 == 50`
+/// cadence that applies learned fluidity thresholds and offers an RSI
+/// proposal never moves off the restored residue.
+fn advance_persist_generation(generation: &mut u32, committed: bool) {
+    if committed {
+        *generation = generation.saturating_add(1);
+    }
+}
+
 /// The budget sets the cadence; the ceiling bounds how much a crash can cost.
 fn periodic_persistence_due(
     cycle_count: u64,
@@ -1401,6 +1413,32 @@ mod tests {
         );
         record_checkpoint_if_committed(&ceiling, true);
         assert!(!ceiling.due(false));
+    }
+
+    #[test]
+    fn committed_learned_checkpoint_advances_persist_generation_once() {
+        let mut generation = 49;
+        advance_persist_generation(&mut generation, false);
+        assert_eq!(
+            generation, 49,
+            "a failed write must keep the restored generation"
+        );
+        advance_persist_generation(&mut generation, true);
+        assert_eq!(generation, 50);
+        let daemon = include_str!("main.rs");
+        assert!(daemon.contains("&mut persist_generations,"));
+        let production = include_str!("learning_tick.rs")
+            .split("mod tests {")
+            .next()
+            .expect("learning tick production source");
+        let persist = production
+            .find("LearnedState::persist_improved(")
+            .expect("learned-state commit");
+        let advance = production
+            .find("advance_persist_generation(persist_generations, committed)")
+            .expect("generation advances from the commit result");
+        assert!(advance > persist);
+        assert!(production.contains("*persist_generations,"));
     }
 
     #[test]
