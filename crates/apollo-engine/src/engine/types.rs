@@ -3358,6 +3358,10 @@ pub struct RuntimeMetrics {
     pub saga_persist_reused_proof: bool,
     #[serde(default)]
     pub saga_persist_rewrote: bool,
+    /// Learning handoffs still waiting for ACK. A Saga daemon that never
+    /// drains ready non-measured episodes grows this count and the APCB.
+    #[serde(default)]
+    pub decision_ledger_learning_pending: u64,
     /// Phase 0c REASON sub-stage split (2026-05-10).
     #[serde(default)]
     pub stage_reason_signal_avg_ms: f64,

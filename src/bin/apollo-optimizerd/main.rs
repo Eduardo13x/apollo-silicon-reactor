@@ -14779,8 +14779,22 @@ fn main() -> anyhow::Result<()> {
                         }
                         let observed = if let Some((client, key)) = saga_authority.as_ref() {
                             if !measured_intervention {
-                                // No authenticated outcome for this episode yet.
-                                // Preserve the outbox rather than mutate certified state.
+                                // A measured outcome that is not yet an admitted
+                                // intervention stays queued for its evidence join.
+                                // Blocked, rejected, censored, and other ready
+                                // non-measured handoffs cannot become durable Gold.
+                                // Retaining them rewrites the APCB every cycle and
+                                // grows the outbox without bound. Recent evidence
+                                // stays; this ACK does not publish Gold.
+                                if decision_ledger.empirical_closure(decision_id)
+                                    != Some(
+                                        apollo_engine::engine::decision_ledger::EmpiricalClosure::Measured,
+                                    )
+                                    && decision_ledger.acknowledge_learning(decision_id)
+                                {
+                                    telemetry_medallion
+                                        .acknowledge_learning_evidence(decision_id);
+                                }
                                 continue;
                             } else {
                                 let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
@@ -14899,6 +14913,8 @@ fn main() -> anyhow::Result<()> {
                     metrics.metrics.resource_experts = cognitive_runtime.resources.status();
                     metrics.metrics.pressure_forecast_30s = long;
                     metrics.metrics.threshold_credit = threshold_audit.status();
+                    metrics.metrics.decision_ledger_learning_pending =
+                        decision_ledger.learning_pending_len() as u64;
                     metrics.metrics.cognitive_rlcd_records = rlcd.record_count as u64;
                     metrics.metrics.cognitive_rlcd_mature_records = rlcd.mature_records as u64;
                     metrics.metrics.cognitive_rlcd_gold_observations = rlcd.observations;

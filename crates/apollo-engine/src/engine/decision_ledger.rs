@@ -10181,4 +10181,96 @@ mod tests {
             "a Blocked Lab control is not retained for the Markov horizon"
         );
     }
+
+    #[test]
+    fn ready_blocked_and_rejected_handoffs_ack_without_leaving_the_outbox() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedSupportSet, CognitiveDecisionContext, CognitiveIdentity,
+            CognitiveProcessTarget, ExpectedOutcome, IntentRationale, OutcomeDirection,
+            ProcessIntent, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::world_state::WorldIdentity;
+
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 1,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 8, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let expected = ExpectedOutcome {
+            objective: crate::engine::telemetry_medallion::ActuatorObjective::Responsiveness,
+            direction: OutcomeDirection::Improve,
+            horizon_cycles: 2,
+        };
+        let mut blocked = CognitiveDecisionContext::try_new(
+            identity,
+            intent.clone(),
+            BoundedSupportSet::new(),
+            expected.clone(),
+        )
+        .unwrap();
+        blocked.stamp_materialization(92, "materialized");
+        blocked.stamp_admission(admission_id_for(92, "not-a-known-gate"), "not-a-known-gate");
+        let mut rejected =
+            CognitiveDecisionContext::try_new(identity, intent, BoundedSupportSet::new(), expected)
+                .unwrap();
+        rejected.stamp_materialization(93, "materialized");
+        rejected.stamp_admission(admission_id_for(93, "policy"), "policy");
+
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                4,
+                ActuatorDecisionOutcome::Blocked,
+                "admission",
+                "not-a-known-gate",
+            )
+            .with_cognitive_context(blocked),
+        );
+        events.push(
+            ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                4,
+                ActuatorDecisionOutcome::Rejected,
+                "admission",
+                "policy",
+            )
+            .with_cognitive_context(rejected),
+        );
+        let mut ledger = DecisionLedger::new();
+        ledger.ingest_cycle_events(&mut events);
+
+        let ready = ledger.learning_ready(4);
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ledger.learning_pending_len(), 2);
+        assert!(ready.iter().all(|episode| {
+            ledger.empirical_closure(episode.decision_id) != Some(EmpiricalClosure::Measured)
+        }));
+
+        let ids: Vec<_> = ready.iter().map(|episode| episode.decision_id).collect();
+        for id in &ids {
+            assert!(ledger.acknowledge_learning(*id));
+        }
+        assert_eq!(ledger.learning_pending_len(), 0);
+        for id in ids {
+            assert!(ledger.recent().iter().any(|episode| episode.id == id));
+        }
+        assert!(ledger.learning_ready(5).is_empty());
+    }
 }
