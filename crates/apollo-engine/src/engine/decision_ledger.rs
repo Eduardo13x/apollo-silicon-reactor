@@ -2858,7 +2858,9 @@ impl DecisionLedger {
     }
 
     /// Exact Lab issuer join: one ledger DecisionId for one issued correlation.
-    /// A bare correlation, or two envelopes claiming it, is not a measurement key.
+    /// A bare correlation, or two root envelopes claiming it, is not a
+    /// measurement key. A QoS restore child shares the correlation and is not
+    /// the arm's measurement identity.
     pub fn decision_id_for_lab_correlation(
         &self,
         ledger_correlation_id: u64,
@@ -2871,7 +2873,8 @@ impl DecisionLedger {
             let Some(issue) = envelope.lab_issuer.as_ref() else {
                 return;
             };
-            if envelope.ledger_correlation != Some(ledger_correlation_id)
+            if envelope.hierarchy.parent.is_some()
+                || envelope.ledger_correlation != Some(ledger_correlation_id)
                 || issue.correlation.ledger_correlation_id() != ledger_correlation_id
             {
                 return;
@@ -9682,6 +9685,82 @@ mod tests {
             ledger.decision_id_for_lab_correlation(correlation),
             None,
             "two Lab envelopes claiming one correlation are not a measurement key"
+        );
+    }
+
+    #[test]
+    fn qos_restore_child_does_not_erase_the_lab_measurement_decision() {
+        let origin = ExplorationOrigin {
+            installation_id: 43,
+            hardware: HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 4,
+                ram_gib: 8,
+            },
+        };
+        let candidate = PairCandidate {
+            sequence: 8,
+            origin,
+            family: ActuatorFamily::InteractionQos,
+            action_class: ActionClass::InteractionForeground,
+            treatment_arm: ExplorationArm::InteractionQosStandard,
+            context: ExplorationContext::Interactive,
+            action_key: "interaction_qos:foreground@standard".into(),
+            stratum_hash: 99,
+            horizon_cycles: 30,
+            washout_cycles: 3,
+            minimum_effect_micros: 500,
+        };
+        let gates = PairGates::healthy_enabled();
+        let mut lab = MicroexperimentLab::cold_start(origin);
+        lab.force_phase_for_test(LabPhase::Canary);
+        lab.propose(candidate.clone(), gates).unwrap();
+        lab.propose(candidate, gates).unwrap();
+        let directive = lab
+            .issue_ready_arms(10, gates)
+            .into_iter()
+            .find(|directive| directive.arm == ArmKind::Treatment)
+            .expect("second pair issues treatment first");
+        let issue = LabArmIssue::from_directive(&directive, origin, 778, LabPhase::Canary).unwrap();
+        let correlation = issue.correlation.ledger_correlation_id();
+        let mut ledger = DecisionLedger::new();
+        let applied = ActuatorDecisionEvent::local(
+            issue.action_key.clone(),
+            "pid:7",
+            issue.issued_cycle,
+            ActuatorDecisionOutcome::Applied,
+            "acceleration-lease",
+            "lab treatment: acceleration attempted",
+        )
+        .with_correlation(correlation)
+        .with_lab_issuer(Some(issue.clone()), false);
+        let mut events = CycleDecisionEvents::default();
+        events.push(applied);
+        let parent = ledger.ingest_cycle_events(&mut events).remove(0).id;
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            Some(parent)
+        );
+
+        let restore = ActuatorDecisionEvent::local(
+            issue.action_key.clone(),
+            "pid:7",
+            issue.issued_cycle + 1,
+            ActuatorDecisionOutcome::Reverted,
+            "acceleration-lease",
+            "lab treatment: rollback 1/1 effects; identity_skips=0",
+        )
+        .with_correlation(correlation)
+        .with_lab_restoration(Some(issue), Some(parent));
+        let mut restore_events = CycleDecisionEvents::default();
+        restore_events.push(restore);
+        let child = ledger.ingest_cycle_events(&mut restore_events).remove(0);
+        assert_ne!(child.id, parent);
+        assert_eq!(child.envelope.hierarchy.parent, Some(parent));
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            Some(parent),
+            "the restore child shares the correlation and must not hide the arm DecisionId"
         );
     }
 }
