@@ -338,7 +338,51 @@ impl AdaptiveIntelligence {
     }
 
     pub fn knowledge_units(&self) -> usize {
-        self.units.iter().filter(|unit| !unit.revoked).count()
+        self.units
+            .iter()
+            .filter(|unit| !unit.revoked && !self.claim_is_revoked(unit.regime, &unit.claim))
+            .count()
+    }
+
+    /// A restored checkpoint can still hold a unit the previous process
+    /// recreated after revocation. The tombstone wins: that claim stays out.
+    pub fn conserve_revoked_claims(&mut self) {
+        let tombstones: Vec<(u64, String)> = self
+            .units
+            .iter()
+            .filter(|unit| unit.revoked)
+            .map(|unit| (unit.regime, unit.claim.clone()))
+            .collect();
+        if tombstones.is_empty() {
+            return;
+        }
+        let mut revoked_now = 0_u64;
+        for unit in &mut self.units {
+            if unit.revoked {
+                continue;
+            }
+            if tombstones
+                .iter()
+                .any(|(regime, claim)| *regime == unit.regime && claim == &unit.claim)
+            {
+                unit.revoked = true;
+                revoked_now = revoked_now.saturating_add(1);
+            }
+        }
+        if revoked_now > 0 {
+            self.revoked = self.revoked.saturating_add(revoked_now);
+            self.recount_quarantine();
+        }
+    }
+
+    fn claim_is_revoked(&self, regime: u64, claim: &str) -> bool {
+        self.units
+            .iter()
+            .any(|unit| unit.regime == regime && unit.claim == claim && unit.revoked)
+    }
+
+    fn unit_is_consultable(&self, unit: &KnowledgeUnit) -> bool {
+        !unit.revoked && !unit.quarantined && !self.claim_is_revoked(unit.regime, &unit.claim)
     }
 
     #[cfg(test)]
@@ -369,7 +413,7 @@ impl AdaptiveIntelligence {
     pub fn usable_confidence(&self, regime: u64) -> Option<f32> {
         self.units
             .iter()
-            .filter(|unit| unit.regime == regime && !unit.quarantined && !unit.revoked)
+            .filter(|unit| unit.regime == regime && self.unit_is_consultable(unit))
             .map(|unit| unit.confidence)
             .max_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
     }
@@ -490,6 +534,7 @@ impl AdaptiveIntelligence {
         meta: &MetaCognition,
         memory: Option<&CognitiveMemory>,
     ) {
+        self.conserve_revoked_claims();
         let error = (observation.predicted - observation.actual).abs();
         self.prediction_error_ema = if self.prediction_error_ema == 0.0 {
             error
@@ -624,8 +669,11 @@ impl AdaptiveIntelligence {
     /// Counterfactual layout score. Ranks the same knowledge units the way
     /// `CognitiveMemory::recall` would, without applying the layout.
     fn shadow_layout_quality(&self, layout: MemoryLayout) -> Option<f64> {
-        let mut units: Vec<&KnowledgeUnit> =
-            self.units.iter().filter(|unit| !unit.revoked).collect();
+        let mut units: Vec<&KnowledgeUnit> = self
+            .units
+            .iter()
+            .filter(|unit| !unit.revoked && !self.claim_is_revoked(unit.regime, &unit.claim))
+            .collect();
         if units.is_empty() {
             return None;
         }
@@ -1702,6 +1750,65 @@ mod tests {
         assert_eq!(restored.revoked_units(), 1);
         assert!(restored.usable_confidence(3).is_none());
         assert_eq!(restored.knowledge_units(), 0);
+    }
+
+    #[test]
+    fn restored_duplicate_of_a_revoked_claim_stays_unusable() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        ai.units.push(KnowledgeUnit {
+            id: 1,
+            claim: "pressure-falls".into(),
+            regime: 3,
+            evidence: 4,
+            confidence: 0.2,
+            uncertainty: 0.8,
+            contradictions: 3,
+            lineage: 1,
+            last_cycle: 3,
+            quarantined: true,
+            revoked: true,
+        });
+        ai.units.push(KnowledgeUnit {
+            id: 2,
+            claim: "pressure-falls".into(),
+            regime: 3,
+            evidence: 1,
+            confidence: 0.9,
+            uncertainty: 0.1,
+            contradictions: 0,
+            lineage: 2,
+            last_cycle: 4,
+            quarantined: false,
+            revoked: false,
+        });
+        ai.revoked = 1;
+        ai.next_unit_id = 3;
+        assert!(
+            ai.usable_confidence(3).is_none(),
+            "a recreated copy must not outrank the revoked tombstone"
+        );
+        assert_eq!(ai.knowledge_units(), 0);
+        ai.conserve_revoked_claims();
+        assert_eq!(ai.revoked_units(), 2);
+        assert!(ai.usable_confidence(3).is_none());
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 5,
+                regime: 3,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 5,
+                claim: "pressure-falls".into(),
+            },
+            &meta,
+        );
+        assert!(ai.usable_confidence(3).is_none());
+        assert_eq!(ai.knowledge_units(), 0);
+        assert!(ai.transfer_confidence(3, 8, 0.0).is_none());
     }
 
     #[test]

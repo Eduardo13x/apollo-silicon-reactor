@@ -2952,7 +2952,8 @@ fn main() -> anyhow::Result<()> {
                     "restored MetaCognition from learned_state"
                 );
             }
-            if let Some(adaptive) = restored_adaptive_intelligence {
+            if let Some(mut adaptive) = restored_adaptive_intelligence {
+                adaptive.conserve_revoked_claims();
                 cognitive_state.adaptive = adaptive;
             }
             {
