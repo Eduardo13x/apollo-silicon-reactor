@@ -421,7 +421,7 @@ use apollo_engine::engine::compressor_aware::{
 };
 use apollo_engine::engine::daemon_helpers::{
     adaptive_stutter_path, audit_log, battery_pressure_boost, detect_prior_crash,
-    frozen_state_path, governor_state_path, holt_winters_path, hop_groups_path,
+    foundry_state_path, frozen_state_path, governor_state_path, holt_winters_path, hop_groups_path,
     installation_id_path, jepa_state_path, journal_path, kill_switch_path, learned_state_path,
     load_frozen_state, load_governor_state, load_wake_state, markov_path, merge_seed_into,
     metrics_path, overflow_history_path, parse_profile, pid_start_time, predictive_agent_path,
@@ -2509,6 +2509,10 @@ fn main() -> anyhow::Result<()> {
             // Replay samples stay out of the authority token. A failed cache
             // write stays pending so the next cycle can conserve the episodes.
             let mut rsi_replay_checkpoint_pending = false;
+            // Foundry advisories are Shadow knowledge. A corrupt checkpoint is
+            // ignored; restored candidates still cannot apply or promote.
+            rsi_runtime.restore_foundry_checkpoint(Path::new(foundry_state_path()));
+            let mut foundry_checkpoint_pending = false;
             // RSI can evolve only a complete Cognitive Core checkpoint. Keep
             // the authenticated active bundle even when RSI lineage disagrees
             // so the runtime can remain observable in fail-closed Shadow mode;
@@ -5280,6 +5284,7 @@ fn main() -> anyhow::Result<()> {
                 // One Foundry: the runtime owns the advisory backlog. The
                 // daemon never constructs a second instance that could diverge
                 // from the persisted RSI artefacts.
+                let foundry_before = rsi_runtime.foundry().checkpoint_token();
                 let optional_work_allowed = continuity_budget.speculation_allowed
                     && continuity_budget.persistence_allowed
                     && cognitive_state.adaptive.allows_optional_work();
@@ -5704,6 +5709,19 @@ fn main() -> anyhow::Result<()> {
                         Ok(()) => rsi_replay_checkpoint_pending = false,
                         Err(error) => {
                             tracing::warn!(%error, "rsi checkpoint failed");
+                        }
+                    }
+                }
+                if rsi_runtime.foundry().checkpoint_token() != foundry_before {
+                    foundry_checkpoint_pending = true;
+                }
+                if foundry_checkpoint_pending {
+                    // Candidate identity is the conserved advisory. Counters
+                    // ride along on that write and on shutdown.
+                    match rsi_runtime.persist_foundry_checkpoint(Path::new(foundry_state_path())) {
+                        Ok(()) => foundry_checkpoint_pending = false,
+                        Err(error) => {
+                            tracing::warn!(%error, "foundry checkpoint failed");
                         }
                     }
                 }
@@ -15687,6 +15705,11 @@ fn main() -> anyhow::Result<()> {
             if let Err(error) = rsi_runtime.persist_atomic(Path::new(rsi_state_path())) {
                 tracing::error!(%error, "shutdown rsi checkpoint failed");
             }
+            if let Err(error) =
+                rsi_runtime.persist_foundry_checkpoint(Path::new(foundry_state_path()))
+            {
+                tracing::error!(%error, "shutdown foundry checkpoint failed");
+            }
 
             // Clean shutdown: remove crash sentinel so next startup knows this was graceful.
             remove_crash_sentinel();
@@ -16307,6 +16330,27 @@ mod tests {
             .find("shutdown rsi checkpoint failed")
             .expect("shutdown must conserve the replay cache");
         assert!(remember < cache && cache < persist && persist < shutdown);
+    }
+
+    #[test]
+    fn foundry_advisories_are_restored_and_checkpointed_as_shadow_state() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        let restore = production
+            .find("rsi_runtime.restore_foundry_checkpoint(Path::new(foundry_state_path()))")
+            .expect("boot must restore the Shadow foundry checkpoint");
+        let observe = production
+            .find("rsi_runtime.foundry_mut().observe(")
+            .expect("the daemon must observe foundry work");
+        let persist = production
+            .find("foundry checkpoint failed")
+            .expect("a new advisory must be checkpointed");
+        let shutdown = production
+            .find("shutdown foundry checkpoint failed")
+            .expect("shutdown must conserve foundry advisories");
+        assert!(restore < observe && observe < persist && persist < shutdown);
     }
     use apollo_engine::collector::ProcessStats;
     use std::collections::HashSet;

@@ -170,6 +170,19 @@ pub fn rsi_state_path() -> &'static str {
     })
 }
 
+pub fn foundry_state_path() -> &'static str {
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED.get_or_init(|| {
+        std::env::var("APOLLO_FOUNDRY_STATE_PATH").unwrap_or_else(|_| {
+            if is_root() {
+                "/var/lib/apollo/self_improvement_foundry.json".to_string()
+            } else {
+                "/tmp/apollo-self_improvement_foundry.json".to_string()
+            }
+        })
+    })
+}
+
 pub fn jepa_state_path() -> &'static str {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED.get_or_init(|| {

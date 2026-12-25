@@ -230,6 +230,25 @@ impl SelfImprovementFoundry {
         &self.candidates
     }
 
+    /// Identity of advisory candidates. Observation counters stay out so a
+    /// blocked sample does not force a checkpoint on the hot path.
+    pub fn checkpoint_token(&self) -> u64 {
+        let mut token = (self.candidates.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for candidate in &self.candidates {
+            token = token.rotate_left(7) ^ candidate.id;
+            token ^= candidate.capability_revision;
+            token ^= candidate.created_cycle.rotate_left(11);
+            token ^= candidate.proposed_delta.to_bits();
+            token ^= match candidate.family {
+                ImprovementFamily::OptionalCadence => 1,
+                ImprovementFamily::ComputeRouting => 2,
+                ImprovementFamily::ExplorationRate => 3,
+                ImprovementFamily::ReasoningBudget => 4,
+            };
+        }
+        token
+    }
+
     /// Materialize an advisory candidate from an RSI proposal. Still Shadow:
     /// this never writes policy or actuators.
     pub fn submit_advisory(

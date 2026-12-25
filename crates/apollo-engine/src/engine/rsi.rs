@@ -1080,6 +1080,35 @@ impl RsiRuntime {
         &mut self.foundry
     }
 
+    fn rebuild_foundry_advisories(&mut self) {
+        for candidate in &self.candidates {
+            if let Some(artifact) = candidate.artifact.as_ref() {
+                if let Some(family) = artifact.surface.foundry_family() {
+                    let _ = self.foundry.submit_advisory(
+                        artifact.candidate_id,
+                        family,
+                        candidate.proposal.proposed_delta,
+                        candidate.proposal.created_cycle,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Restore Shadow advisories. A missing or corrupt checkpoint keeps the
+    /// advisories rebuilt from RSI artifacts and grants no authority.
+    pub fn restore_foundry_checkpoint(&mut self, path: &Path) {
+        if let Ok(foundry) = SelfImprovementFoundry::load(path) {
+            self.foundry = foundry;
+        }
+        self.rebuild_foundry_advisories();
+    }
+
+    pub fn persist_foundry_checkpoint(&self, path: &Path) -> io::Result<()> {
+        self.foundry.persist_atomic(path)
+    }
+
     pub fn canary_arm_key(&self) -> Option<(u64, u64, bool)> {
         let c = self.open_candidate()?;
         if c.lifecycle != RsiLifecycle::CanaryRunning {
@@ -2762,19 +2791,7 @@ impl RsiRuntime {
         // Per-process monotonic clock: a restart must not inherit the previous
         // process's elapsed time or every tick fails closed.
         runtime.last_unix_ms = 0;
-        for candidate in &runtime.candidates {
-            if let Some(artifact) = candidate.artifact.as_ref() {
-                if let Some(family) = artifact.surface.foundry_family() {
-                    let _ = runtime.foundry.submit_advisory(
-                        artifact.candidate_id,
-                        family,
-                        candidate.proposal.proposed_delta,
-                        candidate.proposal.created_cycle,
-                        1,
-                    );
-                }
-            }
-        }
+        runtime.rebuild_foundry_advisories();
         // In-flight canary is not restored as sampling: a restart must not
         // finish an experiment with a new clock. Leave it pending so a later
         // `start_canary` re-declares.
@@ -4277,6 +4294,39 @@ mod tests {
         assert_eq!(runtime.episodes.len(), 128);
         assert_eq!(runtime.checkpoint_token(), authority);
         assert_ne!(runtime.replay_cache_token(), full);
+    }
+
+    #[test]
+    fn foundry_advisory_survives_restart_without_gaining_authority() {
+        let mut runtime = RsiRuntime::new();
+        let before = runtime.foundry().checkpoint_token();
+        runtime.foundry_mut().observe(
+            crate::engine::self_improvement_foundry::FoundryObservation {
+                cycle: 4,
+                capability_revision: 9,
+                continuity_allows_optional_work: true,
+                optional_cost_ms: 8.0,
+                realized_value: -0.2,
+                staleness: 0,
+                min_optional_cost_ms: 4.0,
+            },
+        );
+        assert_ne!(runtime.foundry().checkpoint_token(), before);
+        assert!(!runtime.foundry().status().applied);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("self_improvement_foundry.json");
+        runtime.persist_foundry_checkpoint(&path).unwrap();
+        let mut restored = RsiRuntime::new();
+        restored.restore_foundry_checkpoint(&path);
+        assert_eq!(restored.foundry().status().candidates, 1);
+        assert_eq!(restored.foundry().candidates()[0].capability_revision, 9);
+        assert!(!restored.foundry().status().applied);
+        assert_eq!(restored.active_generation(), GenerationId(0));
+        std::fs::write(&path, b"corrupt").unwrap();
+        let mut rejected = RsiRuntime::new();
+        rejected.restore_foundry_checkpoint(&path);
+        assert_eq!(rejected.foundry().status().candidates, 0);
+        assert_eq!(rejected.active_generation(), GenerationId(0));
     }
 
     fn stutter_episode(cycle: u64) -> ReplayEpisode {
