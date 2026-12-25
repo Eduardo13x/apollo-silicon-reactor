@@ -5058,13 +5058,16 @@ fn main() -> anyhow::Result<()> {
                                     .is_some_and(|age| age <= Duration::from_secs(3))
                         }),
                 );
+                // Admission stays closed while Continuity withholds
+                // speculation. Observation may still join a completed receipt.
+                let rsi_observation_interrupted = rsi_gates.observation_interrupted(pressure_valid);
                 let rsi_interrupted = !rsi_gates.admit || !pressure_valid;
                 rsi_runtime.note_environment(
                     snapshot.pressure.thermal_level != "nominal",
                     snapshot.pressure.memory_pressure,
                 );
-                rsi_runtime.censor_stale_arm(cycle_count, rsi_interrupted);
-                if rsi_interrupted {
+                rsi_runtime.censor_stale_arm(cycle_count, rsi_observation_interrupted);
+                if rsi_observation_interrupted {
                     rsi_receipts = Default::default();
                 }
                 let issue_arm = rsi_runtime.canary_arm_key();
@@ -12533,7 +12536,7 @@ fn main() -> anyhow::Result<()> {
                         plan_report.gpu_imagination_submit_elapsed_us,
                         status,
                     );
-                    if !rsi_interrupted && !competing_actuation
+                    if !rsi_observation_interrupted && !competing_actuation
                         && status == apollo_engine::engine::value_scheduler::JobCompletionStatus::Succeeded
                         && accepted == apollo_engine::engine::value_scheduler::CompletionDisposition::Accepted {
                         rsi_receipts.issue(cycle_count,issue_arm,issue_scope);
@@ -16365,6 +16368,32 @@ mod tests {
             .find("shutdown foundry checkpoint failed")
             .expect("shutdown must conserve foundry advisories");
         assert!(revision < restore && restore < observe && observe < persist && persist < shutdown);
+    }
+
+    #[test]
+    fn rsi_observation_keeps_receipts_when_admission_is_closed() {
+        let production = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("production source");
+        assert!(production.contains(
+            "let rsi_observation_interrupted = rsi_gates.observation_interrupted(pressure_valid);"
+        ));
+        assert!(production
+            .contains("rsi_runtime.censor_stale_arm(cycle_count, rsi_observation_interrupted);"));
+        assert!(production.contains("if rsi_observation_interrupted {"));
+        assert!(production.contains("if !rsi_observation_interrupted && !competing_actuation"));
+        assert!(production.contains("let rsi_interrupted = !rsi_gates.admit || !pressure_valid;"));
+        let survival = production
+            .find("let survival_dispatch_safe = !kill_switch")
+            .expect("survival dispatch");
+        let survival_gate = production[survival..]
+            .find("&& !rsi_interrupted")
+            .expect("survival dispatch stays closed while admission is closed");
+        let observe_clear = production
+            .find("if rsi_observation_interrupted {")
+            .expect("receipts follow observation");
+        assert!(observe_clear < survival + survival_gate);
     }
     use apollo_engine::collector::ProcessStats;
     use std::collections::HashSet;

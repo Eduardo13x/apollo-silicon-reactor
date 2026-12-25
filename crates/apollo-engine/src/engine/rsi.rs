@@ -83,6 +83,15 @@ pub fn rsi_work_gates(
     }
 }
 
+impl RsiWorkGates {
+    /// Receipts and a running canary follow observation. Admission stays
+    /// closed while Continuity withholds speculation, and that closure must
+    /// not erase a measurement that observation is still allowed to join.
+    pub fn observation_interrupted(self, pressure_valid: bool) -> bool {
+        !self.observe || !pressure_valid
+    }
+}
+
 /// Live-host promotion ceiling. Shared by MutationAuthority and the daemon.
 pub const PROMOTION_P95_MS: f64 = 75.0;
 const CANDIDATE_TTL_CYCLES: u64 = 10_000;
@@ -4039,6 +4048,10 @@ mod tests {
         assert!(open.observe);
         assert!(open.admit);
         assert!(!open.keep_canary_live);
+        assert!(!parked.observation_interrupted(true));
+        assert!(parked.observation_interrupted(false));
+        assert!(quiescent.observation_interrupted(true));
+        assert!(!open.observation_interrupted(true));
     }
 
     #[test]
