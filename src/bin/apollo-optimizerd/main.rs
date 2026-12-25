@@ -14970,6 +14970,26 @@ fn main() -> anyhow::Result<()> {
                     .issued_at_cycle(cycle_count);
                 microexperiment_runtime.observe_issued_canary_arms(&issued_canary_arms);
                 microexperiment_runtime.observe_decisions(&resolved_decisions, cycle_count);
+                // The proof can store a pre-action baseline only after the
+                // issuer episode has minted its DecisionId. The window itself
+                // may still be keyed by the correlation if the rekey missed.
+                for episode in &resolved_decisions {
+                    if episode.envelope.hierarchy.parent.is_some() {
+                        continue;
+                    }
+                    let Some(issue) = episode.envelope.lab_issuer.as_ref() else {
+                        continue;
+                    };
+                    let correlation = issue.correlation.ledger_correlation_id();
+                    let Some(mut baseline) = telemetry_medallion
+                        .lab_window_baseline(episode.id.0)
+                        .or_else(|| telemetry_medallion.lab_window_baseline(correlation))
+                    else {
+                        continue;
+                    };
+                    baseline.decision_id = episode.id.0;
+                    let _ = microexperiment_runtime.observe_lab_baseline(baseline);
+                }
                 // These bindings belong to the distinct Lab PairId emitter.
                 // The existing preaction windows belong to MicroCanary's
                 // locally issued ProbeCorrelation, NOT to Lab. A coincident

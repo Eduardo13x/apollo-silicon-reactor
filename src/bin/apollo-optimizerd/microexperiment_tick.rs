@@ -25,7 +25,7 @@ use apollo_engine::engine::microexperiment_lab::{PairConsumption, MAX_CONSUMED_E
 use apollo_engine::engine::pair_receipt_journal::{
     CanaryArmIssue, PairReceiptJournal, PairReceiptJournalStatus,
 };
-use apollo_engine::engine::telemetry_medallion::ActuatorFamily;
+use apollo_engine::engine::telemetry_medallion::{ActuatorFamily, LabWindowBaseline};
 
 /// Washout between the two arms of one pair, in daemon cycles.
 const PAIR_WASHOUT_CYCLES: u32 = 3;
@@ -418,6 +418,13 @@ impl MicroexperimentRuntime {
     pub fn observe_lab_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
         self.lab_pair_proof.observe_utilities(samples, cycle);
         self.adapter.observe_utilities(samples, cycle);
+    }
+
+    /// Record the Medallion pre-action baseline for an already joined Lab
+    /// DecisionId. A correlation, or a baseline observed before that join,
+    /// cannot stand in for the minted measurement identity.
+    pub fn observe_lab_baseline(&mut self, baseline: LabWindowBaseline) -> bool {
+        self.lab_pair_proof.observe_baseline(baseline)
     }
 
     /// One mutable Markov arm the owner may serve this cycle. Closed receipt
@@ -2443,5 +2450,90 @@ mod tests {
         assert!(runtime.outstanding_qos_lab_issue(2).is_none());
         assert!(runtime.control_withhold_requests().is_empty());
         assert!(!runtime.endpoint_contract_ready(2));
+    }
+
+    #[test]
+    fn lab_baseline_records_only_after_the_minted_decision_join() {
+        use apollo_engine::engine::decision_ledger::{
+            ActuatorDecisionEvent, ActuatorDecisionOutcome, CycleDecisionEvents,
+        };
+        let mut runtime = MicroexperimentRuntime::with_epoch(origin(), None, 778);
+        runtime.lab.force_phase_for_test(LabPhase::Canary);
+        let proposal = candidate(
+            55,
+            origin(),
+            ActuatorFamily::MarkovPrewarm,
+            ActionClass::MarkovPredictedApp,
+            ExplorationArm::MarkovCacheOnly,
+            ExplorationContext::Background,
+            99,
+        )
+        .unwrap();
+        runtime
+            .lab
+            .propose(proposal, PairGates::healthy_enabled())
+            .unwrap();
+        let directives = runtime
+            .lab
+            .issue_ready_arms(10, PairGates::healthy_enabled());
+        runtime
+            .lab_pair_proof
+            .observe_directives(&directives, runtime.lab.phase());
+        let issue = LabArmIssue::from_directive(&directives[0], origin(), 778, LabPhase::Canary)
+            .expect("issued Lab arm");
+        let premature = LabWindowBaseline {
+            decision_id: issue.correlation.ledger_correlation_id(),
+            opened_cycle: 10,
+            context_cycle: 10,
+            source_epoch: 778,
+            workload: "interactive".into(),
+            quality_milli: 930,
+            perceptual_proxy_available: false,
+            instantaneous_power_watts: Some(5.8),
+        };
+        assert!(!runtime.observe_lab_baseline(premature.clone()));
+
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(
+            ActuatorDecisionEvent::local(
+                issue.action_key.clone(),
+                "pid:7",
+                issue.issued_cycle,
+                if issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Control {
+                    ActuatorDecisionOutcome::Blocked
+                } else {
+                    ActuatorDecisionOutcome::Applied
+                },
+                "focus-markov",
+                if issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Control {
+                    "lab deliberate control: admitted prewarm withheld"
+                } else {
+                    "coalition_members=1 cache_bytes=4096 conflict_skips=0"
+                },
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_lab_issuer(
+                Some(issue.clone()),
+                issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Control,
+            ),
+        );
+        let episode = ledger.ingest_cycle_events(&mut events).remove(0);
+        runtime.observe_decisions(std::slice::from_ref(&episode), 10);
+        assert_eq!(runtime.lab_pair_proof.snapshot().joined_decisions, 1);
+        assert!(!runtime.observe_lab_baseline(premature));
+        assert!(runtime.observe_lab_baseline(LabWindowBaseline {
+            decision_id: episode.id.0,
+            opened_cycle: 10,
+            context_cycle: 10,
+            source_epoch: 778,
+            workload: "interactive".into(),
+            quality_milli: 930,
+            perceptual_proxy_available: false,
+            instantaneous_power_watts: Some(5.8),
+        }));
+        let status = runtime.lab_pair_proof.snapshot();
+        assert_eq!(status.baseline_records, 1);
+        assert!(!status.lab_gold_unlocked);
     }
 }
