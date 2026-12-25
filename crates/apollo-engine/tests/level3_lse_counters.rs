@@ -149,6 +149,13 @@ fn stage_avg_never_exceeds_stage_max_in_window() {
         CycleStage::ReasonPageReclaim,
         CycleStage::ReasonChromium,
         CycleStage::ReasonEnrich,
+        CycleStage::ReasonProcScan,
+        CycleStage::ReasonRusage,
+        CycleStage::ReasonSignalIntel,
+        CycleStage::LearnSagaPersist,
+        CycleStage::LearnTick,
+        CycleStage::LearnNeuro,
+        CycleStage::LearnMetrics,
     ];
 
     for i in 0..N_CYCLES {

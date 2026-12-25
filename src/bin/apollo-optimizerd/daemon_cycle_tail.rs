@@ -4737,6 +4737,17 @@ pub(super) fn publish_completed_stages(
         to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalIntel));
     metrics.stage_reason_signalintel_max_ms =
         ns_to_ms(lf.drain_stage_max_ns(CycleStage::ReasonSignalIntel));
+    metrics.stage_learn_saga_persist_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::LearnSagaPersist));
+    metrics.stage_learn_saga_persist_max_ms =
+        ns_to_ms(lf.drain_stage_max_ns(CycleStage::LearnSagaPersist));
+    metrics.stage_learn_tick_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::LearnTick));
+    metrics.stage_learn_tick_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::LearnTick));
+    metrics.stage_learn_neuro_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::LearnNeuro));
+    metrics.stage_learn_neuro_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::LearnNeuro));
+    metrics.stage_learn_metrics_avg_ms =
+        to_avg_ms(lf.drain_stage_total_ns(CycleStage::LearnMetrics));
+    metrics.stage_learn_metrics_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::LearnMetrics));
 }
 
 /// Context bundle for [`wire_enriched_telemetry`].

@@ -41,6 +41,11 @@ pub enum CycleStage {
     ReasonProcScan,
     ReasonRusage,
     ReasonSignalIntel,
+    /// Learn substages. The parent Learn window still includes all of them.
+    LearnSagaPersist,
+    LearnTick,
+    LearnNeuro,
+    LearnMetrics,
 }
 
 // ── Lock-free metrics ────────────────────────────────────────────────────────
@@ -260,6 +265,14 @@ pub struct LockFreeMetrics {
     pub stage_reason_rusage_max_ns: AtomicU64,
     pub stage_reason_signalintel_total_ns: AtomicU64,
     pub stage_reason_signalintel_max_ns: AtomicU64,
+    pub stage_learn_saga_persist_total_ns: AtomicU64,
+    pub stage_learn_saga_persist_max_ns: AtomicU64,
+    pub stage_learn_tick_total_ns: AtomicU64,
+    pub stage_learn_tick_max_ns: AtomicU64,
+    pub stage_learn_neuro_total_ns: AtomicU64,
+    pub stage_learn_neuro_max_ns: AtomicU64,
+    pub stage_learn_metrics_total_ns: AtomicU64,
+    pub stage_learn_metrics_max_ns: AtomicU64,
 
     /// Phase 2 lock-decomposition telemetry (Sprint 5)
     pub profile_floor_hits: AtomicU64,
@@ -880,6 +893,14 @@ impl LockFreeMetrics {
             stage_reason_rusage_max_ns: AtomicU64::new(0),
             stage_reason_signalintel_total_ns: AtomicU64::new(0),
             stage_reason_signalintel_max_ns: AtomicU64::new(0),
+            stage_learn_saga_persist_total_ns: AtomicU64::new(0),
+            stage_learn_saga_persist_max_ns: AtomicU64::new(0),
+            stage_learn_tick_total_ns: AtomicU64::new(0),
+            stage_learn_tick_max_ns: AtomicU64::new(0),
+            stage_learn_neuro_total_ns: AtomicU64::new(0),
+            stage_learn_neuro_max_ns: AtomicU64::new(0),
+            stage_learn_metrics_total_ns: AtomicU64::new(0),
+            stage_learn_metrics_max_ns: AtomicU64::new(0),
             profile_floor_hits: AtomicU64::new(0),
             iokit_errors: AtomicU64::new(0),
             reactor_pulses: AtomicU64::new(0),
@@ -1001,6 +1022,22 @@ impl LockFreeMetrics {
                 &self.stage_reason_signalintel_total_ns,
                 &self.stage_reason_signalintel_max_ns,
             ),
+            CycleStage::LearnSagaPersist => (
+                &self.stage_learn_saga_persist_total_ns,
+                &self.stage_learn_saga_persist_max_ns,
+            ),
+            CycleStage::LearnTick => (
+                &self.stage_learn_tick_total_ns,
+                &self.stage_learn_tick_max_ns,
+            ),
+            CycleStage::LearnNeuro => (
+                &self.stage_learn_neuro_total_ns,
+                &self.stage_learn_neuro_max_ns,
+            ),
+            CycleStage::LearnMetrics => (
+                &self.stage_learn_metrics_total_ns,
+                &self.stage_learn_metrics_max_ns,
+            ),
         };
         total.fetch_add(ns, Ordering::Relaxed);
         max.fetch_max(ns, Ordering::Relaxed);
@@ -1034,6 +1071,10 @@ impl LockFreeMetrics {
             CycleStage::ReasonProcScan => &self.stage_reason_procscan_total_ns,
             CycleStage::ReasonRusage => &self.stage_reason_rusage_total_ns,
             CycleStage::ReasonSignalIntel => &self.stage_reason_signalintel_total_ns,
+            CycleStage::LearnSagaPersist => &self.stage_learn_saga_persist_total_ns,
+            CycleStage::LearnTick => &self.stage_learn_tick_total_ns,
+            CycleStage::LearnNeuro => &self.stage_learn_neuro_total_ns,
+            CycleStage::LearnMetrics => &self.stage_learn_metrics_total_ns,
         };
         total.swap(0, Ordering::Relaxed)
     }
@@ -1072,6 +1113,10 @@ impl LockFreeMetrics {
             CycleStage::ReasonProcScan => &self.stage_reason_procscan_max_ns,
             CycleStage::ReasonRusage => &self.stage_reason_rusage_max_ns,
             CycleStage::ReasonSignalIntel => &self.stage_reason_signalintel_max_ns,
+            CycleStage::LearnSagaPersist => &self.stage_learn_saga_persist_max_ns,
+            CycleStage::LearnTick => &self.stage_learn_tick_max_ns,
+            CycleStage::LearnNeuro => &self.stage_learn_neuro_max_ns,
+            CycleStage::LearnMetrics => &self.stage_learn_metrics_max_ns,
         };
         max.swap(0, Ordering::Relaxed)
     }

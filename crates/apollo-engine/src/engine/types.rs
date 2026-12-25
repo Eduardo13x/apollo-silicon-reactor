@@ -3413,6 +3413,24 @@ pub struct RuntimeMetrics {
     pub stage_reason_signalintel_avg_ms: f64,
     #[serde(default)]
     pub stage_reason_signalintel_max_ms: f64,
+    /// Substages inside the Learn window. They attribute cost; they do not
+    /// authorize skipping verification.
+    #[serde(default)]
+    pub stage_learn_saga_persist_avg_ms: f64,
+    #[serde(default)]
+    pub stage_learn_saga_persist_max_ms: f64,
+    #[serde(default)]
+    pub stage_learn_tick_avg_ms: f64,
+    #[serde(default)]
+    pub stage_learn_tick_max_ms: f64,
+    #[serde(default)]
+    pub stage_learn_neuro_avg_ms: f64,
+    #[serde(default)]
+    pub stage_learn_neuro_max_ms: f64,
+    #[serde(default)]
+    pub stage_learn_metrics_avg_ms: f64,
+    #[serde(default)]
+    pub stage_learn_metrics_max_ms: f64,
     /// MetaCognition meta_confidence [0,1].
     #[serde(default)]
     pub meta_confidence: f32,

@@ -225,6 +225,7 @@ pub fn run_learning_tick<'a>(
                 .map(std::path::PathBuf::from)
                 .filter(|path| path.is_absolute()),
         ) {
+            let persist_started = std::time::Instant::now();
             if let Err(error) = apollo_engine::engine::decision_ledger::persist_saga_ledger(
                 &directory,
                 decision_ledger,
@@ -232,6 +233,13 @@ pub fn run_learning_tick<'a>(
             ) {
                 tracing::error!(%error, "saga decision ledger APCB persist failed");
             }
+            apollo_engine::engine::lse_counters::LSE_COUNTERS.record_stage(
+                apollo_engine::engine::lse_counters::CycleStage::LearnSagaPersist,
+                persist_started
+                    .elapsed()
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+            );
         }
     }
     // Live context and universal actuator evidence are observed by the daemon

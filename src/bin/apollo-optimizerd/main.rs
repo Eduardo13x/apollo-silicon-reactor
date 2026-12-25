@@ -13916,6 +13916,7 @@ fn main() -> anyhow::Result<()> {
                     if pending_trial_skill.is_some() && pending_trial_since.is_none() {
                         pending_trial_since = Some(Instant::now());
                     }
+                    let learn_tick_started = Instant::now();
                     learning_tick::run_learning_tick(
                         &snapshot,
                         &cycle_hw_snap,
@@ -13981,11 +13982,19 @@ fn main() -> anyhow::Result<()> {
                         }
                         let _ = rsi_runtime.persist_atomic(Path::new(rsi_state_path()));
                     }
+                    lf_metrics.record_stage(
+                        apollo_engine::engine::lse_counters::CycleStage::LearnTick,
+                        learn_tick_started
+                            .elapsed()
+                            .as_nanos()
+                            .min(u128::from(u64::MAX)) as u64,
+                    );
                 } else if let Some((_, key)) = saga_authority.as_ref() {
                     if let Some(directory) = std::env::var_os("APOLLO_SAGA_JOURNAL_DIR")
                         .map(PathBuf::from)
                         .filter(|path| path.is_absolute())
                     {
+                        let persist_started = Instant::now();
                         if let Err(error) =
                             apollo_engine::engine::decision_ledger::persist_saga_ledger(
                                 &directory,
@@ -13998,6 +14007,13 @@ fn main() -> anyhow::Result<()> {
                                 "saga decision ledger APCB persist failed during cognitive pause"
                             );
                         }
+                        lf_metrics.record_stage(
+                            apollo_engine::engine::lse_counters::CycleStage::LearnSagaPersist,
+                            persist_started
+                                .elapsed()
+                                .as_nanos()
+                                .min(u128::from(u64::MAX)) as u64,
+                        );
                     }
                 } // end if !cognitive_pause
                   // ── Neurocognitive tick ──────────────────────────────────────────────
@@ -14026,10 +14042,16 @@ fn main() -> anyhow::Result<()> {
                     &world_model,
                     Some(memory_snapshot),
                 );
+                let neuro_ns = _t_neuro_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::ReasonNeuro,
-                    _t_neuro_start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    neuro_ns,
                 );
+                lf_metrics.record_stage(
+                    apollo_engine::engine::lse_counters::CycleStage::LearnNeuro,
+                    neuro_ns,
+                );
+                let learn_metrics_started = Instant::now();
                 prev_cog_decision = Some(cog_decision);
                 {
                     let mut core = cognitive_core
@@ -14120,6 +14142,13 @@ fn main() -> anyhow::Result<()> {
                     metrics_checkpoint
                 };
 
+                lf_metrics.record_stage(
+                    apollo_engine::engine::lse_counters::CycleStage::LearnMetrics,
+                    learn_metrics_started
+                        .elapsed()
+                        .as_nanos()
+                        .min(u128::from(u64::MAX)) as u64,
+                );
                 // Phase 0b stage timing: learn complete, persist starts.
                 lf_metrics.record_stage(
                     apollo_engine::engine::lse_counters::CycleStage::Learn,
