@@ -9763,4 +9763,63 @@ mod tests {
             "the restore child shares the correlation and must not hide the arm DecisionId"
         );
     }
+
+    #[test]
+    fn lab_control_correlation_is_gone_once_recent_decisions_evict_it() {
+        let origin = ExplorationOrigin {
+            installation_id: 43,
+            hardware: HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 4,
+                ram_gib: 8,
+            },
+        };
+        let mut lab = MicroexperimentLab::cold_start(origin);
+        lab.force_phase_for_test(LabPhase::Canary);
+        lab.propose(
+            PairCandidate {
+                sequence: 8,
+                origin,
+                family: ActuatorFamily::MarkovPrewarm,
+                action_class: ActionClass::MarkovPredictedApp,
+                treatment_arm: ExplorationArm::MarkovCacheOnly,
+                context: ExplorationContext::Background,
+                action_key: "markov_prewarm:predicted_app".into(),
+                stratum_hash: 99,
+                horizon_cycles: 120,
+                washout_cycles: 3,
+                minimum_effect_micros: 500,
+            },
+            PairGates::healthy_enabled(),
+        )
+        .unwrap();
+        let directive = lab
+            .issue_ready_arms(10, PairGates::healthy_enabled())
+            .remove(0);
+        let issue = LabArmIssue::from_directive(&directive, origin, 778, LabPhase::Canary).unwrap();
+        let correlation = issue.correlation.ledger_correlation_id();
+        let mut ledger = DecisionLedger::new();
+        let bound = ingest_lab_control(&mut ledger, &issue, true, "Mail");
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            Some(bound)
+        );
+        for index in 0..MAX_RECENT_DECISIONS {
+            let mut events = CycleDecisionEvents::default();
+            events.push(ActuatorDecisionEvent::local(
+                "boost:nice-only",
+                format!("pid:{index}"),
+                11 + index as u64,
+                ActuatorDecisionOutcome::Applied,
+                "boost",
+                "unrelated",
+            ));
+            let _ = ledger.ingest_cycle_events(&mut events);
+        }
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            None,
+            "a Blocked Lab control is not retained for the Markov horizon"
+        );
+    }
 }

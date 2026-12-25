@@ -6483,6 +6483,53 @@ impl TelemetryMedallion {
         accepted
     }
 
+    /// Rekey one open Lab window from the pre-decision correlation to the
+    /// Ledger DecisionId minted for that exact issuer. The recent ledger queue
+    /// is shorter than a Lab horizon, so the horizon sample cannot depend on a
+    /// later correlation lookup.
+    pub fn bind_lab_window_decision(
+        &mut self,
+        issue: &crate::engine::lab_pair_proof::LabArmIssue,
+        decision_id: u64,
+    ) -> bool {
+        if decision_id == 0 || !issue.valid() {
+            return false;
+        }
+        let correlation = issue.correlation.ledger_correlation_id();
+        let matches: Vec<usize> = self
+            .lab_windows
+            .iter()
+            .enumerate()
+            .filter(|(_, window)| {
+                window.lab_owner_issue.as_ref() == Some(issue)
+                    && (window.decision_id == correlation || window.decision_id == decision_id)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if matches.len() != 1 {
+            return false;
+        }
+        let index = matches[0];
+        if self.lab_windows[index].decision_id == decision_id {
+            return true;
+        }
+        if self.lab_windows[index].decision_id != correlation
+            || self
+                .lab_windows
+                .iter()
+                .enumerate()
+                .any(|(other, window)| other != index && window.decision_id == decision_id)
+            || self
+                .lab_samples
+                .iter()
+                .any(|sample| sample.decision_id == decision_id)
+        {
+            return false;
+        }
+        self.lab_windows[index].decision_id = decision_id;
+        true
+    }
+
     /// Explicit A/B issuer provenance, not a generic same-cycle numeric key.
     /// The immutable issuer is bound before the owner performs cache work or
     /// honours control withholding. No other producer can retrofit it later.
@@ -10430,6 +10477,33 @@ mod tests {
             medallion.lab_window_preaction_physical_source(1922),
             Some(valid)
         );
+    }
+
+    #[test]
+    fn lab_window_keeps_the_minted_decision_id_after_correlation_bind() {
+        let (mut medallion, issue) = open_lab_owner_fixture(false);
+        let correlation = issue.correlation.ledger_correlation_id();
+        assert_eq!(
+            medallion.lab_windows.front().unwrap().decision_id,
+            correlation
+        );
+        assert!(medallion.bind_lab_window_decision(&issue, 4242));
+        assert_eq!(medallion.lab_windows.front().unwrap().decision_id, 4242);
+        assert!(medallion.bind_lab_window_decision(&issue, 4242));
+        assert!(!medallion.bind_lab_window_decision(&issue, 7));
+
+        let owner = lab_markov_receipts(&issue);
+        assert!(medallion.witness_lab_owner_events(&owner, 1));
+        medallion.censor_lab_windows_from_cycle_events(&owner, 1);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        for cycle in 1..=121 {
+            observe(&mut medallion, cycle, &ExecuteOutcomes::default(), &runtime);
+        }
+        let samples = medallion.drain_lab_utility();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].decision_id, 4242);
+        assert_eq!(samples[0].resolved_cycle, 121);
     }
 
     #[test]

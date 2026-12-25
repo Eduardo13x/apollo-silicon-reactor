@@ -14464,6 +14464,24 @@ fn main() -> anyhow::Result<()> {
                 // a same-PID action or a cache receipt is not a parent ACK.
                 acceleration_lease.bind_canary_applied_decisions(&resolved_decisions);
                 acceleration_lease.bind_lab_applied_decisions(&resolved_decisions);
+                // The utility window opens on the Lab correlation, then the
+                // ledger evicts that episode before a Markov or QoS horizon.
+                // Bind the minted root DecisionId now; a restore child is not
+                // the measurement identity.
+                for episode in &resolved_decisions {
+                    if episode.envelope.hierarchy.parent.is_some() {
+                        continue;
+                    }
+                    let Some(issue) = episode.envelope.lab_issuer.as_ref() else {
+                        continue;
+                    };
+                    if episode.envelope.ledger_correlation
+                        != Some(issue.correlation.ledger_correlation_id())
+                    {
+                        continue;
+                    }
+                    let _ = telemetry_medallion.bind_lab_window_decision(issue, episode.id.0);
+                }
                 // Native pre-samples have no effect on action admission. Only
                 // exact locally Applied broker receipts open a later per-app
                 // observation; the measured result remains descriptive.
