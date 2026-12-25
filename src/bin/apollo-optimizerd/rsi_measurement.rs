@@ -14,6 +14,14 @@ struct Issue {
     scope: Scope,
 }
 
+#[derive(Clone, Copy)]
+struct Ready {
+    issue: Issue,
+    cost_ms: f64,
+    kind: u64,
+    observed: bool,
+}
+
 #[derive(Default)]
 pub struct WorkReceipts {
     issued: [Option<Issue>; 4],
@@ -22,7 +30,28 @@ pub struct WorkReceipts {
         apollo_engine::engine::cycle_snapshot::SnapshotId,
         u64,
     )>,
-    ready: Option<(Issue, f64, u64)>,
+    // One retained receipt per cycle of the existing join window.
+    ready: [Option<Ready>; 3],
+    held: Option<usize>,
+}
+
+impl WorkReceipts {
+    fn store_ready(&mut self, ready: Ready) {
+        if let Some(slot) = self.ready.iter_mut().find(|slot| slot.is_none()) {
+            *slot = Some(ready);
+        }
+        // A full window keeps the receipts already waiting for presentation.
+    }
+}
+
+impl Ready {
+    fn joinable(self, cycle: u64, arm: Arm, scope: Scope) -> bool {
+        self.issue.scope == scope
+            && self.issue.arm == arm
+            && cycle
+                .checked_sub(self.issue.cycle)
+                .is_some_and(|delta| (1..=3).contains(&delta))
+    }
 }
 
 fn fingerprint(v: impl Hash) -> u64 {
@@ -69,11 +98,12 @@ impl WorkReceipts {
         }
         let (issue, _, workload) = self.survival.take().unwrap();
         if success && elapsed > 0 && elapsed <= 1_000_000 {
-            self.ready = Some((
+            self.store_ready(Ready {
                 issue,
-                f64::from(elapsed) / 1000.,
-                fingerprint(("survival-cpu", workload, issue.scope)),
-            ));
+                cost_ms: f64::from(elapsed) / 1000.,
+                kind: fingerprint(("survival-cpu", workload, issue.scope)),
+                observed: false,
+            });
         }
     }
     pub fn complete(&mut self, result: &GpuImaginationResult) {
@@ -102,12 +132,46 @@ impl WorkReceipts {
             result.candidates.len(),
             issue.scope,
         ));
-        self.ready = Some((issue, result.wall_time_ns as f64 / 1e6, kind));
+        self.store_ready(Ready {
+            issue,
+            cost_ms: result.wall_time_ns as f64 / 1e6,
+            kind,
+            observed: false,
+        });
+    }
+    /// Completed work still inside the join window. A missing presentation
+    /// delta must not erase it: mesh events are only the vitals admitted
+    /// this cycle, and the receipt window already lasts three cycles.
+    /// Unjoinable receipts are dropped here, same as `take`.
+    pub fn pending(&mut self, cycle: u64, arm: Arm, scope: Scope) -> Option<(f64, u64, bool)> {
+        self.held = None;
+        for slot in &mut self.ready {
+            if slot.is_some_and(|ready| !ready.joinable(cycle, arm, scope)) {
+                *slot = None;
+            }
+        }
+        let index = self
+            .ready
+            .iter()
+            .enumerate()
+            .filter_map(|(index, slot)| slot.map(|ready| (index, ready.issue.cycle)))
+            .min_by_key(|(_, issue_cycle)| *issue_cycle)
+            .map(|(index, _)| index)?;
+        let ready = self.ready[index].as_mut()?;
+        let first = !ready.observed;
+        ready.observed = true;
+        self.held = Some(index);
+        Some((ready.cost_ms, ready.kind, first))
+    }
+    pub fn consume(&mut self) {
+        if let Some(index) = self.held.take() {
+            self.ready[index] = None;
+        }
     }
     pub fn take(&mut self, cycle: u64, arm: Arm, scope: Scope) -> Option<(f64, u64)> {
-        let (i, cost, kind) = self.ready.take()?;
-        (i.scope == scope && i.arm == arm && (1..=3).contains(&cycle.checked_sub(i.cycle)?))
-            .then_some((cost, kind))
+        let pending = self.pending(cycle, arm, scope)?;
+        self.consume();
+        Some((pending.0, pending.1))
     }
 }
 
@@ -205,6 +269,45 @@ mod tests {
         assert_eq!(ledger.take(12, arm, scope).unwrap().0, 2.0);
         ledger.complete(&result);
         assert!(ledger.take(12, arm, scope).is_none());
+        ledger.issue(10, arm, scope);
+        ledger.complete(&result);
+        let held = ledger
+            .pending(11, arm, scope)
+            .expect("receipt stays pending");
+        assert_eq!(held.0, 2.0);
+        assert!(held.2);
+        assert_eq!(
+            ledger.pending(12, arm, scope).map(|pending| pending.2),
+            Some(false)
+        );
+        assert_eq!(
+            ledger.pending(13, arm, scope).map(|pending| pending.0),
+            Some(2.0)
+        );
+        ledger.consume();
+        assert!(ledger.pending(13, arm, scope).is_none());
+        ledger.issue(10, arm, scope);
+        ledger.complete(&result);
+        assert!(ledger.pending(14, arm, scope).is_none());
+        assert!(ledger.pending(12, arm, scope).is_none());
+        ledger.issue(10, arm, scope);
+        ledger.complete(&result);
+        let first = ledger.pending(11, arm, scope).expect("first receipt");
+        let mut later = result.clone();
+        later.generation = 11;
+        later.wall_time_ns = 3_000_000;
+        ledger.issue(11, arm, scope);
+        ledger.complete(&later);
+        assert_eq!(
+            ledger.pending(12, arm, scope).map(|pending| pending.0),
+            Some(first.0)
+        );
+        ledger.consume();
+        assert_eq!(
+            ledger.pending(12, arm, scope).map(|pending| pending.0),
+            Some(3.0)
+        );
+        ledger.consume();
         for (cycle, target, env) in [(14, arm, scope), (11, None, scope), (11, arm, (1, 2, None))] {
             ledger.issue(10, arm, scope);
             ledger.complete(&result);

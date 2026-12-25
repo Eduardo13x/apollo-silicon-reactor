@@ -5055,10 +5055,18 @@ fn main() -> anyhow::Result<()> {
                     gpu_context_revision,
                     context_summary.map(|s| s.daemon_epoch),
                 );
-                let completed_work = rsi_receipts.take(cycle_count, issue_arm, issue_scope);
+                let pending_work = rsi_receipts.pending(cycle_count, issue_arm, issue_scope);
+                let completed_work = pending_work.map(|(cost_ms, kind, _)| (cost_ms, kind));
+                let completed_work_first = pending_work.is_some_and(|(_, _, first)| first);
                 let direct_presentation =
                     rsi_measurement::presentation(&webflow_output.mesh_events);
                 let measured = completed_work.zip(direct_presentation);
+                if measured.is_some() {
+                    // The presentation delta and the completed receipt join
+                    // once. Holding the receipt until that delta arrives stays
+                    // inside the existing three-cycle window.
+                    rsi_receipts.consume();
+                }
                 let value_metrics =
                     value_scheduler_runtime.tick(value_scheduler_tick::ValueSchedulerTickInput {
                         cycle: cycle_count,
@@ -5274,23 +5282,24 @@ fn main() -> anyhow::Result<()> {
                     && cognitive_state.adaptive.allows_optional_work();
                 // Observing a parked cycle is not a Foundry weakness: optional
                 // work did not run, so there is no miss to propose against.
-                let foundry_status =
-                    if let Some((cost_ms, _)) = completed_work.filter(|_| optional_work_allowed) {
-                        let foundry_floor_ms = rsi_runtime.foundry_cost_floor_ms();
-                        rsi_runtime.foundry_mut().observe(
-                            apollo_engine::engine::self_improvement_foundry::FoundryObservation {
-                                cycle: cycle_count,
-                                capability_revision: runtime_capability_graph.revision,
-                                continuity_allows_optional_work: true,
-                                optional_cost_ms: cost_ms,
-                                realized_value: 0.0, // No attributable utility in a single receipt.
-                                staleness: u8::from(value_metrics.world_snapshot.is_none()),
-                                min_optional_cost_ms: foundry_floor_ms,
-                            },
-                        )
-                    } else {
-                        rsi_runtime.foundry().status()
-                    };
+                let foundry_status = if let Some((cost_ms, _)) =
+                    completed_work.filter(|_| completed_work_first && optional_work_allowed)
+                {
+                    let foundry_floor_ms = rsi_runtime.foundry_cost_floor_ms();
+                    rsi_runtime.foundry_mut().observe(
+                        apollo_engine::engine::self_improvement_foundry::FoundryObservation {
+                            cycle: cycle_count,
+                            capability_revision: runtime_capability_graph.revision,
+                            continuity_allows_optional_work: true,
+                            optional_cost_ms: cost_ms,
+                            realized_value: 0.0, // No attributable utility in a single receipt.
+                            staleness: u8::from(value_metrics.world_snapshot.is_none()),
+                            min_optional_cost_ms: foundry_floor_ms,
+                        },
+                    )
+                } else {
+                    rsi_runtime.foundry().status()
+                };
                 daemon_wake_handler::mark(&mut wake_profile, "machine");
                 let rsi_clock = apollo_engine::engine::rsi::RsiClock::wall_now(cycle_count);
                 let rsi_before = rsi_runtime.checkpoint_token();
