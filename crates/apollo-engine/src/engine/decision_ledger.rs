@@ -9591,6 +9591,114 @@ mod tests {
         persist_saga_ledger(dir.path(), &loaded, &key).expect("persist restored fixed point");
     }
 
+    #[test]
+    fn saga_ledger_roundtrip_cognitive_measurement_before_attribution() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedProbability, BoundedSupportSet, CognitiveDecisionContext,
+            CognitiveIdentity, CognitiveProcessTarget, ExpectedOutcome, IntentRationale,
+            OutcomeDirection, ProcessIntent, ProposalId, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::world_state::WorldIdentity;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 4,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
+            identity,
+            intent.clone(),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+            BoundedProbability::try_new(0.80).unwrap(),
+            BoundedProbability::try_new(0.80).unwrap(),
+            Some(ProposalId::new(identity, 1)),
+        )
+        .unwrap();
+        context.stamp_materialization(80, "materialized");
+        context.stamp_admission(admission_id_for(80, "admitted"), "admitted");
+        let crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(process) = &intent
+        else {
+            panic!("boost");
+        };
+        let action = crate::engine::action_types::RootAction::BoostProcess {
+            pid: process.target.pid,
+            name: process.target.name.clone(),
+            reason: process.rationale.reason.clone(),
+            decision_reason: process.rationale.decision_reason.clone(),
+            start_sec: process.target.start_sec,
+            start_usec: process.target.start_usec,
+        };
+        let mut event = crate::engine::execute_actions::decision_event_for_root_action(
+            &action,
+            ActuatorDecisionOutcome::Applied,
+            "applied".into(),
+        );
+        event.set_cycle(10);
+        let mut events = CycleDecisionEvents::default();
+        events.push(event.with_cognitive_context(context));
+        events.stamp_execution_lineage();
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+        let pre = context_at(10, 0.20);
+        let post = context_at(13, 0.46);
+        let outcome = ObservedOutcome::measured(
+            100,
+            settled.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                0.20,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Silver,
+            ),
+        )
+        .expect("measurement");
+        assert!(ledger.attach_observed_outcome(outcome));
+        assert!(
+            ledger.attributed_outcome(settled.id).is_none(),
+            "the live ledger still holds an unattributed cognitive measurement"
+        );
+        let key = [7u8; 32];
+        persist_saga_ledger(dir.path(), &ledger, &key)
+            .expect("persist unattributed cognitive measurement");
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        persist_saga_ledger(dir.path(), &loaded, &key).expect("persist cognitive fixed point");
+    }
+
     fn lab_markov_control_issue() -> LabArmIssue {
         let origin = ExplorationOrigin {
             installation_id: 43,
