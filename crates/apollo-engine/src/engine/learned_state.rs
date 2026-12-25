@@ -869,6 +869,9 @@ impl LearnedState {
         if self.microexperiment_lab.is_none() {
             self.microexperiment_lab = previous.microexperiment_lab;
         }
+        if self.perceptual_store.is_none() {
+            self.perceptual_store = previous.perceptual_store;
+        }
         if self.reflex_matcher.is_none() {
             self.reflex_matcher = previous.reflex_matcher;
         }
@@ -2784,6 +2787,83 @@ mod tests {
         assert!(checkpoint.local_consolidator.is_some());
         assert_eq!(checkpoint.policy_aggregator_mode.as_deref(), Some("ds"));
         assert!(checkpoint.meta_cognition.unwrap().humble_mode);
+    }
+
+    #[test]
+    fn omitted_perceptual_store_survives_the_next_learned_checkpoint() {
+        use crate::engine::effectiveness_tracker::EffectivenessTracker;
+        use crate::engine::optimization_skills::SkillRegistry;
+        use crate::engine::outcome_tracker::OutcomeTracker;
+        use crate::engine::perceptual::store::{
+            PerceptualStoreMetrics, PerceptualStorePersisted, PERCEPTUAL_STORE_SCHEMA_VERSION,
+        };
+        use crate::engine::predictive_agent::SpecialistAccuracyTracker;
+        use crate::engine::signal_intelligence::SignalIntelligence;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("learned_state.json");
+        let si = SignalIntelligence::new();
+        let ot = OutcomeTracker::new();
+        let sa = SpecialistAccuracyTracker::new();
+        let sr = SkillRegistry::new();
+        let et = EffectivenessTracker::new();
+        let maint = MaintenanceState::default();
+        let store = PerceptualStorePersisted {
+            schema_version: PERCEPTUAL_STORE_SCHEMA_VERSION,
+            observations: Vec::new(),
+            metrics: PerceptualStoreMetrics {
+                ingested_total: 4,
+                stored_total: 4,
+                ..PerceptualStoreMetrics::default()
+            },
+        };
+
+        assert!(LearnedState::persist_improved(
+            &si,
+            &ot,
+            &sa,
+            &sr,
+            &et,
+            None,
+            None,
+            &path,
+            0,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &maint,
+            LearnedStateSupplement {
+                perceptual_store: Some(store.clone()),
+                ..LearnedStateSupplement::default()
+            },
+        ));
+        assert!(LearnedState::persist_improved(
+            &si,
+            &ot,
+            &sa,
+            &sr,
+            &et,
+            None,
+            None,
+            &path,
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &maint,
+            LearnedStateSupplement::default(),
+        ));
+
+        let loaded = LearnedState::load(&path).expect("learned-state checkpoint must load");
+        assert_eq!(loaded.perceptual_store, Some(store));
     }
 
     #[test]
