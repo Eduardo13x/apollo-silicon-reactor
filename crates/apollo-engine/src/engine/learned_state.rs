@@ -2867,6 +2867,81 @@ mod tests {
     }
 
     #[test]
+    fn live_process_baselines_replace_the_previous_checkpoint() {
+        use crate::engine::effectiveness_tracker::EffectivenessTracker;
+        use crate::engine::optimization_skills::SkillRegistry;
+        use crate::engine::outcome_tracker::OutcomeTracker;
+        use crate::engine::predictive_agent::SpecialistAccuracyTracker;
+        use crate::engine::process_baseline::ProcessBaselineMap;
+        use crate::engine::signal_intelligence::SignalIntelligence;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("learned_state.json");
+        let si = SignalIntelligence::new();
+        let ot = OutcomeTracker::new();
+        let sa = SpecialistAccuracyTracker::new();
+        let sr = SkillRegistry::new();
+        let et = EffectivenessTracker::new();
+        let maint = MaintenanceState::default();
+
+        let mut boot = ProcessBaselineMap::new();
+        boot.observe("boot-only", 1.0, 1.0, 1.0);
+        assert!(LearnedState::persist_improved(
+            &si,
+            &ot,
+            &sa,
+            &sr,
+            &et,
+            None,
+            None,
+            &path,
+            0,
+            None,
+            None,
+            None,
+            None,
+            Some(boot),
+            None,
+            None,
+            &maint,
+            LearnedStateSupplement::default(),
+        ));
+
+        let mut live = ProcessBaselineMap::new();
+        for _ in 0..5 {
+            live.observe("live-process", 4.0, 2.0, 0.5);
+        }
+        assert!(LearnedState::persist_improved(
+            &si,
+            &ot,
+            &sa,
+            &sr,
+            &et,
+            None,
+            None,
+            &path,
+            1,
+            None,
+            None,
+            None,
+            None,
+            Some(live.clone()),
+            None,
+            None,
+            &maint,
+            LearnedStateSupplement::default(),
+        ));
+
+        let loaded = LearnedState::load(&path).expect("learned-state checkpoint must load");
+        let baselines = loaded
+            .process_baselines
+            .expect("live process baselines must be in the checkpoint");
+        assert!(baselines.entries.contains_key("live-process"));
+        assert!(!baselines.entries.contains_key("boot-only"));
+        assert_eq!(baselines.warm_count(), live.warm_count());
+    }
+
+    #[test]
     fn local_consolidator_roundtrip() {
         let tmp = std::env::temp_dir().join(format!("apollo_local_s2_{}.json", std::process::id()));
         let seed = LearnedState {

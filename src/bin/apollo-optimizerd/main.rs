@@ -13904,6 +13904,7 @@ fn main() -> anyhow::Result<()> {
                         &companion_graph,
                         &unfreeze_decay,
                         &reflex_matcher,
+                        &energy_pid_tracker.baseline,
                         saga_authority.as_ref(),
                     );
                     // Apply ws_spike_threshold / fluidity_degraded_threshold from LearnableParams.

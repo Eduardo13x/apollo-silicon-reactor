@@ -214,6 +214,7 @@ pub fn run_learning_tick<'a>(
     companion_graph: &apollo_engine::engine::companion_graph::CompanionGraph,
     unfreeze_decay: &apollo_engine::engine::unfreeze_decay::UnfreezeDecayModel,
     reflex_matcher: &apollo_engine::engine::reflex_matcher::ReflexMatcher,
+    process_baselines: &apollo_engine::engine::process_baseline::ProcessBaselineMap,
     saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) {
     let saga_configured = saga_authority.is_some();
@@ -1013,6 +1014,10 @@ pub fn run_learning_tick<'a>(
         let companion_checkpoint = companion_graph.clone();
         let tau_checkpoint = unfreeze_decay.tau_snapshot();
         let reflex_checkpoint = reflex_matcher.clone();
+        // Restored at boot and updated every sensor tick. Omitting the map
+        // made preserve_uncollected_fields rewrite the previous checkpoint, so
+        // a crash restored the last shutdown baselines.
+        let baseline_checkpoint = process_baselines.clone();
         let arm = native_wake_epoch.and_then(|_| wake_checkpoint_trial_arm());
         let start = native_wake_epoch.map(|_| std::time::Instant::now());
         learning_pipeline.flush_remaining(
@@ -1040,7 +1045,7 @@ pub fn run_learning_tick<'a>(
             pending_trial_skill.clone(),
             Some(arousal_state.clone()),
             Some(lctx.causal_graph),
-            None, // process_baselines: persisted at shutdown via main.rs
+            Some(baseline_checkpoint),
             Some(learnable_params.clone()),
             Some(nested_learner.clone()),
             maintenance_state,
@@ -1531,6 +1536,31 @@ mod tests {
                 .unwrap_or_else(|| panic!("{needle}"));
             assert!(at > admit, "{needle} must follow checkpoint admission");
         }
+    }
+
+    #[test]
+    fn admitted_learned_checkpoint_carries_the_live_process_baselines() {
+        let daemon = include_str!("main.rs");
+        assert!(daemon.contains("&energy_pid_tracker.baseline,"));
+        let production = include_str!("learning_tick.rs")
+            .split("mod tests {")
+            .next()
+            .expect("learning tick production source");
+        assert!(
+            !production.contains("process_baselines: persisted at shutdown"),
+            "periodic commit must not leave process baselines to shutdown"
+        );
+        let admit = production
+            .find("if checkpoint_admitted {")
+            .expect("checkpoint admission");
+        let snapshot = production
+            .find("let baseline_checkpoint = process_baselines.clone();")
+            .expect("baseline snapshot at commit");
+        let persist_arg = production
+            .find("Some(baseline_checkpoint),")
+            .expect("live baselines enter the learned-state commit");
+        assert!(snapshot > admit);
+        assert!(persist_arg > snapshot);
     }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;
