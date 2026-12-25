@@ -16,7 +16,10 @@
 //! 7. **Evidence separation** — historical outcomes and power observations are not RL credit
 //! 8. **Offline evaluation** — unmeasured benchmark scores cannot train live policy
 //! 9. **Prediction** — prospective evaluation belongs to the daemon receipt boundary
-//! 10. **Periodic persist (% 100)** — flush pipeline, persist signal/state/skills, causal edge learning
+//! 10. **Periodic persist** — flush pipeline, persist signal/state/skills, causal edge learning.
+//!     Continuity sets the cadence. The staleness ceiling still commits while
+//!     persistence is withheld, and that commit carries the lab snapshot taken
+//!     at admission.
 
 use apollo_engine::collector::SystemCollector;
 use apollo_engine::collector::SystemSnapshot;
@@ -206,7 +209,7 @@ pub fn run_learning_tick<'a>(
     adaptive_intelligence: &apollo_engine::engine::adaptive_intelligence::AdaptiveIntelligence,
     local_consolidator: &LocalConsolidator,
     exploration_scheduler: &ExplorationScheduler,
-    microexperiment_lab: Option<&MicroexperimentLabPersisted>,
+    microexperiment_runtime: &crate::microexperiment_tick::MicroexperimentRuntime,
     saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
 ) {
     let saga_configured = saga_authority.is_some();
@@ -994,7 +997,11 @@ pub fn run_learning_tick<'a>(
         tracing::info!(target: "apollo.wake", cycle_count, "periodic learned checkpoint deferred during wake");
     }
     if checkpoint_admitted {
-        LEARNED_STATE_CEILING.record();
+        // Snapshot after admission. Continuity may withhold the nominal
+        // cadence, but the ceiling commit is still a learned-state write.
+        // Passing no lab here would rewrite the previous checkpoint and drop
+        // every lab observation made since the last allowed snapshot.
+        let microexperiment_lab = lab_checkpoint_at_commit(true, microexperiment_runtime);
         let arm = native_wake_epoch.and_then(|_| wake_checkpoint_trial_arm());
         let start = native_wake_epoch.map(|_| std::time::Instant::now());
         learning_pipeline.flush_remaining(
@@ -1040,11 +1047,12 @@ pub fn run_learning_tick<'a>(
                 effect_ledger: Some(apollo_engine::engine::effect_ledger::snapshot_global()),
                 cognitive_runtime: Some(cognitive_runtime.checkpoint()),
                 exploration_scheduler: Some(exploration_scheduler.persisted()),
-                microexperiment_lab: microexperiment_lab.cloned(),
+                microexperiment_lab,
                 omit_saga_json_authority: saga_configured,
                 ..LearnedStateSupplement::default()
             },
         );
+        record_checkpoint_if_committed(&LEARNED_STATE_CEILING, committed);
         let commit_end = start.map(|_| std::time::Instant::now());
         // Native WAL tombstones protect the interval between a verified XNU
         // restore and the NEXT durable LearnedState snapshot. Do not prune by
@@ -1226,6 +1234,25 @@ impl WakeCheckpointSchedule {
     }
 }
 
+/// The learned-state commit is the conservation boundary for the lab.
+/// An unadmitted cycle writes nothing. An admitted cycle, including a
+/// ceiling write while Continuity withholds the nominal cadence, carries
+/// the lab that is in memory now.
+fn lab_checkpoint_at_commit(
+    checkpoint_admitted: bool,
+    runtime: &crate::microexperiment_tick::MicroexperimentRuntime,
+) -> Option<MicroexperimentLabPersisted> {
+    checkpoint_admitted.then(|| runtime.persisted())
+}
+
+/// A failed write leaves the file stale. The ceiling clock moves only after
+/// the checkpoint reports that it landed.
+fn record_checkpoint_if_committed(ceiling: &StalenessCeiling, committed: bool) {
+    if committed {
+        ceiling.record();
+    }
+}
+
 /// The budget sets the cadence; the ceiling bounds how much a crash can cost.
 fn periodic_persistence_due(
     cycle_count: u64,
@@ -1336,6 +1363,62 @@ mod tests {
         assert!(!periodic_persistence_due(300, true, true, &ceiling));
         assert!(!periodic_persistence_due(299, false, true, &ceiling));
         assert!(!periodic_persistence_due(300, false, false, &ceiling));
+    }
+
+    #[test]
+    fn failed_learned_checkpoint_does_not_advance_the_staleness_ceiling() {
+        let ceiling = StalenessCeiling::new(90_000, 900_000);
+        assert!(ceiling.due(false));
+        record_checkpoint_if_committed(&ceiling, false);
+        assert!(
+            ceiling.due(false),
+            "a write that did not land must stay due"
+        );
+        record_checkpoint_if_committed(&ceiling, true);
+        assert!(!ceiling.due(false));
+    }
+
+    #[test]
+    fn admitted_learned_checkpoint_carries_the_lab_while_persistence_is_withheld() {
+        let daemon = include_str!("main.rs");
+        assert!(
+            !daemon.contains("then(|| microexperiment_runtime.persisted())"),
+            "main must not drop the lab snapshot before the ceiling commit"
+        );
+        assert!(daemon.contains("&microexperiment_runtime,"));
+        let production = include_str!("learning_tick.rs")
+            .split("mod tests {")
+            .next()
+            .expect("learning tick production source");
+        let admit = production
+            .find("if checkpoint_admitted {")
+            .expect("checkpoint admission");
+        let snapshot = production
+            .find("lab_checkpoint_at_commit(true, microexperiment_runtime)")
+            .expect("lab snapshot at commit");
+        let runtime = crate::microexperiment_tick::MicroexperimentRuntime::with_epoch(
+            apollo_engine::engine::exploration_scheduler::ExplorationOrigin {
+                installation_id: 7,
+                hardware: apollo_engine::engine::exploration_scheduler::HardwareIdentity {
+                    p_core_count: 4,
+                    e_core_count: 6,
+                    ram_gib: 16,
+                },
+            },
+            None,
+            1,
+        );
+        assert!(lab_checkpoint_at_commit(false, &runtime).is_none());
+        assert!(lab_checkpoint_at_commit(true, &runtime).is_some());
+        let persist = production
+            .find("LearnedState::persist_improved(")
+            .expect("learned-state commit");
+        let record = production
+            .find("record_checkpoint_if_committed(&LEARNED_STATE_CEILING, committed)")
+            .expect("ceiling advances only after the commit result");
+        assert!(snapshot > admit);
+        assert!(record > persist);
+        assert!(!production.contains("LEARNED_STATE_CEILING.record();"));
     }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;

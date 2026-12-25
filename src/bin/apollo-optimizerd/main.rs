@@ -13859,9 +13859,6 @@ fn main() -> anyhow::Result<()> {
                     if pending_trial_skill.is_some() && pending_trial_since.is_none() {
                         pending_trial_since = Some(Instant::now());
                     }
-                    let microexperiment_checkpoint = (continuity_budget.persistence_allowed
-                        && cycle_count.is_multiple_of(100))
-                    .then(|| microexperiment_runtime.persisted());
                     learning_tick::run_learning_tick(
                         &snapshot,
                         &cycle_hw_snap,
@@ -13902,7 +13899,7 @@ fn main() -> anyhow::Result<()> {
                         &cognitive_state.adaptive,
                         &local_consolidator,
                         &exploration_scheduler,
-                        microexperiment_checkpoint.as_ref(),
+                        &microexperiment_runtime,
                         saga_authority.as_ref(),
                     );
                     // Apply ws_spike_threshold / fluidity_degraded_threshold from LearnableParams.
