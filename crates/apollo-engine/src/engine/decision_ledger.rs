@@ -2530,7 +2530,12 @@ impl DecisionLedger {
             envelope.janelia_shadow_proposal = Some(proposal.clone());
             attached = true;
         }
-        for episode in self.recent.iter_mut().chain(self.episodic.iter_mut()) {
+        for episode in self
+            .recent
+            .iter_mut()
+            .chain(self.episodic.iter_mut())
+            .chain(self.learning_pending.iter_mut())
+        {
             if episode.id == id {
                 episode.envelope.janelia_shadow_proposal = Some(proposal.clone());
                 attached = true;
@@ -2553,6 +2558,7 @@ impl DecisionLedger {
         self.recent
             .iter()
             .chain(self.episodic.iter())
+            .chain(self.learning_pending.iter())
             .find(|episode| episode.id == id)
             .and_then(|episode| episode.envelope.janelia_shadow_proposal.as_ref())
     }
@@ -4380,9 +4386,15 @@ pub fn persist_saga_ledger(
     key: &super::causal_saga::Digest,
 ) -> std::io::Result<()> {
     saga_ledger_directory_ok(directory)?;
+    // Decode always runs restore normalization. Persist the fixed point of that
+    // normalization so a live ledger that has attached a measurement but has
+    // not yet attributed it can still be conserved. Normalization may complete
+    // attribution; it must not be skipped, and Silver stays Silver.
+    let mut canonical = ledger.clone();
+    canonical.normalize_restored_state();
     let frame = SagaLedgerFrame {
         domain: SAGA_LEDGER_DOMAIN.to_string(),
-        ledger: ledger.clone(),
+        ledger: canonical,
     };
     let body = super::canonical_binary::encode(&frame)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
@@ -9279,5 +9291,220 @@ mod tests {
         )
         .expect("write json");
         assert!(load_saga_ledger(dir.path(), &key).is_err());
+    }
+
+    #[test]
+    fn saga_ledger_roundtrip_after_applied_local_event() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let key = [7u8; 32];
+        let mut ledger = DecisionLedger::new();
+        ledger.seed_high_water(11_579_000);
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:editor",
+            "Editor:pid:7",
+            3,
+            ActuatorDecisionOutcome::Applied,
+            "side-bridge",
+            "applied",
+        ));
+        let settled = ledger.ingest_cycle_events(&mut events);
+        assert_eq!(settled.len(), 1);
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist applied ledger");
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.recent().len(), ledger.recent().len());
+    }
+
+    #[test]
+    fn saga_ledger_roundtrip_after_recent_capacity() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let key = [7u8; 32];
+        let mut ledger = DecisionLedger::new();
+        ledger.seed_high_water(11_579_000);
+        for cycle in 1..=80_u64 {
+            let mut events = CycleDecisionEvents::default();
+            events.push(ActuatorDecisionEvent::local(
+                "boost:editor",
+                "Editor:pid:7",
+                cycle,
+                ActuatorDecisionOutcome::Applied,
+                "side-bridge",
+                "applied",
+            ));
+            ledger.ingest_cycle_events(&mut events);
+        }
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist full recent ledger");
+    }
+
+    #[test]
+    fn saga_ledger_roundtrip_after_measured_cognitive_outcome() {
+        use crate::engine::audit_types::DecisionReason;
+        use crate::engine::cognitive_contract::{
+            admission_id_for, BoundedProbability, BoundedSupportSet, CognitiveDecisionContext,
+            CognitiveIdentity, CognitiveProcessTarget, ExpectedOutcome, IntentRationale,
+            OutcomeDirection, ProcessIntent, ProposalId, UnifiedIntent,
+        };
+        use crate::engine::rsi::GenerationId;
+        use crate::engine::world_state::WorldIdentity;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let identity = CognitiveIdentity::try_new(
+            WorldIdentity {
+                daemon_epoch: 1,
+                revision: 4,
+                capability_revision: 1,
+                ..WorldIdentity::default()
+            },
+            GenerationId(1),
+        )
+        .unwrap();
+        let intent = UnifiedIntent::ProcessBoost(ProcessIntent {
+            target: CognitiveProcessTarget::try_new(7, "Editor".into(), 10, 0).unwrap(),
+            rationale: IntentRationale {
+                reason: "interactive".into(),
+                decision_reason: DecisionReason::InteractiveFocus,
+            },
+        });
+        let mut context = CognitiveDecisionContext::try_new_scored_with_proposal(
+            identity,
+            intent.clone(),
+            BoundedSupportSet::new(),
+            ExpectedOutcome {
+                objective: ActuatorObjective::Responsiveness,
+                direction: OutcomeDirection::Improve,
+                horizon_cycles: 2,
+            },
+            BoundedProbability::try_new(0.80).unwrap(),
+            BoundedProbability::try_new(0.80).unwrap(),
+            Some(ProposalId::new(identity, 1)),
+        )
+        .unwrap();
+        context.stamp_materialization(80, "materialized");
+        context.stamp_admission(admission_id_for(80, "admitted"), "admitted");
+        let crate::engine::cognitive_contract::UnifiedIntent::ProcessBoost(process) = &intent
+        else {
+            panic!("boost");
+        };
+        let action = crate::engine::action_types::RootAction::BoostProcess {
+            pid: process.target.pid,
+            name: process.target.name.clone(),
+            reason: process.rationale.reason.clone(),
+            decision_reason: process.rationale.decision_reason.clone(),
+            start_sec: process.target.start_sec,
+            start_usec: process.target.start_usec,
+        };
+        let mut event = crate::engine::execute_actions::decision_event_for_root_action(
+            &action,
+            ActuatorDecisionOutcome::Applied,
+            "applied".into(),
+        );
+        event.set_cycle(10);
+        let mut events = CycleDecisionEvents::default();
+        events.push(event.with_cognitive_context(context));
+        events.stamp_execution_lineage();
+        let mut ledger = DecisionLedger::new();
+        let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+        let pre = context_at(10, 0.20);
+        let post = context_at(13, 0.46);
+        let outcome = ObservedOutcome::measured(
+            100,
+            settled.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 10,
+                    closed_cycle: 13,
+                    horizon_cycles: 3,
+                },
+                0.20,
+                0.93,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Silver,
+            ),
+        )
+        .expect("measurement");
+        assert!(ledger.attach_observed_outcome(outcome));
+        ledger.attribute_attached_outcomes();
+        let key = [7u8; 32];
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist measured cognitive ledger");
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert_eq!(loaded.recent().len(), ledger.recent().len());
+        assert!(loaded.learning_outcome(settled.id).is_some());
+    }
+
+    #[test]
+    fn saga_ledger_roundtrip_before_attribution() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        let mut ledger = DecisionLedger::new();
+        let mut events = CycleDecisionEvents::default();
+        events.push(ActuatorDecisionEvent::local(
+            "boost:editor",
+            "Editor:pid:7",
+            3,
+            ActuatorDecisionOutcome::Applied,
+            "side-bridge",
+            "applied",
+        ));
+        let settled = ledger.ingest_cycle_events(&mut events).remove(0);
+        let pre = context_at(3, 0.20);
+        let post = context_at(6, 0.40);
+        let outcome = ObservedOutcome::measured(
+            9,
+            settled.id,
+            TelemetryOutcomeSample::for_test(
+                &pre,
+                &post,
+                MeasurementWindow {
+                    opened_cycle: 3,
+                    closed_cycle: 6,
+                    horizon_cycles: 3,
+                },
+                0.10,
+                0.90,
+                EvidenceProvenance::ObservedLocal,
+                EvidenceTier::Silver,
+            ),
+        )
+        .expect("measurement");
+        assert!(ledger.attach_observed_outcome(outcome));
+        let key = [7u8; 32];
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist unattributed measurement");
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert!(
+            loaded.attributed_outcome(settled.id).is_some(),
+            "restore normalization must attribute a conserved measurement"
+        );
+        persist_saga_ledger(dir.path(), &loaded, &key).expect("persist restored fixed point");
     }
 }

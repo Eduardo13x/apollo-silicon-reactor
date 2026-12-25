@@ -79,6 +79,86 @@ rechazando resultados y el ledger Saga seguía sin persistir:
 Sin aprendizaje durable y sin conservación del ledger, esta etapa no puede
 cerrarse.
 
+Lectura posterior del mismo arranque, 17:08 MST, ciclo 1357:
+
+```text
+last_episode_tier silver
+last_episode_confounder_count 2
+world_model_actuator_gold_total 19567
+learning_gold_total 1002
+cognitive_rlcd_records 0
+microexperiment_blocker pair-receipt-provenance-unavailable
+microexperiment_pair_gold_total 0
+microexperiment_endpoint_contract_ready False
+continuity_state protected
+continuity_persistence_allowed False
+boosts_applied 24
+effect_ledger_reverts_total 24
+```
+
+`EXACT_LAB_PAIR_RECEIPTS_WIRED` y `PROSPECTIVE_LAB_RANDOMIZATION_READY`
+siguen en falso. El laboratorio no puede emitir Pair Gold. Las mediciones
+sin par se quedan en Silver a propósito.
+
+En el árbol local, no en el daemon instalado, hay tres correcciones:
+
+- `persist_saga_ledger` guarda el punto fijo de la normalización de restore.
+  Una medición adjunta y todavía no atribuida ya no rompe el APCB.
+- Una medición que no es Gold autoritativo no se publica como Gold. El
+  resultado medido permanece en el ledger. Eso no crea aprendizaje durable.
+- La propuesta Janelia se copia también a `learning_pending`.
+
+Verificación local posterior a esas correcciones:
+
+```text
+cargo test -p apollo-engine --lib -- --test-threads=1
+test result: ok. 4210 passed; 0 failed; 9 ignored
+
+cargo test --bin apollo-optimizerd -- --test-threads=1
+test result: ok. 727 passed; 0 failed; 2 ignored
+
+cargo test -p apollo-engine --test janelia_ledger_seam -- --test-threads=1
+test result: ok. 4 passed; 0 failed
+```
+
+Lectura del mismo daemon instalado, pid 1723, a las 17:20 MST, ciclo 2091:
+
+```text
+last_cycle_at 2026-12-25T00:20:32.731543Z
+last_episode_tier silver
+world_model_actuator_gold_total 19567
+learning_gold_total 1002
+world_model_causal_actuator_gold_total 0
+cognitive_rlcd_records 0
+microexperiment_blocker pair-receipt-provenance-unavailable
+microexperiment_pair_gold_total 0
+continuity_state protected
+continuity_persistence_allowed False
+boosts_applied 34
+effect_ledger_reverts_total 34
+rsi.active_generation 0
+rsi.promotion_blocker replay
+```
+
+En `/var/log/apollo-optimizer.out.log`, desde el arranque
+`2026-12-24T23:43:09Z`, el binario instalado seguía rechazando la
+publicación y fallando la conservación:
+
+```text
+gold_reject 38431
+unique_gold_ids 34
+apcb_fail 907
+silver_refuse 0
+last_gold 2026-12-25T00:20:26.381125Z decision_id=11580922 error="unverified Gold lineage"
+last_apcb 2026-12-25T00:20:26.375090Z error=typed binary noncanonical representation
+```
+
+`silver_refuse` es 0 porque el mensaje nuevo no está en el binario
+instalado. El binario instalado no incluye esas correcciones. Hace falta
+autorización explícita para desplegar y volver a medir. Aunque el
+reintento Silver se detenga, Pair Gold sigue en 0 y RLCD sigue en 0. Esta
+etapa no puede cerrarse.
+
 ## No afirmado
 
 Este documento no afirma mejora de AIS, reproducción de los papers,

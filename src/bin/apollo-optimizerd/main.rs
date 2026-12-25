@@ -14598,6 +14598,22 @@ fn main() -> anyhow::Result<()> {
                                 );
                                 continue;
                             }
+                            if !authoritative_gold && saga_authority.is_some() {
+                                // Unpaired measurements are Silver by design.
+                                // Publishing them as Gold fails closed and
+                                // retries forever. Durable learning stays shut
+                                // until Pair Gold exists; the measured outcome
+                                // remains in the ledger.
+                                tracing::warn!(
+                                    decision_id = decision_id.0,
+                                    tier = ?evidence.tier,
+                                    "non-authoritative measured evidence; durable Gold publication refused"
+                                );
+                                if decision_ledger.acknowledge_learning(decision_id) {
+                                    telemetry_medallion.acknowledge_learning_evidence(decision_id);
+                                }
+                                continue;
+                            }
                             if authoritative_gold {
                                 response =
                                     decision_ledger.learning_outcome(decision_id).and_then(|o| {
