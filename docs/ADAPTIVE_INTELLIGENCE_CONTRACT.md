@@ -88,7 +88,7 @@ the criteria that certify its own evolution.
 | Later live restore after a shadow accept | A shadow accept can still be undone when later prediction error rises past the reorganization baseline |
 | RL, causal-graph, and freeze-intelligence weights | Those subsystems are already debiased or safety-gated; scaling them here would duplicate MetaCognition or touch freeze authority |
 | `increase-exploration` as an actuator | Opening an exploration arm would loosen an existing gate |
-| Production observation of this layer | No deploy in this campaign; live daemon evidence is still required |
+| Production observation of this layer | The installed daemon now publishes adaptive metrics. Durable learning and ledger conservation are still failing, so this layer is not closed. See `docs/ADAPTIVE_STAGE_RECONCILIATION.md`. |
 | Paper benchmarks | The cited PDFs that returned 403 were not reproduced |
 
 ## Papers consulted
