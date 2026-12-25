@@ -559,9 +559,8 @@ pub fn process_request(req: DaemonRequest, state: &SharedState) -> DaemonRespons
         }
         DaemonRequest::Doctor => {
             let caps = detect_capabilities_with_write_probes();
-            // Doctor runs live write probes for memorystatus_control and
-            // task_for_pid to confirm the kernel API write paths actually work.
-            // Read-only checks (sysctl, swap, VM stats) remain passive.
+            // Doctor has no consumed durable saga permit, so memorystatus and
+            // task_for_pid write probes stay skipped. Read-only checks remain.
             let (
                 reactor_mode,
                 reactor_health,

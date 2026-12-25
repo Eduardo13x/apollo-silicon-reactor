@@ -182,7 +182,8 @@ const TASK_QOS_OWNER: &str = "acceleration lease: interactive task QoS";
 const NICE_OWNER: &str = "acceleration lease: nice fallback";
 // A retained task port does NOT survive daemon crash as an exact preimage.
 // Keep the TaskQoS/IO lanes withheld until per-flavor fsynced undo+replay
-// exists; NICE retains its independent reversible WAL path below.
+// exists. A new NICE write also needs a consumed durable saga permit; the
+// reversible WAL alone does not authorize it. Owned NICE restores remain.
 pub(super) const ACCEL_NATIVE_TASK_AND_IO_WAL_READY: bool = false;
 
 fn acceleration_native_veto_reason(
@@ -209,6 +210,7 @@ fn acceleration_native_slot_conflict(
 ) -> bool {
     live_owned || !admit(std::slice::from_ref(effect), birth)
 }
+#[cfg(test)]
 const LEASE_NICE: i32 = -2;
 const REFLEX_REASONING_CADENCE_CYCLES: u64 = 2;
 const COMPANION_ATTENTION_MIN_SCORE: f32 = 0.35;
@@ -1564,40 +1566,9 @@ fn write_nice(pid: u32, value: i32) -> std::io::Result<()> {
     }
 }
 
+#[cfg(test)]
 fn nice_fallback_target(prior: i32) -> Option<i32> {
     (prior >= 0).then_some(LEASE_NICE)
-}
-
-fn apply_nice_fallback(pid: u32, birth: (u64, u64)) -> std::io::Result<Option<i32>> {
-    let prior = read_nice(pid)?;
-    // Respect an existing priority boost from macOS, the app, or another
-    // Apollo producer. This fallback is intentionally much milder than the
-    // legacy -10 boost and always restores the exact captured value.
-    let Some(target) = nice_fallback_target(prior) else {
-        return Ok(None);
-    };
-    apollo_engine::engine::effect_ledger::arm_native_undo_prewrite_global(
-        apollo_engine::engine::effect_ledger::AppliedEffect::Nice { pid, prior },
-        birth,
-        NICE_OWNER,
-    )?;
-    if apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth {
-        return Err(std::io::Error::other(
-            "PID birth changed after durable NICE prewrite",
-        ));
-    }
-    write_nice(pid, target)?;
-    if apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth
-        || read_nice(pid).ok() != Some(target)
-        || apollo_engine::engine::daemon_helpers::pid_start_time(pid) != birth
-    {
-        // A real write may have happened; do NOT cancel prewrite rollback or
-        // publish Applied on an unknown/mismatched independent native read.
-        return Err(std::io::Error::other(
-            "NICE XNU readback unknown; durable undo retained",
-        ));
-    }
-    Ok(Some(prior))
 }
 
 fn member_role_bonus(name: &str, reason: InteractionReason) -> f64 {
@@ -2190,35 +2161,19 @@ fn acquire_acceleration_lease(
             ));
             None
         } else {
-            match apply_nice_fallback(candidate.pid, birth) {
-                Ok(prior) => {
-                    decision_events.push(acceleration_member_event(
-                        candidate.pid,
-                        &candidate.name,
-                        AccelerationMemberEffect::Nice,
-                        cycle,
-                        if prior.is_some() {
-                            ActuatorDecisionOutcome::Applied
-                        } else {
-                            ActuatorDecisionOutcome::NoOp
-                        },
-                        "nice fallback evaluated",
-                    ));
-                    prior
-                }
-                Err(error) => {
-                    nice_failures = nice_failures.saturating_add(1);
-                    decision_events.push(acceleration_member_event(
-                        candidate.pid,
-                        &candidate.name,
-                        AccelerationMemberEffect::Nice,
-                        cycle,
-                        ActuatorDecisionOutcome::Failed,
-                        format!("nice fallback failed: {error}"),
-                    ));
-                    None
-                }
-            }
+            // A new nice boost is a kernel write. This producer has no
+            // consumed durable saga permit, so the write fails closed.
+            // A previously owned nice value is still restored on lease end.
+            let _ = birth;
+            decision_events.push(acceleration_member_event(
+                candidate.pid,
+                &candidate.name,
+                AccelerationMemberEffect::Nice,
+                cycle,
+                ActuatorDecisionOutcome::Blocked,
+                "durable-saga-nice-authorization-required",
+            ));
+            None
         };
         nice_fallbacks = nice_fallbacks.saturating_add(u64::from(prior_nice.is_some()));
         if let Some(guard) = task_slot_guard {
@@ -4679,6 +4634,30 @@ mod interaction_qos_tests {
         assert_eq!(nice_fallback_target(10), Some(-2));
         assert_eq!(nice_fallback_target(-1), None);
         assert_eq!(nice_fallback_target(-10), None);
+    }
+
+    #[test]
+    fn new_nice_writes_require_durable_saga_authorization() {
+        let production = include_str!("daemon_cycle_tail.rs")
+            .split("mod tests {")
+            .next()
+            .expect("cycle tail production source");
+        let apply = production
+            .split("} else if !lane_admission.nice {")
+            .nth(1)
+            .expect("nice admission branch")
+            .split("nice_fallbacks = nice_fallbacks.saturating_add")
+            .next()
+            .expect("nice apply ends before the fallback counter");
+        assert!(apply.contains("durable-saga-nice-authorization-required"));
+        assert!(
+            !apply.contains("write_nice") && !apply.contains("setpriority"),
+            "a new nice write must not run without a saga permit"
+        );
+        assert!(
+            production.contains("let restored = write_nice(member.pid, prior);"),
+            "lease end must still restore a nice value this producer owns"
+        );
     }
 }
 
