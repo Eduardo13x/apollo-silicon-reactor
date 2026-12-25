@@ -505,6 +505,9 @@ impl MicroexperimentEndpointAdapter {
         if episode.id.0 == 0 {
             return Err(EndpointReject::IncompleteMetadata);
         }
+        if let Some(result) = self.bind_lab_qos_restoration(episode, cycle) {
+            return result;
+        }
         // An uncatalogued family is not a mismatch: most decisions in a cycle
         // are simply outside the experiment catalog. Only a key that names a
         // catalogued family can be a genuine identity failure.
@@ -620,6 +623,90 @@ impl MicroexperimentEndpointAdapter {
             natural_observation,
             exact_receipt,
         )
+    }
+
+    /// QoS Lab treatment stays unbound on Applied alone. The authenticated
+    /// restore child closes the arm under the original Applied DecisionId.
+    fn bind_lab_qos_restoration(
+        &mut self,
+        episode: &ResolvedDecisionEpisode,
+        cycle: u64,
+    ) -> Option<Result<(), EndpointReject>> {
+        let issued = episode.envelope.lab_issuer.as_ref()?;
+        if issued.family != ActuatorFamily::InteractionQos || issued.arm != ArmKind::Treatment {
+            return None;
+        }
+        let receipt = episode.envelope.receipt.as_ref()?;
+        if !matches!(
+            receipt.disposition,
+            ExecutionDisposition::Reverted
+                | ExecutionDisposition::Failed
+                | ExecutionDisposition::NoOp
+        ) && episode.envelope.hierarchy.parent.is_none()
+        {
+            return None;
+        }
+        let parent = episode.envelope.hierarchy.parent?;
+        let source = receipt
+            .attribution
+            .as_ref()
+            .and_then(|attribution| match attribution {
+                ReceiptAttribution::Local { source } => Some(source.as_str()),
+                _ => None,
+            });
+        let witnessed = source.is_some_and(|source| {
+            crate::engine::lab_pair_proof::witnessed_lab_qos_restoration(
+                issued,
+                source,
+                &receipt.detail,
+                receipt.disposition,
+            )
+        });
+        if !issued.valid()
+            || issued.origin != self.origin
+            || issued.daemon_epoch != self.epoch
+            || parent.0 == 0
+            || parent == episode.id
+            || !witnessed
+            || receipt.disposition != ExecutionDisposition::Reverted
+            || episode.envelope.ledger_correlation
+                != Some(issued.correlation.ledger_correlation_id())
+            || episode.envelope.action_key != issued.action_key
+            || receipt.observed_cycle <= issued.issued_cycle
+            || receipt.observed_cycle >= issued.issued_cycle.saturating_add(issued.horizon_cycles)
+            || receipt.observed_cycle > issued.expires_cycle
+            || cycle < receipt.observed_cycle
+        {
+            return Some(Err(EndpointReject::InvalidExperimental));
+        }
+        let Some(index) = self.outstanding.iter().position(|arm| {
+            !arm.observe_only
+                && arm.arm == ArmKind::Treatment
+                && arm.family == ActuatorFamily::InteractionQos
+                && arm.pair_id == issued.pair_id
+                && arm.issuer_correlation == Some(issued.correlation)
+                && arm.action_key == issued.action_key
+                && arm.action_class == issued.action_class
+                && arm.context == issued.context
+                && arm.treatment_arm == issued.treatment_arm
+                && arm.stratum_hash == issued.stratum_hash
+                && arm.issued_cycle == issued.issued_cycle
+                && u64::from(arm.horizon_cycles) == issued.horizon_cycles
+                && arm.expires_after_cycle == issued.expires_cycle
+                && cycle <= arm.expires_after_cycle
+        }) else {
+            return Some(Err(EndpointReject::InvalidExperimental));
+        };
+        Some(self.bind_outstanding(
+            index,
+            parent.0,
+            receipt.observed_cycle,
+            ExecutionClosure::Applied,
+            RollbackClosure::Succeeded,
+            cycle,
+            false,
+            true,
+        ))
     }
 
     fn remember_natural_decision(&mut self, episode: &ResolvedDecisionEpisode) {

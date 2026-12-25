@@ -1585,6 +1585,139 @@ fn mismatched_lab_witness_cannot_fall_back_to_shadow_natural_baseline() {
     assert_eq!(adapter.outstanding_len(), 2);
 }
 
+#[test]
+fn qos_lab_treatment_binds_only_after_authenticated_rollback() {
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    let mut catalogued = qos_candidate(2);
+    catalogued.horizon_cycles = 30;
+    catalogued.washout_cycles = 3;
+    open_pair(&mut lab, qos_candidate(1));
+    open_pair(&mut lab, catalogued);
+    let treatment = lab
+        .issue_ready_arms(10, PairGates::healthy_enabled())
+        .into_iter()
+        .find(|directive| directive.arm == ArmKind::Treatment)
+        .expect("second pair assigned treatment first");
+    let witness = LabArmIssue::from_directive(&treatment, origin(), 7, LabPhase::Active)
+        .expect("issued Lab QoS treatment");
+    let mut ledger = DecisionLedger::new();
+    let mut applied_events = CycleDecisionEvents::default();
+    applied_events.push(
+        ActuatorDecisionEvent::local(
+            treatment.action_key.clone(),
+            "pid:4242",
+            treatment.issued_cycle,
+            ActuatorDecisionOutcome::Applied,
+            "acceleration-lease",
+            "lab treatment: acceleration attempted",
+        )
+        .with_correlation(witness.correlation.ledger_correlation_id())
+        .with_lab_issuer(Some(witness.clone()), false),
+    );
+    let applied = ledger.ingest_cycle_events(&mut applied_events).remove(0);
+
+    let mut adapter = adapter_with_live_path(1);
+    adapter.register_directives(std::slice::from_ref(&treatment), treatment.issued_cycle);
+    adapter.observe_episodes(std::slice::from_ref(&applied), treatment.issued_cycle);
+    assert!(
+        adapter.drain_new_bindings().is_empty(),
+        "Applied alone must not close a QoS Lab treatment"
+    );
+    assert_eq!(adapter.outstanding_len(), 1);
+
+    let mut restore_events = CycleDecisionEvents::default();
+    restore_events.push(
+        ActuatorDecisionEvent::local(
+            treatment.action_key.clone(),
+            "pid:4242",
+            treatment.issued_cycle + 1,
+            ActuatorDecisionOutcome::Reverted,
+            "acceleration-lease",
+            "lab treatment: rollback 1/1 effects; identity_skips=0",
+        )
+        .with_correlation(witness.correlation.ledger_correlation_id())
+        .with_lab_restoration(Some(witness), Some(applied.id)),
+    );
+    let restore = ledger.ingest_cycle_events(&mut restore_events).remove(0);
+    assert_eq!(restore.envelope.hierarchy.parent, Some(applied.id));
+    adapter.observe_episodes(std::slice::from_ref(&restore), treatment.issued_cycle + 1);
+    let binding = adapter.drain_new_bindings();
+    assert_eq!(binding.len(), 1);
+    assert_eq!(binding[0].decision_id, applied.id.0);
+    assert!(binding[0]
+        .experience_pair_arm(7, treatment.issued_cycle + 1)
+        .is_some());
+
+    adapter.observe_utilities(
+        &[EndpointUtilitySample {
+            decision_id: applied.id.0,
+            utility_micros: 100_000,
+            resolved_cycle: treatment.complete_not_before_cycle,
+            confounded: false,
+        }],
+        treatment.complete_not_before_cycle,
+    );
+    let ready = adapter.drain_ready();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].endpoint.decision_id, applied.id.0);
+    assert_eq!(ready[0].endpoint.rollback, RollbackClosure::Succeeded);
+}
+
+#[test]
+fn qos_lab_partial_rollback_does_not_bind_the_treatment_arm() {
+    let mut lab = MicroexperimentLab::cold_start(origin());
+    let mut catalogued = qos_candidate(2);
+    catalogued.horizon_cycles = 30;
+    catalogued.washout_cycles = 3;
+    open_pair(&mut lab, qos_candidate(1));
+    open_pair(&mut lab, catalogued);
+    let treatment = lab
+        .issue_ready_arms(10, PairGates::healthy_enabled())
+        .into_iter()
+        .find(|directive| directive.arm == ArmKind::Treatment)
+        .expect("second pair assigned treatment first");
+    let witness = LabArmIssue::from_directive(&treatment, origin(), 7, LabPhase::Active)
+        .expect("issued Lab QoS treatment");
+    let mut ledger = DecisionLedger::new();
+    let mut applied_events = CycleDecisionEvents::default();
+    applied_events.push(
+        ActuatorDecisionEvent::local(
+            treatment.action_key.clone(),
+            "pid:4242",
+            treatment.issued_cycle,
+            ActuatorDecisionOutcome::Applied,
+            "acceleration-lease",
+            "lab treatment: acceleration attempted",
+        )
+        .with_correlation(witness.correlation.ledger_correlation_id())
+        .with_lab_issuer(Some(witness.clone()), false),
+    );
+    let applied = ledger.ingest_cycle_events(&mut applied_events).remove(0);
+    let mut adapter = adapter_with_live_path(1);
+    adapter.register_directives(std::slice::from_ref(&treatment), treatment.issued_cycle);
+    adapter.observe_episodes(std::slice::from_ref(&applied), treatment.issued_cycle);
+    let _ = adapter.drain_new_bindings();
+
+    let mut restore_events = CycleDecisionEvents::default();
+    restore_events.push(
+        ActuatorDecisionEvent::local(
+            treatment.action_key.clone(),
+            "pid:4242",
+            treatment.issued_cycle + 1,
+            ActuatorDecisionOutcome::Failed,
+            "acceleration-lease",
+            "lab treatment: rollback 0/1 effects; identity_skips=0",
+        )
+        .with_correlation(witness.correlation.ledger_correlation_id())
+        .with_lab_restoration(Some(witness), Some(applied.id)),
+    );
+    let failed = ledger.ingest_cycle_events(&mut restore_events).remove(0);
+    adapter.observe_episodes(std::slice::from_ref(&failed), treatment.issued_cycle + 1);
+    assert!(adapter.drain_new_bindings().is_empty());
+    assert_eq!(adapter.outstanding_len(), 1);
+    assert_eq!(adapter.counters().invalid_experimental, 2);
+}
+
 /// A genuine key mismatch must remain visible rather than being absorbed as
 /// routine traffic — this is the counter that would have caught the original
 /// `markov:cache-only` vs `markov_prewarm:predicted_app` break.
