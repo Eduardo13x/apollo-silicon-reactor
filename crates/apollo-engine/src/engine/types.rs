@@ -3339,6 +3339,25 @@ pub struct RuntimeMetrics {
     pub stage_persist_avg_ms: f64,
     #[serde(default)]
     pub stage_persist_max_ms: f64,
+    /// Último costo de persistir el ledger Saga. No es autoridad de aprendizaje.
+    #[serde(default)]
+    pub saga_persist_normalize_ms: f64,
+    #[serde(default)]
+    pub saga_persist_encode_ms: f64,
+    #[serde(default)]
+    pub saga_persist_verify_ms: f64,
+    #[serde(default)]
+    pub saga_persist_disk_auth_ms: f64,
+    #[serde(default)]
+    pub saga_persist_hmac_ms: f64,
+    #[serde(default)]
+    pub saga_persist_write_sync_ms: f64,
+    #[serde(default)]
+    pub saga_persist_body_bytes: u64,
+    #[serde(default)]
+    pub saga_persist_reused_proof: bool,
+    #[serde(default)]
+    pub saga_persist_rewrote: bool,
     /// Phase 0c REASON sub-stage split (2026-05-10).
     #[serde(default)]
     pub stage_reason_signal_avg_ms: f64,

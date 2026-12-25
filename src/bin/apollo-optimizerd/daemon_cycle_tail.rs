@@ -4686,6 +4686,16 @@ pub(super) fn publish_completed_stages(
     metrics.stage_learn_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Learn));
     metrics.stage_persist_avg_ms = to_avg_ms(lf.drain_stage_total_ns(CycleStage::Persist));
     metrics.stage_persist_max_ms = ns_to_ms(lf.drain_stage_max_ns(CycleStage::Persist));
+    let saga_cost = apollo_engine::engine::decision_ledger::last_saga_persist_cost();
+    metrics.saga_persist_normalize_ms = ns_to_ms(saga_cost.normalize_ns);
+    metrics.saga_persist_encode_ms = ns_to_ms(saga_cost.encode_ns);
+    metrics.saga_persist_verify_ms = ns_to_ms(saga_cost.verify_ns);
+    metrics.saga_persist_disk_auth_ms = ns_to_ms(saga_cost.disk_auth_ns);
+    metrics.saga_persist_hmac_ms = ns_to_ms(saga_cost.hmac_ns);
+    metrics.saga_persist_write_sync_ms = ns_to_ms(saga_cost.write_sync_ns);
+    metrics.saga_persist_body_bytes = saga_cost.body_bytes;
+    metrics.saga_persist_reused_proof = saga_cost.reused_proof;
+    metrics.saga_persist_rewrote = saga_cost.rewrote;
     // REASON sub-stages (Phase 0c).
     metrics.stage_reason_signal_avg_ms =
         to_avg_ms(lf.drain_stage_total_ns(CycleStage::ReasonSignalTick));

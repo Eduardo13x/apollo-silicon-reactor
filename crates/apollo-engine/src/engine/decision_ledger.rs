@@ -1,6 +1,8 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use serde::de::{Error as DeError, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -4419,6 +4421,115 @@ fn confirmed_local_empirical_action(envelope: &DecisionEnvelope) -> bool {
 
 const SAGA_LEDGER_FILE: &str = "decision-ledger.apcb";
 const SAGA_LEDGER_DOMAIN: &str = "apollo-decision-ledger-v1";
+const MAX_VERIFIED_LEDGER_PROOFS: usize = 8;
+
+/// Costo de la última persistencia Saga. No autoriza ni omite verificación.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SagaPersistCost {
+    pub normalize_ns: u64,
+    pub encode_ns: u64,
+    pub verify_ns: u64,
+    pub disk_auth_ns: u64,
+    pub hmac_ns: u64,
+    pub write_sync_ns: u64,
+    pub body_bytes: u64,
+    pub reused_proof: bool,
+    pub rewrote: bool,
+}
+
+struct VerifiedSagaProof {
+    directory: std::path::PathBuf,
+    key: super::causal_saga::Digest,
+    body: Vec<u8>,
+}
+
+fn saga_proof_cache() -> &'static Mutex<Vec<VerifiedSagaProof>> {
+    static CACHE: OnceLock<Mutex<Vec<VerifiedSagaProof>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn last_saga_persist_slot() -> &'static Mutex<SagaPersistCost> {
+    static LAST: OnceLock<Mutex<SagaPersistCost>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(SagaPersistCost::default()))
+}
+
+pub fn last_saga_persist_cost() -> SagaPersistCost {
+    *last_saga_persist_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn store_saga_persist_cost(cost: SagaPersistCost) {
+    *last_saga_persist_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = cost;
+}
+
+fn elapsed_ns(started: Instant) -> u64 {
+    started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64
+}
+
+fn cached_proof_matches(
+    directory: &std::path::Path,
+    key: &super::causal_saga::Digest,
+    body: &[u8],
+) -> bool {
+    let cache = saga_proof_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.iter().any(|proof| {
+        proof.directory == directory && proof.key == *key && proof.body.as_slice() == body
+    })
+}
+
+fn remember_verified_proof(
+    directory: &std::path::Path,
+    key: &super::causal_saga::Digest,
+    body: &[u8],
+) {
+    let mut cache = saga_proof_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = cache.iter_mut().find(|proof| proof.directory == directory) {
+        existing.key = *key;
+        existing.body = body.to_vec();
+        return;
+    }
+    if cache.len() >= MAX_VERIFIED_LEDGER_PROOFS {
+        cache.remove(0);
+    }
+    cache.push(VerifiedSagaProof {
+        directory: directory.to_path_buf(),
+        key: *key,
+        body: body.to_vec(),
+    });
+}
+
+fn forget_verified_proof(directory: &std::path::Path) {
+    let mut cache = saga_proof_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.retain(|proof| proof.directory != directory);
+}
+
+/// El archivo durable autentica el mismo cuerpo que la prueba en memoria.
+/// Un archivo ausente, histórico o alterado no reutiliza la prueba.
+fn durable_ledger_matches(
+    directory: &std::path::Path,
+    key: &super::causal_saga::Digest,
+    body: &[u8],
+) -> bool {
+    let target = directory.join(SAGA_LEDGER_FILE);
+    let Ok(bytes) = std::fs::read(&target) else {
+        return false;
+    };
+    if bytes.first() == Some(&b'{') || bytes.len() < 32 {
+        return false;
+    }
+    let (stored, tag) = bytes.split_at(bytes.len() - 32);
+    stored == body && super::causal_saga::hmac(key, stored).as_slice() == tag
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SagaLedgerFrame {
@@ -4456,45 +4567,80 @@ fn saga_ledger_directory_ok(directory: &std::path::Path) -> std::io::Result<()> 
 /// Persist the DecisionLedger that Outcome publication consumes.
 /// HMAC authenticates the local APCB frame. It is not rollback-resistant
 /// external authority.
+///
+/// Proof reuse is allowed only when the newly encoded canonical body is
+/// identical to a body that already passed the typed decode round-trip, and
+/// the durable file still authenticates those exact bytes. Any delta takes
+/// the full verification path. Reuse does not publish knowledge or grant
+/// execution authority.
 pub fn persist_saga_ledger(
     directory: &std::path::Path,
     ledger: &DecisionLedger,
     key: &super::causal_saga::Digest,
 ) -> std::io::Result<()> {
     saga_ledger_directory_ok(directory)?;
+    let mut cost = SagaPersistCost::default();
     // Decode always runs restore normalization. Persist the fixed point of that
     // normalization so a live ledger that has attached a measurement but has
     // not yet attributed it can still be conserved. Normalization may complete
     // attribution; it must not be skipped, and Silver stays Silver.
+    let normalize_started = Instant::now();
     let mut canonical = ledger.clone();
     canonical.normalize_restored_state();
     let frame = SagaLedgerFrame {
         domain: SAGA_LEDGER_DOMAIN.to_string(),
         ledger: canonical,
     };
+    cost.normalize_ns = elapsed_ns(normalize_started);
+    let encode_started = Instant::now();
     let body = super::canonical_binary::encode(&frame)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-    match super::canonical_binary_decode::decode::<SagaLedgerFrame>(&body) {
-        Ok(decoded) if decoded.domain == SAGA_LEDGER_DOMAIN => {}
-        Ok(_) => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "saga ledger domain rejected",
-            ));
-        }
-        Err(error) => {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
-        }
+    cost.encode_ns = elapsed_ns(encode_started);
+    cost.body_bytes = body.len() as u64;
+
+    let disk_started = Instant::now();
+    let disk_matches = durable_ledger_matches(directory, key, &body);
+    cost.disk_auth_ns = elapsed_ns(disk_started);
+    if disk_matches && cached_proof_matches(directory, key, &body) {
+        cost.reused_proof = true;
+        cost.rewrote = false;
+        store_saga_persist_cost(cost);
+        return Ok(());
     }
+
+    let verify_started = Instant::now();
+    let verified = match super::canonical_binary_decode::decode::<SagaLedgerFrame>(&body) {
+        Ok(decoded) if decoded.domain == SAGA_LEDGER_DOMAIN => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "saga ledger domain rejected",
+        )),
+        Err(error) => Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error)),
+    };
+    cost.verify_ns = elapsed_ns(verify_started);
+    if let Err(error) = verified {
+        forget_verified_proof(directory);
+        store_saga_persist_cost(cost);
+        return Err(error);
+    }
+
+    let hmac_started = Instant::now();
     let mut bytes = body.clone();
     bytes.extend_from_slice(&super::causal_saga::hmac(key, &body));
+    cost.hmac_ns = elapsed_ns(hmac_started);
+    let write_started = Instant::now();
     let target = directory.join(SAGA_LEDGER_FILE);
     let mut temp = tempfile::NamedTempFile::new_in(directory)?;
     use std::io::Write;
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(&target).map_err(|error| error.error)?;
-    std::fs::File::open(directory)?.sync_all()
+    std::fs::File::open(directory)?.sync_all()?;
+    cost.write_sync_ns = elapsed_ns(write_started);
+    cost.rewrote = true;
+    remember_verified_proof(directory, key, &body);
+    store_saga_persist_cost(cost);
+    Ok(())
 }
 
 /// Load the saga DecisionLedger. Historic JSON is rejected and never recertified.
@@ -4536,7 +4682,7 @@ pub fn load_saga_ledger(
 #[cfg(test)]
 mod tests {
     use super::{
-        coordinated_action_event, load_saga_ledger, persist_saga_ledger,
+        coordinated_action_event, last_saga_persist_cost, load_saga_ledger, persist_saga_ledger,
         sanitized_observed_outcome, select_reconstructed_pending, ActuatorDecisionEvent,
         ActuatorDecisionOutcome, AdviserContribution, BinaryPredictionTarget, CandidateAlternative,
         CycleDecisionEvents, DecisionEnvelope, DecisionId, DecisionLedger, DecisionLifecycle,
@@ -9697,6 +9843,111 @@ mod tests {
             .expect("load")
             .expect("present");
         persist_saga_ledger(dir.path(), &loaded, &key).expect("persist cognitive fixed point");
+    }
+
+    fn saga_tempdir() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().expect("tempdir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("chmod");
+        }
+        dir
+    }
+
+    #[test]
+    fn unchanged_saga_ledger_reuses_verified_proof_without_rewrite() {
+        let dir = saga_tempdir();
+        let key = [7u8; 32];
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            proposed_cycle: 3,
+            ..DecisionProposal::default()
+        });
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("first persist");
+        let first = last_saga_persist_cost();
+        assert!(first.rewrote);
+        assert!(!first.reused_proof);
+        assert!(first.verify_ns > 0);
+        let before = std::fs::read(dir.path().join(SAGA_LEDGER_FILE)).expect("read");
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("second persist");
+        let second = last_saga_persist_cost();
+        assert!(second.reused_proof);
+        assert!(!second.rewrote);
+        assert_eq!(second.verify_ns, 0);
+        let after = std::fs::read(dir.path().join(SAGA_LEDGER_FILE)).expect("read again");
+        assert_eq!(before, after);
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert!(loaded.pending(id).is_some());
+    }
+
+    #[test]
+    fn changed_saga_ledger_takes_full_verification() {
+        let dir = saga_tempdir();
+        let key = [9u8; 32];
+        let mut ledger = DecisionLedger::new();
+        ledger.propose(DecisionProposal {
+            proposed_cycle: 1,
+            ..DecisionProposal::default()
+        });
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist first");
+        let second = ledger.propose(DecisionProposal {
+            proposed_cycle: 2,
+            ..DecisionProposal::default()
+        });
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist changed");
+        let cost = last_saga_persist_cost();
+        assert!(!cost.reused_proof);
+        assert!(cost.rewrote);
+        assert!(cost.verify_ns > 0);
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert!(loaded.pending(second).is_some());
+    }
+
+    #[test]
+    fn corrupted_durable_ledger_cannot_reuse_proof() {
+        let dir = saga_tempdir();
+        let key = [3u8; 32];
+        let mut ledger = DecisionLedger::new();
+        let id = ledger.propose(DecisionProposal {
+            proposed_cycle: 4,
+            ..DecisionProposal::default()
+        });
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist");
+        let path = dir.path().join(SAGA_LEDGER_FILE);
+        let mut bytes = std::fs::read(&path).expect("read");
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("corrupt");
+        assert!(load_saga_ledger(dir.path(), &key).is_err());
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("repair from live ledger");
+        let cost = last_saga_persist_cost();
+        assert!(!cost.reused_proof);
+        assert!(cost.rewrote);
+        assert!(cost.verify_ns > 0);
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load repaired")
+            .expect("present");
+        assert!(loaded.pending(id).is_some());
+    }
+
+    #[test]
+    fn reused_saga_proof_does_not_promote_silver_or_skip_domain_check() {
+        let dir = saga_tempdir();
+        let key = [5u8; 32];
+        let ledger = DecisionLedger::new();
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("persist empty");
+        persist_saga_ledger(dir.path(), &ledger, &key).expect("reuse");
+        assert!(last_saga_persist_cost().reused_proof);
+        let loaded = load_saga_ledger(dir.path(), &key)
+            .expect("load")
+            .expect("present");
+        assert!(loaded.recent().is_empty());
     }
 
     fn lab_markov_control_issue() -> LabArmIssue {
