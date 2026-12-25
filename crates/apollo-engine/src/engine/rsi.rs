@@ -910,6 +910,9 @@ pub struct RsiRuntime {
     survival_health_ok: bool,
     /// Diagnostic only. Not persisted and not a window.
     canary_hold: String,
+    /// Live capability graph revision. Not persisted: boot rebinds it
+    /// before Foundry rebuild so a cycle number is never stored as revision.
+    capability_revision: u64,
 }
 
 impl Default for RsiRuntime {
@@ -958,6 +961,7 @@ impl RsiRuntime {
             dream_admission_allowed: false,
             survival_health_ok: true,
             canary_hold: String::new(),
+            capability_revision: 1,
         }
     }
 
@@ -976,8 +980,13 @@ impl RsiRuntime {
     }
 
     pub fn set_discovery_context(&mut self, scope: DreamScope, allowed: bool) {
+        self.capability_revision = scope.capability_revision;
         self.dream_admission_allowed = allowed && self.enabled;
         self.dream.set_context(scope, self.dream_admission_allowed);
+    }
+
+    fn foundry_capability_revision(&self) -> u64 {
+        self.capability_revision
     }
 
     /// All producers are queried before admission so Foundry cannot hide JEPA.
@@ -1081,6 +1090,7 @@ impl RsiRuntime {
     }
 
     fn rebuild_foundry_advisories(&mut self) {
+        let capability_revision = self.foundry_capability_revision();
         for candidate in &self.candidates {
             if let Some(artifact) = candidate.artifact.as_ref() {
                 if let Some(family) = artifact.surface.foundry_family() {
@@ -1089,18 +1099,20 @@ impl RsiRuntime {
                         family,
                         candidate.proposal.proposed_delta,
                         candidate.proposal.created_cycle,
-                        1,
+                        capability_revision,
                     );
                 }
             }
         }
     }
 
-    /// Restore Shadow advisories. A missing or corrupt checkpoint keeps the
-    /// advisories rebuilt from RSI artifacts and grants no authority.
+    /// Restore Shadow advisories. A missing or corrupt checkpoint rebuilds
+    /// from RSI artifacts at the live capability revision and grants no
+    /// authority. A valid checkpoint keeps the revision it conserved.
     pub fn restore_foundry_checkpoint(&mut self, path: &Path) {
-        if let Ok(foundry) = SelfImprovementFoundry::load(path) {
-            self.foundry = foundry;
+        match SelfImprovementFoundry::load(path) {
+            Ok(foundry) => self.foundry = foundry,
+            Err(_) => self.foundry = SelfImprovementFoundry::default(),
         }
         self.rebuild_foundry_advisories();
     }
@@ -1589,7 +1601,7 @@ impl RsiRuntime {
                             family,
                             proposal.proposed_delta,
                             clock.cycle,
-                            clock.cycle,
+                            self.foundry_capability_revision(),
                         );
                     }
                     artifact
@@ -1623,7 +1635,7 @@ impl RsiRuntime {
                 family,
                 proposal.proposed_delta,
                 clock.cycle,
-                clock.cycle,
+                self.foundry_capability_revision(),
             ) {
                 Ok(advisory) => CandidateArtifact::parameter(
                     proposal.candidate_id.0,
@@ -1697,7 +1709,7 @@ impl RsiRuntime {
                 .unwrap_or(ImprovementFamily::OptionalCadence),
             proposed_delta: self.candidates[index].proposal.proposed_delta,
             created_cycle: self.candidates[index].proposal.created_cycle,
-            capability_revision: 1,
+            capability_revision: self.foundry_capability_revision(),
         };
         let verdict = self.foundry.evaluate_replay(&advisory, &safe);
         self.candidates[index].replay = Some(verdict);
@@ -4327,6 +4339,65 @@ mod tests {
         rejected.restore_foundry_checkpoint(&path);
         assert_eq!(rejected.foundry().status().candidates, 0);
         assert_eq!(rejected.active_generation(), GenerationId(0));
+    }
+
+    #[test]
+    fn materialized_foundry_advisory_keeps_the_live_capability_revision() {
+        let mut runtime = RsiRuntime::new();
+        runtime.set_discovery_context(
+            DreamScope {
+                installation_id: 7,
+                capability_revision: 9,
+                hardware: crate::engine::telemetry_medallion::HardwareRegime {
+                    p_core_count: 4,
+                    e_core_count: 6,
+                    ram_gib: 16,
+                },
+            },
+            true,
+        );
+        let id = runtime
+            .ingest_proposal(foundry_proposal(20, -0.10), clock(20))
+            .unwrap();
+        assert_eq!(
+            runtime.materialize(id, clock(21), None).unwrap(),
+            RsiLifecycle::Materializing
+        );
+        let advisory = runtime
+            .foundry()
+            .candidates()
+            .iter()
+            .find(|candidate| candidate.id == id.0)
+            .expect("materialize must record the foundry advisory");
+        assert_eq!(advisory.capability_revision, 9);
+        assert_ne!(advisory.capability_revision, 21);
+
+        let dir = tempfile::tempdir().unwrap();
+        let rsi_path = dir.path().join("rsi.json");
+        runtime.persist_atomic(&rsi_path).unwrap();
+        let mut restored = RsiRuntime::load(&rsi_path).unwrap();
+        restored.set_discovery_context(
+            DreamScope {
+                installation_id: 7,
+                capability_revision: 9,
+                hardware: crate::engine::telemetry_medallion::HardwareRegime {
+                    p_core_count: 4,
+                    e_core_count: 6,
+                    ram_gib: 16,
+                },
+            },
+            true,
+        );
+        restored.restore_foundry_checkpoint(&dir.path().join("missing-foundry.json"));
+        let rebuilt = restored
+            .foundry()
+            .candidates()
+            .iter()
+            .find(|candidate| candidate.id == id.0)
+            .expect("a missing foundry checkpoint must rebuild the advisory");
+        assert_eq!(rebuilt.capability_revision, 9);
+        assert!(!restored.foundry().status().applied);
+        assert_eq!(restored.active_generation(), GenerationId(0));
     }
 
     fn stutter_episode(cycle: u64) -> ReplayEpisode {

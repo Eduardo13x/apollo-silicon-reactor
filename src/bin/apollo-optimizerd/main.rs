@@ -2509,6 +2509,17 @@ fn main() -> anyhow::Result<()> {
             // Replay samples stay out of the authority token. A failed cache
             // write stays pending so the next cycle can conserve the episodes.
             let mut rsi_replay_checkpoint_pending = false;
+            // Foundry rebuild must see the live capability revision. A cycle
+            // number is not a revision, and a missing checkpoint must not
+            // rekey restored advisories to 1.
+            rsi_runtime.set_discovery_context(
+                apollo_engine::engine::dream_replay::DreamScope {
+                    installation_id: installation_id.0,
+                    capability_revision: runtime_capability_graph.revision,
+                    hardware: hierarchy_hardware,
+                },
+                false,
+            );
             // Foundry advisories are Shadow knowledge. A corrupt checkpoint is
             // ignored; restored candidates still cannot apply or promote.
             rsi_runtime.restore_foundry_checkpoint(Path::new(foundry_state_path()));
@@ -16338,6 +16349,9 @@ mod tests {
             .split("#[cfg(test)]")
             .next()
             .expect("production source");
+        let revision = production
+            .find("Foundry rebuild must see the live capability revision.")
+            .expect("boot must bind the live capability revision before rebuild");
         let restore = production
             .find("rsi_runtime.restore_foundry_checkpoint(Path::new(foundry_state_path()))")
             .expect("boot must restore the Shadow foundry checkpoint");
@@ -16350,7 +16364,7 @@ mod tests {
         let shutdown = production
             .find("shutdown foundry checkpoint failed")
             .expect("shutdown must conserve foundry advisories");
-        assert!(restore < observe && observe < persist && persist < shutdown);
+        assert!(revision < restore && restore < observe && observe < persist && persist < shutdown);
     }
     use apollo_engine::collector::ProcessStats;
     use std::collections::HashSet;
