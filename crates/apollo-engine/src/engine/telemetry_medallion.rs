@@ -1564,6 +1564,10 @@ struct LabUtilityWindow {
     /// never certifies Lab PairId or any RootAction broker ACK.
     owner_issue: Option<CanaryArmIssue>,
     owner_events: Option<Vec<ActuatorDecisionEvent>>,
+    /// Lab PairId issuer, distinct from MicroCanary. Bound before the owner
+    /// acts. A correlation alone cannot stand in for this witness.
+    lab_owner_issue: Option<crate::engine::lab_pair_proof::LabArmIssue>,
+    lab_owner_events: Option<Vec<ActuatorDecisionEvent>>,
 }
 
 /// A physical host VM acquisition belonging to a real Source6 publication,
@@ -1574,6 +1578,56 @@ pub struct LabPreactionPhysicalSource {
     pub source_id: SourceId,
     pub generation: u64,
     pub sampled_at: Instant,
+}
+
+/// Lab Markov arm report. The Lab issuer is not a MicroCanary issue, and a
+/// canary detail string cannot witness a Lab arm.
+fn lab_owner_report_matches(
+    issue: &crate::engine::lab_pair_proof::LabArmIssue,
+    events: &[ActuatorDecisionEvent],
+) -> bool {
+    if issue.family != ActuatorFamily::MarkovPrewarm
+        || !issue.valid()
+        || events.is_empty()
+        || events.len() > crate::engine::decision_ledger::MAX_CYCLE_DECISION_EVENTS
+    {
+        return false;
+    }
+    let roots: Vec<_> = events
+        .iter()
+        .filter(|event| event.proposal.lab_issuer.as_ref() == Some(issue))
+        .collect();
+    if roots.len() != 1 {
+        return false;
+    }
+    let root = roots[0];
+    if root.proposal.action_key != issue.action_key
+        || root.proposal.proposed_cycle != issue.issued_cycle
+        || root.observed_cycle != issue.issued_cycle
+        || root.correlation_id != Some(issue.correlation.ledger_correlation_id())
+        || !matches!(&root.attribution,
+            ReceiptAttribution::Local { source } if source == "focus-markov")
+    {
+        return false;
+    }
+    match issue.arm {
+        crate::engine::microexperiment_lab::ArmKind::Control => {
+            root.outcome == ActuatorDecisionOutcome::Blocked
+                && root.proposal.lab_holdout_honoured
+                && root.detail == "lab deliberate control: admitted prewarm withheld"
+                && events.len() == 1
+        }
+        crate::engine::microexperiment_lab::ArmKind::Treatment => {
+            root.outcome == ActuatorDecisionOutcome::Applied
+                && !root.proposal.lab_holdout_honoured
+                && root
+                    .detail
+                    .strip_prefix("coalition_members=")
+                    .and_then(|rest| rest.split_whitespace().next())
+                    .and_then(|count| count.parse::<usize>().ok())
+                    .is_some_and(|count| count > 0)
+        }
+    }
 }
 
 /// Strict owner-local Markov cache report. This function does NOT infer a
@@ -3504,14 +3558,18 @@ impl TelemetryMedallion {
                 continue;
             }
             let exact_owned_markov_treatment = window.opened_cycle == cycle
-                && window.owner_issue.as_ref().is_some_and(|issue| {
+                && (window.owner_issue.as_ref().is_some_and(|issue| {
                     issue.family == ActuatorFamily::MarkovPrewarm
                         && issue.treatment
                         && window.owner_events.is_some()
-                });
+                }) || window.lab_owner_issue.as_ref().is_some_and(|issue| {
+                    issue.family == ActuatorFamily::MarkovPrewarm
+                        && issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+                        && window.lab_owner_events.is_some()
+                }));
             let owner_report_missing = window.opened_cycle == cycle
-                && window.owner_issue.is_some()
-                && window.owner_events.is_none();
+                && ((window.owner_issue.is_some() && window.owner_events.is_none())
+                    || (window.lab_owner_issue.is_some() && window.lab_owner_events.is_none()));
             if independently_competing
                 || owner_report_missing
                 || external_deltas.markov_applied != u64::from(exact_owned_markov_treatment)
@@ -5998,15 +6056,28 @@ impl TelemetryMedallion {
             } else {
                 &[]
             };
+            let lab_own = if window.opened_cycle == cycle {
+                window.lab_owner_events.as_deref().unwrap_or_default()
+            } else {
+                &[]
+            };
             // Compare exact event payloads one-by-one, not an action prefix,
             // family, PID or temporal proximity. An extra identical event is
             // not silently swallowed: it must be counted as a competitor.
             let mut found = vec![false; own.len()];
+            let mut lab_found = vec![false; lab_own.len()];
             let foreign_mutation = events.as_slice().iter().any(|event| {
                 if let Some((index, _)) = own.iter().enumerate().find(|(index, candidate)| {
                     !found[*index] && same_markov_physical_receipt(candidate, event)
                 }) {
                     found[index] = true;
+                    false
+                } else if let Some((index, _)) = lab_own
+                    .iter()
+                    .enumerate()
+                    .find(|(index, candidate)| !lab_found[*index] && *candidate == event)
+                {
+                    lab_found[index] = true;
                     false
                 } else {
                     is_mutation(event)
@@ -6017,6 +6088,9 @@ impl TelemetryMedallion {
                 || (window.opened_cycle == cycle
                     && window.owner_issue.is_some()
                     && (window.owner_events.is_none() || found.iter().any(|seen| !seen)))
+                || (window.opened_cycle == cycle
+                    && window.lab_owner_issue.is_some()
+                    && (window.lab_owner_events.is_none() || lab_found.iter().any(|seen| !seen)))
             {
                 window.contaminated = true;
             }
@@ -6257,8 +6331,63 @@ impl TelemetryMedallion {
             issued_at: Some(before_action_at),
             owner_issue: None,
             owner_events: None,
+            lab_owner_issue: None,
+            lab_owner_events: None,
         });
         true
+    }
+
+    /// Pre-action window for one Lab-issued Markov arm. The key is the Lab
+    /// correlation until the Ledger mints the DecisionId. Opening grants no
+    /// actuation and does not unlock Pair Gold.
+    pub fn open_lab_issuer_preaction(
+        &mut self,
+        issue: &crate::engine::lab_pair_proof::LabArmIssue,
+        epoch: u64,
+        before_action_at: Instant,
+    ) -> bool {
+        if !issue.valid()
+            || issue.family != ActuatorFamily::MarkovPrewarm
+            || issue.daemon_epoch != epoch
+            || !self.open_lab_utility_window_preaction(
+                issue.correlation.ledger_correlation_id(),
+                issue.family,
+                issue.horizon_cycles,
+                issue.issued_cycle,
+                epoch,
+                before_action_at,
+            )
+        {
+            return false;
+        }
+        if let Some(window) = self.lab_windows.back_mut() {
+            window.lab_owner_issue = Some(issue.clone());
+        }
+        true
+    }
+
+    /// The Markov owner reports the terminal Lab arm after the real operation.
+    /// A missing or mismatched report contaminates the window.
+    pub fn witness_lab_owner_events(&mut self, events: &CycleDecisionEvents, cycle: u64) -> bool {
+        let Some(window) = self
+            .lab_windows
+            .iter_mut()
+            .find(|window| window.opened_cycle == cycle && window.lab_owner_issue.is_some())
+        else {
+            return false;
+        };
+        let accepted = window.lab_owner_events.is_none()
+            && events.dropped_total() == 0
+            && window
+                .lab_owner_issue
+                .as_ref()
+                .is_some_and(|issue| lab_owner_report_matches(issue, events.as_slice()));
+        if accepted {
+            window.lab_owner_events = Some(events.as_slice().to_vec());
+        } else {
+            window.contaminated = true;
+        }
+        accepted
     }
 
     /// Explicit A/B issuer provenance, not a generic same-cycle numeric key.
@@ -6390,6 +6519,8 @@ impl TelemetryMedallion {
             issued_at: None,
             owner_issue: None,
             owner_events: None,
+            lab_owner_issue: None,
+            lab_owner_events: None,
         });
         true
     }
@@ -9615,6 +9746,208 @@ mod tests {
         });
         medallion.censor_lab_windows_from_cycle_events(&tampered, 1);
         assert!(medallion.lab_windows.front().unwrap().contaminated);
+    }
+
+    fn lab_markov_issue(treatment: bool) -> crate::engine::lab_pair_proof::LabArmIssue {
+        let origin = crate::engine::exploration_scheduler::ExplorationOrigin {
+            installation_id: 43,
+            hardware: crate::engine::exploration_scheduler::HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 4,
+                ram_gib: 8,
+            },
+        };
+        let mut lab = crate::engine::microexperiment_lab::MicroexperimentLab::cold_start(origin);
+        lab.force_phase_for_test(crate::engine::microexperiment_lab::LabPhase::Canary);
+        lab.propose(
+            crate::engine::microexperiment_lab::PairCandidate {
+                sequence: 8,
+                origin,
+                family: ActuatorFamily::MarkovPrewarm,
+                action_class: crate::engine::exploration_scheduler::ActionClass::MarkovPredictedApp,
+                treatment_arm:
+                    crate::engine::exploration_scheduler::ExplorationArm::MarkovCacheOnly,
+                context: crate::engine::exploration_scheduler::ExplorationContext::Background,
+                action_key: "markov_prewarm:predicted_app".into(),
+                stratum_hash: 99,
+                horizon_cycles: 120,
+                washout_cycles: 3,
+                minimum_effect_micros: 500,
+            },
+            crate::engine::microexperiment_lab::PairGates::healthy_enabled(),
+        )
+        .unwrap();
+        let gates = crate::engine::microexperiment_lab::PairGates::healthy_enabled();
+        let first = lab.issue_ready_arms(1, gates).remove(0);
+        let directive = if treatment {
+            assert_eq!(
+                first.arm,
+                crate::engine::microexperiment_lab::ArmKind::Control
+            );
+            // The complement is issued only after the control horizon and washout.
+            // This fixture needs a treatment issuer, so open the pair on a lab
+            // whose first issued arm is already the treatment role.
+            let mut treatment_lab =
+                crate::engine::microexperiment_lab::MicroexperimentLab::cold_start(origin);
+            treatment_lab
+                .force_phase_for_test(crate::engine::microexperiment_lab::LabPhase::Canary);
+            treatment_lab
+                .propose(
+                    crate::engine::microexperiment_lab::PairCandidate {
+                        sequence: 8,
+                        origin,
+                        family: ActuatorFamily::MarkovPrewarm,
+                        action_class:
+                            crate::engine::exploration_scheduler::ActionClass::MarkovPredictedApp,
+                        treatment_arm:
+                            crate::engine::exploration_scheduler::ExplorationArm::MarkovCacheOnly,
+                        context:
+                            crate::engine::exploration_scheduler::ExplorationContext::Background,
+                        action_key: "markov_prewarm:predicted_app".into(),
+                        stratum_hash: 99,
+                        horizon_cycles: 120,
+                        washout_cycles: 3,
+                        minimum_effect_micros: 500,
+                    },
+                    gates,
+                )
+                .unwrap();
+            treatment_lab
+                .propose(
+                    crate::engine::microexperiment_lab::PairCandidate {
+                        sequence: 9,
+                        origin,
+                        family: ActuatorFamily::MarkovPrewarm,
+                        action_class:
+                            crate::engine::exploration_scheduler::ActionClass::MarkovPredictedApp,
+                        treatment_arm:
+                            crate::engine::exploration_scheduler::ExplorationArm::MarkovCacheOnly,
+                        context:
+                            crate::engine::exploration_scheduler::ExplorationContext::Background,
+                        action_key: "markov_prewarm:predicted_app".into(),
+                        stratum_hash: 100,
+                        horizon_cycles: 120,
+                        washout_cycles: 3,
+                        minimum_effect_micros: 500,
+                    },
+                    gates,
+                )
+                .unwrap();
+            treatment_lab
+                .issue_ready_arms(1, gates)
+                .into_iter()
+                .find(|directive| {
+                    directive.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+                })
+                .expect("second pair issues treatment first")
+        } else {
+            first
+        };
+        crate::engine::lab_pair_proof::LabArmIssue::from_directive(
+            &directive,
+            origin,
+            42,
+            crate::engine::microexperiment_lab::LabPhase::Canary,
+        )
+        .expect("mutable Markov directive")
+    }
+
+    fn lab_markov_receipts(
+        issue: &crate::engine::lab_pair_proof::LabArmIssue,
+    ) -> CycleDecisionEvents {
+        let mut events = CycleDecisionEvents::default();
+        let treatment = issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment;
+        if treatment {
+            events.push(ActuatorDecisionEvent::local(
+                "markov_prewarm:cache",
+                "Editor:pid:42",
+                issue.issued_cycle,
+                ActuatorDecisionOutcome::Applied,
+                "focus-markov",
+                "cache_bytes=4096",
+            ));
+        }
+        events.push(
+            ActuatorDecisionEvent::local(
+                "markov_prewarm:predicted_app",
+                "Editor",
+                issue.issued_cycle,
+                if treatment {
+                    ActuatorDecisionOutcome::Applied
+                } else {
+                    ActuatorDecisionOutcome::Blocked
+                },
+                "focus-markov",
+                if treatment {
+                    "coalition_members=1 cache_bytes=4096 conflict_skips=0"
+                } else {
+                    "lab deliberate control: admitted prewarm withheld"
+                },
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_lab_issuer(Some(issue.clone()), !treatment),
+        );
+        events
+    }
+
+    fn open_lab_owner_fixture(
+        treatment: bool,
+    ) -> (
+        TelemetryMedallion,
+        crate::engine::lab_pair_proof::LabArmIssue,
+    ) {
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        let now = Instant::now();
+        assert!(capture_preaction_fixture(
+            &mut medallion,
+            &runtime,
+            1,
+            now - Duration::from_millis(2),
+            now
+        ));
+        let issue = lab_markov_issue(treatment);
+        assert_eq!(issue.issued_cycle, 1);
+        assert!(medallion.open_lab_issuer_preaction(&issue, 42, Instant::now()));
+        (medallion, issue)
+    }
+
+    #[test]
+    fn lab_markov_owner_report_is_distinct_from_canary_and_missing_report_contaminates() {
+        for treatment in [true, false] {
+            let (mut medallion, issue) = open_lab_owner_fixture(treatment);
+            let owner = lab_markov_receipts(&issue);
+            assert!(medallion.witness_lab_owner_events(&owner, 1));
+            medallion.censor_lab_windows_from_cycle_events(&owner, 1);
+            assert!(!medallion.lab_windows.front().unwrap().contaminated);
+            let mut runtime = healthy_runtime();
+            runtime.daemon_epoch = 42;
+            runtime.markov_prewarm_applied = u64::from(treatment);
+            observe(&mut medallion, 1, &ExecuteOutcomes::default(), &runtime);
+            assert!(
+                !medallion.lab_windows.front().unwrap().contaminated,
+                "exactly owned Lab {treatment} is not a competing action"
+            );
+        }
+
+        let (mut medallion, issue) = open_lab_owner_fixture(false);
+        let mut canary_detail = lab_markov_receipts(&issue);
+        canary_detail.for_each_event_mut(|event| {
+            event.detail = "micro-canary deliberate control: admitted prewarm withheld".into();
+        });
+        assert!(!medallion.witness_lab_owner_events(&canary_detail, 1));
+        assert!(medallion.lab_windows.front().unwrap().contaminated);
+
+        let (mut missing, _) = open_lab_owner_fixture(true);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        runtime.markov_prewarm_applied = 1;
+        observe(&mut missing, 1, &ExecuteOutcomes::default(), &runtime);
+        assert!(
+            missing.lab_windows.front().unwrap().contaminated,
+            "a Lab treatment without its owner report stays contaminated"
+        );
     }
 
     #[test]

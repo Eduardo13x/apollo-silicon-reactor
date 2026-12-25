@@ -11239,6 +11239,7 @@ fn main() -> anyhow::Result<()> {
                     ));
                     (actions, 0, 0)
                 };
+                let medallion_windows = std::cell::RefCell::new(&mut telemetry_medallion);
                 let mut prewarm = daemon_markov_tick::apply_pending_prewarm(
                     markov_pending_prewarm,
                     admitted_markov_prewarm_context.as_ref(),
@@ -11259,13 +11260,22 @@ fn main() -> anyhow::Result<()> {
                         req.experiment_id == req.issue.experiment_id
                             && req.served_ledger_id == req.issue.correlation.ledger_correlation_id()
                             && req.horizon_cycles == req.issue.horizon_cycles
-                            && telemetry_medallion.open_markov_canary_preaction(
+                            && medallion_windows.borrow_mut().open_markov_canary_preaction(
                                 &req.issue,
                                 continuity_daemon_epoch,
                                 Instant::now(),
                             )
                     },
+                    microexperiment_runtime.outstanding_markov_lab_issue(cycle_count),
+                    |issue| {
+                        medallion_windows.borrow_mut().open_lab_issuer_preaction(
+                            issue,
+                            continuity_daemon_epoch,
+                            Instant::now(),
+                        )
+                    },
                 );
+                drop(medallion_windows);
                 if let Some(lease) = prewarm.lease.take() {
                     debug_assert!(last_markov_prethaw.is_none());
                     last_markov_prethaw = Some(lease);
@@ -11340,6 +11350,7 @@ fn main() -> anyhow::Result<()> {
                     &prewarm.owner_member_births,
                     cycle_count,
                 );
+                telemetry_medallion.witness_lab_owner_events(&prewarm_events, cycle_count);
                 cycle_decision_events.extend_buffer(&prewarm_events);
                 {
                     let rlcd = cognitive_runtime.rlcd_summary();
@@ -14956,7 +14967,23 @@ fn main() -> anyhow::Result<()> {
                 // Bind utility to the issuer's exact local DecisionId receipt
                 // BEFORE asking MicroCanary to close an arm. The journal is an
                 // independent provenance gate; Gold remains disabled.
-                microexperiment_runtime.observe_utilities(&microexperiment_utilities, cycle_count);
+                // Canary windows stay keyed by correlation. Lab proof and the
+                // endpoint adapter key the minted DecisionId.
+                microexperiment_runtime
+                    .observe_canary_utilities(&microexperiment_utilities, cycle_count);
+                let lab_utilities: Vec<_> = microexperiment_utilities
+                    .iter()
+                    .map(|sample| {
+                        let mut sample = *sample;
+                        if let Some(decision_id) =
+                            decision_ledger.decision_id_for_lab_correlation(sample.decision_id)
+                        {
+                            sample.decision_id = decision_id.0;
+                        }
+                        sample
+                    })
+                    .collect();
+                microexperiment_runtime.observe_lab_utilities(&lab_utilities, cycle_count);
                 // Journal can censor a *previously completed* physical pair
                 // when an original receipt later conflicts. Revoke its exact
                 // MicroCanary sequential confidence before admitting any new

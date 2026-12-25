@@ -2820,6 +2820,42 @@ impl DecisionLedger {
         self.pending.len()
     }
 
+    /// Exact Lab issuer join: one ledger DecisionId for one issued correlation.
+    /// A bare correlation, or two envelopes claiming it, is not a measurement key.
+    pub fn decision_id_for_lab_correlation(
+        &self,
+        ledger_correlation_id: u64,
+    ) -> Option<DecisionId> {
+        if ledger_correlation_id == 0 {
+            return None;
+        }
+        let mut found = None;
+        let mut consider = |id: DecisionId, envelope: &DecisionEnvelope| {
+            let Some(issue) = envelope.lab_issuer.as_ref() else {
+                return;
+            };
+            if envelope.ledger_correlation != Some(ledger_correlation_id)
+                || issue.correlation.ledger_correlation_id() != ledger_correlation_id
+            {
+                return;
+            }
+            found = Some(match found {
+                None => id,
+                Some(existing) if existing == id => existing,
+                Some(_) => DecisionId(0),
+            });
+        };
+        for episode in self
+            .recent
+            .iter()
+            .chain(self.episodic.iter())
+            .chain(self.learning_pending.iter())
+        {
+            consider(episode.id, &episode.envelope);
+        }
+        found.filter(|id| id.0 != 0)
+    }
+
     pub fn pending_for_correlation(&self, correlation_id: u64) -> Option<DecisionId> {
         self.pending_correlations
             .get(&correlation_id)
@@ -4472,7 +4508,14 @@ mod tests {
         MAX_PREDICTIONS, MAX_RECENT_DECISIONS, SAGA_LEDGER_FILE,
     };
     use crate::engine::credit_assignment::{attribute, AttributionConfidence};
-    use crate::engine::exploration_scheduler::ProbeCorrelation;
+    use crate::engine::exploration_scheduler::{
+        ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin, HardwareIdentity,
+        ProbeCorrelation,
+    };
+    use crate::engine::lab_pair_proof::LabArmIssue;
+    use crate::engine::microexperiment_lab::{
+        ArmKind, LabPhase, MicroexperimentLab, PairCandidate, PairGates,
+    };
     use crate::engine::survival_evolution::SafeActionClass;
     use crate::engine::telemetry_medallion::{
         ActuatorFamily, ActuatorObjective, EvidenceProvenance, EvidenceTier,
@@ -9506,5 +9549,102 @@ mod tests {
             "restore normalization must attribute a conserved measurement"
         );
         persist_saga_ledger(dir.path(), &loaded, &key).expect("persist restored fixed point");
+    }
+
+    fn lab_markov_control_issue() -> LabArmIssue {
+        let origin = ExplorationOrigin {
+            installation_id: 43,
+            hardware: HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 4,
+                ram_gib: 8,
+            },
+        };
+        let mut lab = MicroexperimentLab::cold_start(origin);
+        lab.force_phase_for_test(LabPhase::Canary);
+        lab.propose(
+            PairCandidate {
+                sequence: 8,
+                origin,
+                family: ActuatorFamily::MarkovPrewarm,
+                action_class: ActionClass::MarkovPredictedApp,
+                treatment_arm: ExplorationArm::MarkovCacheOnly,
+                context: ExplorationContext::Background,
+                action_key: "markov_prewarm:predicted_app".into(),
+                stratum_hash: 99,
+                horizon_cycles: 120,
+                washout_cycles: 3,
+                minimum_effect_micros: 500,
+            },
+            PairGates::healthy_enabled(),
+        )
+        .unwrap();
+        let directive = lab
+            .issue_ready_arms(10, PairGates::healthy_enabled())
+            .into_iter()
+            .next()
+            .expect("canary lab issues one Markov arm");
+        assert_eq!(directive.arm, ArmKind::Control);
+        LabArmIssue::from_directive(&directive, origin, 778, LabPhase::Canary)
+            .expect("mutable Markov directive carries a Lab issuer")
+    }
+
+    fn ingest_lab_control(
+        ledger: &mut DecisionLedger,
+        issue: &LabArmIssue,
+        attach_issuer: bool,
+        target: &str,
+    ) -> DecisionId {
+        let mut event = ActuatorDecisionEvent::local(
+            issue.action_key.clone(),
+            target,
+            issue.issued_cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "focus-markov",
+            "lab deliberate control: admitted prewarm withheld",
+        )
+        .with_correlation(issue.correlation.ledger_correlation_id());
+        if attach_issuer {
+            event = event.with_lab_issuer(Some(issue.clone()), true);
+        }
+        let mut events = CycleDecisionEvents::default();
+        events.push(event);
+        ledger.ingest_cycle_events(&mut events).remove(0).id
+    }
+
+    #[test]
+    fn lab_correlation_resolves_only_one_issuer_bound_decision() {
+        let issue = lab_markov_control_issue();
+        let correlation = issue.correlation.ledger_correlation_id();
+        let mut ledger = DecisionLedger::new();
+
+        assert_eq!(ledger.decision_id_for_lab_correlation(0), None);
+        assert_eq!(ledger.decision_id_for_lab_correlation(correlation), None);
+
+        let bare = ingest_lab_control(&mut ledger, &issue, false, "Editor");
+        assert_ne!(bare.0, correlation);
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            None,
+            "a correlation without the Lab issuer is not a measurement key"
+        );
+
+        let bound = ingest_lab_control(&mut ledger, &issue, true, "Safari");
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            Some(bound)
+        );
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation.wrapping_add(1)),
+            None
+        );
+
+        let duplicate = ingest_lab_control(&mut ledger, &issue, true, "Mail");
+        assert_ne!(duplicate, bound);
+        assert_eq!(
+            ledger.decision_id_for_lab_correlation(correlation),
+            None,
+            "two Lab envelopes claiming one correlation are not a measurement key"
+        );
     }
 }

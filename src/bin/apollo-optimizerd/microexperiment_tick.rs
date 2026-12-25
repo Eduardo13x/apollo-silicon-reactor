@@ -7,7 +7,7 @@ use apollo_engine::engine::exploration_pair::{CompletedExplorationPair, Experime
 use apollo_engine::engine::exploration_scheduler::{
     ActionClass, ExplorationArm, ExplorationContext, ExplorationOrigin,
 };
-use apollo_engine::engine::lab_pair_proof::{LabPairProof, LabPairProofStatus};
+use apollo_engine::engine::lab_pair_proof::{LabArmIssue, LabPairProof, LabPairProofStatus};
 use apollo_engine::engine::micro_canary::MicroCanary;
 use apollo_engine::engine::microexperiment_actions::{
     canonical_action_key, family_horizon_cycles, CanonicalAction,
@@ -189,6 +189,9 @@ pub struct MicroexperimentRuntime {
     /// rechecked after every journal mutation. Old epochs cannot rearm.
     accepted_arm_witnesses: VecDeque<AcceptedArmWitness>,
     newly_revoked: VecDeque<ExperimentId>,
+    /// Mutable Lab arms issued this cycle. Empty while the receipt gates stay
+    /// closed, and empty for Shadow directives.
+    issued_lab_arms: Vec<LabArmIssue>,
     /// What happened to every opportunity this boot, by disposition and cause.
     /// Boot-scoped on purpose: it answers "why is nothing opening right now",
     /// and a total carried across restarts would blur the answer.
@@ -381,6 +384,7 @@ impl MicroexperimentRuntime {
             started_at: Instant::now(),
             accepted_arm_witnesses,
             newly_revoked: VecDeque::new(),
+            issued_lab_arms: Vec::new(),
         }
     }
 
@@ -398,12 +402,38 @@ impl MicroexperimentRuntime {
 
     /// Feed measured outcomes for decisions already bound to an arm.
     pub fn observe_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
+        self.observe_canary_utilities(samples, cycle);
+        self.observe_lab_utilities(samples, cycle);
+    }
+
+    /// MicroCanary windows are keyed by the pre-decision correlation.
+    pub fn observe_canary_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
         self.pair_receipt_journal.observe_utilities(samples, cycle);
         if !samples.is_empty() {
             self.reconcile_consumed_journal_receipts();
         }
+    }
+
+    /// Lab proof and the endpoint adapter measure the minted DecisionId.
+    pub fn observe_lab_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
         self.lab_pair_proof.observe_utilities(samples, cycle);
         self.adapter.observe_utilities(samples, cycle);
+    }
+
+    /// One mutable Markov arm the owner may serve this cycle. Closed receipt
+    /// gates, Shadow, QoS and a stale issue cycle all return none.
+    pub fn outstanding_markov_lab_issue(&self, cycle: u64) -> Option<LabArmIssue> {
+        if !EXACT_LAB_PAIR_RECEIPTS_WIRED || !PROSPECTIVE_LAB_RANDOMIZATION_READY {
+            return None;
+        }
+        let mut found = self.issued_lab_arms.iter().filter(|issue| {
+            issue.family == ActuatorFamily::MarkovPrewarm
+                && issue.issued_cycle == cycle
+                && issue.action_key == "markov_prewarm:predicted_app"
+                && issue.valid()
+        });
+        let issue = found.next()?.clone();
+        found.next().is_none().then_some(issue)
     }
 
     /// A MicroCanary arm may close only with its independent typed journal
@@ -551,6 +581,9 @@ impl MicroexperimentRuntime {
     }
 
     pub fn tick(&mut self, input: MicroexperimentTickInput<'_>) -> MicroexperimentTickOutput {
+        // A previous cycle's Lab arm must not survive an early return or a
+        // closed receipt gate. The actuator reads this only after tick.
+        self.issued_lab_arms.clear();
         self.pair_receipt_journal.expire(input.cycle);
         self.lab_pair_proof.expire(input.cycle);
         let gates = input.pair_gates();
@@ -686,6 +719,23 @@ impl MicroexperimentRuntime {
 
         // The adapter only ever observes arms the lab actually issued, and
         // forgets everything the lab already resolved.
+        self.issued_lab_arms =
+            if EXACT_LAB_PAIR_RECEIPTS_WIRED && PROSPECTIVE_LAB_RANDOMIZATION_READY {
+                output
+                    .directives
+                    .iter()
+                    .filter_map(|directive| {
+                        LabArmIssue::from_directive(
+                            directive,
+                            self.origin,
+                            self.epoch,
+                            self.lab.phase(),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         self.adapter
             .register_directives(&output.directives, input.cycle);
         for invalidation in &output.invalidations {
@@ -2357,5 +2407,24 @@ mod tests {
             !status.benefit_verification.blocker.is_empty(),
             "rejected Journal pair must not remain active causal benefit"
         );
+    }
+
+    #[test]
+    fn closed_receipt_gates_never_hand_a_markov_lab_arm_to_the_actuator() {
+        let mut runtime = MicroexperimentRuntime::with_epoch(origin(), None, 778);
+        runtime.lab.force_phase_for_test(LabPhase::Canary);
+        runtime.tick(opted_in(1));
+        let output = runtime.tick(MicroexperimentTickInput {
+            cycle: 2,
+            markov_applied: 1,
+            ..opted_in(2)
+        });
+        assert!(output
+            .directives
+            .iter()
+            .all(|directive| directive.observe_only || directive.issuer_correlation.is_none()));
+        assert!(runtime.outstanding_markov_lab_issue(2).is_none());
+        assert!(runtime.control_withhold_requests().is_empty());
+        assert!(!runtime.endpoint_contract_ready(2));
     }
 }

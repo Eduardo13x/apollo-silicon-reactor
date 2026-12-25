@@ -37,11 +37,13 @@ use apollo_engine::engine::exploration_scheduler::{
 };
 use apollo_engine::engine::focus_markov::{FocusMarkov, PrewarmAdmission, PrewarmContext};
 use apollo_engine::engine::jetsam_control;
+use apollo_engine::engine::lab_pair_proof::LabArmIssue;
 use apollo_engine::engine::lock_ext::LockRecover;
 use apollo_engine::engine::mach_qos::{
     LatencyTier, QoSAuditDisposition, QoSOutcome, SchedulingTier, ThroughputTier,
 };
 use apollo_engine::engine::micro_canary::{ArmDecision, MicroCanary};
+use apollo_engine::engine::microexperiment_lab::ArmKind;
 use apollo_engine::engine::pair_receipt_journal::CanaryArmIssue;
 use apollo_engine::engine::process_identity::ProcessIdentity;
 use apollo_engine::engine::process_tree::ProcessTree;
@@ -1824,6 +1826,8 @@ pub fn apply_pending_prewarm(
     dry_run: bool,
     saga_authority: Option<&crate::daemon_durable_unfreeze::SagaAuthority>,
     mut open_canary_window: impl FnMut(CanaryWindowRequest) -> bool,
+    lab_issue: Option<LabArmIssue>,
+    mut open_lab_window: impl FnMut(&LabArmIssue) -> bool,
 ) -> PrewarmApplication {
     let mut decision_events = CycleDecisionEvents::default();
     let Some(mut pending) = pending else {
@@ -1900,6 +1904,48 @@ pub fn apply_pending_prewarm(
             owner_member_births: Vec::new(),
         };
     }
+    // A Lab arm is served only after the same admission checks. A failed
+    // pre-action window drops the Lab arm and leaves the ordinary prewarm.
+    let mut lab_issue = lab_issue.filter(|issue| {
+        issue.valid()
+            && issue.family
+                == apollo_engine::engine::telemetry_medallion::ActuatorFamily::MarkovPrewarm
+            && issue.issued_cycle == cycle
+            && issue.action_key == "markov_prewarm:predicted_app"
+            && !pending.temporal_cache_only
+    });
+    if let Some(issue) = lab_issue.as_ref() {
+        if !open_lab_window(issue) {
+            lab_issue = None;
+        }
+    }
+    if let Some(issue) = lab_issue
+        .as_ref()
+        .filter(|issue| issue.arm == ArmKind::Control)
+    {
+        let mut event = markov_event(
+            pending.predicted_app.clone(),
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "lab deliberate control: admitted prewarm withheld",
+        )
+        .with_correlation(issue.correlation.ledger_correlation_id())
+        .with_lab_issuer(Some(issue.clone()), true);
+        if let Some(context) = cognitive_context {
+            event = event.with_cognitive_context(context.clone());
+        }
+        for forecast in &pending.forecasts {
+            event = event.with_prediction(forecast.clone());
+        }
+        decision_events.push(event);
+        return PrewarmApplication {
+            events: decision_events,
+            admitted: 1,
+            block: None,
+            lease: None,
+            owner_member_births: Vec::new(),
+        };
+    }
     // All pre-application checks (including the exact Core admission) have
     // passed. Randomise here, not in the earlier Markov teacher nomination.
     let pair_gate_ready = {
@@ -1909,7 +1955,9 @@ pub fn apply_pending_prewarm(
             &metrics.metrics.microexperiment_pair_gate_blocker,
         )
     };
-    let served = {
+    let served = if lab_issue.is_some() {
+        None
+    } else {
         let mut canary = state.micro_canary.lock_recover();
         // Fail closed under the existing declared window; this is not a
         // modification of policy, lottery, budget or operator authority.
@@ -2038,12 +2086,23 @@ pub fn apply_pending_prewarm(
             conflict_skips
         ),
     );
-    decision_events.push(annotate_prewarm_event(
+    let mut event = annotate_prewarm_event(
         event,
         cognitive_context,
         &pending.forecasts,
         pending.canary_issuer.as_ref(),
-    ));
+    );
+    if applied {
+        if let Some(issue) = lab_issue
+            .as_ref()
+            .filter(|issue| issue.arm == ArmKind::Treatment)
+        {
+            event = event
+                .with_correlation(issue.correlation.ledger_correlation_id())
+                .with_lab_issuer(Some(issue.clone()), false);
+        }
+    }
+    decision_events.push(event);
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.markov_prewarm_applied += u64::from(applied);
     metrics.metrics.markov_prewarm_members_applied += members.len() as u64;
