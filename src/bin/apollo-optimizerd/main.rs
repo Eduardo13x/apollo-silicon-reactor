@@ -10,6 +10,7 @@ use apollo_engine::engine::platform::{MacOsPlatformAdapter, PlatformAdapter};
 
 mod adaptive_overhead;
 mod adaptive_stutter;
+mod authority_startup;
 /// Global stop flag for signal handlers (SIGTERM/SIGINT).
 /// Signal handlers cannot capture Arc/closures, so we use a static AtomicBool
 /// that the main loop checks alongside `state.stop`.
@@ -1137,7 +1138,6 @@ fn main() -> anyhow::Result<()> {
             let saga_authority = if let Some(socket) =
                 std::env::var_os("APOLLO_SAGA_AUTHORITY_SOCKET")
             {
-                use apollo_engine::engine::causal_saga_consumption::AnchorCas;
                 use std::io::Read;
                 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
                 let key_path = PathBuf::from(
@@ -1174,8 +1174,8 @@ fn main() -> anyhow::Result<()> {
                     )
                     .map_err(|e| anyhow::anyhow!("authority configuration: {e:?}"))?;
                 // Reserved read-only probe; never creates an anchor or claims operational proof.
-                client
-                    .load(&[0u8; 32])
+                // Retry only while the independent authority socket is not ready yet.
+                authority_startup::probe_until_ready(&client)
                     .map_err(|e| anyhow::anyhow!("authority startup probe: {e:?}"))?;
                 Some((client, key))
             } else {

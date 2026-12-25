@@ -34,8 +34,9 @@ and the probe fails, daemon startup fails. Authority is never derived from
 
 The authority process is independent. It opens a private directory, creates or
 checks `authority.lineage`, binds the socket, and serves one client uid. The
-daemon must start after that socket answers the probe. Starting the daemon
-first with authority variables set is a failed start, not a bypass.
+daemon waits up to 15 seconds for that socket to answer the reserved probe.
+A socket that is still missing after that budget is a failed start, not a
+bypass. Authentication and protocol failures are not retried.
 
 When authority is configured, decision-ledger and cognitive-runtime restore
 from `learned_state.json` is refused. Recovery then requires an absolute
