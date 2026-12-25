@@ -1578,6 +1578,25 @@ mod tests {
             "shutdown must conserve the live pending trial instead of writing None"
         );
     }
+
+    #[test]
+    fn boot_recovers_pending_trial_wal_without_learned_state() {
+        let daemon = include_str!("main.rs");
+        let boot = daemon
+            .split("let mut restored_trial_skill")
+            .nth(1)
+            .expect("pending trial restore");
+        let load_end = boot
+            .find("restore_monitor = RestoreQualityMonitor::new();")
+            .expect("learned-state restore ends");
+        let wal = boot
+            .find("pending_trial_path(is_root)")
+            .expect("pending trial WAL fallback");
+        assert!(
+            wal > load_end,
+            "WAL fallback must run even when learned_state does not load"
+        );
+    }
     use apollo_engine::engine::learning_pipeline::ActionKind;
     use apollo_engine::engine::types::RootAction;
     use chrono::Utc;

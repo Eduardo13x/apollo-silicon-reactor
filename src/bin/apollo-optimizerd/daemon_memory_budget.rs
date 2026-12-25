@@ -6,7 +6,9 @@
 //! ## Responsibilities
 //! - When pressure ≥ 0.60: compute per-process jetsam inactive limits
 //! - Use TASK_VM_INFO WSS when available, fault-rate heuristic otherwise
-//! - Apply set_memlimit() to over-budget processes (active=0 = never kill)
+//! - Nominate over-budget processes, but withhold a new memlimit write
+//!   until a durable saga permit is consumed. Recovery still clears a
+//!   limit this producer previously owned.
 //!
 //! ## Ordering invariant
 //! Must run AFTER proc_snaps is populated (process_enrichment) and BEFORE
@@ -430,193 +432,17 @@ pub fn run_memory_budget_with_decisions(
         }) else {
             continue;
         };
-        let birth = (identity.start_sec, identity.start_usec);
-        let last_limit = budget_state
-            .last_applied_limits
-            .get(&budget.pid)
-            .filter(|(applied_birth, _)| *applied_birth == birth)
-            .map(|(_, limit)| *limit);
-        let limit_delta = last_limit
-            .map(|l| (l as i64 - budget.inactive_limit_mb as i64).unsigned_abs())
-            .unwrap_or(u64::MAX);
-
-        // Significant change: >15% change in limit AND at least 50MiB.
-        // Prevents jitter in budget computation from triggering syscalls.
-        let significant_change = limit_delta > (last_limit.unwrap_or(0) / 7).max(50);
-
-        if force_eval || significant_change {
-            let Some(_memlimit_native_slot_guard) = memory_budget_memlimit_slot_admits_birth(
-                budget.pid,
-                birth,
-                apollo_engine::engine::effect_ledger::try_begin_global_actuator_slots,
-            ) else {
-                // A previous process incarnation still owns the physical
-                // rollback slot. Do not mutate the recycled PID or replace
-                // the old checkpointed undo with this new budget policy.
-                output.decision_events.push(memory_budget_event(
-                    budget.pid,
-                    &budget.name,
-                    cycle,
-                    ActuatorDecisionOutcome::Blocked,
-                    "physical memlimit undo slot belongs to another PID birth",
-                ));
-                continue;
-            };
-            let effect =
-                apollo_engine::engine::effect_ledger::AppliedEffect::Memlimit { pid: budget.pid };
-            let prior = jetsam_control::get_memlimit(budget.pid).ok().map(|value| {
-                (
-                    value.memlimit_active,
-                    value.memlimit_inactive,
-                    value.memlimit_active_attr,
-                    value.memlimit_inactive_attr,
-                )
-            });
-            let same_owner = apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
-                &effect,
-                "memory-budget: jetsam inactive limit",
-                birth,
-            );
-            let durable_same_owner = same_owner
-                && apollo_engine::engine::effect_ledger::has_native_undo_prewrite_global(
-                    effect, birth,
-                )
-                .unwrap_or(false);
-            if !memlimit_preimage_restorable(prior, durable_same_owner)
-                || apollo_engine::engine::daemon_helpers::pid_start_time(budget.pid) != birth
-            {
-                output.decision_events.push(memory_budget_event(
-                    budget.pid,
-                    &budget.name,
-                    cycle,
-                    ActuatorDecisionOutcome::Blocked,
-                    "memlimit preimage unavailable, nondefault unowned, or PID birth changed",
-                ));
-                continue;
-            }
-            let apply_result = memlimit_set_after_durable_prewrite(
-                || {
-                    apollo_engine::engine::effect_ledger::arm_native_undo_prewrite_global(
-                        effect,
-                        birth,
-                        "memory-budget: jetsam inactive limit",
-                    )
-                    .map_err(|error| error.to_string())
-                },
-                || {
-                    if apollo_engine::engine::daemon_helpers::pid_start_time(budget.pid) != birth {
-                        return Err("native-prewrite:PID birth changed before XNU memlimit".into());
-                    }
-                    jetsam_control::set_memlimit(
-                        budget.pid,
-                        0, // active: unlimited (don't kill foreground)
-                        budget.inactive_limit_mb,
-                    )
-                },
-            );
-            if let Err(error) = apply_result {
-                let refused = error.starts_with("native-prewrite:")
-                    || apollo_engine::engine::effect_ledger::memorystatus_permission_refusal(
-                        &error,
-                    );
-                output.decision_events.push(memory_budget_event(
-                    budget.pid,
-                    &budget.name,
-                    cycle,
-                    if refused {
-                        ActuatorDecisionOutcome::Blocked
-                    } else {
-                        ActuatorDecisionOutcome::Failed
-                    },
-                    if refused {
-                        format!("protected process: inactive limit apply refused: {error}")
-                    } else {
-                        format!("inactive limit apply failed: {error}")
-                    },
-                ));
-                continue;
-            }
-            // Strangler-fig (phase-2): also record the memlimit in the
-            // unified EffectLedger so the periodic reconcile pass provides a
-            // TTL-based safety-net reversal (set_memlimit(pid, 0, 0)). The
-            // bespoke recovered-pid sweep below is the fast revert; the
-            // ledger catches the slow path where it never runs (daemon
-            // restart, the pid never re-evaluated under budget). Re-applying
-            // refreshes the TTL, so a continuously-over-budget process is
-            // never spuriously cleared. last_applied_limits stays the source
-            // of truth for the significant-change dedup above.
-            let native_ack =
-                native_memlimit_matches_for_birth(budget.pid, birth, budget.inactive_limit_mb);
-            let applied_credit =
-                apollo_engine::engine::effect_ledger::commit_verified_native_effect(
-                    true,
-                    native_ack,
-                    || {
-                        apollo_engine::engine::effect_ledger::record_global(
-                            effect,
-                            apollo_engine::engine::effect_ledger::DEFAULT_TTL,
-                            birth,
-                            "memory-budget: jetsam inactive limit",
-                        );
-                        apollo_engine::engine::effect_ledger::is_global_owner_for_birth(
-                            &effect,
-                            "memory-budget: jetsam inactive limit",
-                            birth,
-                        )
-                    },
-                );
-            // The native write may have taken effect even if the readback is
-            // unknown: preserve local restoration history and the exact
-            // EffectLedger undo. Only separate XNU readback earns Applied.
-            budget_state
-                .last_applied_limits
-                .insert(budget.pid, (birth, budget.inactive_limit_mb as u64));
-            budget_state.last_applied_at = Some(now);
-            output.decision_events.push(memory_budget_event(
-                budget.pid,
-                &budget.name,
-                cycle,
-                if applied_credit {
-                    ActuatorDecisionOutcome::Applied
-                } else {
-                    ActuatorDecisionOutcome::Blocked
-                },
-                if applied_credit {
-                    format!(
-                        "inactive_limit_mb={}, native-XNU-ACK",
-                        budget.inactive_limit_mb
-                    )
-                } else {
-                    "possible memlimit mutation; native readback/undo ownership unverified".into()
-                },
-            ));
-
-            tracing::info!(
-                target: "apollo.memory_budget",
-                pid = budget.pid,
-                name = %budget.name,
-                limit_mb = budget.inactive_limit_mb,
-                zone = ?next_zone,
-                "memlimit_applied"
-            );
-        } else if time_since_last < rate_limit {
-            tracing::debug!(
-                target: "apollo.memory_budget",
-                pid = budget.pid,
-                name = %budget.name,
-                ?time_since_last,
-                ?rate_limit,
-                "memlimit_skipped_due_to_cooldown"
-            );
-        } else {
-            tracing::debug!(
-                target: "apollo.memory_budget",
-                pid = budget.pid,
-                name = %budget.name,
-                limit_delta,
-                "memlimit_skipped_no_significant_delta"
-            );
-        }
+        // A new inactive memlimit is a kernel write. This producer has no
+        // consumed durable saga permit, so the write fails closed. Limits
+        // already owned by this producer are still cleared on recovery.
+        let _ = identity;
+        output.decision_events.push(memory_budget_event(
+            budget.pid,
+            &budget.name,
+            cycle,
+            ActuatorDecisionOutcome::Blocked,
+            "durable-saga-memlimit-authorization-required",
+        ));
     }
 
     // Fight-hunt fix (2026-06-10): clear limits for RECOVERED processes.
@@ -1307,6 +1133,30 @@ mod tests {
         assert_eq!(
             recovered_pids(&previously_applied, &none_over_budget),
             vec![123],
+        );
+    }
+
+    #[test]
+    fn new_memlimit_writes_require_durable_saga_authorization() {
+        let production = include_str!("daemon_memory_budget.rs")
+            .split("mod tests {")
+            .next()
+            .expect("memory budget production source");
+        let apply = production
+            .split("for budget in budgets.iter().filter(|b| b.over_budget)")
+            .nth(1)
+            .expect("over-budget loop")
+            .split("Fight-hunt fix")
+            .next()
+            .expect("recovery follows the apply loop");
+        assert!(apply.contains("durable-saga-memlimit-authorization-required"));
+        assert!(
+            !apply.contains("set_memlimit"),
+            "a new memlimit write must not run without a saga permit"
+        );
+        assert!(
+            production.contains("set_memlimit(pid, 0, 0)"),
+            "recovery must still be able to clear a limit this producer owns"
         );
     }
 }

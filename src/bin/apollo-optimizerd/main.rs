@@ -2068,18 +2068,6 @@ fn main() -> anyhow::Result<()> {
                         "restored World Model context telemetry"
                     );
                 }
-                // BUG-01: WAL fallback — if LearnedState didn't carry a pending trial
-                // (e.g., daemon crashed before periodic persist), recover from WAL file.
-                if restored_trial_skill.is_none() {
-                    if let Ok(data) = apollo_engine::engine::types::HardPath::read_to_string_limited(
-                        &pending_trial_path(is_root),
-                        512,
-                    ) {
-                        restored_trial_skill = serde_json::from_str::<Option<(String, f64)>>(&data)
-                            .ok()
-                            .flatten();
-                    }
-                }
                 // Restore learned τ for unfreeze-decay BEFORE apply() consumes
                 // `learned`.  The field is `Option<HashMap<…>>`; absent on old
                 // files or cold start → decay model stays at defaults.
@@ -2143,6 +2131,19 @@ fn main() -> anyhow::Result<()> {
                     overflow_guard.import_history(history);
                 }
                 restore_monitor = RestoreQualityMonitor::new();
+            }
+            // WAL fallback even when learned_state is missing, unreadable, or
+            // carried no pending trial. A crash between the trial write and the
+            // next learned-state commit must not drop the trial name.
+            if restored_trial_skill.is_none() {
+                if let Ok(data) = apollo_engine::engine::types::HardPath::read_to_string_limited(
+                    &pending_trial_path(is_root),
+                    512,
+                ) {
+                    restored_trial_skill = serde_json::from_str::<Option<(String, f64)>>(&data)
+                        .ok()
+                        .flatten();
+                }
             }
             // A periodic LearnedState checkpoint cannot cover a crash between
             // the native syscall and its regular EffectLedger record. Merge
