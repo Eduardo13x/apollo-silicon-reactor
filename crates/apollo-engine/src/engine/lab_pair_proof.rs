@@ -26,6 +26,56 @@ use crate::engine::telemetry_medallion::ActuatorFamily;
 use crate::engine::telemetry_medallion::LabWindowBaseline;
 
 const SCHEMA: u16 = 1;
+
+/// QoS restoration is a child receipt. The counts must match the disposition;
+/// a partial rollback is never `Reverted`.
+pub fn witnessed_lab_qos_restoration(
+    issue: &LabArmIssue,
+    source: &str,
+    detail: &str,
+    disposition: ExecutionDisposition,
+) -> bool {
+    if issue.family != ActuatorFamily::InteractionQos
+        || issue.arm != ArmKind::Treatment
+        || source != "acceleration-lease"
+    {
+        return false;
+    }
+    let Some((effects, skips)) = detail
+        .strip_prefix("lab treatment: rollback ")
+        .and_then(|value| value.split_once(" effects; identity_skips="))
+    else {
+        return false;
+    };
+    let Some((restored, required)) = effects.split_once('/') else {
+        return false;
+    };
+    let (Ok(restored), Ok(required), Ok(skips)) = (
+        restored.parse::<u64>(),
+        required.parse::<u64>(),
+        skips.parse::<u64>(),
+    ) else {
+        return false;
+    };
+    if required > 4096
+        || restored > required
+        || skips > 4096
+        || detail
+            != format!(
+                "lab treatment: rollback {restored}/{required} effects; identity_skips={skips}"
+            )
+    {
+        return false;
+    }
+    let verified = if required == 0 {
+        ExecutionDisposition::NoOp
+    } else if restored == required && skips == 0 {
+        ExecutionDisposition::Reverted
+    } else {
+        ExecutionDisposition::Failed
+    };
+    disposition == verified
+}
 const MAX_ARMS: usize = 48;
 const MAX_UTILITY: i64 = 1_000_000;
 
@@ -168,6 +218,10 @@ struct ArmRecord {
     utility_micros: Option<i64>,
     #[serde(default)]
     baseline: Option<LabWindowBaseline>,
+    /// QoS treatment stays unmeasured until the owner restore child is bound
+    /// to the original Applied DecisionId. Absent on Markov and on control.
+    #[serde(default)]
+    restore_decision_id: Option<u64>,
     censor: Option<String>,
 }
 
@@ -178,6 +232,9 @@ impl ArmRecord {
             && self.measured_cycle.is_some()
             && self.utility_micros.is_some()
             && self.censor.is_none()
+            && (self.issued.arm != ArmKind::Treatment
+                || self.issued.family != ActuatorFamily::InteractionQos
+                || self.restore_decision_id.is_some())
     }
 }
 
@@ -259,6 +316,12 @@ impl LabPairProofPersisted {
                 })
                 && r.receipt_reason.len() <= 80
                 && !r.receipt_reason.chars().any(char::is_control)
+                && r.restore_decision_id.is_none_or(|id| {
+                    id != 0
+                        && r.decision_id.is_some_and(|parent| parent != id)
+                        && r.issued.family == ActuatorFamily::InteractionQos
+                        && r.issued.arm == ArmKind::Treatment
+                })
                 && r.censor
                     .as_deref()
                     .is_none_or(|s| s.len() <= 48 && !s.chars().any(char::is_control))
@@ -425,9 +488,18 @@ impl LabPairProof {
                             && endpoint.endpoint.rollback == RollbackClosure::NotRequiredNonKernel
                     }
                     ArmKind::Treatment => {
-                        r.issued.family == ActuatorFamily::MarkovPrewarm
-                            && endpoint.endpoint.execution == ExecutionClosure::Applied
-                            && endpoint.endpoint.rollback == RollbackClosure::NotRequiredNonKernel
+                        endpoint.endpoint.execution == ExecutionClosure::Applied
+                            && match r.issued.family {
+                                ActuatorFamily::MarkovPrewarm => {
+                                    endpoint.endpoint.rollback
+                                        == RollbackClosure::NotRequiredNonKernel
+                                }
+                                ActuatorFamily::InteractionQos => {
+                                    r.restore_decision_id.is_some()
+                                        && endpoint.endpoint.rollback == RollbackClosure::Succeeded
+                                }
+                                _ => false,
+                            }
                     }
                 }
         })
@@ -489,6 +561,7 @@ impl LabPairProof {
             measured_cycle: None,
             utility_micros: None,
             baseline: None,
+            restore_decision_id: None,
             censor: None,
         });
         true
@@ -538,12 +611,16 @@ impl LabPairProof {
             let duplicated_id = self.state.entries.iter().enumerate().any(|(i, r)| {
                 i != index
                     && r.issued.daemon_epoch == self.epoch
-                    && r.decision_id == Some(episode.id.0)
+                    && (r.decision_id == Some(episode.id.0)
+                        || r.restore_decision_id == Some(episode.id.0))
             });
-            let record = &mut self.state.entries[index];
-            if record.censor.is_some() {
+            if self.state.entries[index].censor.is_some() {
                 continue;
             }
+            if self.bind_qos_restoration(index, episode, duplicated_id) {
+                continue;
+            }
+            let record = &mut self.state.entries[index];
             let accepted = !episode.envelope.empirical_conflict
                 && episode.envelope.receipt.as_ref().is_some_and(|receipt| {
                     receipt.receipt_id != 0
@@ -563,8 +640,11 @@ impl LabPairProof {
                             // QoS requires a separately authenticated rollback,
                             // not an Applied receipt alone. Stay descriptive there.
                             ArmKind::Treatment => {
-                                record.issued.family == ActuatorFamily::MarkovPrewarm
-                                    && receipt.disposition == ExecutionDisposition::Applied
+                                matches!(
+                                    record.issued.family,
+                                    ActuatorFamily::MarkovPrewarm | ActuatorFamily::InteractionQos
+                                ) && receipt.disposition == ExecutionDisposition::Applied
+                                    && episode.envelope.hierarchy.parent.is_none()
                             }
                         }
                 })
@@ -598,6 +678,70 @@ impl LabPairProof {
                     .collect();
             }
         }
+    }
+
+    /// Returns true when this episode was consumed as a QoS restore child.
+    /// An Applied receipt alone never reaches this path.
+    fn bind_qos_restoration(
+        &mut self,
+        index: usize,
+        episode: &ResolvedDecisionEpisode,
+        duplicated_id: bool,
+    ) -> bool {
+        let issued = self.state.entries[index].issued.clone();
+        if issued.family != ActuatorFamily::InteractionQos || issued.arm != ArmKind::Treatment {
+            return false;
+        }
+        let Some(receipt) = episode.envelope.receipt.as_ref() else {
+            return false;
+        };
+        let shaped = episode.envelope.hierarchy.parent.is_some()
+            || matches!(
+                receipt.disposition,
+                ExecutionDisposition::Reverted
+                    | ExecutionDisposition::Failed
+                    | ExecutionDisposition::NoOp
+            );
+        if !shaped {
+            return false;
+        }
+        let parent = self.state.entries[index].decision_id;
+        let accepted = !duplicated_id
+            && episode.id.0 != 0
+            && parent.is_some()
+            && episode.envelope.hierarchy.parent.map(|id| id.0) == parent
+            && parent != Some(episode.id.0)
+            && self.state.entries[index]
+                .restore_decision_id
+                .is_none_or(|prior| prior == episode.id.0)
+            && episode.envelope.lab_issuer.as_ref() == Some(&issued)
+            && episode.envelope.ledger_correlation
+                == Some(issued.correlation.ledger_correlation_id())
+            && episode.envelope.action_key == issued.action_key
+            && episode.envelope.proposed_cycle == receipt.observed_cycle
+            && receipt.observed_cycle > issued.issued_cycle
+            && receipt.observed_cycle <= issued.expires_cycle
+            && receipt.observed_cycle < issued.issued_cycle.saturating_add(issued.horizon_cycles)
+            && receipt.receipt_id != 0
+            && !episode.envelope.empirical_conflict
+            && receipt.disposition == ExecutionDisposition::Reverted
+            && receipt.attribution.as_ref().is_some_and(|attribution| {
+                matches!(attribution, ReceiptAttribution::Local { source }
+                if witnessed_lab_qos_restoration(
+                    &issued,
+                    source,
+                    &receipt.detail,
+                    receipt.disposition,
+                ))
+            });
+        if accepted {
+            self.state.entries[index].restore_decision_id = Some(episode.id.0);
+        } else {
+            self.state.entries[index].censor = Some("unverified-qos-restoration".into());
+            self.state.censored_total = self.state.censored_total.saturating_add(1);
+            self.state.rejected_total = self.state.rejected_total.saturating_add(1);
+        }
+        true
     }
 
     pub fn observe_utilities(&mut self, samples: &[EndpointUtilitySample], cycle: u64) {
@@ -882,6 +1026,26 @@ mod tests {
         if authenticated {
             event = event.with_lab_issuer(Some(issue.clone()), honoured);
         }
+        let mut events = CycleDecisionEvents::default();
+        events.push(event);
+        ledger.ingest_cycle_events(&mut events).remove(0)
+    }
+
+    fn qos_restore(
+        ledger: &mut DecisionLedger,
+        issue: &LabArmIssue,
+        parent: crate::engine::decision_ledger::DecisionId,
+    ) -> ResolvedDecisionEpisode {
+        let event = ActuatorDecisionEvent::local(
+            issue.action_key.clone(),
+            "pid:7",
+            issue.issued_cycle + 1,
+            ActuatorDecisionOutcome::Reverted,
+            "acceleration-lease",
+            "lab treatment: rollback 1/1 effects; identity_skips=0",
+        )
+        .with_correlation(issue.correlation.ledger_correlation_id())
+        .with_lab_restoration(Some(issue.clone()), Some(parent));
         let mut events = CycleDecisionEvents::default();
         events.push(event);
         ledger.ingest_cycle_events(&mut events).remove(0)
@@ -1227,9 +1391,58 @@ mod tests {
         journal.issue(issued.clone());
         let episode = receipt(&mut ledger, &issued, true, false);
         journal.observe_decisions(&[episode.clone()]);
-        assert_eq!(journal.snapshot().censored_retained, 1);
+        assert_eq!(journal.snapshot().joined_decisions, 1);
+        assert_eq!(journal.snapshot().censored_retained, 0);
         journal.observe_utilities(&[sample(&issued, episode.id.0, 100_000)], 40);
         assert_eq!(journal.snapshot().measured_arms, 0);
+        assert!(!journal.verified_endpoint(&TimedPairEndpoint {
+            pair_id: issued.pair_id,
+            issued_cycle: issued.issued_cycle,
+            completed_cycle: 40,
+            endpoint: PairEndpoint {
+                arm: ArmKind::Treatment,
+                origin: origin(),
+                family: issued.family,
+                action_class: issued.action_class,
+                context: issued.context,
+                action_key: issued.action_key.clone(),
+                stratum_hash: issued.stratum_hash,
+                horizon_cycles: 30,
+                decision_id: episode.id.0,
+                observed_local: true,
+                synthetic: false,
+                execution: ExecutionClosure::Applied,
+                horizon: HorizonClosure::Complete,
+                rollback: RollbackClosure::Succeeded,
+                utility_micros: 100_000,
+            },
+        }));
+        let restore = qos_restore(&mut ledger, &issued, episode.id);
+        journal.observe_decisions(&[restore]);
+        assert_eq!(journal.snapshot().measured_arms, 1);
+        assert!(journal.verified_endpoint(&TimedPairEndpoint {
+            pair_id: issued.pair_id,
+            issued_cycle: issued.issued_cycle,
+            completed_cycle: 40,
+            endpoint: PairEndpoint {
+                arm: ArmKind::Treatment,
+                origin: origin(),
+                family: issued.family,
+                action_class: issued.action_class,
+                context: issued.context,
+                action_key: issued.action_key.clone(),
+                stratum_hash: issued.stratum_hash,
+                horizon_cycles: 30,
+                decision_id: episode.id.0,
+                observed_local: true,
+                synthetic: false,
+                execution: ExecutionClosure::Applied,
+                horizon: HorizonClosure::Complete,
+                rollback: RollbackClosure::Succeeded,
+                utility_micros: 100_000,
+            },
+        }));
+        assert!(!journal.snapshot().lab_gold_unlocked);
         assert!(!journal.verified_endpoint(&TimedPairEndpoint {
             pair_id: issued.pair_id,
             issued_cycle: issued.issued_cycle,

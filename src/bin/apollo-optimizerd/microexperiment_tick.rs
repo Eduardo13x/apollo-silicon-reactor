@@ -436,6 +436,22 @@ impl MicroexperimentRuntime {
         found.next().is_none().then_some(issue)
     }
 
+    /// One mutable QoS arm the owner may serve this cycle. Closed receipt
+    /// gates return none, so the lease path stays unchanged.
+    pub fn outstanding_qos_lab_issue(&self, cycle: u64) -> Option<LabArmIssue> {
+        if !EXACT_LAB_PAIR_RECEIPTS_WIRED || !PROSPECTIVE_LAB_RANDOMIZATION_READY {
+            return None;
+        }
+        let mut found = self.issued_lab_arms.iter().filter(|issue| {
+            issue.family == ActuatorFamily::InteractionQos
+                && issue.issued_cycle == cycle
+                && issue.action_key == "interaction_qos:foreground@standard"
+                && issue.valid()
+        });
+        let issue = found.next()?.clone();
+        found.next().is_none().then_some(issue)
+    }
+
     /// A MicroCanary arm may close only with its independent typed journal
     /// proof. This does not grant Lab PairId or Gold authority.
     pub fn authenticated_canary_sample(
@@ -2424,6 +2440,7 @@ mod tests {
             .iter()
             .all(|directive| directive.observe_only || directive.issuer_correlation.is_none()));
         assert!(runtime.outstanding_markov_lab_issue(2).is_none());
+        assert!(runtime.outstanding_qos_lab_issue(2).is_none());
         assert!(runtime.control_withhold_requests().is_empty());
         assert!(!runtime.endpoint_contract_ready(2));
     }

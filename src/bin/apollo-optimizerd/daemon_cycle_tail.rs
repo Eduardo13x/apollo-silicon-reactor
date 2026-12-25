@@ -439,6 +439,9 @@ pub struct AccelerationTickOutput {
     /// The preaction-reserved window for the arm served this cycle. The
     /// callback already accepted it BEFORE optional lease/withholding.
     pub canary_utility_windows: Option<CanaryWindowRequest>,
+    /// Exact Lab QoS owner receipts for this cycle. Empty while receipt gates
+    /// stay closed, because no Lab arm is handed to the actuator.
+    pub lab_owner_events: CycleDecisionEvents,
 }
 
 /// Mirrors the markov path's request. Duplicated deliberately rather than
@@ -918,6 +921,10 @@ struct ActiveAccelerationLease {
     /// Terminal fail-closed scope: a contradicted original Applied cannot be
     /// reinstated by replaying the previously accepted episode next cycle.
     canary_parent_conflicted: bool,
+    /// Lab QoS treatment identity. Absent while receipt gates stay closed.
+    lab_issue: Option<apollo_engine::engine::lab_pair_proof::LabArmIssue>,
+    lab_parent_decision_id: Option<apollo_engine::engine::decision_ledger::DecisionId>,
+    lab_parent_conflicted: bool,
 }
 
 /// Short-lived, bounded acceleration ownership for the active application
@@ -1012,6 +1019,71 @@ impl AccelerationLeaseBroker {
         }
         if active.canary_parent_decision_id.is_none() {
             active.canary_parent_decision_id = matching.first().copied();
+        }
+    }
+
+    /// Same parent rule as the canary bind, for a Lab-issued QoS treatment.
+    pub fn bind_lab_applied_decisions(
+        &mut self,
+        resolved: &[apollo_engine::engine::decision_ledger::ResolvedDecisionEpisode],
+    ) {
+        use apollo_engine::engine::decision_ledger::{ExecutionDisposition, ReceiptAttribution};
+        let Some(active) = self.active.as_mut() else {
+            return;
+        };
+        let Some(issue) = active.lab_issue.as_ref() else {
+            return;
+        };
+        if active.lab_parent_conflicted {
+            return;
+        }
+        let candidates = resolved
+            .iter()
+            .filter(|episode| {
+                episode.envelope.lab_issuer.as_ref() == Some(issue)
+                    && episode.envelope.proposed_cycle == issue.issued_cycle
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return;
+        }
+        let matching = candidates
+            .iter()
+            .filter(|episode| {
+                episode.coherent_terminal_receipt()
+                    && episode.envelope.hierarchy.parent.is_none()
+                    && episode.envelope.lab_issuer.as_ref() == Some(issue)
+                    && episode.envelope.ledger_correlation
+                        == Some(issue.correlation.ledger_correlation_id())
+                    && episode.envelope.action_key == issue.action_key
+                    && episode.envelope.target == format!("pid:{}", active.root_pid)
+                    && episode.envelope.proposed_cycle == issue.issued_cycle
+                    && episode.envelope.receipt.as_ref().is_some_and(|receipt| {
+                        receipt.receipt_id > 0
+                            && receipt.disposition == ExecutionDisposition::Applied
+                            && receipt.observed_cycle == issue.issued_cycle
+                            && receipt.detail == "lab treatment: acceleration attempted"
+                            && matches!(
+                                receipt.attribution.as_ref(),
+                                Some(ReceiptAttribution::Local { source })
+                                    if source == "acceleration-lease"
+                            )
+                    })
+            })
+            .map(|episode| episode.id)
+            .collect::<Vec<_>>();
+        if matching.len() != candidates.len()
+            || matching.len() > 1
+            || active
+                .lab_parent_decision_id
+                .is_some_and(|prior| matching.first().is_some_and(|current| *current != prior))
+        {
+            active.lab_parent_decision_id = None;
+            active.lab_parent_conflicted = true;
+            return;
+        }
+        if active.lab_parent_decision_id.is_none() {
+            active.lab_parent_decision_id = matching.first().copied();
         }
     }
 
@@ -2326,6 +2398,9 @@ fn acquire_acceleration_lease(
                 canary_issue: None,
                 canary_parent_decision_id: None,
                 canary_parent_conflicted: false,
+                lab_issue: None,
+                lab_parent_decision_id: None,
+                lab_parent_conflicted: false,
             });
         }
     }
@@ -2365,9 +2440,16 @@ fn update_acceleration_lease_inner(
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
     core_qos_proposed: bool,
     open_canary_window: &mut dyn FnMut(CanaryWindowRequest) -> bool,
-) -> (CycleDecisionEvents, Option<CanaryWindowRequest>) {
+    mut lab_issue: Option<apollo_engine::engine::lab_pair_proof::LabArmIssue>,
+    open_lab_window: &mut dyn FnMut(&apollo_engine::engine::lab_pair_proof::LabArmIssue) -> bool,
+) -> (
+    CycleDecisionEvents,
+    Option<CanaryWindowRequest>,
+    CycleDecisionEvents,
+) {
     let mut canary_utility_windows: Option<CanaryWindowRequest> = None;
     let mut decision_events = CycleDecisionEvents::default();
+    let mut lab_owner_events = CycleDecisionEvents::default();
     let now = Instant::now();
     let acceleration_hint = acceleration_hint.filter(|hint| hint.valid_for(foreground_pid));
     let legacy_reason = controller.select_reason(fluidity_state, build_phase, idle_secs);
@@ -2392,7 +2474,7 @@ fn update_acceleration_lease_inner(
 
     if thermal_action.force_ecores {
         decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
-        return (decision_events, canary_utility_windows);
+        return (decision_events, canary_utility_windows, lab_owner_events);
     }
 
     if controller.active.as_ref().is_some_and(|lease| {
@@ -2409,7 +2491,7 @@ fn update_acceleration_lease_inner(
     {
         decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
         controller.cooldown_until = Some(now + LEASE_COOLDOWN);
-        return (decision_events, canary_utility_windows);
+        return (decision_events, canary_utility_windows, lab_owner_events);
     }
 
     let must_release = controller.active.as_ref().is_some_and(|lease| {
@@ -2423,7 +2505,7 @@ fn update_acceleration_lease_inner(
         if controller.active.is_some() {
             decision_events.extend_buffer(&release_acceleration_lease(controller, state, cycle));
         }
-        return (decision_events, canary_utility_windows);
+        return (decision_events, canary_utility_windows, lab_owner_events);
     }
 
     let reasoning_identity = target_root
@@ -2458,7 +2540,7 @@ fn update_acceleration_lease_inner(
         || target_pid.is_none()
         || controller.cooldown_until.is_some_and(|until| now < until)
     {
-        return (decision_events, canary_utility_windows);
+        return (decision_events, canary_utility_windows, lab_owner_events);
     }
 
     let interaction_bias = reasoning_advice.interaction_bias;
@@ -2491,7 +2573,7 @@ fn update_acceleration_lease_inner(
                         "interaction_qos:foreground".to_string();
                     metrics.metrics.world_model_contextual_last_bias = interaction_bias.score;
                 }
-                return (decision_events, canary_utility_windows);
+                return (decision_events, canary_utility_windows, lab_owner_events);
             }
         }
 
@@ -2520,7 +2602,7 @@ fn update_acceleration_lease_inner(
                 cycle,
             ) {
                 decision_events.extend_buffer(&events);
-                return (decision_events, canary_utility_windows);
+                return (decision_events, canary_utility_windows, lab_owner_events);
             }
             let mut exploration_approval = ExplorationCandidate::new(
                 ActuatorFamily::InteractionQos,
@@ -2668,7 +2750,43 @@ fn update_acceleration_lease_inner(
                     ActuatorDecisionOutcome::NoOp,
                     "all reflex acceleration lanes omitted",
                 ));
-                return (decision_events, canary_utility_windows);
+                return (decision_events, canary_utility_windows, lab_owner_events);
+            }
+            // Lab QoS uses the same pre-action window as the canary. Closed
+            // receipt gates pass no issue, so this block does not run.
+            lab_issue = lab_issue.filter(|issue| {
+                issue.valid()
+                    && issue.family
+                        == apollo_engine::engine::telemetry_medallion::ActuatorFamily::InteractionQos
+                    && issue.issued_cycle == cycle
+                    && issue.action_key == "interaction_qos:foreground@standard"
+            });
+            if let Some(issue) = lab_issue.as_ref() {
+                if !open_lab_window(issue) {
+                    lab_issue = None;
+                }
+            }
+            if let Some(issue) = lab_issue.as_ref().filter(|issue| {
+                issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Control
+            }) {
+                if let Some(approval) = exploration_approval.take() {
+                    exploration_scheduler.cancel(
+                        approval.metadata.correlation,
+                        apollo_engine::engine::exploration_scheduler::TerminalDiagnostic::Cancelled,
+                    );
+                }
+                let event = acceleration_event(
+                    issue.action_key.as_str(),
+                    selection_root_pid,
+                    cycle,
+                    ActuatorDecisionOutcome::Blocked,
+                    "lab deliberate control: acceleration withheld",
+                )
+                .with_correlation(issue.correlation.ledger_correlation_id())
+                .with_lab_issuer(Some(issue.clone()), true);
+                lab_owner_events.push(event.clone());
+                decision_events.push(event);
+                return (decision_events, canary_utility_windows, lab_owner_events);
             }
             // Micro-canary. Every normal gate has passed — reflex safety, lane
             // admission, identity, kill switch — and the lease is about to be
@@ -2681,7 +2799,7 @@ fn update_acceleration_lease_inner(
                     &metrics.metrics.microexperiment_pair_gate_blocker,
                 )
             };
-            let mut canary_decision = if pair_gate_ready {
+            let mut canary_decision = if pair_gate_ready && lab_issue.is_none() {
                 let stratum_hash = apollo_engine::engine::micro_canary::opaque_stratum_hash(&[
                     workload,
                     ttl_decision.band.as_str(),
@@ -2788,8 +2906,9 @@ fn update_acceleration_lease_inner(
                     })
                     .with_canary_issuer(canary_issuer.clone()),
                 );
-                return (decision_events, canary_utility_windows);
+                return (decision_events, canary_utility_windows, lab_owner_events);
             }
+            let lab_acquired_from = decision_events.as_slice().len();
             let (acquired, identity_recheck_failed) = acquire_acceleration_lease(
                 state,
                 controller,
@@ -2845,6 +2964,35 @@ fn update_acceleration_lease_inner(
                     .with_canary_issuer(canary_issuer.clone()),
                 );
             }
+            if let Some(issue) = lab_issue.as_ref().filter(|issue| {
+                issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Treatment
+            }) {
+                if let Some(active) = controller.active.as_mut() {
+                    if treatment_mutated {
+                        active.lab_issue = Some(issue.clone());
+                    }
+                }
+                let mut event = acceleration_event(
+                    issue.action_key.as_str(),
+                    selection_root_pid,
+                    cycle,
+                    if treatment_mutated {
+                        ActuatorDecisionOutcome::Applied
+                    } else {
+                        ActuatorDecisionOutcome::NoOp
+                    },
+                    "lab treatment: acceleration attempted",
+                )
+                .with_correlation(issue.correlation.ledger_correlation_id());
+                if treatment_mutated {
+                    event = event.with_lab_issuer(Some(issue.clone()), false);
+                    for owned in &decision_events.as_slice()[lab_acquired_from..] {
+                        lab_owner_events.push(owned.clone());
+                    }
+                    lab_owner_events.push(event.clone());
+                }
+                decision_events.push(event);
+            }
             if !apollo_engine::engine::micro_canary::arm_has_comparable_window(
                 &canary_decision,
                 treatment_mutated,
@@ -2870,7 +3018,7 @@ fn update_acceleration_lease_inner(
                         exploration_environment().1,
                         CommitEvidence::StaleIdentity,
                     );
-                    return (decision_events, canary_utility_windows);
+                    return (decision_events, canary_utility_windows, lab_owner_events);
                 }
                 let mutated = treatment_mutated;
                 if mutated {
@@ -2917,7 +3065,7 @@ fn update_acceleration_lease_inner(
             }
         }
     }
-    (decision_events, canary_utility_windows)
+    (decision_events, canary_utility_windows, lab_owner_events)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2944,35 +3092,40 @@ pub fn update_acceleration_lease(
     exploration_environment: &mut dyn FnMut() -> (ExplorationGates, TimePoint),
     core_qos_proposed: bool,
     open_canary_window: &mut dyn FnMut(CanaryWindowRequest) -> bool,
+    lab_issue: Option<apollo_engine::engine::lab_pair_proof::LabArmIssue>,
+    open_lab_window: &mut dyn FnMut(&apollo_engine::engine::lab_pair_proof::LabArmIssue) -> bool,
 ) -> AccelerationTickOutput {
     let prior_root = controller.active.as_ref().map(|lease| lease.root_pid);
     let expired = controller.active.as_ref().is_some_and(|lease| {
         Instant::now() >= lease.expires_at || Instant::now() >= lease.hard_deadline
     });
-    let (decision_events, canary_utility_windows) = update_acceleration_lease_inner(
-        state,
-        controller,
-        continuity_guardian,
-        fluidity_state,
-        thermal_action,
-        foreground_pid,
-        build_phase,
-        build_resources,
-        idle_secs,
-        acceleration_hint,
-        process_tree,
-        snapshots,
-        io_shaper,
-        world_model,
-        workload,
-        model_signals,
-        companion_attention,
-        cycle,
-        exploration_scheduler,
-        exploration_environment,
-        core_qos_proposed,
-        open_canary_window,
-    );
+    let (decision_events, canary_utility_windows, lab_owner_events) =
+        update_acceleration_lease_inner(
+            state,
+            controller,
+            continuity_guardian,
+            fluidity_state,
+            thermal_action,
+            foreground_pid,
+            build_phase,
+            build_resources,
+            idle_secs,
+            acceleration_hint,
+            process_tree,
+            snapshots,
+            io_shaper,
+            world_model,
+            workload,
+            model_signals,
+            companion_attention,
+            cycle,
+            exploration_scheduler,
+            exploration_environment,
+            core_qos_proposed,
+            open_canary_window,
+            lab_issue,
+            open_lab_window,
+        );
     let target = controller
         .active
         .as_ref()
@@ -2983,6 +3136,7 @@ pub fn update_acceleration_lease(
     let mut output = AccelerationTickOutput {
         decision_events,
         canary_utility_windows,
+        lab_owner_events,
     };
     let interaction_action_key = {
         let metrics = state.metrics.lock_recover();
@@ -3273,6 +3427,24 @@ pub fn release_acceleration_lease(
             .with_canary_restoration(issued, lease.canary_parent_decision_id),
         );
     }
+    if let Some(issue) = lease.lab_issue.as_ref().filter(|issue| {
+        issue.arm == apollo_engine::engine::microexperiment_lab::ArmKind::Treatment
+            && issue.family == ActuatorFamily::InteractionQos
+    }) {
+        decision_events.push(
+            acceleration_event(
+                issue.action_key.as_str(),
+                lease.root_pid,
+                cycle,
+                completed_canary_rollback(required_effects, reverted_effects, identity_skips),
+                format!(
+                    "lab treatment: rollback {reverted_effects}/{required_effects} effects; identity_skips={identity_skips}"
+                ),
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_lab_restoration(Some(issue.clone()), lease.lab_parent_decision_id),
+        );
+    }
     let mut metrics = state.metrics.lock_recover();
     metrics.metrics.interaction_qos_reverts =
         metrics.metrics.interaction_qos_reverts.saturating_add(1);
@@ -3485,6 +3657,9 @@ mod interaction_qos_tests {
                 canary_issue: Some(issue.clone()),
                 canary_parent_decision_id: None,
                 canary_parent_conflicted: false,
+                lab_issue: None,
+                lab_parent_decision_id: None,
+                lab_parent_conflicted: false,
             });
             broker
         };
@@ -3731,6 +3906,9 @@ mod interaction_qos_tests {
             canary_issue: None,
             canary_parent_decision_id: None,
             canary_parent_conflicted: false,
+            lab_issue: None,
+            lab_parent_decision_id: None,
+            lab_parent_conflicted: false,
         });
         let events = release_acceleration_lease(&mut broker, &state, 1);
         assert_eq!(events.as_slice().len(), 2);

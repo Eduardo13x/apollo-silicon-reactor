@@ -1580,14 +1580,16 @@ pub struct LabPreactionPhysicalSource {
     pub sampled_at: Instant,
 }
 
-/// Lab Markov arm report. The Lab issuer is not a MicroCanary issue, and a
+/// Lab arm report. The Lab issuer is not a MicroCanary issue, and a
 /// canary detail string cannot witness a Lab arm.
 fn lab_owner_report_matches(
     issue: &crate::engine::lab_pair_proof::LabArmIssue,
     events: &[ActuatorDecisionEvent],
 ) -> bool {
-    if issue.family != ActuatorFamily::MarkovPrewarm
-        || !issue.valid()
+    if !matches!(
+        issue.family,
+        ActuatorFamily::MarkovPrewarm | ActuatorFamily::InteractionQos
+    ) || !issue.valid()
         || events.is_empty()
         || events.len() > crate::engine::decision_ledger::MAX_CYCLE_DECISION_EVENTS
     {
@@ -1601,23 +1603,28 @@ fn lab_owner_report_matches(
         return false;
     }
     let root = roots[0];
+    let expected_source = if issue.family == ActuatorFamily::InteractionQos {
+        "acceleration-lease"
+    } else {
+        "focus-markov"
+    };
     if root.proposal.action_key != issue.action_key
         || root.proposal.proposed_cycle != issue.issued_cycle
         || root.observed_cycle != issue.issued_cycle
         || root.correlation_id != Some(issue.correlation.ledger_correlation_id())
         || !matches!(&root.attribution,
-            ReceiptAttribution::Local { source } if source == "focus-markov")
+            ReceiptAttribution::Local { source } if source == expected_source)
     {
         return false;
     }
-    match issue.arm {
-        crate::engine::microexperiment_lab::ArmKind::Control => {
+    match (issue.family, issue.arm) {
+        (ActuatorFamily::MarkovPrewarm, crate::engine::microexperiment_lab::ArmKind::Control) => {
             root.outcome == ActuatorDecisionOutcome::Blocked
                 && root.proposal.lab_holdout_honoured
                 && root.detail == "lab deliberate control: admitted prewarm withheld"
                 && events.len() == 1
         }
-        crate::engine::microexperiment_lab::ArmKind::Treatment => {
+        (ActuatorFamily::MarkovPrewarm, crate::engine::microexperiment_lab::ArmKind::Treatment) => {
             root.outcome == ActuatorDecisionOutcome::Applied
                 && !root.proposal.lab_holdout_honoured
                 && root
@@ -1627,7 +1634,64 @@ fn lab_owner_report_matches(
                     .and_then(|count| count.parse::<usize>().ok())
                     .is_some_and(|count| count > 0)
         }
+        (ActuatorFamily::InteractionQos, crate::engine::microexperiment_lab::ArmKind::Control) => {
+            root.outcome == ActuatorDecisionOutcome::Blocked
+                && root.proposal.lab_holdout_honoured
+                && root.detail == "lab deliberate control: acceleration withheld"
+                && events.len() == 1
+        }
+        (
+            ActuatorFamily::InteractionQos,
+            crate::engine::microexperiment_lab::ArmKind::Treatment,
+        ) => {
+            root.outcome == ActuatorDecisionOutcome::Applied
+                && !root.proposal.lab_holdout_honoured
+                && root.detail == "lab treatment: acceleration attempted"
+                && events.iter().any(|event| {
+                    event.outcome == ActuatorDecisionOutcome::Applied
+                        && event.proposal.lab_issuer.is_none()
+                        && matches!(&event.attribution,
+                            ReceiptAttribution::Local { source } if source == "acceleration-lease")
+                })
+        }
+        _ => false,
     }
+}
+
+/// The owned QoS restore is the arm's own closure, not a competing mutation.
+fn lab_qos_owned_restore(
+    issue: &crate::engine::lab_pair_proof::LabArmIssue,
+    event: &ActuatorDecisionEvent,
+    cycle: u64,
+) -> bool {
+    issue.family == ActuatorFamily::InteractionQos
+        && issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+        && event.proposal.lab_issuer.as_ref() == Some(issue)
+        && event.correlation_id == Some(issue.correlation.ledger_correlation_id())
+        && event.proposal.action_key == issue.action_key
+        && event.observed_cycle == cycle
+        && cycle > issue.issued_cycle
+        && cycle < issue.issued_cycle.saturating_add(issue.horizon_cycles)
+        && matches!(&event.attribution,
+        ReceiptAttribution::Local { source }
+            if crate::engine::lab_pair_proof::witnessed_lab_qos_restoration(
+                issue,
+                source,
+                &event.detail,
+                match event.outcome {
+                    ActuatorDecisionOutcome::Reverted => {
+                        crate::engine::decision_ledger::ExecutionDisposition::Reverted
+                    }
+                    ActuatorDecisionOutcome::Failed => {
+                        crate::engine::decision_ledger::ExecutionDisposition::Failed
+                    }
+                    ActuatorDecisionOutcome::NoOp => {
+                        crate::engine::decision_ledger::ExecutionDisposition::NoOp
+                    }
+                    _ => return false,
+                },
+            ))
+        && event.outcome == ActuatorDecisionOutcome::Reverted
 }
 
 /// Strict owner-local Markov cache report. This function does NOT infer a
@@ -3545,14 +3609,6 @@ impl TelemetryMedallion {
         // by ONE exact, already owner-reported Markov cache treatment only
         // when the matching physical owner event group is present. All other
         // activity stays a confounder; the no-action aggregate is unchanged.
-        let independently_competing = !applied_root_actions.is_empty()
-            || staged_issued > 0
-            || external_deltas.interaction_activations > 0
-            || external_deltas.io_promotions > 0
-            || external_deltas.chromium_ecore_demotions > 0
-            || external_deltas.chromium_purge_hints > 0
-            || external_deltas.chromium_jetsam_demotions > 0
-            || applied_intervention.is_some();
         for window in &mut self.lab_windows {
             if cycle < window.opened_cycle {
                 continue;
@@ -3567,10 +3623,34 @@ impl TelemetryMedallion {
                         && issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
                         && window.lab_owner_events.is_some()
                 }));
+            let exact_owned_qos_treatment = window.opened_cycle == cycle
+                && window.lab_owner_issue.as_ref().is_some_and(|issue| {
+                    issue.family == ActuatorFamily::InteractionQos
+                        && issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+                        && window.lab_owner_events.is_some()
+                });
+            let owned_qos_io = window.lab_owner_events.as_deref().map_or(0, |events| {
+                events
+                    .iter()
+                    .filter(|event| {
+                        event.outcome == ActuatorDecisionOutcome::Applied
+                            && event.proposal.action_key == "io_shaping:interactive_release"
+                    })
+                    .count() as u64
+            });
+            let competing_without_owned_qos = !applied_root_actions.is_empty()
+                || staged_issued > 0
+                || external_deltas.chromium_ecore_demotions > 0
+                || external_deltas.chromium_purge_hints > 0
+                || external_deltas.chromium_jetsam_demotions > 0
+                || applied_intervention.is_some()
+                || external_deltas.interaction_activations != u64::from(exact_owned_qos_treatment)
+                || (exact_owned_qos_treatment && external_deltas.io_promotions != owned_qos_io)
+                || (!exact_owned_qos_treatment && external_deltas.io_promotions > 0);
             let owner_report_missing = window.opened_cycle == cycle
                 && ((window.owner_issue.is_some() && window.owner_events.is_none())
                     || (window.lab_owner_issue.is_some() && window.lab_owner_events.is_none()));
-            if independently_competing
+            if competing_without_owned_qos
                 || owner_report_missing
                 || external_deltas.markov_applied != u64::from(exact_owned_markov_treatment)
             {
@@ -6079,6 +6159,12 @@ impl TelemetryMedallion {
                 {
                     lab_found[index] = true;
                     false
+                } else if window
+                    .lab_owner_issue
+                    .as_ref()
+                    .is_some_and(|issue| lab_qos_owned_restore(issue, event, cycle))
+                {
+                    false
                 } else {
                     is_mutation(event)
                 }
@@ -6347,7 +6433,10 @@ impl TelemetryMedallion {
         before_action_at: Instant,
     ) -> bool {
         if !issue.valid()
-            || issue.family != ActuatorFamily::MarkovPrewarm
+            || !matches!(
+                issue.family,
+                ActuatorFamily::MarkovPrewarm | ActuatorFamily::InteractionQos
+            )
             || issue.daemon_epoch != epoch
             || !self.open_lab_utility_window_preaction(
                 issue.correlation.ledger_correlation_id(),
@@ -6369,11 +6458,15 @@ impl TelemetryMedallion {
     /// The Markov owner reports the terminal Lab arm after the real operation.
     /// A missing or mismatched report contaminates the window.
     pub fn witness_lab_owner_events(&mut self, events: &CycleDecisionEvents, cycle: u64) -> bool {
-        let Some(window) = self
-            .lab_windows
-            .iter_mut()
-            .find(|window| window.opened_cycle == cycle && window.lab_owner_issue.is_some())
-        else {
+        let Some(window) = self.lab_windows.iter_mut().find(|window| {
+            window.opened_cycle == cycle
+                && window.lab_owner_issue.as_ref().is_some_and(|issue| {
+                    events
+                        .as_slice()
+                        .iter()
+                        .any(|event| event.proposal.lab_issuer.as_ref() == Some(issue))
+                })
+        }) else {
             return false;
         };
         let accepted = window.lab_owner_events.is_none()
@@ -9947,6 +10040,204 @@ mod tests {
         assert!(
             missing.lab_windows.front().unwrap().contaminated,
             "a Lab treatment without its owner report stays contaminated"
+        );
+    }
+
+    fn lab_qos_issue(treatment: bool) -> crate::engine::lab_pair_proof::LabArmIssue {
+        let origin = crate::engine::exploration_scheduler::ExplorationOrigin {
+            installation_id: 43,
+            hardware: crate::engine::exploration_scheduler::HardwareIdentity {
+                p_core_count: 4,
+                e_core_count: 4,
+                ram_gib: 8,
+            },
+        };
+        let candidate = crate::engine::microexperiment_lab::PairCandidate {
+            sequence: 8,
+            origin,
+            family: ActuatorFamily::InteractionQos,
+            action_class: crate::engine::exploration_scheduler::ActionClass::InteractionForeground,
+            treatment_arm:
+                crate::engine::exploration_scheduler::ExplorationArm::InteractionQosStandard,
+            context: crate::engine::exploration_scheduler::ExplorationContext::Interactive,
+            action_key: "interaction_qos:foreground@standard".into(),
+            stratum_hash: 99,
+            horizon_cycles: 30,
+            washout_cycles: 3,
+            minimum_effect_micros: 500,
+        };
+        let gates = crate::engine::microexperiment_lab::PairGates::healthy_enabled();
+        let mut lab = crate::engine::microexperiment_lab::MicroexperimentLab::cold_start(origin);
+        lab.force_phase_for_test(crate::engine::microexperiment_lab::LabPhase::Canary);
+        lab.propose(candidate.clone(), gates).unwrap();
+        let first = lab.issue_ready_arms(1, gates).remove(0);
+        let directive = if treatment {
+            let mut treatment_lab =
+                crate::engine::microexperiment_lab::MicroexperimentLab::cold_start(origin);
+            treatment_lab
+                .force_phase_for_test(crate::engine::microexperiment_lab::LabPhase::Canary);
+            treatment_lab.propose(candidate.clone(), gates).unwrap();
+            treatment_lab.propose(candidate, gates).unwrap();
+            treatment_lab
+                .issue_ready_arms(1, gates)
+                .into_iter()
+                .find(|directive| {
+                    directive.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+                })
+                .expect("second pair issues treatment first")
+        } else {
+            first
+        };
+        crate::engine::lab_pair_proof::LabArmIssue::from_directive(
+            &directive,
+            origin,
+            42,
+            crate::engine::microexperiment_lab::LabPhase::Canary,
+        )
+        .expect("mutable QoS directive")
+    }
+
+    fn lab_qos_receipts(issue: &crate::engine::lab_pair_proof::LabArmIssue) -> CycleDecisionEvents {
+        let mut events = CycleDecisionEvents::default();
+        let treatment = issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment;
+        if treatment {
+            events.push(ActuatorDecisionEvent::local(
+                "interaction_qos:task_qos",
+                "Editor:pid:42",
+                issue.issued_cycle,
+                ActuatorDecisionOutcome::Applied,
+                "acceleration-lease",
+                "task qos applied",
+            ));
+        }
+        events.push(
+            ActuatorDecisionEvent::local(
+                issue.action_key.clone(),
+                "pid:42",
+                issue.issued_cycle,
+                if treatment {
+                    ActuatorDecisionOutcome::Applied
+                } else {
+                    ActuatorDecisionOutcome::Blocked
+                },
+                "acceleration-lease",
+                if treatment {
+                    "lab treatment: acceleration attempted"
+                } else {
+                    "lab deliberate control: acceleration withheld"
+                },
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_lab_issuer(Some(issue.clone()), !treatment),
+        );
+        events
+    }
+
+    #[test]
+    fn lab_qos_owner_report_does_not_treat_its_own_lease_as_a_competitor() {
+        for treatment in [true, false] {
+            let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+            let mut runtime = healthy_runtime();
+            runtime.daemon_epoch = 42;
+            let now = Instant::now();
+            assert!(capture_preaction_fixture(
+                &mut medallion,
+                &runtime,
+                1,
+                now - Duration::from_millis(2),
+                now
+            ));
+            let issue = lab_qos_issue(treatment);
+            assert!(medallion.open_lab_issuer_preaction(&issue, 42, Instant::now()));
+            let owner = lab_qos_receipts(&issue);
+            assert!(medallion.witness_lab_owner_events(&owner, 1));
+            medallion.censor_lab_windows_from_cycle_events(&owner, 1);
+            assert!(!medallion.lab_windows.front().unwrap().contaminated);
+            runtime.interaction_qos_activations = u64::from(treatment);
+            observe(&mut medallion, 1, &ExecuteOutcomes::default(), &runtime);
+            assert!(
+                !medallion.lab_windows.front().unwrap().contaminated,
+                "exactly owned Lab QoS {treatment} is not a competing action"
+            );
+        }
+
+        let mut medallion = TelemetryMedallion::new(LOCAL_ID);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        let now = Instant::now();
+        assert!(capture_preaction_fixture(
+            &mut medallion,
+            &runtime,
+            1,
+            now - Duration::from_millis(2),
+            now
+        ));
+        let issue = lab_qos_issue(true);
+        assert!(medallion.open_lab_issuer_preaction(&issue, 42, Instant::now()));
+        let mut canary_detail = lab_qos_receipts(&issue);
+        canary_detail.for_each_event_mut(|event| {
+            if event.detail == "lab treatment: acceleration attempted" {
+                event.detail = "micro-canary treatment: acceleration attempted".into();
+            }
+        });
+        assert!(!medallion.witness_lab_owner_events(&canary_detail, 1));
+        assert!(medallion.lab_windows.front().unwrap().contaminated);
+
+        let mut missing = TelemetryMedallion::new(LOCAL_ID);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        let now = Instant::now();
+        assert!(capture_preaction_fixture(
+            &mut missing,
+            &runtime,
+            1,
+            now - Duration::from_millis(2),
+            now
+        ));
+        let issue = lab_qos_issue(true);
+        assert!(missing.open_lab_issuer_preaction(&issue, 42, Instant::now()));
+        runtime.interaction_qos_activations = 1;
+        observe(&mut missing, 1, &ExecuteOutcomes::default(), &runtime);
+        assert!(
+            missing.lab_windows.front().unwrap().contaminated,
+            "a Lab QoS treatment without its owner report stays contaminated"
+        );
+
+        let mut restored = TelemetryMedallion::new(LOCAL_ID);
+        let mut runtime = healthy_runtime();
+        runtime.daemon_epoch = 42;
+        let now = Instant::now();
+        assert!(capture_preaction_fixture(
+            &mut restored,
+            &runtime,
+            1,
+            now - Duration::from_millis(2),
+            now
+        ));
+        let issue = lab_qos_issue(true);
+        assert!(restored.open_lab_issuer_preaction(&issue, 42, Instant::now()));
+        let owner = lab_qos_receipts(&issue);
+        assert!(restored.witness_lab_owner_events(&owner, 1));
+        let mut restore = CycleDecisionEvents::default();
+        restore.push(
+            ActuatorDecisionEvent::local(
+                issue.action_key.clone(),
+                "pid:42",
+                2,
+                ActuatorDecisionOutcome::Reverted,
+                "acceleration-lease",
+                "lab treatment: rollback 1/1 effects; identity_skips=0",
+            )
+            .with_correlation(issue.correlation.ledger_correlation_id())
+            .with_lab_restoration(
+                Some(issue.clone()),
+                Some(crate::engine::decision_ledger::DecisionId(9)),
+            ),
+        );
+        restored.censor_lab_windows_from_cycle_events(&restore, 2);
+        assert!(
+            !restored.lab_windows.front().unwrap().contaminated,
+            "the owned QoS restore is the arm closure, not a competing mutation"
         );
     }
 

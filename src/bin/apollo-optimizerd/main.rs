@@ -13094,38 +13094,40 @@ fn main() -> anyhow::Result<()> {
                 if let Some(activation) = focus_observation.filter(|_| !kill_switch && !sleeping) {
                     native_focus::record_policy_arrival(activation, foreground_pid);
                 }
-                let acceleration_output = daemon_cycle_tail::update_acceleration_lease(
-                    &state,
-                    &mut acceleration_lease,
-                    &mut continuity_guardian,
-                    &fluidity_state,
-                    &thermal_action,
-                    foreground_pid,
-                    build_tracker.phase,
-                    build_resources,
-                    user_context.idle_secs,
-                    flow_acceleration_hint,
-                    process_tree,
-                    &proc_snaps,
-                    &mut io_shaper,
-                    &world_model,
-                    workload_mode.as_str(),
-                    reflex_model_signals,
-                    companion_attention.as_ref(),
-                    cycle_count,
-                    &mut exploration_scheduler,
-                    &mut qos_exploration_environment,
-                    // The legacy InteractionQoS frame is teacher evidence only.
-                    // Until a target/effect-exact UnifiedIntent owns this family
-                    // lease, this call may release an existing lease but cannot
-                    // acquire a new adaptive QoS/I/O effect out of band.
-                    false,
-                    &mut |req: daemon_cycle_tail::CanaryWindowRequest| {
-                        req.experiment_id == req.issue.experiment_id
+                let acceleration_output = {
+                    let medallion_windows = std::cell::RefCell::new(&mut telemetry_medallion);
+                    daemon_cycle_tail::update_acceleration_lease(
+                        &state,
+                        &mut acceleration_lease,
+                        &mut continuity_guardian,
+                        &fluidity_state,
+                        &thermal_action,
+                        foreground_pid,
+                        build_tracker.phase,
+                        build_resources,
+                        user_context.idle_secs,
+                        flow_acceleration_hint,
+                        process_tree,
+                        &proc_snaps,
+                        &mut io_shaper,
+                        &world_model,
+                        workload_mode.as_str(),
+                        reflex_model_signals,
+                        companion_attention.as_ref(),
+                        cycle_count,
+                        &mut exploration_scheduler,
+                        &mut qos_exploration_environment,
+                        // The legacy InteractionQoS frame is teacher evidence only.
+                        // Until a target/effect-exact UnifiedIntent owns this family
+                        // lease, this call may release an existing lease but cannot
+                        // acquire a new adaptive QoS/I/O effect out of band.
+                        false,
+                        &mut |req: daemon_cycle_tail::CanaryWindowRequest| {
+                            req.experiment_id == req.issue.experiment_id
                             && req.served_ledger_id
                                 == req.issue.correlation.ledger_correlation_id()
                             && req.horizon_cycles == req.issue.horizon_cycles
-                            && telemetry_medallion.open_lab_utility_window_preaction(
+                            && medallion_windows.borrow_mut().open_lab_utility_window_preaction(
                                 req.served_ledger_id,
                                 apollo_engine::engine::telemetry_medallion::ActuatorFamily::InteractionQos,
                                 req.horizon_cycles,
@@ -13133,13 +13135,28 @@ fn main() -> anyhow::Result<()> {
                                 continuity_daemon_epoch,
                                 Instant::now(),
                             )
-                    },
-                );
+                        },
+                        microexperiment_runtime.outstanding_qos_lab_issue(cycle_count),
+                        &mut |issue| {
+                            medallion_windows.borrow_mut().open_lab_issuer_preaction(
+                                issue,
+                                continuity_daemon_epoch,
+                                Instant::now(),
+                            )
+                        },
+                    )
+                };
                 // QoS now opens the exact typed window *inside* the owner
                 // callback, strictly before its optional control withholding
                 // or lease acquisition. No retrospective Gold or preaction
                 // baseline can be synthesized after the action has run.
                 let _reserved_qos_window = acceleration_output.canary_utility_windows;
+                if !acceleration_output.lab_owner_events.as_slice().is_empty() {
+                    telemetry_medallion.witness_lab_owner_events(
+                        &acceleration_output.lab_owner_events,
+                        cycle_count,
+                    );
+                }
                 cycle_decision_events.extend_buffer(&acceleration_output.decision_events);
                 // Snapshot causal QoS preferences before exec_outcomes consumes final_actions.
                 // FreezeProcess actions for CPU-dominant processes will be upgraded to
@@ -14446,6 +14463,7 @@ fn main() -> anyhow::Result<()> {
                 // Bind only exact typed owner receipts from this real batch;
                 // a same-PID action or a cache receipt is not a parent ACK.
                 acceleration_lease.bind_canary_applied_decisions(&resolved_decisions);
+                acceleration_lease.bind_lab_applied_decisions(&resolved_decisions);
                 // Native pre-samples have no effect on action admission. Only
                 // exact locally Applied broker receipts open a later per-app
                 // observation; the measured result remains descriptive.

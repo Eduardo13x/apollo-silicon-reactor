@@ -1161,6 +1161,43 @@ impl ActuatorDecisionEvent {
         self
     }
 
+    /// A later QoS rollback is a child of the original Lab Applied decision.
+    /// The witness and parent id do not grant causal credit by themselves.
+    pub fn with_lab_restoration(
+        mut self,
+        issue: Option<crate::engine::lab_pair_proof::LabArmIssue>,
+        parent: Option<DecisionId>,
+    ) -> Self {
+        if let (Some(issue), Some(parent)) = (issue, parent) {
+            if issue.valid()
+                && issue.arm == crate::engine::microexperiment_lab::ArmKind::Treatment
+                && issue.family
+                    == crate::engine::telemetry_medallion::ActuatorFamily::InteractionQos
+                && parent.0 != 0
+                && self.correlation_id == Some(issue.correlation.ledger_correlation_id())
+                && self.proposal.action_key == issue.action_key
+                && self.proposal.proposed_cycle > issue.issued_cycle
+                && self.proposal.proposed_cycle <= issue.expires_cycle
+                && self.proposal.proposed_cycle
+                    < issue.issued_cycle.saturating_add(issue.horizon_cycles)
+                && self.proposal.hierarchy.parent.is_none()
+                && matches!(
+                    self.outcome,
+                    ActuatorDecisionOutcome::Reverted
+                        | ActuatorDecisionOutcome::Failed
+                        | ActuatorDecisionOutcome::NoOp
+                )
+                && matches!(&self.attribution,
+                    ReceiptAttribution::Local { source } if source == "acceleration-lease")
+                && self.detail.starts_with("lab treatment: rollback ")
+            {
+                self.proposal.hierarchy.parent = Some(parent);
+                self.proposal.lab_issuer = Some(issue);
+            }
+        }
+        self
+    }
+
     /// A future Lab actuator owner may attach this ONLY to the exact locally
     /// executed/withheld directive. Merely possessing the witness does not
     /// authorize any mutation or lift the daemon's Lab Gold safety gate.
