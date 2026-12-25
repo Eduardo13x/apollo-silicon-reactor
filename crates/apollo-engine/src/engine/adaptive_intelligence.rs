@@ -701,6 +701,15 @@ impl AdaptiveIntelligence {
 
     fn record_or_update_unit(&mut self, observation: &AdaptiveObservation, error: f32) {
         let claim = bound_claim(&observation.claim);
+        // A revoked claim stays revoked. Recreating it under a new id would
+        // restore knowledge the exogenous path already removed.
+        if self
+            .units
+            .iter()
+            .any(|unit| unit.regime == observation.regime && unit.claim == claim && unit.revoked)
+        {
+            return;
+        }
         if let Some(unit) = self
             .units
             .iter_mut()
@@ -724,15 +733,20 @@ impl AdaptiveIntelligence {
             return;
         }
         if self.units.len() >= MAX_KNOWLEDGE_UNITS {
-            if let Some(index) = self
+            // Keep revoked tombstones. Evicting one would let the same claim
+            // return as new knowledge. If every slot is a tombstone, drop the
+            // new observation rather than erase the revocation.
+            let Some(index) = self
                 .units
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, unit)| (unit.quarantined || unit.revoked, unit.evidence))
+                .filter(|(_, unit)| !unit.revoked)
+                .min_by_key(|(_, unit)| (unit.quarantined, unit.evidence))
                 .map(|(index, _)| index)
-            {
-                self.units.swap_remove(index);
-            }
+            else {
+                return;
+            };
+            self.units.swap_remove(index);
         }
         let id = self.next_unit_id;
         self.next_unit_id = self.next_unit_id.saturating_add(1);
@@ -1160,7 +1174,15 @@ mod tests {
             );
         }
         assert_eq!(ai.diagnosis().deficient.as_deref(), Some("causal-graph"));
-        assert_eq!(ai.diagnosis().strategy, LearningStrategy::Recalibrate);
+        assert!(
+            ai.usable_confidence(1).is_none(),
+            "repeated error revokes the claim; later cycles must not recreate it"
+        );
+        assert!(meta.humble_mode);
+        assert_eq!(
+            ai.diagnosis().strategy,
+            LearningStrategy::ConservativeObserve
+        );
         assert!(ai.recommended_specialist_weights()[3] < 1.0);
         assert!(ai.specialist_weight(SubsystemId::CausalGraph) < 1.0);
         assert!(ai.specialist_weight(SubsystemId::CausalGraph) >= 0.25);
@@ -1637,7 +1659,193 @@ mod tests {
             &meta,
         );
         assert_eq!(ai.revoked_units(), 1);
-        assert!(ai.usable_confidence(3).is_some());
+        assert!(ai.usable_confidence(3).is_none());
+        assert_eq!(ai.knowledge_units(), 0);
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 5,
+                regime: 3,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 6,
+                claim: "pressure-falls".into(),
+            },
+            &meta,
+        );
+        assert_eq!(ai.revoked_units(), 1);
+        assert!(
+            ai.usable_confidence(3).is_none(),
+            "a later agreement must not recreate a revoked claim"
+        );
+        assert_eq!(ai.knowledge_units(), 0);
+
+        let encoded = serde_json::to_vec(&ai).expect("serialize adaptive state");
+        let mut restored: AdaptiveIntelligence =
+            serde_json::from_slice(&encoded).expect("restore adaptive state");
+        restored.observe_cycle(
+            AdaptiveObservation {
+                cycle: 6,
+                regime: 3,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 7,
+                claim: "pressure-falls".into(),
+            },
+            &meta,
+        );
+        assert_eq!(restored.revoked_units(), 1);
+        assert!(restored.usable_confidence(3).is_none());
+        assert_eq!(restored.knowledge_units(), 0);
+    }
+
+    #[test]
+    fn capacity_pressure_does_not_evict_a_revoked_tombstone() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        ai.units.push(KnowledgeUnit {
+            id: 1,
+            claim: "pressure-falls".into(),
+            regime: 3,
+            evidence: 4,
+            confidence: 0.2,
+            uncertainty: 0.8,
+            contradictions: 3,
+            lineage: 1,
+            last_cycle: 3,
+            quarantined: true,
+            revoked: true,
+        });
+        ai.revoked = 1;
+        ai.next_unit_id = 2;
+        for offset in 0..(MAX_KNOWLEDGE_UNITS - 1) {
+            ai.units.push(KnowledgeUnit {
+                id: 10 + offset as u64,
+                claim: format!("live-{offset}"),
+                regime: 4,
+                evidence: 1,
+                confidence: 0.7,
+                uncertainty: 0.2,
+                contradictions: 0,
+                lineage: 2,
+                last_cycle: 4,
+                quarantined: false,
+                revoked: false,
+            });
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 8,
+                regime: 5,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 8,
+                claim: "new-claim".into(),
+            },
+            &meta,
+        );
+        assert!(ai
+            .units
+            .iter()
+            .any(|unit| unit.regime == 3 && unit.claim == "pressure-falls" && unit.revoked));
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 9,
+                regime: 3,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.2,
+                predicted: 0.5,
+                actual: 0.5,
+                lineage: 9,
+                claim: "pressure-falls".into(),
+            },
+            &meta,
+        );
+        assert!(ai.usable_confidence(3).is_none());
+        assert_eq!(ai.revoked_units(), 1);
+    }
+
+    #[test]
+    fn revoked_source_does_not_transfer_confidence() {
+        let meta = MetaCognition::new();
+        let mut ai = AdaptiveIntelligence::new();
+        for cycle in 1..=8 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.1,
+                    predicted: 0.6,
+                    actual: 0.6,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 9,
+                regime: 2,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.1,
+                predicted: 0.6,
+                actual: 0.6,
+                lineage: 9,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert!(ai.transfer_confidence(1, 2, 0.0).is_some());
+        for cycle in 10..=12 {
+            ai.observe_cycle(
+                AdaptiveObservation {
+                    cycle,
+                    regime: 1,
+                    drift: 0.0,
+                    pressure: 0.1,
+                    uncertainty: 0.3,
+                    predicted: 0.9,
+                    actual: 0.1,
+                    lineage: cycle,
+                    claim: "steady".into(),
+                },
+                &meta,
+            );
+        }
+        assert!(ai.usable_confidence(1).is_none());
+        assert!(
+            ai.transfer_confidence(1, 2, 0.0).is_none(),
+            "revoked source knowledge must not transfer"
+        );
+        ai.observe_cycle(
+            AdaptiveObservation {
+                cycle: 13,
+                regime: 1,
+                drift: 0.0,
+                pressure: 0.1,
+                uncertainty: 0.1,
+                predicted: 0.6,
+                actual: 0.6,
+                lineage: 13,
+                claim: "steady".into(),
+            },
+            &meta,
+        );
+        assert!(ai.usable_confidence(1).is_none());
+        assert!(ai.transfer_confidence(1, 2, 0.0).is_none());
     }
 
     #[test]
